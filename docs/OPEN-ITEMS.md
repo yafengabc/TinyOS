@@ -1407,31 +1407,78 @@ M33 的 landing 曾在代码里是 0xF00 字节（设计写的是 32 B），让 
 可写约 7.75 KiB，`deep 3` 因此跑完而不是被杀；`21c90a8` 收敛为一个异常帧，
 验收见 `acceptance/2026-11-28-stack-area-pico2-t3-21c90a8.md`。
 
-## 32. M33 栈区：SMP 上被杀线程的 slot/栈回收竞态（2026-11-28）
+## 32. M33 SMP：被杀线程遗留的 pending SVCall 落到下一个任务（2026-11-28 报，2026-11-29 修）
 
-`rpi-pico2-smp` 上 `kthreadtest` 在“线程栈溢出只杀该线程”之后失败：随后
-创建的 cwd 线程在第一个 SVC 处出异常（`psp=0x2007dfe0` 落在它自己的
-`2007d000..2007e000` 块内），两条 cwd 检查 FAIL；有时前台进程直接退出
-（`tos>` 返回）。M33 单核、Hazard3 单核/双核都通过。
+`rpi-pico2-smp` 上 `kthreadtest` 在“线程栈溢出只杀该线程”之后失败：新线程
+在第一个 SVC 处异常（`psp` 仍在它自己的栈块内），cwd 两项 FAIL；有时前台
+进程直接退出（`tos>` 返回）；调试镜像上还出现过无输出挂死。M33 单核、
+Hazard3 单核/双核都通过。
 
-- 对照组 `6394cfe^`（M33 还没有栈区）：同一镜像 `kthreadtest` all ok，
-  所以是栈区移植（`6394cfe`）引入的；
-- 当前树把溢出用例临时 `#if 0` 掉：cwd 两项 PASS，触发点就是“溢出线程被杀”；
-- 把 `ARM_STACK_LANDING` 退回 `0xF00` 仍能复现，和 `21c90a8` 无关；
-- 诊断镜像显示归属正确：CPU1 上 `main=0` 的 worker，`psp=0x2007cfd0` 在
-  栈底下方 0x30，`cfsr=0x10`（MSTKERR），`process_thread_exit` 唤醒 joiner、
-  `finishing=0`；之后新线程复用同一块并在第一个 SVC 处异常。
+### 真正根因
 
-判断是**退出线程还在 `sched_switch()` 里，slot/栈块已经被另一核上的 joiner
-回收并重新分配**，新线程的初始帧/上下文被覆盖。修法要把“退出线程已离开
-CPU”作为回收 slot 与栈块的前置条件（退出侧只进 zombie，由 joiner 确认后再
-retire，或延迟回收链表），会影响所有 SMP 端口，需要单独一轮四镜像回归。
+不是栈/帧被复用（那是第一版假设），而是 **pending SVCall**：
 
-复现（当前树，Pico 2）：
+1. 任务执行 `svc` 时如果更高优先级的异常（tick）已经 pending，核心把
+   SVCall 挂起，先取 tick；
+2. 这个任务的栈刚刚溢出，tick 的异常入栈失败（MSTKERR，`cfsr=0x10`），
+   升级成 MemManage，任务被杀；挂起的 SVCall 没有随任务消失；
+3. `sched_switch()` 返回另一个帧后，异常返回时 SVCall 被取在**本核即将
+   恢复的那个帧**上；`syscall_dispatch()` 拿该帧的 `r0` 当调用号：
+   - 从未运行的新任务，准备帧的 `pc = entry|1`（奇数），`r0` 是入口参数，
+     dispatcher 返回 -1，trampoline 在 `ldrd [r0]` 上 UNALIGNED —— 两条
+     cwd FAIL；
+   - 已经运行过的任务，执行它当时 `r0` 指向的系统调用 —— leader 可能因此
+     退出、prompt 回来。
 
-```text
-python scripts/rp2350/accept33.py --image rpi-pico2-smp -p COM19 --uf2 build/tinyos-rpi-pico2-smp.uf2
-python scripts/rp2350/kthread_accept.py --uf2 build/tinyos-rpi-pico2-smp.uf2 --no-flash --port COM19
-```
+**为什么第一版判断像对的**：`psp=0x2007cfd0` 在栈底下方 0x30，
+`process_thread_exit` 刚唤醒 joiner、`finishing=0`，新线程又复用同一块，
+所有证据都指向“slot/栈块被回收复用”。`4945413`（退出侧清 `current`）
+只改变了哪个帧被重新同步，pending call 还在，所以现象从 cwd FAIL 变成
+“整进程退出”——**症状变了不等于修好了**。
 
-卡片：`acceptance/2026-11-28-stack-area-pico2-t3-21c90a8.md`。
+**为什么只有 M33 SMP**：需要 SVC 与 tick 的精确竞争 + MSTKERR；rv32 的
+trap 不往用户 PSP 压帧，Hazard3 没有这个组合；M33 单核命中率低，双核
+另一核的 joiner 把窗口放大。`0xF00`/`32 B` landing 的修复（21c90a8）与它
+无关，退回 `0xF00` 仍复现。
+
+### 修复（`0218d2b`，`4945413` 已 revert）
+
+- `arm_svc`：丢弃不可能属于当前帧的 SVCall —— Handler mode 里的（真实
+  SVCall 只从 Thread mode 来）或落在一个准备帧上的（stacked pc 奇数）。
+- `arm_handle_fault()`：把 SVCall 临时提到故障 handler 之上，让被杀任务
+  挂起的调用在**内核栈**上被取走并丢弃，而不是交给下一个帧。边界：只对
+  可配置优先级的 fault 有效（M33 的 MemManage/BusFault/UsageFault 都是
+  0x40）；M0+ 的 HardFault 固定 -1，靠 `arm_svc` 的奇数 pc 检查覆盖
+  未运行任务的情况，且 M0+ 是单核 + 软件栈守卫。
+- 同时把真正的“退出线程离开 CPU 才能回收 slot/栈块”做对：worker 只标
+  `ST_THREAD_ZOMBIE` + `cpu`，同核 `sched_switch()` 在切换前 retire；
+  `reap_on_switch` 区分已被 joiner 取码的 zombie；`finish_group_locked()`
+  遇到任何 on-CPU 的组内 slot 就推迟；`process_exit`/`retire_and_reap`
+  跳过 on-CPU 兄弟；`join` 只回收 `cpu < 0` 的 zombie；`task_kill_prepare`
+  同理推迟；`process_pending_owned()` 拒绝被打断的 launch 留下的 stale
+  pending-start word。
+
+### 验证
+
+- `rpi-pico2-smp` `kthreadtest` ×3 all ok（含 overflow、两条 cwd、1000
+  mixed、leader 存活）；`rpi-pico2`、`rpi-pico2-rv32`、
+  `rpi-pico2-rv32-smp` 全部 all ok（2026-11-29）。
+- QEMU rv32/rv32smp/arm smoke ok；M0+ `rpi-pico` 构建 ok；`go vet` 干净；
+  `go test` 只剩既有的 `TestPinnedToolchainSources`（本地镜像）。
+- 还没跑：`accept33` 21/21、`free`/`stk` 的 16384→32768→16384；这两条
+  绿了才关 #82/#91 并写 `2026-11-29-...-0218d2b.md`。
+
+### 复盘（下次怎么更快）
+
+1. **例外边界要单独打桩**。调度器/栈状态都正常、`psp` 在块内、`cfsr` 只有
+   MSTKERR 时，下一步应该看 `ICSR.VECTPENDING`、异常返回的帧和
+   `syscall_dispatch` 里的 `r0`，而不是继续查 slot 复用。
+2. **症状变化不是进展**。`4945413` 把 cwd FAIL 变成整进程退出，应当在
+   当时就判“没修好”，保留原 repro，不要在第一个 plausible mechanism 上
+   收盘。
+3. **复用窗口是真 bug，但不是这个 crash 的 trigger**。最后的重构把两者
+   都做了：pending SVCall 的丢弃 + 真正的 deferred reclaim。不要因为第一
+   个诊断错了就把第二个也扔掉。
+4. **板子专属的时序 bug 要有“可观测的边界”**：MSTKERR、pending exception、
+   准备帧（`pc` 奇数）、stale pending-start word 都是可以打日志的点；把这
+   四样做成一次调试镜像的固定 dump，下次少走两天。
