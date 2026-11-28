@@ -404,10 +404,48 @@ arm_svc:
     movs    r1, #11
     bl      arm_trap_enter          /* r0 = kernel frame                */
 
+    /* An SVCall is only ever issued from Thread mode (user code, or
+       arm_enter_user on MSP).  One taken in Handler mode is a call the core
+       pended for a task that has since been abandoned; arm_handle_fault()
+       promotes SVCall above itself to consume it here, on the kernel stack,
+       rather than letting it land on whichever task this core resumes next
+       with that task's r0 as the call number (OPEN-ITEMS §32). */
+    ldr     r3, [r0, #FR_EXC]
+    movs    r2, #8                  /* EXC_RETURN bit 3: 0 = Handler mode */
+    tst     r3, r2
+    beq     .Lsvc_drop
+
+    /* A task that has never run has a prepared frame whose stacked pc is
+       the odd entry|1 (plat_prepare_user_frame); every pc the hardware
+       stacks from a real instruction is even.  Such an SVCall cannot have
+       been issued by the frame it landed on, so drop it too and resume the
+       prepared frame unchanged - the state the task starts from. */
+    ldr     r3, [r0, #FR_R0 + 24]   /* stacked pc */
+    movs    r2, #1
+    tst     r3, r2
+    beq     .Lsvc_start
+
+.Lsvc_drop:
+    tail_resume
+
+.Lsvc_start:
     pending_slot r1
     ldr     r3, [r1]
     cmp     r3, #0
-    beq     1f
+    beq     .Lsvc_dispatch
+
+    /* Only the task this CPU actually launched may be started from this
+       word.  A launch that was interrupted leaves it behind with a frame
+       that has since been reused; starting that frame would resume a stale
+       task (OPEN-ITEMS §32).  r0 (the kernel frame) and r3 (the pending
+       frame) must survive the call; r4 is scratch from here on. */
+    push    {r0, r1, r2, r3}
+    mov     r0, r3
+    bl      process_pending_owned
+    mov     r4, r0
+    pop     {r0, r1, r2, r3}
+    cmp     r4, #0
+    beq     2f
 
     /* Start a new task: overwrite the frame we are about to resume with
        the task's own, and switch to the user stack. */
@@ -463,7 +501,12 @@ arm_svc:
        sets CONTROL.nPRIV on the way out, so the task starts unprivileged
        with only the MPU regions plat_task_protect() installed. */
     tail_resume
-1:
+2:  /* Not this CPU's launch: drop the stale word and dispatch the syscall
+       against the frame the SVC actually interrupted. */
+    movs    r4, #0
+    str     r4, [r1]
+    b       .Lsvc_dispatch
+.Lsvc_dispatch:
     bl      syscall_dispatch
     tail_resume
 

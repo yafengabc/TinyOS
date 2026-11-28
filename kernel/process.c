@@ -267,6 +267,13 @@ typedef struct thread {
      * frame, its stack, its exit code for join() and its scheduling
      * state. */
     int      exit_code;     /* ST_THREAD_ZOMBIE: value for join()      */
+    /* ST_THREAD_ZOMBIE: set when a joiner was already waiting and has been
+     * handed the code.  The slot then belongs to the core that is still
+     * unwinding the thread (it is inside sched_switch()) and only that core
+     * may retire it; a zombie without the flag stays in the table for a
+     * later join(), and its `cpu` tells whether the exiting core has left
+     * yet (>= 0: still switching away, < 0: safe to reap). */
+    uint8_t  reap_on_switch;
     /* The process's glock lives in struct proc (t->proc->glock). */
 #ifdef TOS_KTHREADS
     /* User-mutex state.  `held_mutex` is the word this thread owns through
@@ -1178,6 +1185,30 @@ static void apply_protection(thread_t *p)
 #endif
 }
 
+/* Defined with the process table below; sched_switch() retires the zombie a
+ * worker leaves behind when it exits on this CPU, and wakes a join() that
+ * arrived while that worker was still switching away. */
+static void proc_retire_locked(thread_t *p);
+static thread_t *wake_joiner_locked(thread_t *tid_task, int code);
+/* Defined with the process table below: sched_switch() finishes a group
+ * teardown once the last zombie of a dying process has left its CPU. */
+static thread_t *finish_group_locked(thread_t *main);
+static int group_slots_on_cpu_locked(const proc_t *pr, const thread_t *except);
+
+/* Called from arm_svc's pending-start branch, before the copy: only the task
+ * this CPU is actually running may be launched from that word.  A launch
+ * that was interrupted can leave the word behind with a frame that has since
+ * been reused; starting it would resume a stale frame (OPEN-ITEMS §32). */
+int process_pending_owned(void *frame)
+{
+    thread_t *p = current;
+
+    if (p && p->state == ST_RUNNING && p->cpu == (int)cpu_id() &&
+        (void *)&p->saved == frame)
+        return 1;
+    return 0;
+}
+
 /* Save the outgoing frame and return the frame to resume.  Callers hold the
  * CPU at the top of a trap, so abandoning the kernel stack below us costs
  * nothing: the next trap starts at the top again. */
@@ -1222,7 +1253,57 @@ static regs_t *sched_switch(regs_t *r)
          * run by both cores, each writing the other's saved frame, and died
          * with a register holding an image offset instead of a pointer. */
         if (first) {
+            proc_t *dying = NULL;
+            thread_t *dying_main = NULL;
+
             first = 0;
+            /* A worker that exited on this CPU parked its slot as a zombie
+             * owned by this core (process_thread_exit).  Retiring it any
+             * earlier - in the exit path itself - let the other core reuse
+             * the slot and its stack block while this one was still inside
+             * sched_switch(), overwriting the frame being restored
+             * (OPEN-ITEMS §32).  Here the thread's user stack is no longer
+             * touched, so the slot can go; drop `prev` so nothing below
+             * writes the reused slot. */
+            if (prev && prev->state == ST_THREAD_ZOMBIE &&
+                prev->cpu == cpu_id()) {
+                /* Capture the group before the slot may be retired below:
+                 * if the main thread already exited, this switch is the
+                 * moment the last owner of the process leaves its CPU. */
+                if (prev->proc && prev->proc->state == PROC_DYING) {
+                    dying = prev->proc;
+                    dying_main = dying->main;
+                }
+                if (prev->reap_on_switch) {
+                    /* A joiner already has the code, so nothing will look
+                     * this slot up again. */
+                    proc_retire_locked(prev);
+                } else {
+                    /* Nobody was waiting when the thread exited, so the
+                     * slot stays a zombie for a later join().  Mark it
+                     * off-CPU first: from here on its stack block may be
+                     * handed out, and a join() may reap it directly.  A
+                     * join() that arrived in the meantime is parked in
+                     * WAIT_THREAD with join_tid set, so hand it the code
+                     * and let this core retire the slot - it is safe now. */
+                    prev->cpu = -1;
+                    if (wake_joiner_locked(prev, prev->exit_code))
+                        proc_retire_locked(prev);
+                }
+                prev = NULL;
+            }
+            /* The main thread of this process exited and only zombies were
+             * left; this core just dropped the last one.  Finish the group
+             * here, under the table lock, and not in the exit path: every
+             * sibling that was still owned by a CPU would have been released
+             * under the feet of the core restoring its frame (OPEN-ITEMS
+             * §32).  `prev` is gone either way, so nothing below may write
+             * its slot. */
+            if (dying && dying_main && dying->state == PROC_DYING) {
+                if (finish_group_locked(dying_main))
+                    need_resched = 1;
+                prev = NULL;
+            }
             /* Ownership is `cpu`, not `state`.  A task that blocked in a
              * syscall does its bookkeeping, drops the lock and only then
              * calls us (see block_on_pipe_locked); in that gap the other
@@ -2066,6 +2147,11 @@ static void proc_retire_locked(thread_t *p)
      * owns the resources, and it is the one that gives them back. */
     int is_main = thread_is_main(p);
 
+    if (p->state == ST_FREE) {
+        /* Already back in the table: its stack block may now belong to a new
+         * thread, so freeing it again would corrupt that one. */
+        return;
+    }
     proc_set_state(p, ST_FREE);
     p->tid = 0;
 #ifdef TOS_KTHREADS
@@ -3460,19 +3546,23 @@ static void retire_and_reap(thread_t *p, int code)
 
 #ifdef TOS_KTHREADS
     /* The main thread takes its workers with it: they share the window that
-     * is about to disappear.  A kernel thread has no process and no workers. */
+     * is about to disappear.  A kernel thread has no process and no workers.
+     * A slot still owned by a CPU is not ours to release (OPEN-ITEMS §32);
+     * the caller has already deferred that case. */
     if (p->proc) {
-        for (int i = 0; i < MAX_THREADS; i++)
-            if (threads[i].proc == p->proc && &threads[i] != p)
-                proc_retire_locked(&threads[i]);
+        for (int i = 0; i < MAX_THREADS; i++) {
+            thread_t *q = &threads[i];
+
+            if (q == p || q->state == ST_FREE || q->proc != p->proc)
+                continue;
+            if (q->cpu >= 0)
+                continue;
+            proc_retire_locked(q);
+        }
     }
 #endif
     woke = reap_into_parent_locked(p, code);
     proc_retire_locked(p);
-    /* The slot is reusable by another core the moment the lock drops; this
-     * CPU must not still be reported as running it.  Cleared under the lock
-     * so a tick cannot see the half-retired task either. */
-    current = NULL;
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 
     if (woke)
@@ -3492,8 +3582,11 @@ static int task_kill_prepare_locked(thread_t *p, int code)
 #ifdef TOS_KTHREADS
     /* A thread dies at its own trap exit so the live_threads accounting and
      * the process finalisation run in one place; a main thread with live
-     * workers follows the same deferred path process_exit() uses. */
-    if (p->proc && (!thread_is_main(p) || p->proc->live_threads > 0)) {
+     * workers follows the same deferred path process_exit() uses.  A worker
+     * that already exited but is still owned by a CPU keeps the process
+     * entry alive too (OPEN-ITEMS §32). */
+    if (p->proc && (!thread_is_main(p) || p->proc->live_threads > 0 ||
+                    group_slots_on_cpu_locked(p->proc, p))) {
         if (!thread_is_main(p))
             p->kill_pending = 1;
         else
@@ -3542,16 +3635,11 @@ regs_t *process_exit(regs_t *r, int code)
      * sibling may be running on the other core at this instant. */
     if (p->proc && p->proc->live_threads > 0) {
         uint32_t irq = plat_spin_lock_irqsave(&proc_lock);
-        int pid = thread_pid(p);
 
         begin_group_exit_locked(p, code);
-        /* The last worker may retire this slot as soon as it sees
-         * live_threads reach zero; this CPU must not go on using it.  Clear
-         * it under the lock and carry the pid out instead of p. */
-        current = NULL;
         plat_spin_unlock_irqrestore(&proc_lock, irq);
 
-        mailbox_drop(pid);
+        mailbox_drop(thread_pid(p));
         return sched_switch(r);
     }
 #endif
@@ -3575,18 +3663,32 @@ regs_t *process_exit(regs_t *r, int code)
         sys_down = 1;
 #ifdef TOS_KTHREADS
         if (p->proc) {
-            for (int i = 0; i < MAX_THREADS; i++)
-                if (threads[i].proc == p->proc && &threads[i] != p)
-                    proc_retire_locked(&threads[i]);
+            for (int i = 0; i < MAX_THREADS; i++) {
+                thread_t *q = &threads[i];
+
+                if (q == p || q->state == ST_FREE || q->proc != p->proc)
+                    continue;
+                if (q->cpu >= 0)
+                    continue;
+                proc_retire_locked(q);
+            }
         }
 #endif
         woke = reap_into_parent_locked(p, code);
         proc_retire_locked(p);
-        current = NULL;
         plat_spin_unlock_irqrestore(&proc_lock, irq);
 
         if (woke)
             preempt_if_higher(woke);
+    } else if (p->proc && group_slots_on_cpu_locked(p->proc, p)) {
+        /* A worker that already exited is still owned by a CPU, so its slot
+         * and this process entry must outlive it.  Park the main thread as
+         * dying and let that CPU's sched_switch() finish the group; the
+         * descriptors are already closed above (OPEN-ITEMS §32). */
+        uint32_t irq = plat_spin_lock_irqsave(&proc_lock);
+
+        begin_group_exit_locked(p, code);
+        plat_spin_unlock_irqrestore(&proc_lock, irq);
     } else {
         retire_and_reap(p, code);
     }
@@ -3742,6 +3844,13 @@ int process_signal(int pid, int sig)
         }
 
         int immediate = task_kill_prepare_locked(victim, 137);
+        /* A main thread whose workers are all gone but one of them is still
+         * owned by a CPU: the deferred path leaves the final reap to that
+         * worker's sched_switch(), so nobody would run the worker path's
+         * task_release().  Do it here, outside the table lock. */
+        int release_now = (!immediate && victim->proc &&
+                           thread_is_main(victim) &&
+                           victim->proc->live_threads == 0);
         plat_spin_unlock_irqrestore(&proc_lock, irq);
 
         /* Release descriptors and retire outside the table lock: fd_close_in
@@ -3749,6 +3858,8 @@ int process_signal(int pid, int sig)
          * between. */
         if (immediate)
             task_kill_finish(victim, 137);
+        else if (release_now)
+            task_release(victim);
 
         /* The CPU was only parked next to it, not inside it: stop pointing
            at a slot that is now free, the way process_exit() does. */
@@ -3985,25 +4096,56 @@ int process_thread_create(uint32_t entry, uint32_t arg,
     return tid;
 }
 
+/* True when a thread of `pr` other than `except` is still owned by a CPU.
+ * `cpu` names the owner until the slot's own sched_switch() publishes -1, so
+ * a slot with cpu >= 0 may still have its frame restored or its kernel stack
+ * in use.  Such a slot, and the process entry every slot of it points at,
+ * must outlive it (OPEN-ITEMS §32). */
+static int group_slots_on_cpu_locked(const proc_t *pr, const thread_t *except)
+{
+    for (int i = 0; i < MAX_THREADS; i++) {
+        const thread_t *q = &threads[i];
+
+        if (q == except || q->state == ST_FREE || q->proc != pr)
+            continue;
+        if (q->cpu >= 0)
+            return 1;
+    }
+    return 0;
+}
+
 /* Called with proc_lock held, after the caller released the descriptors: a
  * close can wake the other end of a pipe and take proc_lock itself, so it
  * cannot happen in here (the uniprocessor hides that because its spin lock
  * is a no-op; rv32smp deadlocked on exactly this, see kthreadtest pipes).
- * Retires the zombie workers, hands the exit code to the parent and frees
- * the entry. */
+ * Retires the zombies that are off every CPU, hands the exit code to the
+ * parent and frees the entry.  A sibling still owned by a CPU keeps the whole
+ * group alive; that CPU's sched_switch() calls us again once it is gone. */
 static thread_t *finish_group_locked(thread_t *main)
 {
     thread_t *woke;
+    int busy = 0;
+
+    if (!main || !main->proc)
+        return NULL;
 
     /* Zombie worker slots still point at this process and hold a tid; the
      * process is going away, so they go with it (only the main thread's
-     * window is real). */
+     * window is real).  A FREE slot keeps `proc` too, so it must be skipped:
+     * its stack block may already belong to another thread. */
     for (int i = 0; i < MAX_THREADS; i++) {
         thread_t *q = &threads[i];
 
-        if (q != main && q->proc == main->proc)
-            proc_retire_locked(q);
+        if (q == main || q->state == ST_FREE || q->proc != main->proc)
+            continue;
+        if (q->cpu >= 0) {
+            busy = 1;
+            continue;
+        }
+        proc_retire_locked(q);
     }
+    if (busy)
+        return NULL;
 
     woke = reap_into_parent_locked(main, main->proc->exit_code);
     proc_retire_locked(main);
@@ -4051,18 +4193,14 @@ regs_t *process_thread_exit(regs_t *r, int code)
 {
     thread_t *p = current;
     thread_t *main;
-    proc_t *pr;
     thread_t *woke = NULL;
-    thread_t *woke_main = NULL;
     thread_t *woke_mutex = NULL;
     uint32_t irq;
-    int finishing;
 
     if (!p || !p->proc || thread_is_main(p))
         return process_exit(r, code);
 
     main = p->proc->main;
-    pr = p->proc;
     irq = plat_spin_lock_irqsave(&proc_lock);
     p->exit_code = code;
     /* A thread that dies holding a user mutex (the heap lock is the one this
@@ -4076,40 +4214,28 @@ regs_t *process_thread_exit(regs_t *r, int code)
     }
     p->wmutex = NULL;
     woke = wake_joiner_locked(p, code);
+    /* The slot cannot go back to the table yet.  This CPU is still running
+     * on the thread's kernel stack and is about to call sched_switch(); on
+     * SMP the other core can pick the slot up the moment the lock drops,
+     * hand its stack block to a new thread and overwrite the frame being
+     * restored (OPEN-ITEMS §32).  Park it as a zombie owned by this CPU and
+     * let sched_switch() retire it just before the switch.  With no joiner
+     * the slot stays a zombie for a later join(), which is the cost
+     * documented above. */
+    proc_set_state(p, ST_THREAD_ZOMBIE);
+    /* Keep the slot owned by this core until sched_switch() has really left
+     * it: a joiner on the other core that reaps it now would hand its stack
+     * block to a new thread while this one is still unwinding (OPEN-ITEMS
+     * §32).  sched_switch() clears `cpu` once the switch is decided, and a
+     * zombie nobody is waiting for then stays for a later join(). */
+    p->cpu = cpu_id();
+    p->reap_on_switch = (woke != NULL);
 
-    /* Account the group before the slot can be reused.  On SMP the woken
-     * joiner is on the other core: it can create a new thread as soon as the
-     * wake-up lands, and then p is no longer ours. */
-    if (pr->live_threads > 0)
-        pr->live_threads--;
-    finishing = (main && main->state == ST_DYING && pr->live_threads == 0);
+    if (p->proc->live_threads > 0)
+        p->proc->live_threads--;
+    int finishing = (main && main->state == ST_DYING &&
+                     p->proc->live_threads == 0);
 
-    if (woke) {
-        /* The waiter has the code in its frame and its user buffer, so the
-         * slot can go right away. */
-        proc_retire_locked(p);
-    } else {
-        /* No joiner yet: keep the slot (and the code) until join() takes it,
-         * or until the main thread exits and retires the whole process.  A thread
-         * nobody ever joins therefore holds one table slot - the same cost a
-         * zombie child has in POSIX until wait(). */
-        proc_set_state(p, ST_THREAD_ZOMBIE);
-        p->cpu = -1;
-    }
-
-    if (woke_mutex)
-        preempt_if_higher(woke_mutex);
-    if (woke)
-        preempt_if_higher(woke);
-    /* The slot may already belong to a new thread on the other core (the
-     * joiner was woken and can create one before this core reaches the
-     * scheduler).  Do not let this CPU's scheduler treat the reused slot as
-     * the outgoing task: the main-thread exit does the same, and it is what
-     * keeps a reused slot from being claimed by the wrong core with a
-     * kernel-stack pointer built for another one.  Nothing below may touch
-     * p.  Clearing it under the lock also keeps a tick from seeing the
-     * half-retired task between here and the unlock. */
-    current = NULL;
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 
     if (finishing) {
@@ -4117,17 +4243,19 @@ regs_t *process_thread_exit(regs_t *r, int code)
          * which takes proc_lock again - so it happens out here, the same
          * order process_exit() uses.  Nothing can reuse the process or the
          * main thread while we are out here: the entry is PROC_DYING and the
-         * main thread is ST_DYING.  The worker's own slot may already be
-         * gone, so this path uses main only. */
+         * main thread is ST_DYING, and this worker still owns its slot.
+         *
+         * The group is not reaped here.  This CPU is still inside the worker
+         * and sched_switch() has not retired it yet; a finish now would find
+         * an on-CPU sibling and defer anyway.  The last worker to leave its
+         * CPU finishes from sched_switch() (OPEN-ITEMS §32). */
         task_release(main);
-
-        irq = plat_spin_lock_irqsave(&proc_lock);
-        woke_main = finish_group_locked(main);
-        plat_spin_unlock_irqrestore(&proc_lock, irq);
     }
 
-    if (woke_main)
-        preempt_if_higher(woke_main);
+    if (woke_mutex)
+        preempt_if_higher(woke_mutex);
+    if (woke)
+        preempt_if_higher(woke);
     return sched_switch(r);
 }
 
@@ -4154,7 +4282,7 @@ regs_t *process_thread_join(regs_t *r, int tid, uint32_t codeptr)
         return done(r, -1);
     }
 
-    if (t->state == ST_THREAD_ZOMBIE) {
+    if (t->state == ST_THREAD_ZOMBIE && t->cpu < 0) {
         code = t->exit_code;
         proc_retire_locked(t);
         plat_spin_unlock_irqrestore(&proc_lock, irq);

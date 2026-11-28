@@ -80,6 +80,10 @@ int      process_ktask_info(int idx, const char **name, uint32_t *size,
                             uint32_t *used, uint32_t *hw);
 /* Opaque handle for the OSI layer (the current thread_t). */
 void    *process_current_task(void);
+/* arch/arm/start.S, SVC pending-start branch: 1 when `frame` is the slot of
+ * the task this CPU is currently running (a real launch), 0 for a stale
+ * word left by an interrupted launch on this core. */
+int      process_pending_owned(void *frame);
 void     process_ktask_sleep(uint32_t ticks);
 /* The thread library's heap lock: test-and-set and release of one user word. */
 int      process_mutex_try(uint32_t ptr);

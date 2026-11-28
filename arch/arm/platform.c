@@ -89,6 +89,31 @@ static uint32_t fault_addr(const regs_t *f)
 }
 #endif
 
+/* A user fault kills the task that caused it.  If that task had an SVCall
+ * latched when the fault was taken - the core pends SVC when a
+ * higher-priority exception is ahead of it at the svc boundary, which is
+ * exactly what a tick landing on a stack that cannot take the tick's frame
+ * produces - the pending call outlives the task.  Whatever frame this core
+ * returns to would then run syscall_dispatch with *that* frame's r0 as the
+ * call number: a task that has never run would hand its entry argument to
+ * the dispatcher, and a task that was already running would do whatever its
+ * live r0 happens to name.  There is no ICSR bit that clears a pending
+ * SVCall, so run it here and let arm_svc drop it (its Handler-mode check):
+ * SVCall is raised above this handler, and above the tick whose vector
+ * number is higher, so a tie at the top priority still picks SVC, for just
+ * long enough to be taken on the kernel stack instead of a task's frame. */
+static void arm_drop_pending_svc(void)
+{
+    uint32_t shpr2 = mmio_read32(ARM_SHPR2);
+
+    mmio_write32(ARM_SHPR2, shpr2 & 0x00FFFFFFu); /* SVCall priority 0 */
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+    mmio_write32(ARM_SHPR2, shpr2);
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
 /* Called from every fault stub.  Returns the frame to resume with. */
 regs_t *arm_handle_fault(regs_t *f)
 {
@@ -107,6 +132,8 @@ regs_t *arm_handle_fault(regs_t *f)
 #endif
     if (frame_is_user(f)) {
         uint32_t addr = fault_addr(f);
+
+        arm_drop_pending_svc();
 #ifdef TOS_SYSCALL_TRACE
         sys_trace_note(0x4600u | (uint32_t)f->vec);
 #endif
