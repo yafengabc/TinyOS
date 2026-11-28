@@ -17,15 +17,23 @@
  * first 16 KiB boundary after the real __kernel_end, so every byte the kernel
  * does not use is user memory.  With the current kernel (about 46 KiB: 8 KiB
  * heap, 8 KiB kernel stack, 8 process slots) that leaves 0x2000c000..
- * 0x20042000 = 216 KiB, i.e. 54 windows of 4 KiB - plenty for a board whose
+ * 0x20040000 = 208 KiB, i.e. 52 windows of 4 KiB - plenty for a board whose
  * whole SRAM is 264 KiB.  Growing the kernel by a 16 KiB boundary costs one
- * window's worth, which is the intended trade. */
+ * window's worth, which is the intended trade.
+ *
+ * The task area ends at 0x20040000, not at the SRAM top 0x20042000: the stack
+ * area is anchored at the top of the user region and its 16 KiB growth step
+ * needs a 16 KiB-aligned top.  The last 8 KiB of SRAM is therefore outside
+ * the task area (free reports it as unused); PMP/MPU ports have the same
+ * rule. */
 
 const uint32_t PLAT_KERNEL_BASE = 0x20000000u;   /* SRAM reserved for the
                                                    kernel image + .bss      */
 
-const uint32_t PLAT_APP_MAX    = 0x20042000u;   /* 264 KiB SRAM ends here   */
-const uint32_t PLAT_RAM_TOP    = 0x20042000u;   /* same end: all SRAM is ours */
+const uint32_t PLAT_APP_MAX    = 0x20040000u;   /* 16 KiB boundary below the
+                                                   SRAM top, for the stack
+                                                   area's aligned growth    */
+const uint32_t PLAT_RAM_TOP    = 0x20042000u;   /* true end: 264 KiB SRAM   */
 const uint32_t PLAT_RAM_BASE   = 0x20000000u;   /* .data/.bss start of SRAM  */
 const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB per step          */
 /* Stack at the top of every task window, and the hole left under it.  See
@@ -34,6 +42,14 @@ const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB per step          */
  * (TOS_STACK()), up to the 16 KiB grain. */
 const uint32_t PLAT_STACK_BYTES = 4u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;
+
+/* Top of the user region: 16 KiB of task stacks, growing in 16 KiB steps.
+ * The RP2040 has no MPU, so the canary that catches an overflow lives in the
+ * lowest word of each area block (kernel/process.c area_guard_bytes); the
+ * bytes below a block are the allocator's, not a hole.  This is still a
+ * best-effort guard: a single large frame can jump over the canary and land
+ * in a neighbour, which is why the build-time frame audit matters here. */
+const uint32_t PLAT_STACK_AREA = 16u * 1024u;
 
 /* littlefs starts 512 KiB into the flash (the same offset as the ESP32-C3
  * and RP2350, see rpLfsOffset in internal/build/uf2.go) and runs to the end

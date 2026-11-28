@@ -53,7 +53,7 @@ SECTIONS
 
     /* User windows start at the first 16 KiB boundary after the kernel. */
     __app_base = ALIGN(__kernel_end, 0x4000);
-    ASSERT(__app_base + 0x4000 <= 0x20042000,
+    ASSERT(__app_base + 0x4000 <= 0x20040000,
            "kernel leaves no room for a task window")
 
     /DISCARD/ : {

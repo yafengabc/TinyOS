@@ -465,6 +465,32 @@ static int stack_in_area(uint32_t base, uint32_t size)
     return base >= stack_area_low_locked();
 }
 
+/* Defined with the software guard below; the area helper needs it. */
+int plat_user_stack_guard(void);
+
+/* A port whose only stack guard is the canary (x86, RP2040) keeps the word
+ * *inside* an area block: the bytes below a block belong to the allocator,
+ * so the old low-4 position would overwrite the next block.  The word sits
+ * at the block base and the usable stack starts four bytes above it;
+ * PMP/MPU ports have no canary and answer 0. */
+static uint32_t area_guard_bytes(void)
+{
+    return (PLAT_STACK_AREA != 0 && plat_user_stack_guard()) ? 4u : 0u;
+}
+
+/* Low address a program may use.  For an area stack on a software-guard
+ * port this skips the in-block canary; every other stack - including a
+ * caller-provided one on any port - starts at top-size and keeps its canary
+ * just below (or has none). */
+static uint32_t stack_low_usable(const thread_t *p)
+{
+    uint32_t low = p->stack_top - p->stack_size;
+
+    if (stack_in_area(low, p->stack_size))
+        low += area_guard_bytes();
+    return low;
+}
+
 /* Give the area one more 16 KiB step, if the step is free of data windows
  * and still inside the user region.  The caller holds proc_lock, so the
  * window scan and the update cannot race an exec. */
@@ -1253,10 +1279,13 @@ static regs_t *sched_switch(regs_t *r)
          * run by both cores, each writing the other's saved frame, and died
          * with a register holding an image offset instead of a pointer. */
         if (first) {
+#ifdef TOS_KTHREADS
             proc_t *dying = NULL;
             thread_t *dying_main = NULL;
+#endif
 
             first = 0;
+#ifdef TOS_KTHREADS
             /* A worker that exited on this CPU parked its slot as a zombie
              * owned by this core (process_thread_exit).  Retiring it any
              * earlier - in the exit path itself - let the other core reuse
@@ -1304,6 +1333,7 @@ static regs_t *sched_switch(regs_t *r)
                     need_resched = 1;
                 prev = NULL;
             }
+#endif /* TOS_KTHREADS */
             /* Ownership is `cpu`, not `state`.  A task that blocked in a
              * syscall does its bookkeeping, drops the lock and only then
              * calls us (see block_on_pipe_locked); in that gap the other
@@ -2215,7 +2245,7 @@ static uint32_t build_initial_stack(thread_t *p, char *const argv[], int argc)
     if (argc > MAX_ARGS)
         return 0;
 
-    uint32_t stack_low = p->stack_top - p->stack_size;
+    uint32_t stack_low = stack_low_usable(p);
     /* Leave a little headroom at the very top: some programs treat argv[]
        as writable storage and grow it upwards through the initial frame. */
     uint32_t sp = p->stack_top - 256;
@@ -3216,9 +3246,6 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     PROC_RES(p)->heap_end = PLAT_STACK_AREA != 0
                             ? base + win
                             : p->stack_top - stk - HEAP_GUARD;
-    if (PLAT_STACK_AREA == 0 && plat_user_stack_guard())
-        *((uint32_t *)(p->stack_top - stk) - 1) = USER_STACK_GUARD;
-
     /* Fill the stack with a poison byte before anything uses it, so the
        deepest address the program ever wrote to can be recovered later: the
        first byte from the bottom that is no longer 0xCC is the high-water
@@ -3226,6 +3253,16 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
        writes argv on top, so the arguments count as usage - they are memory
        the program can see. */
     memset((void *)(p->stack_top - stk), STACK_POISON, stk);
+    /* A software-guard port keeps the canary in the lowest word of an area
+     * block (the bytes below the block are the allocator's); a stack inside
+     * the window still uses low-4, which is the hole.  Write it after the
+     * poison so the fill cannot hide it. */
+    if (PLAT_STACK_AREA != 0) {
+        if (area_guard_bytes())
+            *((uint32_t *)(p->stack_top - stk)) = USER_STACK_GUARD;
+    } else if (plat_user_stack_guard()) {
+        *((uint32_t *)(p->stack_top - stk) - 1) = USER_STACK_GUARD;
+    }
     PROC_RES(p)->brk = PROC_RES(p)->heap_base;
     set_name(p->proc, path);
 
@@ -3254,7 +3291,7 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
        everything else is the program's own business, measured with stk and
        declared with TOS_STACK(). */
     uint32_t need = (argv_block_start(p, argc) - sp) + 256u;
-    if (sp - need < p->stack_top - stk) {
+    if (sp - need < stack_low_usable(p)) {
         kprintf("exec: '%s' needs %u bytes of stack for its arguments and the "
                 "initial frame, the stack is %u\n", path, need, stk);
         proc_retire(p);
@@ -3563,6 +3600,9 @@ static void retire_and_reap(thread_t *p, int code)
 #endif
     woke = reap_into_parent_locked(p, code);
     proc_retire_locked(p);
+    /* The slot is reusable by another core the moment the lock drops; this
+     * CPU must not still be reported as running it. */
+    current = NULL;
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 
     if (woke)
@@ -3635,11 +3675,19 @@ regs_t *process_exit(regs_t *r, int code)
      * sibling may be running on the other core at this instant. */
     if (p->proc && p->proc->live_threads > 0) {
         uint32_t irq = plat_spin_lock_irqsave(&proc_lock);
+        int pid = thread_pid(p);
 
         begin_group_exit_locked(p, code);
+        /* The last worker can finish this group (and retire this slot) as
+         * soon as it leaves its CPU.  This core is still on its way to
+         * sched_switch(); clear current under the lock so the scheduler
+         * cannot claim the reused slot with a frame built for another core
+         * (the same rule process_thread_exit() uses).  The pid is carried
+         * out instead of touching p after the lock drops. */
+        current = NULL;
         plat_spin_unlock_irqrestore(&proc_lock, irq);
 
-        mailbox_drop(thread_pid(p));
+        mailbox_drop(pid);
         return sched_switch(r);
     }
 #endif
@@ -3676,10 +3724,12 @@ regs_t *process_exit(regs_t *r, int code)
 #endif
         woke = reap_into_parent_locked(p, code);
         proc_retire_locked(p);
+        current = NULL;
         plat_spin_unlock_irqrestore(&proc_lock, irq);
 
         if (woke)
             preempt_if_higher(woke);
+#ifdef TOS_KTHREADS
     } else if (p->proc && group_slots_on_cpu_locked(p->proc, p)) {
         /* A worker that already exited is still owned by a CPU, so its slot
          * and this process entry must outlive it.  Park the main thread as
@@ -3688,7 +3738,9 @@ regs_t *process_exit(regs_t *r, int code)
         uint32_t irq = plat_spin_lock_irqsave(&proc_lock);
 
         begin_group_exit_locked(p, code);
+        current = NULL;
         plat_spin_unlock_irqrestore(&proc_lock, irq);
+#endif
     } else {
         retire_and_reap(p, code);
     }
@@ -4066,10 +4118,14 @@ int process_thread_create(uint32_t entry, uint32_t arg,
     /* Poison it before the first instruction, like exec() does, so ps's
      * stk/sz column means the same thing for a thread as for a process. */
     memset((void *)low, STACK_POISON, usize);
-    /* The canary only makes sense for a caller-provided stack: the 4 bytes
-     * below a stack-area block belong to the buddy, not to this thread. */
+    /* A caller-provided stack keeps the canary in the hole below it.  An
+     * area block on a software-guard port keeps it in the block's lowest
+     * word (the bytes below the block belong to the buddy); a PMP/MPU area
+     * block has no canary at all. */
     if (!owned)
         *((uint32_t *)low - 1) = USER_STACK_GUARD;
+    else if (area_guard_bytes())
+        *((uint32_t *)low) = USER_STACK_GUARD;
     /* cwd, fds, heap and break are the process's, so there is nothing to
      * copy into the worker's slot: it reaches all of it through proc. */
     p->start_ns = plat_now_ns();
@@ -4494,10 +4550,14 @@ int process_stack_guard(const regs_t *r)
 
     if (!p || !p->proc || p->proc->win_size == 0 || p->stack_size == 0)
         return 1;
-    /* A stack-area block is fenced by the port's protection unit, and the
-     * bytes below it belong to the buddy, so there is no canary to read. */
-    if (p->stack_top >= p->stack_size &&
-        stack_in_area(p->stack_top - p->stack_size, p->stack_size))
+    /* A stack-area block on a port with a faulting PMP/MPU is fenced by it,
+     * and the bytes below the block belong to the buddy, so there is no
+     * canary to read.  On a software-guard port (x86, RP2040) the block
+     * carries the canary in its own lowest word instead. */
+    uint32_t block_low = p->stack_top - p->stack_size;
+    int in_area = stack_in_area(block_low, p->stack_size);
+
+    if (in_area && !plat_user_stack_guard())
         return 1;
     /* A process stack is covered by the port's own mechanism when it has
      * one (an MPU/PMP rule plus, on some boards, the same canary).  A
@@ -4518,9 +4578,12 @@ int process_stack_guard(const regs_t *r)
         return 1;
 #endif
 
-    low = p->stack_top - p->stack_size;
+    low = in_area ? block_low + area_guard_bytes() : block_low;
     sp = r ? plat_frame_get_user_sp(r) : low;
-    gw = (uint32_t *)low - 1;
+    /* The canary is the low-4 hole for a window stack, or the block's own
+     * first word for a software-guarded area stack. */
+    gw = (in_area && area_guard_bytes()) ? (uint32_t *)block_low
+                                         : (uint32_t *)low - 1;
 
     /* Two independent witnesses: the sp this call was made with (exact, and
      * the usual case - a recursion that ran out then called something), and
@@ -4552,7 +4615,7 @@ int process_stack_overflow_at(uint32_t sp)
 
     if (!p || !p->proc || p->proc->win_size == 0 || p->stack_size == 0)
         return 0;
-    return sp < p->stack_top - p->stack_size;
+    return sp < stack_low_usable(p);
 }
 
 int process_stack_grow(uint32_t addr, uint32_t sp)
@@ -4570,7 +4633,7 @@ int process_stack_grow(uint32_t addr, uint32_t sp)
      * message. */
     if (p->stack_top >= p->stack_size &&
         stack_in_area(p->stack_top - p->stack_size, p->stack_size)) {
-        if (sp < p->stack_top - p->stack_size)
+        if (sp < stack_low_usable(p))
             kprintf("\n[pid %d] %u KiB stack and no room to grow it; "
                     "declare TOS_STACK() for the depth you need\n",
                     thread_pid(p), p->stack_size / 1024u);
@@ -4690,9 +4753,17 @@ static uint32_t stack_used(const thread_t *p)
         p->stack_size == 0)
         return 0;
     low = (const uint8_t *)(p->stack_top - p->stack_size);
-    while (i < p->stack_size && low[i] == STACK_POISON)
+    uint32_t size = p->stack_size;
+
+    /* A software-guarded area block starts with its canary, which is not
+     * poison; scan only the usable part. */
+    if (stack_in_area((uint32_t)low, size) && area_guard_bytes()) {
+        low += area_guard_bytes();
+        size -= area_guard_bytes();
+    }
+    while (i < size && low[i] == STACK_POISON)
         i++;
-    return p->stack_size - i;
+    return size - i;
 }
 
 /* Format the process table into `buf`, returning the bytes written.
