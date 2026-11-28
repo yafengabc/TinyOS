@@ -1388,24 +1388,13 @@ x86/RP2040 上这是唯一的栈边界，所以 `user/lib.h` 与 `configs/x86-th
 x86/RP2040 保留 canary 但只能尽力而为（大帧仍可跳进邻栈），且线程栈指针不再
 能跨线程传递。
 
-状态：**C3 与 RP2350 四个 Pico 2 镜像已实机验收**（`PLAT_STACK_AREA` 是
-chip/ISA baseline 的事实，初始 16 KiB，按 16 KiB 增长/收缩；具体板子
-`base =` 继承）。C3 默认镜像 `accept.py` 42/42，kthreads 镜像
-`kthreadtest`/`prodcons`/`threadbench` 全过；`SYS_STACKINFO` + `free` 的
-`stack area` 行给出 reserved/live/peak；1000 次 4K/16K 混合 create/join 回到
-基线。RP2350 的 T3（2026-11-28，`21c90a8`）：`rpi-pico2` 19/19、
-`rpi-pico2-rv32` 20/20、`rpi-pico2-rv32-smp` 22/22，`deep 3` 四镜像全部按
-`declare TOS_STACK()` + `killing` 被杀；M33 SMP 的 `kthreadtest` 另有一个
-回收竞态，见 §32。仍缺：
-
-- M33 SMP 的退出回收竞态（§32）；
-- RP2040 的栈区与 T3/T4（按计划最后做；`PLAT_STACK_AREA = 0` 旧路）；
-- x86 的栈区（没有 MMU，canary 是当前模型，暂不打算开）；
-- 四个 RP2350 镜像的 T4（10/30 分钟长跑）。
-
-M33 的 landing 曾在代码里是 0xF00 字节（设计写的是 32 B），让 4 KiB 栈实际
-可写约 7.75 KiB，`deep 3` 因此跑完而不是被杀；`21c90a8` 收敛为一个异常帧，
-验收见 `acceptance/2026-11-28-stack-area-pico2-t3-21c90a8.md`。
+状态：**C3、RP2350、RP2040 的栈区都已实现**。C3 默认 42/42、kthreads 全过；
+RP2350 四个 Pico 2 镜像在 `0218d2b` 上 T3 全过（accept 19/19、20/20、21/21、
+22/22，kthreadtest 全部 all ok，free/stk 16384→32768→16384），两个 SMP 的
+10 分钟 soak PASS（#83/#85）；M33 SMP 的 pending SVCall 修复见 §32。RP2040
+在 `19ce517` 启用 16 KiB 栈区，canary 放在块内（无 MPU，尽力而为），
+`PLAT_APP_MAX` 下移到 0x20040000；T3/T4 待上板。x86 的栈区暂不打算开，
+canary 留在旧布局。
 
 ## 32. M33 SMP：被杀线程遗留的 pending SVCall 落到下一个任务（2026-11-28 报，2026-11-29 修）
 

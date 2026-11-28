@@ -137,7 +137,8 @@ QEMU/TCG 的绝对值没有参考意义（`getpid` 7.5 µs 里绝大部分是 TC
 
 ## 4.5b P2 実装：C3 的栈区（2026-11-28）
 
-`docs/STACK-AREA-DESIGN.md` 的前两步已在 C3 落地，其它板子仍是 P1 的“栈在堆里”：
+`docs/STACK-AREA-DESIGN.md` 的前两步已在 C3/RP2350 落地，RP2040 用块内 canary
+（没有 MPU），x86 仍是 P1 的“栈在堆里”：
 
 - **栈区**：用户区顶部，初始 16 KiB，按 16 KiB 向下增长、空闲时缩回；
   4/8/16 KiB 的 2 的幂块，从固定的顶部向下编号，天然对齐（NAPOT/MPU）。
