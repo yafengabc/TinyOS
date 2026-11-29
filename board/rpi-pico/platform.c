@@ -302,12 +302,26 @@ typedef void (*rp_rom_usb_boot_t)(uint32_t gpio_mask, uint32_t disable_mask);
 #define E15_CHAR                0x05u   /* Ctrl-E: E15 workaround ON      */
 #define E15_OFF_CHAR            0x17u   /* Ctrl-W: E15 workaround OFF     */
 
-/* ROSC_CTRL.ENABLE is bits 12.., 0xfab = on.  MicroPython's
- * machine.bootloader() re-enables ROSC right before reset_usb_boot(): the
- * reset deliberately leaves ROSC/XOSC alone (PSM_WDSEL), so ROSC is the clock
- * the bootrom gets, and switching clk_sys to PLL_SYS can leave it off. */
+/* ROSC_CTRL: ENABLE is bit 12, DIV bits 25:16, FREQ_RANGE bits 11:0.
+ * MicroPython's machine.bootloader() re-enables ROSC right before
+ * reset_usb_boot(): the reset deliberately leaves ROSC/XOSC alone
+ * (PSM_WDSEL), so ROSC is the clock the bootrom gets, and switching clk_sys
+ * to PLL_SYS can leave it off.
+ *
+ * Write the full reset value (ENABLE + FREQ_RANGE 0xaa0 + DIV 0xfa).  The
+ * earlier constant 0x00fab000 wrote ENABLE but zeroed FREQ_RANGE, and ROSC
+ * then never asserts STATUS.STABLE - a bootrom that waits on it spins. */
 #define ROSC_CTRL_REG           0x40060000u
-#define ROSC_CTRL_ENABLE        (0x00fab000u)
+#define ROSC_CTRL_RUN           (0x00fabaa0u)
+
+/* The ROM's reset_usb_boot() ends in a watchdog reboot, which on this image
+ * is a soft reset (PSM_WDSEL is 0): CPU restarts, but USBCTRL is not reset.
+ * The controller stays enabled with this run's endpoint state in DPRAM and
+ * the bootrom's USB loop hangs at ROM 0x20f0 waiting for DPRAM flags that
+ * never change (measured with SWD).  Resetting USBCTRL here makes the reboot
+ * start from the same controller state a cold boot gives it. */
+#define USBCTRL_MAIN_CTRL_REG   0x50110040u
+#define RESET_USBCTRL_BIT       (1u << 24)
 
 /* Watchdog block.  clocks_init() touches CTRL/LOAD/TICK by address (it runs
  * before these macros are in scope); plat_reboot() uses them to do its own
@@ -359,7 +373,7 @@ static void bootsel_enter_rom(void)
     }
     /* The bootrom runs on ROSC after the reset (PSM_WDSEL leaves it alone),
      * and clk_sys on PLL_SYS can have left it disabled. */
-    mmio_write32(ROSC_CTRL_REG, ROSC_CTRL_ENABLE);
+    mmio_write32(ROSC_CTRL_REG, ROSC_CTRL_RUN);
     /* Drop D+ first so the host tears down the (now mounted) CDC node.
      * ~100 ms at the current clk_sys; the tick is about to be stopped. */
     usb_cdc_disconnect();
@@ -369,6 +383,19 @@ static void bootsel_enter_rom(void)
         uint32_t fr = mmio_read32(RP_UART_FR);
         if ((fr & RP_UART_FR_TXFE) && !(fr & RP_UART_FR_BUSY))
             break;
+    }
+    /* Purge USBCTRL before the soft reboot: the watchdog reset does not
+     * touch it, and the bootrom's USB loop wedges on the stale DPRAM state
+     * (see the macro comment above).  Reset, hold briefly, release. */
+    mmio_write32(USBCTRL_MAIN_CTRL_REG, 0u);
+    {
+        uint32_t rst = mmio_read32(RESETS_BASE + RESETS_RESET_OFFSET);
+        mmio_write32(RESETS_BASE + RESETS_RESET_OFFSET,
+                     rst | RESET_USBCTRL_BIT);
+        for (volatile uint32_t w = 0; w < 2000u; w++)
+            ;
+        mmio_write32(RESETS_BASE + RESETS_RESET_OFFSET,
+                     rst & ~RESET_USBCTRL_BIT);
     }
     mmio_write32(ARM_SYSTICK_CTRL, 0u);
     boot(0u, 0u);
@@ -437,8 +464,18 @@ static int uart0_getchar(void)
 /* Also installed as g_panic_poll so it keeps working after the kernel dies. */
 static void bootsel_poll_uart(void)
 {
-    int c = uart0_hw_getchar();
+    int c;
 
+    /* A request can also be raised from the USB CDC console
+     * (plat_console_getchar), which must not make the ROM call itself: this
+     * function runs from the tick, the only context allowed to stop its own
+     * SysTick before handing the chip to the ROM. */
+    if (g_bootsel_req) {
+        bootsel_enter_rom();
+        return;
+    }
+
+    c = uart0_hw_getchar();
     if (c < 0)
         return;
     switch (c) {
@@ -620,7 +657,15 @@ int plat_console_getchar(void)
      * idle loop).  The state machine itself runs from the USB interrupt and
      * from the tick, never here - entering TinyUSB from a masked console read
      * is what deadlocked the other ARM port under SMP. */
-    return usb_cdc_getchar();
+    c = usb_cdc_getchar();
+    /* Ctrl-D over the USB CDC console is the usual way in.  The ROM call is
+     * not made here (see above): flag it and let the next tick's
+     * bootsel_poll_uart() do the handover. */
+    if (c == BOOTSEL_MAGIC_CHAR) {
+        g_bootsel_req = 1;
+        return -1;
+    }
+    return c;
 }
 
 /* ---- SysTick ----------------------------------------------------------- */
