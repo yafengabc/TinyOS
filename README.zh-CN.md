@@ -163,6 +163,11 @@ internal/   构建系统、镜像打包、文件系统镜像生成
 docs/       设计、指南，以及 open/history 两份日志
 ```
 
+## 许可证
+
+第三方组件及其完整许可证文本见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+和 `LICENSES/`。
+
 ## 相关项目
 
 - [goc32](https://github.com/yafengabc/goc32) —— 用户态 C 编译器实验（RV32/Thumb），

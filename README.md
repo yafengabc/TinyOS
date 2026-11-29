@@ -186,6 +186,11 @@ internal/   build system, image packers, filesystem image builder
 docs/       design, guides and the open/history logs
 ```
 
+## Licensing
+
+Third-party components and their full license texts are listed in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `LICENSES/`.
+
 ## Related projects
 
 - [goc32](https://github.com/yafengabc/goc32) — an experimental C compiler for
