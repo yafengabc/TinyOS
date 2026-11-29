@@ -108,6 +108,16 @@ SMP 镜像，在同一块板上都是打印 `[bootsel] ROM reset_usb_boot()` 后
 修复假设被证伪并已撤销，没有源码改动保留。根因未定位，此项保持 OPEN；细节见
 `docs/acceptance/2026-11-29-rp2040-ctrl-d-regression-check-28c7eeb.md`。
 
+**2026-11-29 追加修复尝试：全部 FAIL，未留源码改动。** 在 `8c0a768` 上试了
+① main + USB SOF 中断强制 watchdog（进 ROM 前保留 CDC、开 `DEV_SOF`，USB IRQ 见
+`scratch[4]==0xb007c0d3` 后写 `WATCHDOG_CTRL.TRIGGER`）；② main + SysTick 强制
+watchdog（`usbpump` 线程进 ROM，tick 不碰 USB，只在看到同一个魔数时触发）；③
+远端 `backup/main-local-2026-11-27` `07a3059` 整包镜像。①②都能打印
+`[bootsel] ROM reset_usb_boot()` 但不出盘；③打印 `Ctrl-D disabled`、连 ROM 都没进。
+三种方案连同更早的旧镜像对照在同一块板上全部失败，已撤销 speculative 源码改动，
+根因未定位，此项继续 OPEN。详见
+`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-8c0a768.md`。
+
 ## 5b. USB：还有三件事
 
 0. **RV32 端口不能删 `usb_cdc_wait()`**（2026-11-19 已回退）。Hazard3 端口没有 USB

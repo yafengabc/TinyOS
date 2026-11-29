@@ -176,6 +176,21 @@ ROM 入口都有效；watchdog 在调用前是 disabled（`ENABLE` bit30=0）。
 排除当前板状态。详见
 `docs/acceptance/2026-11-29-rp2040-ctrl-d-regression-check-28c7eeb.md`。
 
+## 6c. 2026-11-29 修复尝试：三种软件路径全部 FAIL
+
+在同一块板上又试了三种方案，均失败：
+
+- main + USB `DEV_SOF` 中断强制 watchdog（ROM 调用前保留 CDC）；
+- main + core 0 SysTick 强制 watchdog，由 `usbpump` 内核线程在线程态调用 ROM；
+- 远端 `backup/main-local-2026-11-27` `07a3059` 整包镜像（它自己的 scratch/SOF 强制路径）。
+
+前两种都能打印 `[bootsel] ROM reset_usb_boot()`，但 10 秒内没有 `RPI-RP2`；
+第三种打印 `[bootsel] Ctrl-D disabled: use the BOOTSEL button`，连 ROM 都没进。
+加上前一张卡的 HEAD/UP/SMP 与 `6b02e41` 旧镜像对照，四组软件路径在同一块板上全 FAIL。
+根因仍未定位，倾向板级或 ROM/watchdog 状态问题；不要凭推测继续改 poller 或中断源。
+细节与证据见
+`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-8c0a768.md`。
+
 ---
 
 ## 7. 回滚
