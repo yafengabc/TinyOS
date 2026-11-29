@@ -120,6 +120,19 @@ watchdog（`usbpump` 线程进 ROM，tick 不碰 USB，只在看到同一个魔�
 SysTick 每毫秒清 watchdog，而 MicroPython RP2 端口是 tickless。此项继续 OPEN。详见
 `docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-28c7eeb.md`。
 
+**2026-11-29 定位并修复（`267790d`）：根因是 USB CDC 路径根本不处理 Ctrl-D。**
+`plat_console_getchar()` 在 UART0 无字符时直接 `return usb_cdc_getchar()`，CDC 收到的
+`0x04` 原样交给 shell，从来没进 `bootsel_enter_rom()`——2026-11-25 的 PASS 是走 UART0
+测的，日常使用的板载 CDC 一直没接上这条路径。SWD 现场也印证：`SCRATCH[0..7]` 全 0
+（ROM 的 `watchdog_reboot()` 本应写 `scratch[4]=0xb007c0d3`），说明 `reset_usb_boot()`
+从未被调用；此前"卡在 ROM `0x20f0`"是 SWD 手工跳进 `_usb_boot` 的假象，不是 Ctrl-D
+的实际路径。修复：CDC 收到 `0x04` 时置 `g_bootsel_req`，tick 的
+`bootsel_poll_uart()` 每次先检查该请求并调用 ROM；同时把 `ROSC_CTRL` 写值从
+`0x00fab000` 改为 `0x00fabaa0`（原值清零 `FREQ_RANGE`，`STATUS.STABLE` 起不来）。
+实测 Ctrl-D over CDC → 0.5 s 出现 `RPI-RP2`，accept 30/30 通过。证据见
+`docs/acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md`。本项转为 **FIXED**
+（UP 镜像已验；SMP 镜像同代码路径，待下次上板补测）。
+
 ## 5b. USB：还有三件事
 
 0. **RV32 端口不能删 `usb_cdc_wait()`**（2026-11-19 已回退）。Hazard3 端口没有 USB
