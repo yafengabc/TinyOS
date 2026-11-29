@@ -149,6 +149,35 @@ core 0 的下一个 tick 里 `bootsel_enter_rom()`（IPSR=0x0f，这是可以的
 
 ---
 
+## 6b. 2026-11-29 复测：同一块板再次失效，但不是代码回归
+
+当前板上 `Ctrl-D` 又失效了：UART0 发 `0x04` 能看到
+`[bootsel] ROM reset_usb_boot()`，但 8–10 s 内没有 `RPI-RP2`，ROM BOOTSEL 设备
+（`2e8a:0003`）也没有出现，UART0 上的 shell 不再应答。为判断是否被 0.5.0 的
+USB pump 线程化弄坏，做了四组对照：
+
+| 镜像 | 结果 |
+|---|---|
+| HEAD `28c7eeb` `-smp` | 打印后卡死，无盘 |
+| HEAD `28c7eeb` UP | 同样卡死，排除 SMP 专属 |
+| HEAD + 跨核 watchdog flag 修复 | 同样卡死，假设证伪 |
+| 11-25 板测通过的 `6b02e41` `-smp` | **同样卡死**，排除 0.5.0 代码回归 |
+
+诊断镜像在 `boot(0u,0u)` 前读到的值是
+`cpu=0 ctrl=0x000f4240 load=0 tick=0x0000160c rosc=0x00fab000 boot=0x000025b5`：
+`TICK` 的 `ENABLE`(bit9)/`RUNNING`(bit10) 均为 1、`CYCLES=12`（1 MHz），ROSC 与
+ROM 入口都有效；watchdog 在调用前是 disabled（`ENABLE` bit30=0）。所以 ROM 调用前
+已知前置条件满足，卡住在 `boot()` 之后。core1 的周期 watchdog 探针没有输出，
+不能据此区分“ROM 没 arm”和“core1 被停住”。
+
+本轮所有 speculative 改动（跨核 flag、寄存器探针、core1 探针）均已撤销，
+`board/rpi-pico/platform.c` 恢复为 HEAD 原样。人工 BOOTSEL 刷机仍正常。
+下一步需要 SWD/OpenOCD 在卡死瞬间读 watchdog 与 `PSM_WDSEL`，或换板/换 USB 口
+排除当前板状态。详见
+`docs/acceptance/2026-11-29-rp2040-ctrl-d-regression-check-28c7eeb.md`。
+
+---
+
 ## 7. 回滚
 
 只改了两个文件，`git revert <commit>` 即可。回滚后行为回到"tick 停、Ctrl-D 无效、

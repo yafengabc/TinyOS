@@ -100,6 +100,14 @@ SOF 强制触发和复位后二次调 ROM 都已删除。实测：UART0 发 `0x0
 `docs/acceptance/2026-11-25-rp2040-ctrl-d-bootsel.md`。 panic 之后的 Ctrl-D 同样可用：请求在 `bootsel_poll_uart()` 里直接
 交给 ROM，而 panic 自旋正是反复调用它（不再依赖已停的 tick）。
 
+**2026-11-29 复测：当前板 Ctrl-D 再次失效，但不是 0.5.0 代码回归。** HEAD
+（`28c7eeb`）的 UP/SMP 镜像，以及把 11-25 当时板测通过的 `6b02e41` 重新构建出的
+SMP 镜像，在同一块板上都是打印 `[bootsel] ROM reset_usb_boot()` 后卡死、无
+`RPI-RP2`、shell 不再应答。诊断镜像显示调用 ROM 前 core 0 的 1 MHz watchdog tick
+在跑、ROSC 已使能、ROM 函数指针有效；core1 探针没有输出。跨核 watchdog 竞争的
+修复假设被证伪并已撤销，没有源码改动保留。根因未定位，此项保持 OPEN；细节见
+`docs/acceptance/2026-11-29-rp2040-ctrl-d-regression-check-28c7eeb.md`。
+
 ## 5b. USB：还有三件事
 
 0. **RV32 端口不能删 `usb_cdc_wait()`**（2026-11-19 已回退）。Hazard3 端口没有 USB
