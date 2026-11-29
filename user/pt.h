@@ -3,6 +3,13 @@
 
 /* Protothreads: stackless coroutines for TinyOS user programs.
  *
+ * The PT_* macro names and the switch/__LINE__ continuation technique follow
+ * Adam Dunkels' protothreads (Swedish Institute of Computer Science,
+ * BSD-3-Clause, http://dunkels.com/adam/pt/).  This file is a compact
+ * reimplementation for TinyOS, not a vendored copy of the upstream library;
+ * the public macro shape is kept so examples and code from that model port
+ * directly.
+ *
  * A protothread is a normal C function that is called again and again by a
  * scheduler (or by main's loop).  It keeps one small state word and returns
  * at every PT_WAIT_UNTIL/PT_YIELD; there is no per-thread stack and no
