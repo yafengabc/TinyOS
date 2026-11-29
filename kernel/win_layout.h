@@ -69,20 +69,21 @@ static inline uint32_t win_place_at(uint32_t cand, uint32_t next,
     return (next - base >= want) ? base : 0;
 }
 
-/* Grain-only placement: the flat-port policy.  The window still starts on a
- * grain boundary, but no larger alignment is attempted, so a gap that starts
- * one grain into a 64 KiB block is usable instead of being skipped.  On a
- * port without a protection unit that is the whole constraint; on a PMP/MPU
- * port the extra alignment buys region count and W^X, so it stays opt-out. */
+/* Grain-only placement: the policy for a flat port, a TOR PMP, or PMSAv8.
+ * The window still starts on a grain boundary, but no larger alignment is
+ * attempted, so a gap that starts one grain into a 64 KiB block is usable
+ * instead of being skipped.  Those protection units describe exact ranges;
+ * only a NAPOT PMP or an ARMv7-M MPU buys region count and W^X with the
+ * larger alignment. */
 static inline uint32_t win_place_grain(uint32_t cand, uint32_t next,
                                        uint32_t want, uint32_t grain)
 {
     return win_place_at(cand, next, want, win_align_grain(grain));
 }
 
-/* Buddy alignment first, grain as the fallback.  This is what a PMP/MPU
- * port uses for every gap, so the C3 regression and the NAPOT map quality
- * are one rule rather than two board-specific branches. */
+/* Buddy alignment first, grain as the fallback.  This is what a NAPOT PMP
+ * or an ARMv7-M MPU port uses for every gap, so the C3 regression and the
+ * NAPOT map quality stay one rule rather than two board-specific branches. */
 static inline uint32_t win_place(uint32_t cand, uint32_t next,
                                  uint32_t want, uint32_t grain)
 {

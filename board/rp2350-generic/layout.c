@@ -27,6 +27,12 @@ const uint32_t PLAT_RAM_TOP    = 0x20080000u;
 const uint32_t PLAT_RAM_BASE   = 0x20000000u;
 const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB, 96 windows       */
 
+/* PMSAv8 regions are base+limit at 32 bytes, not ARMv7-M's naturally
+ * aligned power of two, so the base's low bits do not change the region
+ * count or the W^X split.  Pack by grain; the Hazard3 overlay
+ * (rp2350rv-generic) does need the buddy alignment for its NAPOT entries. */
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 0;
+
 const uint32_t PLAT_STACK_BYTES = 4u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;
 

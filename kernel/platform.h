@@ -55,12 +55,14 @@ extern const uint32_t PLAT_STACK_AREA;
 extern const uint32_t PLAT_APP_GRAIN;
 
 /* Window placement preference.  1 tries the buddy alignment first (the
- * largest power of two not exceeding the window), because on a PMP/MPU port
- * the base's low bits decide how many protection regions the window needs
- * and whether .text can stay read-only.  0 uses the grain only: on a flat
- * port there is no region map to protect, and a 64 KiB-aligned placement
- * can skip over a usable gap and strand a large window against the stack
- * area.  The weak default is 1; a flat port overrides it in layout.c. */
+ * largest power of two not exceeding the window).  That is what a NAPOT PMP
+ * or an ARMv7-M MPU needs: a region is a naturally aligned power of two, so
+ * the base's low bits decide how many regions the window costs and whether
+ * .text can stay read-only.  0 uses the grain only: a flat port has no
+ * region map, a TOR PMP entry is an exact range, and ARMv8-M PMSAv8 is
+ * base+limit at 32 bytes.  For those, a 64 KiB-aligned placement only skips
+ * usable gaps and can strand a large window against the stack area.  The
+ * weak default is 1; the other ports override it in layout.c. */
 extern const uint32_t PLAT_WIN_ALIGN_BUDDY;
 
 /* ---- boot ------------------------------------------------------------ */

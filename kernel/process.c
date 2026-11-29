@@ -415,9 +415,10 @@ static uint32_t ms_per_tick;
  */
 __attribute__((weak)) const uint32_t PLAT_STACK_AREA = 0;
 
-/* PMP/MPU ports keep the buddy alignment: it is what holds the protection
- * map to a few regions and keeps .text read-only.  A flat port has no map
- * to protect and turns it off in layout.c (see platform.h). */
+/* NAPOT PMP and ARMv7-M MPU ports keep the buddy alignment: their regions
+ * are naturally aligned powers of two, and the base decides the region
+ * count and the W^X split.  Flat, TOR PMP and PMSAv8 ports have exact
+ * ranges and turn it off in layout.c (see platform.h). */
 __attribute__((weak)) const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;
 
 #define STACK_AREA_UNIT   4096u
