@@ -77,7 +77,7 @@ def main():
 
     if args.keep_fs:
         # The kernel and the user programs are flashed separately, so this
-        # leaves whatever bin/* the board already had - including an rx from
+        # leaves whatever bin/* the board already had - including an xfer from
         # an older build, which fails a transfer in a way that looks exactly
         # like lost UART bytes (see docs/FILE-TRANSFER.md).  The READY
         # handshake catches it; say it here so it is not reached.

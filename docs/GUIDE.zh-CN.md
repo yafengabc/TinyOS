@@ -99,9 +99,9 @@ ARM : qemu-system-arm -machine mps2-an385 -> 向量表 @0（Cortex-M3）
   从栈底往上找第一个被改过的字节，就是它至今最深用到的栈（分母是它现在的栈多大）；
   `/proc/stack` 记的是历史最深的那一次（含已经退出的程序）。真机实测 shell 0.6 KiB、
   `spin` 0.2、`edit` 0.6 —— 8 KiB 的默认栈按实测有十几倍余量
-- **控制台就是下载线**：`tools/tosput`（Windows GUI / CLI）把宿主文件经串口
-  传进 littlefs，板上 `bin/rx` 接收，停等 ACK + 板端 CRC32 校验，零内核改动；
-  详见 `docs/FILE-TRANSFER.md`
+- **控制台就是下载线**：`tools/tosput`（Windows GUI / CLI）和 `tosedit` 把宿主
+  文件经串口与 littlefs 互传，板上 `bin/xfer` 的 `put` / `get` 两个方向都走
+  停等 ACK + CRC32 校验，零内核改动；详见 `docs/FILE-TRANSFER.md`
 - **爆栈是死刑，但要报得清楚**：栈和堆在窗口里共用一块区，隐式增长已在 2026-11-28
   移除。程序踩出栈底时，guard 洞（rv32/PMP）或每次 syscall 的 `sp` 检查（ARM/software
   guard）发现越界，内核打印 `declare TOS_STACK() for the depth you need` 后杀掉任务，

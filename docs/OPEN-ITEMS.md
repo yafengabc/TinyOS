@@ -495,7 +495,7 @@ ARMv8-M 上是 SecureFault（不是保留字节），也按 `ARM_PRIO_FAULT` 写
 `ps`。
 
 **目标码大小不是 goc32 的目标**：发布镜像和预编译的 `msh` 仍由 clang 构建；
-goc32 的定位是不装 clang 时的单文件开发循环（`goc32` + `tosput/rx`）。所以
+goc32 的定位是不装 clang 时的单文件开发循环（`goc32` + `tosput/xfer`）。所以
 RV32 上 goc32 版 `msh` 需要 20 KiB 窗口这件事，不需要去追平 clang 的 16 KiB。
 
 功能宏已经跟着构建走：`tos build` 在 `build/build-config-<target>.txt` 里记下
@@ -882,7 +882,7 @@ TestPinnedToolchainSources ./...` 全绿，所以影响面仅限这一对一致�
 | 16.6 | **栈只能翻倍增长，且与堆争窗口** | `kernel/process.c:3231`（`process_stack_grow`） | 堆先涨到 guard 附近后，深递归无法再扩栈；只能靠 `TOS_STACK()` 预留。会打印明确提示 | 保持；文档已说明 |
 | 16.7 | **用户堆峰值不归还** | `user/heap.c:10-16` | `free` 合并后复用，但 brk 只增；一次性大分配永久抬高水位（空间仍可复用） | 设计如此；若需要可加“顶部整块回缩”，收益有限 |
 | 16.8 | **控制台输出会丢字节** | `kernel/console.c:102`（trylock 失败整块丢）、`drivers/usb/rp2350/usb_cdc.c:603`（环满丢） | 长输出在 SMP 竞争或 USB 单核下不完整；#46 是后者 | #46 用 USB kthread 修；UART 路径的丢弃是刻意的 |
-| 16.9 | 行输入 255 字符、raw 队列 512 B | `kernel/tty.h:23`、`kernel/tty.c:145` | 超长粘贴/命令行截断；`rx` 有流控所以不受影响 | 记录即可 |
+| 16.9 | 行输入 255 字符、raw 队列 512 B | `kernel/tty.h:23`、`kernel/tty.c:145` | 超长粘贴/命令行截断；`xfer` 有流控所以不受影响 | 记录即可 |
 | 16.10 | 不 wait 的子进程退出码最多记 8 个 | `kernel/process.c:42`（`LAG_MAX 8`） | 父进程连续 spawn 超过 8 个不 wait，最早的退出码丢失 | 记录；需要时按需调大 |
 | 16.11 | `uptime` 32 位毫秒 | `board/*/platform.c` 的 `plat_uptime_ms`、`kernel/syscall.c:577` | 连续运行 49.7 天回绕；用它算的 `cpums` 会出错 | 若要长跑，改 64 位（syscall 返回仍 32 位的话另开 API） |
 | 16.12 | 文件位置/大小 32 位 | `user/lib.h:169`（`lseek(int off)`）、`include/tos_abi.h:22`（`size uint32_t`） | 单文件 >2 GiB 不能 seek，>4 GiB 大小溢出；与 FAT32 上限一致 | 若将来上 FAT/大文件再改 ABI |

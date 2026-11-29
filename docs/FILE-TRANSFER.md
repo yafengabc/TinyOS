@@ -1,26 +1,42 @@
-# 通过控制台传文件：tosput + rx
+# 通过控制台传文件：tosput / tosedit + xfer
 
 一台只有一根 USB 线的板子怎么把文件放进 littlefs？答案是走控制台：宿主的
-GUI 工具（`tools/tosput`）和板上的接收程序（`user/rx.c`，镜像里叫 `bin/rx`）
-说同一种行协议。零内核改动——raw 模式（`ttyraw()`，`edit` 已经在用）就是
-全部的内核依赖。
+GUI 工具（`tools/tosput`、`tosedit`）和板上的程序（`user/xfer.c`，镜像里叫
+`bin/xfer`）说同一种行协议。零内核改动——raw 模式（`ttyraw()`，`edit` 已经在
+用）就是全部的内核依赖。
+
+`xfer` 是双向的：
+
+```
+xfer put /path       宿主 -> 板
+xfer get /path       板 -> 宿主
+xfer /path           等同于 put（旧命令行兼容）
+```
 
 ## 用法
 
 ```
 tosput-gui.exe         GUI：选串口、选文件、Send
 tosput COM13 a.bin /a.bin         同一协议的命令行版（测试/脚本用）
+
+tosedit 工具栏 "Get"               把板上文件存到 PC（另存对话框选本地名）
+tosedit -cli COM13 get /a.bin a.bin
+tosedit -cli COM13 put a.bin /a.bin
 ```
 
-板上等价物是 `rx /path`；GUI 自己发这条命令，不需要人在串口终端敲。
+宿主发送时先试 `xfer put`；如果板子回 `exec: 'xfer' not found`（改名前的
+镜像只有 `rx`），`tosput`/`tosedit` 自动退回旧命令 `rx /path`，所以旧镜像
+仍然可以被更新。反向的 `get` 只存在于新镜像。
 
 ## 协议
 
-ASCII 行帧 + 停等流控，base64（raw，无填充）编码：
+ASCII 行帧 + 停等流控，base64（raw，无填充）编码。
+
+### put（宿主是发送方）
 
 ```
-宿主                              板（rx /path）
- "rx /path\n"            ->  shell exec rx；ttyraw(1)；create（TRUNC）
+宿主                              板（xfer put /path）
+ "xfer put /path\n"      ->  shell exec xfer；ttyraw(1)；create（TRUNC）
                          <-  "READY <chunk>\n"
  "D <seq> <len> <b64>\n" ->  解码、写文件
                          <-  "ACK <seq>\n"   /  "NAK <seq> r<原因>\n"
@@ -29,20 +45,40 @@ ASCII 行帧 + 停等流控，base64（raw，无填充）编码：
                          <-  "DONE <crc32hex> <total>\n"
 ```
 
+### get（板是发送方）
+
+```
+宿主                              板（xfer get /path）
+ "xfer get /path\n"      ->  open；fstat（大小只用于进度条）
+                         <-  "READY <chunk> <size>\n"
+                         <-  "D <seq> <len> <b64>\n"
+ "ACK <seq>\n"           ->  下一块（"NAK <seq>" 重发当前块）
+ ...                          （宿主收到重复 seq 也重答 ACK，不写两遍）
+                         <-  "E <crc32hex> <total>\n"
+ "OK <crc32hex> <total>\n"->  校验通过
+                         <-  "DONE <crc32hex> <total>\n"
+```
+
 - **停等是协议的必要部分，不是保守选择**：内核在 trap 里跑、**中断是关的**
-  （rv32 的 `mret` 才从 MPIE 恢复），`rx` 在 `write()` 里编程 flash 的那几毫秒
-  板子完全听不见；接收中断只在用户态执行期间才有机会跑。宿主必须闭嘴等
-  ACK——这是没有硬件流控的 UART 唯一可用的流控。
-- **CRC32（IEEE）在板端对写进 flash 的字节计算**，所以它校验的是落盘内容
-  而不只是线路。宿主的 `hash/crc32.ChecksumIEEE` 与之同多项式。
-- ^C（0x03）在任何时刻杀掉 rx——tty 在读任务死亡时自动恢复行律；半截文件
-  留在盘上，但结束时的 CRC 让"传坏了"是可检出的，而不是被默认。
+  （rv32 的 `mret` 才从 MPIE 恢复），`xfer` 在 `write()` 里编程 flash 的那几
+  毫秒板子完全听不见；接收中断只在用户态执行期间才有机会跑。宿主必须闭嘴等
+  ACK——这是没有硬件流控的 UART 唯一可用的流控。`get` 方向同理：宿主写本地
+  文件时不发 ACK，板子也不会继续推下一行。
+- **CRC32（IEEE）在发送端对实际传输的字节计算**，所以它校验的是文件内容
+  而不只是线路。put 时板端对写进 flash 的字节计算；get 时板端对读出的字节
+  计算，宿主再对收到的字节算一遍并回 `OK`/`FAIL`。宿主的
+  `hash/crc32.ChecksumIEEE` 与之同多项式。
+- get 失败（CRC 不符、取消、超时）时宿主写的是 `<本地名>.part`，只有校验
+  通过才改名覆盖目标文件；板子收到 `ABORT` 或任何不是 `OK` 的行就打印
+  `ERR` 退出，文件本身不动。
+- ^C（0x03）在任何时刻杀掉 xfer——tty 在读任务死亡时自动恢复行律；半截
+  文件留在盘上，但结束时的 CRC 让"传坏了"是可检出的，而不是被默认。
 
 ## `READY` 里为什么要带块大小（陈旧镜像的教训）
 
 内核（`0x0`）和文件系统镜像（`0x80000`）是**分开烧**的，`flash.py --keep-fs`
-只写内核。于是板子很容易跑着一个**旧构建的 `rx`**，而宿主用的是新协议。这个
-组合没有任何显式错误，只有一串看不懂的 NAK：
+只写内核。于是板子很容易跑着一个**旧构建的 `xfer`**（当时还叫 `rx`），而宿主
+用的是新协议。这个组合没有任何显式错误，只有一串看不懂的 NAK：
 
 - 旧 `rx`（`8310a29`）是 `CHUNK 512 / LINE_MAX 768`，新协议发的是 1024 字节块
   的 **1377 字符**行。
@@ -63,7 +99,8 @@ drop=0`，全部交给读者，硬件 FIFO 溢出计数 `ovf=0`。丢字节的�
 所以 `READY` 现在带上块大小（= 协议版本），两个宿主工具都在握手时就比对：
 
 ```
-FAILED: board's rx does not report its chunk size (stale filesystem image): flash without --keep-fs
+no READY from xfer: board's xfer speaks 512-byte chunks, this tool 1024
+(stale filesystem image): flash without --keep-fs
 ```
 
 `NAK` 的 `r1` 也补了 `n=<行长>`，下次再看到"片段从中间开始"能立刻判断是
@@ -105,7 +142,7 @@ FAILED: board's rx does not report its chunk size (stale filesystem image): flas
   个 4 KiB 突发再排空，能捞回来多少就是多少——`RAW_Q 512` 捞回 511、
   `1024` 捞回 1023，差值恰好 512。**128 B 硬件 FIFO 一点都不额外算**，因为接收
   中断一直在把 FIFO 搬进环里；环满即丢，`head == tail` 的空/满判据再吃掉 1 字节。
-  512 够用的理由是协议本身：`rx` 先把块 `write()` 进 flash、**然后**才回 ACK，
+  512 够用的理由是协议本身：`xfer` 先把块 `write()` 进 flash、**然后**才回 ACK，
   而主机在等 ACK，正好是写 flash 期间线上没有新数据——唯一无界的那段停顿被
   stop-and-wait 挡住了。64 KiB 传输在 512 下 3/3 verified，**7.7 KiB/s 与
   1024 时完全一致**。**cooked 行队列**是另一回事——它管粘贴时的
@@ -119,7 +156,7 @@ FAILED: board's rx does not report its chunk size (stale filesystem image): flas
   理论上限：115200 → 11.52 KB/s，base64 4/3 膨胀后有效载荷 ≈ 8.6 KiB/s，
   所以已经跑到 **81%**。再往上只能改协议（窗口化，不等 ACK 连发）或换口。
 - 块尺寸是**发送端的选择**（`len` 字段自描述），接收端只受 `CHUNK`（1024）/
-  `LINE_MAX`（1536）限制；再大要同步改 `user/rx.c` 并重烧镜像。
+  `LINE_MAX`（1536）限制；再大要同步改 `user/xfer.c` 并重烧镜像。
 
 **未验证**：本机没有插原生 USB 口（只插了 CH343），所以 USJ 的两条中断路径
 （RX 中断、TX 环 + IN_EMPTY 中断）只做了代码级的对称实现，没在真机上跑到
@@ -128,11 +165,11 @@ FAILED: board's rx does not report its chunk size (stale filesystem image): flas
 
 ## 调过的坑（都是实测出来的）
 
-1. **Go 的 StdEncoding 带 `=` 填充**，rx 的解码器只收 raw——随机数据 512 B
+1. **Go 的 StdEncoding 带 `=` 填充**，xfer 的解码器只收 raw——随机数据 512 B
    是 683 字符（尾组 3 字符），换成 RawStdEncoding 即可。
 2. **解码器的尺寸上界**曾把"全组×3 + 尾组也按 3"算成 513 > 512 拒掉合法
    的 683 字符行；尾组是 2 字节不是 3。
 3. **提示符 `tos> ` 后面没有换行**，按行等永远等不到；要按字节找。
 4. **打开串口的 DTR/RTS 脉冲会复位 C3**（auto-download 电路），开机自检
    含擦块要 2–5 s——open 后先 settle 1 s，提示符等待给足 8 s。
-5. 停等 + `ACK <seq>` 去重：ACK 丢失时宿主重发，rx 按重复 seq 重答不重写。
+5. 停等 + `ACK <seq>` 去重：ACK 丢失时宿主重发，xfer 按重复 seq 重答不重写。

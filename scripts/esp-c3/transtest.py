@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test for the console file-transfer path (rx + the usj console).
+"""Regression test for the console file-transfer path (xfer + the usj console).
 
 Why this exists
 ---------------
@@ -12,7 +12,7 @@ item 10 and docs/FILE-TRANSFER.md.  The fix made the console never block on
 USB (a 1 KiB ring drained by the SERIAL_IN_EMPTY interrupt, dropping like a full
 UART transmitter when no host reads).
 
-This test is the guard against that regressing: it speaks the rx protocol over
+This test is the guard against that regressing: it speaks the xfer protocol over
 the wired console (COM4 / UART0) and checks the board-computed CRC32 of every
 transferred file against the host's.  Crucially, even though the bytes arrive
 over UART0, *every* board-side print (READY / ACK / DONE) is also pushed through
@@ -21,21 +21,34 @@ receiver is starved mid-transfer and the CRC check fails.  A large transfer
 exercises a sustained ACK storm; a 1-chunk file reproduces the original
 chunk-0 stall.  Either way the regression is caught.
 
+Every put is followed by a get of the same path, so both directions of
+user/xfer.c are exercised and the file that comes back has to be
+byte-identical to the one that went out.
+
 It is a self-contained third implementation of the protocol (the others are
-tools/tosput/sender.go on the host and user/rx.c on the board), which also
+tools/tosput/sender.go on the host and user/xfer.c on the board), which also
 cross-checks both of those.
 
     scripts/esp-c3/transtest.py COM4
     scripts/esp-c3/transtest.py COM4 --sizes 1024,16384,65536
     scripts/esp-c3/transtest.py COM4 --no-reset      # board already booted
+    scripts/esp-c3/transtest.py socket://127.0.0.1:5599 --no-reset   # QEMU
 
-The board must be flashed with a TinyOS image that contains bin/rx in its
+The board must be flashed with a TinyOS image that contains bin/xfer in its
 littlefs ramdisk (rebuild with: go run ./cmd/tos build -target esp32c3-generic).
+The QEMU form works on any target image (rv32 is enough) and is the fastest
+way to exercise both directions of the protocol without hardware.
 
-Protocol mirror of tools/tosput/sender.go + user/rx.c
-    host: "rx <path>\\n"           -> board "READY <chunk>\\n"  (or "ERR ...")
+Protocol mirror of tools/tosput/sender.go + user/xfer.c
+put:
+    host: "xfer put <path>\\n"     -> board "READY <chunk>\\n"  (or "ERR ...")
     host: "D <seq> <len> <b64>\\n" -> board "ACK <seq>\\n" / "NAK <seq> ..\\n"
     host: "E <crc32hex>\\n"        -> board "DONE <crc32hex> <total>\\n"
+get:
+    host: "xfer get <path>\\n"     -> board "READY <chunk> <size>\\n"
+    board "D <seq> <len> <b64>\\n" -> host "ACK <seq>\\n"
+    board "E <crc32hex> <total>\\n" -> host "OK <crc32hex> <total>\\n"
+                                    -> board "DONE <crc32hex> <total>\\n"
 Chunks are 1024 bytes, base64 raw (unpadded).  Stop-and-wait: the next chunk is
 not sent until the previous ACK lands, because the board is inside write()
 programming flash and cannot read while that happens.
@@ -55,25 +68,40 @@ PROMPT = b"tos> "
 CHUNK = 1024
 LINE_TIMEOUT = 6.0       # per-line read budget
 ACK_WAIT = 6.0           # time to wait for an ACK after a chunk
-READY_WAIT = 12.0        # rx may create + the fs self-test on first use
+READY_WAIT = 12.0        # xfer may create + the fs self-test on first use
 RETRIES = 4              # chunk retransmits on NAK / lost ACK
 
 
 def b64_raw(b):
-    # Raw (unpadded) base64, exactly what rx.c decodes and what
+    # Raw (unpadded) base64, exactly what xfer.c decodes and what
     # base64.RawStdEncoding produces on the Go side.
     return base64.b64encode(b).rstrip(b"=").decode("ascii")
 
 
 class Board:
     def __init__(self, port, baud=115200):
-        self.s = serial.Serial(port, baud, timeout=0.1)
-        self.s.dtr = False
-        self.s.rts = False
+        # pyserial's URL form also accepts a QEMU chardev:
+        #   socket://127.0.0.1:5599
+        if "://" in port:
+            self.s = serial.serial_for_url(port, baudrate=baud, timeout=0.1)
+            self.socket = True
+        else:
+            self.s = serial.Serial(port, baud, timeout=0.1)
+            self.socket = False
+        try:
+            self.s.dtr = False
+            self.s.rts = False
+        except (AttributeError, OSError):
+            pass                     # socket:// has no modem lines
 
     def reset(self, settle=0.3):
-        # RTS pulse == EN on the devkit's auto-download circuit.
-        self.s.rts = True
+        # RTS pulse == EN on the devkit's auto-download circuit.  A socket
+        # session has no such line, and QEMU already starts the guest when
+        # the client connects (server=on,wait=on).
+        try:
+            self.s.rts = True
+        except (AttributeError, OSError):
+            return
         time.sleep(0.15)
         self.s.reset_input_buffer()
         self.s.rts = False
@@ -105,15 +133,32 @@ class Board:
             buf += chunk
         return buf.decode("utf-8", "replace")
 
-    def write_paced(self, data, piece=256, gap=0.001):
+    def write_paced(self, data, piece=None, gap=None):
         """Send a protocol line in small writes with tiny gaps.  Mirrors
         sender.go: an unbroken burst longer than the 128-byte RX FIFO used to
-        overrun before the interrupt-driven drain landed."""
+        overrun before the interrupt-driven drain landed.  A socket session
+        has no baud rate, so QEMU hands the whole write to the 16550 at once
+        and its 16-byte FIFO overruns on anything larger; 8-byte pieces keep
+        the model alive (a hardware UART is paced by the wire itself)."""
+        if piece is None:
+            piece = 8 if self.socket else 256
+        if gap is None:
+            gap = 0.005 if self.socket else 0.001
         for off in range(0, len(data), piece):
             end = min(off + piece, len(data))
             self.s.write(data[off:end])
             if end < len(data):
                 time.sleep(gap)
+
+    def recover(self):
+        """Stop a stuck xfer and wait out the tty's one-second held ^C.
+        Sending ^C and immediately starting a new program would deliver the
+        held key to that program (the tty keeps it for 100 ticks when no
+        task is reading), which looks like a spontaneous kill."""
+        self.s.write(b"\x03")
+        time.sleep(1.3)
+        self.s.write(b"\n")
+        return self.read_until_prompt(10.0)
 
     def expect(self, pred, timeout):
         """Read lines until pred(line) is true, or return None on timeout."""
@@ -127,15 +172,18 @@ class Board:
         return None
 
     def transfer(self, data, remote):
-        """Run the rx protocol for `data`, returning (ok, detail)."""
+        """Run the xfer put protocol for `data`, returning (ok, detail)."""
         crc = zlib.crc32(data) & 0xFFFFFFFF
         total = len(data)
 
-        self.s.write(("rx %s\n" % remote).encode())
-        line = self.expect(lambda l: l.startswith("READY") or l.startswith("ERR"),
+        self.s.write(("xfer put %s\n" % remote).encode())
+        line = self.expect(lambda l: l.startswith("READY") or l.startswith("ERR")
+                           or "not found" in l,
                            READY_WAIT)
         if line is None:
-            return False, "no READY from rx (is bin/rx in the image?)"
+            return False, "no READY from xfer (is bin/xfer in the image?)"
+        if "not found" in line:
+            return False, "bin/xfer is missing from the image: " + line
         if line.startswith("ERR"):
             return False, "board: " + line
         # READY carries the board's chunk size: the kernel and the user
@@ -145,10 +193,10 @@ class Board:
         # so the failure names the cause instead of looking like a UART bug.
         fields = line.split()
         if len(fields) < 2:
-            return False, "board's rx does not report its chunk size: " \
+            return False, "board's xfer does not report its chunk size: " \
                           "stale filesystem image, flash without --keep-fs"
         if fields[1] != str(CHUNK):
-            return False, "board's rx speaks %s-byte chunks, host %d: " \
+            return False, "board's xfer speaks %s-byte chunks, host %d: " \
                           "stale filesystem image, flash without --keep-fs" \
                           % (fields[1], CHUNK)
 
@@ -177,7 +225,7 @@ class Board:
         done = self.expect(lambda l: l.startswith("DONE") or l.startswith("ERR"),
                            ACK_WAIT)
         if done is None:
-            return False, "no DONE from rx"
+            return False, "no DONE from xfer"
         if done.startswith("ERR"):
             return False, "board: " + done
         m = re.match(r"DONE ([0-9a-fA-F]{8}) (\d+)", done)
@@ -190,6 +238,85 @@ class Board:
         if got_total != total:
             return False, "size mismatch board=%d host=%d" % (got_total, total)
         return True, "crc32 %08x, %d bytes" % (crc, total)
+
+    def fetch(self, remote):
+        """Run xfer get and return (ok, bytes, detail).  The caller compares
+        the bytes; this only enforces the protocol and the CRC the board
+        reports, which is the same number the put side wrote."""
+        self.s.write(("xfer get %s\n" % remote).encode())
+        line = self.expect(lambda l: l.startswith("READY") or l.startswith("ERR")
+                           or "not found" in l, READY_WAIT)
+        if line is None:
+            return False, None, "no READY from xfer get"
+        if "not found" in line:
+            return False, None, "bin/xfer is missing from the image: " + line
+        if line.startswith("ERR"):
+            return False, None, "board: " + line
+        fields = line.split()
+        if len(fields) < 3:
+            return False, None, "get READY does not carry a size: %r" % line
+        if fields[1] != str(CHUNK):
+            return False, None, "board's xfer get speaks %s-byte chunks, host %d" \
+                                % (fields[1], CHUNK)
+        board_size = int(fields[2])
+
+        data = bytearray()
+        seq = 0
+        misses = 0
+        while True:
+            line = self.expect(lambda l: l.startswith("D ") or l.startswith("E ")
+                               or l.startswith("ERR"), READY_WAIT)
+            if line is None:
+                # No frame arrived: nudge the board with a NAK so it knows
+                # its last chunk was not taken, then retry the wait.
+                misses += 1
+                if misses > RETRIES:
+                    return False, None, "get stalled at chunk %d" % seq
+                self.s.write(("NAK %d\n" % seq).encode())
+                continue
+            misses = 0
+            if line.startswith("ERR"):
+                return False, None, "board: " + line
+            if line.startswith("E "):
+                m = re.match(r"E ([0-9a-fA-F]{8}) (\d+)$", line)
+                if not m:
+                    return False, None, "bad E line: %r" % line
+                got_crc = int(m.group(1), 16)
+                got_total = int(m.group(2))
+                crc = zlib.crc32(bytes(data)) & 0xFFFFFFFF
+                if got_total != len(data) or got_total != board_size:
+                    self.s.write(("FAIL size %d\n" % len(data)).encode())
+                    return False, None, "size mismatch board=%d got=%d READY=%d" \
+                                        % (got_total, len(data), board_size)
+                if got_crc != crc:
+                    self.s.write(("FAIL crc %08x\n" % crc).encode())
+                    return False, None, "crc mismatch board=%08x host=%08x" \
+                                        % (got_crc, crc)
+                self.s.write(("OK %08x %d\n" % (got_crc, got_total)).encode())
+                done = self.expect(
+                    lambda l: l.startswith("DONE") or l.startswith("ERR"), ACK_WAIT)
+                if done is None:
+                    return False, None, "no DONE from xfer get"
+                if done.startswith("ERR"):
+                    return False, None, "board: " + done
+                return True, bytes(data), "crc32 %08x, %d bytes" % (crc, len(data))
+
+            m = re.match(r"D (\d+) (\d+) ([A-Za-z0-9+/]+)$", line)
+            if not m:
+                self.s.write(("NAK %d\n" % seq).encode())
+                continue
+            nseq, blen = int(m.group(1)), int(m.group(2))
+            raw = m.group(3)
+            block = base64.b64decode(raw + "=" * (-len(raw) % 4))
+            if nseq < seq:
+                self.s.write(("ACK %d\n" % nseq).encode())  # duplicate frame
+                continue
+            if nseq != seq or len(block) != blen:
+                self.s.write(("NAK %d\n" % seq).encode())
+                continue
+            data += block
+            seq += 1
+            self.s.write(("ACK %d\n" % nseq).encode())
 
 
 def main():
@@ -221,12 +348,18 @@ def main():
                 print("       " + line)
             b.close()
             return 1
+    else:
+        # An already-booted board may have left its prompt in our buffer; a
+        # socket session starts the guest when the client connects, so this
+        # also waits out a boot we joined halfway.
+        b.s.write(b"\n")
+        b.read_until_prompt(25.0)
 
-    # Confirm bin/rx is in the image before blaming the transfer path.
+    # Confirm bin/xfer is in the image before blaming the transfer path.
     b.s.write(b"ls bin\n")
     ls = b.read_until_prompt(10.0)
-    if "rx" not in ls:
-        print("FAIL  bin/rx not found in the ramdisk image")
+    if "xfer" not in ls:
+        print("FAIL  bin/xfer not found in the ramdisk image")
         print("       rebuild with: go run ./cmd/tos build -target esp32c3-generic")
         print("       --- ls bin ---")
         for line in ls.splitlines():
@@ -242,9 +375,26 @@ def main():
         ok, detail = b.transfer(data, args.remote)
         dt = time.time() - t0
         kibs = (size / 1024.0) / dt if dt > 0 else 0.0
-        tag = "PASS" if ok else "FAIL"
-        print("%s  %7d bytes  %.1f KiB/s  %s" % (tag, size, kibs, detail))
+        print("PUT   %7d bytes  %.1f KiB/s  %s" % (size, kibs, detail))
         results.append((size, ok, detail))
+        if not ok:
+            b.recover()
+            continue
+
+        t0 = time.time()
+        got_ok, got, gdetail = b.fetch(args.remote)
+        dt = time.time() - t0
+        kibs = (size / 1024.0) / dt if dt > 0 else 0.0
+        if not got_ok:
+            print("GET   %7d bytes  %.1f KiB/s  %s" % (size, kibs, gdetail))
+            results.append((size, False, "get: " + gdetail))
+            b.recover()
+        elif got != data:
+            print("GET   %7d bytes  %.1f KiB/s  byte mismatch" % (size, kibs))
+            results.append((size, False, "get: byte mismatch"))
+        else:
+            print("GET   %7d bytes  %.1f KiB/s  %s round-trip" % (size, kibs, gdetail))
+            results.append((size, True, "get: " + gdetail))
 
     # Tidy up the scratch file (best effort; do not fail on it).
     b.s.write(("rm %s\n" % args.remote).encode())
@@ -252,7 +402,7 @@ def main():
     b.close()
 
     failed = [r for r in results if not r[1]]
-    print("\n%d/%d transfer(s) verified" % (len(results) - len(failed), len(results)))
+    print("\n%d/%d transfer check(s) verified" % (len(results) - len(failed), len(results)))
     return 1 if failed else 0
 
 

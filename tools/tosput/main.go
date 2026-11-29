@@ -7,8 +7,8 @@ package main
 // CLI; only the executable name selects the face.
 //
 // Everything interesting lives in sender.go (the protocol) and, on the
-// other end of the wire, user/rx.c (the receiver).  This file is just the
-// window: port picker, file picker, progress, log, two buttons.
+// other end of the wire, user/xfer.c (the receiver half).  This file is
+// just the window: port picker, file picker, progress, log, two buttons.
 
 import (
 	"fmt"

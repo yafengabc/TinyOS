@@ -2,22 +2,26 @@ package main
 
 // Sender side of the TinyOS console transfer protocol.
 //
-// The board runs user/rx.c; this file speaks its language over a plain
+// The board runs user/xfer.c; this file speaks its language over a plain
 // 115200 8N1 serial port:
 //
-//	send "rx <path>\n"            wait for "READY <chunk>"
+//	send "xfer put <path>\n"      wait for "READY <chunk>"
 //	send "D <seq> <len> <b64>\n"  wait for "ACK <seq>" (or "NAK" -> resend)
 //	...
 //	send "E <crc32hex>\n"         wait for "DONE <crc32hex> <total>"
 //
+// A board old enough to have only the receiver is still accepted: when the
+// shell reports "exec: 'xfer' not found", the command is retried as
+// "rx <path>", which is what that program understood.
+//
 // The chunk size in READY is the protocol version.  The kernel and the user
 // programs are flashed separately (--keep-fs), so a board can easily be
-// running an rx from an older build; a mismatched chunk size means every
+// running an xfer from an older build; a mismatched chunk size means every
 // line gets truncated and the protocol degenerates into NAKs that look like
 // lost bytes.  Refusing up front turns that into a one-line diagnosis.
 //
 // Chunks are 1024 bytes, sent as one ~1377-character base64 line.  Stop-
-// and-wait is the protocol: while rx is inside write() programming a
+// and-wait is the protocol: while xfer is inside write() programming a
 // flash block, the board is not reading, so the sender must be silent
 // until the ACK comes back.
 
@@ -224,6 +228,48 @@ func (s *Sender) drainPrompt() error {
 	return errors.New("no shell prompt (is the board running TinyOS?)")
 }
 
+// starts the board-side program and waits for its READY.  A shell line
+// containing "not found" means this image predates the command (the shell
+// reports exec failures itself), which is how the caller detects a board
+// that still has only the receiver.
+var errNoSuchCommand = errors.New("no such program")
+
+func (s *Sender) startTransfer(command, remotePath string, wait time.Duration) (int, error) {
+	if _, err := s.port.Write([]byte(fmt.Sprintf("%s %s\n", command, remotePath))); err != nil {
+		return 0, err
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		line, err := s.line(wait)
+		if err != nil {
+			if err == errAborted {
+				return 0, err
+			}
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "READY"):
+			f := strings.Fields(line)
+			if len(f) < 2 {
+				return 0, errors.New("board's xfer does not report its chunk size " +
+					"(stale filesystem image): flash without --keep-fs")
+			}
+			v, err := strconv.Atoi(f[1])
+			if err != nil || v != chunkSize {
+				return 0, fmt.Errorf("board's xfer speaks %s-byte chunks, this tool %d "+
+					"(stale filesystem image): flash without --keep-fs",
+					f[1], chunkSize)
+			}
+			return v, nil
+		case strings.Contains(line, "not found") || strings.Contains(line, "unknown applet"):
+			return 0, errNoSuchCommand
+		case strings.HasPrefix(line, "ERR"):
+			return 0, fmt.Errorf("board: %s", line)
+		}
+	}
+	return 0, errors.New("no READY from xfer (is xfer in the image? flash the fs)")
+}
+
 // SendFile transfers the contents of localPath to remotePath on the board.
 func (s *Sender) SendFile(localPath, remotePath string) error {
 	f, err := os.Open(localPath)
@@ -246,50 +292,24 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 	if err := s.drainPrompt(); err != nil {
 		return err
 	}
-	if _, err := s.port.Write([]byte(fmt.Sprintf("rx %s\n", remotePath))); err != nil {
+	chunk, err := s.startTransfer("xfer put", remotePath, readyWait)
+	if err == errNoSuchCommand {
+		// An image from before the rename: it has user/rx.c and no xfer.
+		// The protocol is the same, only the program name differs.
+		s.logf("board has no xfer; falling back to the legacy rx receiver")
+		chunk, err = s.startTransfer("rx", remotePath, readyWait)
+	}
+	if err != nil {
 		return err
 	}
 
-	// Skip the echoed command line, then expect READY.
-	ready := false
-	deadline := time.Now().Add(readyWait)
-	var line string
-	for time.Now().Before(deadline) && !ready {
-		line, err = s.line(readyWait)
-		if err != nil {
-			if err == errAborted {
-				return err
-			}
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "READY"):
-			f := strings.Fields(line)
-			if len(f) < 2 {
-				return errors.New("board's rx does not report its chunk size " +
-					"(stale filesystem image): flash without --keep-fs")
-			}
-			if v, err := strconv.Atoi(f[1]); err != nil || v != chunkSize {
-				return fmt.Errorf("board's rx speaks %s-byte chunks, this tool %d "+
-					"(stale filesystem image): flash without --keep-fs",
-					f[1], chunkSize)
-			}
-			ready = true
-		case strings.HasPrefix(line, "ERR"):
-			return fmt.Errorf("board: %s", line)
-		}
-	}
-	if !ready {
-		return errors.New("no READY from rx (is rx in the image? flash the fs)")
-	}
-
-	// Raw (unpadded) base64: rx's decoder accepts only that, and the
+	// Raw (unpadded) base64: xfer's decoder accepts only that, and the
 	// padding '=' would be dead weight on the wire anyway.
 	enc := base64.RawStdEncoding
 	for seq, off := 0, 0; off < len(data); seq++ {
 		n := len(data) - off
-		if n > chunkSize {
-			n = chunkSize
+		if n > chunk {
+			n = chunk
 		}
 		block := data[off : off+n]
 
@@ -340,9 +360,9 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 	if _, err := s.port.Write([]byte(fmt.Sprintf("E %08x\n", sum))); err != nil {
 		return err
 	}
-	deadline = time.Now().Add(ackWait)
+	deadline := time.Now().Add(ackWait)
 	for time.Now().Before(deadline) {
-		line, err = s.line(ackWait)
+		line, err := s.line(ackWait)
 		if err != nil {
 			if err == errAborted {
 				return err
@@ -367,7 +387,7 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 			return fmt.Errorf("board: %s", line)
 		}
 	}
-	return errors.New("no DONE from rx")
+	return errors.New("no DONE from xfer")
 }
 
 // Abort pokes ^C at the board and waits for the prompt: the tty kills the

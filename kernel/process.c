@@ -5016,7 +5016,7 @@ static regs_t *console_read(regs_t *r, uint32_t ptr, uint32_t len)
 {
     if (tty_is_raw()) {
         /* The cap bounds one handover, not the transfer: with the 4 KiB
-         * raw queue a bulk reader (user/rx.c) is woken per receive
+         * raw queue a bulk reader (user/xfer.c) is woken per receive
          * interrupt and drains what is there. */
         uint32_t room = len < 1024 ? len : 1024;
         if (!tty_raw_ready())

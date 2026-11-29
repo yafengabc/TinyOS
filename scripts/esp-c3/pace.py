@@ -2,7 +2,7 @@
 """Where do the bytes of a transfer line get lost, and does pacing help?
 
 Sends one D line for a known payload and reverses the damage: the NAK reply
-echoes the first 20 characters rx actually saw, so searching that fragment in
+echoes the first 20 characters xfer actually saw, so searching that fragment in
 the base64 the host sent says exactly how many bytes never made it.  The
 number identifies the layer:
 
@@ -86,13 +86,14 @@ def trial(ser, name, payload, piece, gap):
     line = "D 0 %d %s\n" % (len(payload), b64_raw(payload))
     raw = line.encode()
 
-    # Fresh prompt: ^C in case a previous rx is still reading, then a newline.
+    # Fresh prompt: ^C in case a previous xfer is still reading, then a
+    # newline.
     ser.write(b"\x03")
     time.sleep(0.05)
     ser.write(b"\n")
     drain(ser, 0.3, 2.0)
 
-    ser.write(("rx /%s\n" % name).encode())
+    ser.write(("xfer put /%s\n" % name).encode())
     got = wait_for(ser, "READY", 5.0)
     if b"READY" not in got:
         return {"name": name, "status": "no-reader", "reply": got[-60:]}
@@ -129,7 +130,7 @@ def trial(ser, name, payload, piece, gap):
 
 
 def locate(payload, reply):
-    """How many bytes of the line the host sent never reached rx."""
+    """How many bytes of the line the host sent never reached xfer."""
     b64 = b64_raw(payload)
     head = "D 0 %d " % len(payload)
     start = reply.find("r1[")
