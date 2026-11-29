@@ -1,12 +1,18 @@
 # RP2040：Ctrl-D 进 BOOTSEL（实现说明与板测清单）
 
-状态：**板级 NOT RUN**（改动的作者没有这块板）。本文件既是实现说明，也是给测试机的操作/采集清单。
+状态：**已修复并上板验证**（2026-11-29，`267790d`，RP2040 Pico / USB CDC；`rpi-pico`
+与 `rpi-pico-smp` 两个镜像均验，accept 30/30 ×2）。
+Ctrl-D 此前只在 UART0 上生效，板载 CDC 收到 `0x04` 后被当普通字节交给 shell；
+补上 CDC 路径后 Ctrl-D → 0.5 s 出现 `RPI-RP2`。证据见
+[`acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md`](acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md)。
+本文件保留为实现说明与操作清单；完整排查过程见
+[`RP2040-CTRL-D-FIX.md`](RP2040-CTRL-D-FIX.md)。
 
 ---
 
 ## 1. 结论先看
 
-RP2040 上 `Ctrl-D` 要进 BOOTSEL，必须同时满足三件事：
+RP2040 上 `Ctrl-D` 要进 BOOTSEL，必须同时满足四件事：
 
 1. **watchdog 的 1 MHz tick 在跑**（`WATCHDOG_TICK`）。ROM 的 `reset_usb_boot()` 用
    `watchdog_reboot(wrapper, SRAM_END, 10)` 做 10 ms 倒计时复位，tick 停了就永远停在
@@ -19,6 +25,11 @@ RP2040 上 `Ctrl-D` 要进 BOOTSEL，必须同时满足三件事：
    0x0b。ROM 的复位是 watchdog 硬件在倒计时结束时完成的，不依赖中断上下文；
    前提只是 tick 在跑、SysTick 先停掉。ROSC 也要使能（复位明确不复位 ROSC/XOSC，
    bootrom 的时钟就是它）。
+4. **`0x04` 必须真的到达上述路径**（2026-11-29 补）。`plat_console_getchar()` 先读
+   UART0，再退到 `usb_cdc_getchar()`；后者原先直接把字节返回，CDC 上的 `0x04` 被当
+   普通输入吞掉，永远进不了 `bootsel_enter_rom()`。现在 CDC 收到 `0x04` 时置
+   `g_bootsel_req`，由 tick 的 `bootsel_poll_uart()` 统一发起 ROM 调用。日常用的是
+   板载 CDC，这一条才是 "Ctrl-D 没反应" 的直接原因。
 
 另外：**RP2350 不需要这些**。它的 ROM 提供 REBOOT2（`'R','B' = 0x4252`），是芯片级
 reboot 请求，不经过 watchdog。这就是同一段 Ctrl-D 代码在 Pico 2/ATK 上一直好用、在
