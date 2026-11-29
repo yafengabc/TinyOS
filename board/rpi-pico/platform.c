@@ -469,9 +469,17 @@ static void bootsel_poll_uart(void)
     /* A request can also be raised from the USB CDC console
      * (plat_console_getchar), which must not make the ROM call itself: this
      * function runs from the tick, the only context allowed to stop its own
-     * SysTick before handing the chip to the ROM. */
+     * SysTick before handing the chip to the ROM.
+     *
+     * Only core 0 owns the USB controller and its tick, and the handover
+     * resets USBCTRL.  A console read that runs on core 1 - the shell can be
+     * scheduled there - must therefore only raise the flag and come back;
+     * core 0's tick picks it up within a millisecond.  Returning here also
+     * leaves a UART0 byte in the FIFO for that next poll, which is fine at
+     * 1 kHz. */
     if (g_bootsel_req) {
-        bootsel_enter_rom();
+        if (plat_cpu_id() == 0)
+            bootsel_enter_rom();
         return;
     }
 
@@ -486,9 +494,14 @@ static void bootsel_poll_uart(void)
          * is stopped - so the panic loop is the only thing still running and
          * must be able to hand the chip to the ROM itself.  bootsel_enter_rom()
          * stops SysTick before the ROM arms the watchdog, so being called from
-         * an interrupt or with PRIMASK set is fine. */
+         * an interrupt or with PRIMASK set is fine.
+         *
+         * Same core rule as the CDC request above: a UART0 read on core 1
+         * only raises the flag, so the USBCTRL reset never runs beside core
+         * 0's pump. */
         g_bootsel_req = 1;
-        bootsel_enter_rom();
+        if (plat_cpu_id() == 0)
+            bootsel_enter_rom();
         return;
     case REPLUG_CHAR: g_replug_req = 1; return;
     case TRACE_CHAR:  g_trace_req  = 1; return;
@@ -659,8 +672,8 @@ int plat_console_getchar(void)
      * is what deadlocked the other ARM port under SMP. */
     c = usb_cdc_getchar();
     /* Ctrl-D over the USB CDC console is the usual way in.  The ROM call is
-     * not made here (see above): flag it and let the next tick's
-     * bootsel_poll_uart() do the handover. */
+     * not made here (see above): flag it and let core 0's next tick do the
+     * handover. */
     if (c == BOOTSEL_MAGIC_CHAR) {
         g_bootsel_req = 1;
         return -1;
