@@ -7,8 +7,10 @@
 `stk/sz` 是栈窗。`PLAT_STACK_AREA` 是 chip/ISA baseline 的事实（C3 16 KiB、
 RP2350 两个 baseline 各 16 KiB、RP2040 16 KiB），具体板子通过 `base =` 继承。
 PMP/MPU 端口用硬件边界；RP2040 没有 MPU，canary 放在栈块自己的最低字（块下面
-属于 buddy），仍是尽力而为。x86 仍是 `PLAT_STACK_AREA = 0` 的旧路径。RP2040 的
-T3/T4 等上板。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
+属于 buddy），仍是尽力而为。exec 先分配栈、再分配数据窗，新窗口不会顶住栈区
+增长；RP2040 这类平坦端口 `PLAT_WIN_ALIGN_BUDDY = 0`，只按 grain 对齐，避免
+64 KiB buddy 对齐把大窗口贴到数据上界。x86 仍是 `PLAT_STACK_AREA = 0` 的旧
+路径。RP2040 的 T3/T4 等上板。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
 实测。
 
 ## 1. 目标
@@ -103,7 +105,7 @@ stack       当前线程的栈窗
 | C3（rv32 TOR） | 已启用；默认拒绝；栈块按 4 KiB 对齐，窗口外的栈段用 TOR 精确描述 |
 | RP2350 Hazard3（rv32 NAPOT） | 已启用；栈块是自然对齐的 2 的幂，一个 NAPOT 条目即可；`stack_align` 不再约束窗口顶 |
 | RP2350 M33（PMSAv8） | 已启用；栈块一个区域；保留 32 B landing（异常压栈失败时才有帧），guard 在块下；MSTKERR 现在也提 `declare TOS_STACK` |
-| RP2040（无 MPU） | 已启用；canary 放在栈块自己的最低字（块基），可用栈从 +4 开始；syscall 时检查 canary + sp。**尽力而为**：一个大帧仍可能跳过 canary 写进邻栈，构建期帧审计是另一道线；`PLAT_APP_MAX` 下移到 16 KiB 边界，最后 8 KiB SRAM 留给对齐 |
+| RP2040（无 MPU） | 已启用；canary 放在栈块自己的最低字（块基），可用栈从 +4 开始；syscall 时检查 canary + sp。**尽力而为**：一个大帧仍可能跳过 canary 写进邻栈，构建期帧审计是另一道线；初值 16 KiB，16 KiB 栈运行时长到 32 KiB、退出缩回；`PLAT_APP_MAX` 下移到 16 KiB 边界，最后 8 KiB SRAM 留给对齐；`PLAT_WIN_ALIGN_BUDDY = 0`，数据窗只按 grain 对齐 |
 | x86 | 未启用（`PLAT_STACK_AREA = 0`）：栈仍在数据窗，保留 `plat_user_stack_guard()`（canary + syscall 时的 `sp` 检查）。它只是检测：下一次 syscall 时发现 sp 在栈外或 canary 被踩，然后杀任务；**不能阻止**一次大帧直接跳过栈窗写进邻栈 |
 
 > x86 的软件守卫与栈区方案并不冲突：即使栈不在堆里，分工仍是

@@ -1391,10 +1391,12 @@ x86/RP2040 保留 canary 但只能尽力而为（大帧仍可跳进邻栈），�
 状态：**C3、RP2350、RP2040 的栈区都已实现**。C3 默认 42/42、kthreads 全过；
 RP2350 四个 Pico 2 镜像在 `0218d2b` 上 T3 全过（accept 19/19、20/20、21/21、
 22/22，kthreadtest 全部 all ok，free/stk 16384→32768→16384），两个 SMP 的
-10 分钟 soak PASS（#83/#85）；M33 SMP 的 pending SVCall 修复见 §32。RP2040
-在 `19ce517` 启用 16 KiB 栈区，canary 放在块内（无 MPU，尽力而为），
-`PLAT_APP_MAX` 下移到 0x20040000；T3/T4 待上板。x86 的栈区暂不打算开，
-canary 留在旧布局。
+10 分钟 soak PASS（#83/#85）；M33 SMP 的 pending SVCall 修复见 §32。RP2040 在 `19ce517` 启用 16 KiB 栈区，canary 放在块内（无 MPU，尽力而为），
+`PLAT_APP_MAX` 下移到 0x20040000。2026-11-29 复盘后改成：exec 先分配栈、
+再分配数据窗（新窗口不能顶住栈区增长）；平坦端口 `PLAT_WIN_ALIGN_BUDDY=0`
+只按 grain 对齐（108 KiB 的 csc 窗口不再跳到 0x20020000 压住栈区）；初值
+仍 16 KiB，16 KiB 栈临时长到 32 KiB、退出缩回。T3/T4 待上板。x86 的栈区
+暂不打算开，canary 留在旧布局。
 
 ## 32. M33 SMP：被杀线程遗留的 pending SVCall 落到下一个任务（2026-11-28 报，2026-11-29 修）
 
