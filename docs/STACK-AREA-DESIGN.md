@@ -8,10 +8,11 @@
 RP2350 两个 baseline 各 16 KiB、RP2040 16 KiB），具体板子通过 `base =` 继承。
 PMP/MPU 端口用硬件边界；RP2040 没有 MPU，canary 放在栈块自己的最低字（块下面
 属于 buddy），仍是尽力而为。exec 先分配栈、再分配数据窗，新窗口不会顶住栈区
-增长；没有对齐要求的端口 - RP2040/x86 这类平坦端口，以及 C3/qemu-virt 的
-TOR PMP - 设 `PLAT_WIN_ALIGN_BUDDY = 0`，只按 grain 对齐，避免 64 KiB buddy
-对齐把大窗口贴到数据上界。RP2350 Hazard3（NAPOT）和 ARM MPU 仍用 buddy，
-保住区域数和 W^X。x86 仍是 `PLAT_STACK_AREA = 0` 的旧路径。RP2040 的 T3/T4 等上板。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
+增长；没有对齐要求的端口 - RP2040/x86 这类平坦端口，C3/qemu-virt 的 TOR
+PMP，以及 RP2350 M33 的 PMSAv8 - 设 `PLAT_WIN_ALIGN_BUDDY = 0`，只按 grain
+对齐，避免 64 KiB buddy 对齐把大窗口贴到数据上界。RP2350 Hazard3（NAPOT）
+和 ARMv7-M MPU 的区域必须是自然对齐的 2 的幂，仍用 buddy，保住区域数和
+W^X。x86 仍是 `PLAT_STACK_AREA = 0` 的旧路径。RP2040 的 T3/T4 等上板。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
 实测。
 
 ## 1. 目标

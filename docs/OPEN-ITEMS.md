@@ -1393,9 +1393,10 @@ RP2350 四个 Pico 2 镜像在 `0218d2b` 上 T3 全过（accept 19/19、20/20、
 22/22，kthreadtest 全部 all ok，free/stk 16384→32768→16384），两个 SMP 的
 10 分钟 soak PASS（#83/#85）；M33 SMP 的 pending SVCall 修复见 §32。RP2040 在 `19ce517` 启用 16 KiB 栈区，canary 放在块内（无 MPU，尽力而为），
 `PLAT_APP_MAX` 下移到 0x20040000。2026-11-29 复盘后改成：exec 先分配栈、
-再分配数据窗（新窗口不能顶住栈区增长）；没有对齐要求的端口（RP2040/x86 平坦，C3/qemu-virt 的 TOR PMP）
-`PLAT_WIN_ALIGN_BUDDY=0`，只按 grain 对齐（108 KiB 的 csc 窗口不再跳到
-0x20020000 压住栈区；RP2350 NAPOT/ARM MPU 仍用 buddy 对齐保 W^X）；初值
+再分配数据窗（新窗口不能顶住栈区增长）；没有对齐要求的端口（RP2040/x86 平坦，C3/qemu-virt 的 TOR PMP，RP2350
+M33 的 PMSAv8）`PLAT_WIN_ALIGN_BUDDY=0`，只按 grain 对齐（108 KiB 的
+csc 窗口不再跳到 0x20020000 压住栈区；Hazard3 NAPOT 和 ARMv7-M MPU 仍用
+buddy 保 W^X）；初值
 仍 16 KiB，16 KiB 栈临时长到 32 KiB、退出缩回。T3/T4 待上板。x86 的栈区
 暂不打算开，canary 留在旧布局。
 
