@@ -104,7 +104,6 @@ Examples:
 | `configs/rpi-pico.conf` | RP2040, WiFi commands excluded |
 | `configs/rp2350.conf` | RP2350, WiFi commands excluded |
 | `configs/atk-dnr2350am-rv32.conf` | RP2350 Hazard3, WiFi commands excluded |
-| `configs/x86-threads.conf` | x86 with the cooperative thread library (`swcost`, `threadtest`) |
 | `configs/c3-kthreads.conf` | ESP32-C3 with the experimental kernel-thread API (`threadbench`) |
 | `configs/esp32c3-16k.conf` | ESP32-C3 without WiFi, 16 KiB heap and 16 task slots (measured peak 1.5 KiB; 12 background jobs) |
 | `configs/esp32c3-8k.conf` | ESP32-C3 without WiFi, 8 KiB heap + 8 KiB kernel stack, 18 task slots; 320 KiB task area / 20 windows; `scripting = true`: `csa` + `pvm` (`csa` ~100 KiB window) |

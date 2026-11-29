@@ -479,11 +479,10 @@ goc32 的定位是不装 clang 时的单文件开发循环（`goc32` + `tosput/r
 RV32 上 goc32 版 `msh` 需要 20 KiB 窗口这件事，不需要去追平 clang 的 16 KiB。
 
 功能宏已经跟着构建走：`tos build` 在 `build/build-config-<target>.txt` 里记下
-用户程序的 `-D` 列表，`goc32` 自动导入（`TOS_THREADS`、`TOS_MAILBOX`、
-`TOS_<FEATURE>`），并在启用时一起链接 `thread.c`/`thread_switch.S` 或
-`kthread.c`。用 `-config` 打开 threads/mailbox/net 构建后，`goc32` 编出的
-`gthread`（threadtest）和 `gmail`（mailtest）在 QEMU 上跑通；`-no-build-defines`
-可以关掉自动导入。
+用户程序的 `-D` 列表，`goc32` 自动导入（`TOS_KTHREADS`、`TOS_MAILBOX`、
+`TOS_<FEATURE>`），并在启用时一起链接 `kthread.c`。用 `-config` 打开
+kthreads/mailbox/net 构建后，`goc32` 编出的 `gmail`（mailtest）在 QEMU 上
+跑通；`-no-build-defines` 可以关掉自动导入。
 
 
 还剩前端缺口：浮点 IR 和多数 GCC 扩展 asm，在代码生成之前就被拒绝。132 次
@@ -1350,6 +1349,10 @@ limitation"）说的就是这件事，不是 bug。
 判据；要验证 RX，得用 `.rodata` 独立成页的镜像。
 
 ## 30. 合作线程在 software-guard 端口的 syscall 会被主线程守卫误杀（2026-11-28，pre-existing）
+
+**2026-11-29：`co_create`/`thread.c` 已删除，这条随旧模型一起关闭。** 现在
+的模型是 `thread_create()`（内核可见、独立栈）和无栈 `user/pt.h`；下面保留
+的是当时的问题记录。
 
 `thread.c` 的合作线程栈在程序的堆里，内核看不见。x86 和 RP2040 的
 `plat_user_stack_guard()` 返回 1，`process_stack_guard()` 在每次 syscall 拿当前

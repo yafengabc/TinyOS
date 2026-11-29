@@ -22,7 +22,6 @@ func TestRenderRoundTrip(t *testing.T) {
 	st.MaxProcs = 8
 	st.KStack = 8 << 10
 	st.Opt = "-Oz"
-	st.Threads = true
 	st.HistBytes = 256
 	st.ProcLite = true
 	st.DevNodes = false
@@ -53,9 +52,6 @@ func TestRenderRoundTrip(t *testing.T) {
 		got.Opt != "-Oz" {
 		t.Fatalf("kernel knobs lost: heap=%d procs=%d stack=%d opt=%q",
 			got.HeapBytes, got.MaxProcs, got.KStack, got.Opt)
-	}
-	if !got.Threads {
-		t.Fatal("threads flag lost")
 	}
 	if got.HistBytes != 256 || !got.ProcLite || got.DevNodes || got.Panel ||
 		!got.FSReadOnly {
@@ -164,24 +160,6 @@ func TestSubmenus(t *testing.T) {
 	a.handle([]byte{' '})
 	if st.HeapBytes == before {
 		t.Fatal("heap did not change")
-	}
-
-	/* And the thread library switch, which is the optional-code toggle. */
-	found = false
-	for i, r := range a.curPage().rows {
-		if strings.Contains(r.label, "Threads") {
-			a.cur = i
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatal("threads switch missing from the kernel page")
-	}
-	beforeBool := st.Threads
-	a.handle([]byte{' '})
-	if st.Threads == beforeBool {
-		t.Fatal("threads switch did not change")
 	}
 
 	/* The trim switches: history is a choice, the filesystem a bool. */

@@ -322,7 +322,6 @@ type Builder struct {
 	// UserOpt overrides the -O level for user programs; "" inherits the
 	// kernel's (see Target.UserOpt).
 	UserOpt    string
-	Threads    bool
 	HistBytes  int
 	ProcLite   bool
 	DevNodes   bool
@@ -1713,24 +1712,24 @@ func (b *Builder) checkUserStack(name, elfPath string, objs []string) error {
 // declares no TOS_HEAP.  A window is span + stack + heap + guard and every
 // term is a multiple of the grain, so without this a malloc user starts with
 // exactly zero heap and its first malloc returns NULL - the failure is
-// silent unless the program checks.  8 KiB is the floor that covers a couple
-// of cooperative thread stacks and a small buffer; anything bigger stays an
-// explicit TOS_HEAP.
+// silent unless the program checks.  8 KiB is the floor that covers a small
+// buffer; anything bigger stays an explicit TOS_HEAP.
 const defaultHeapAsk = 8 * 1024
 
 // heapAPI is what a program references when it needs a heap.  malloc/free's
-// allocator and the two thread creators (their stacks come from the heap)
-// are the only entry points; free alone needs nothing.
+// allocator and the kernel-thread creator (its fallback stack comes from the
+// heap on a board without a stack area) are the entry points; free alone
+// needs nothing.
 var heapAPI = map[string]bool{
 	"malloc": true, "calloc": true, "realloc": true, "sbrk": true,
-	"thread_create": true, "co_create": true,
+	"thread_create": true,
 }
 
 // heapUse reports whether any of a program's own objects references a heap
 // API, and whether one of them already carries a TOS_HEAP note (type 2 in
 // .note.tos).  Common objects are not scanned: lib.c defines malloc whether
-// or not the program calls it, and thread.c/kthread.c only allocate when the
-// program calls their create function, which its own object shows.
+// or not the program calls it, and kthread.c only allocates when the program
+// calls thread_create(), which its own object shows.
 func heapUse(objs []string) (uses, declares bool, err error) {
 	for _, path := range objs {
 		f, err := elf.Open(path)
@@ -1890,15 +1889,6 @@ func (b *Builder) buildUser() ([]string, error) {
 		"heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c",
 		"softfloat32.c"}
 
-	// Threads are optional code, not a kernel feature: when the config turns
-	// them on, one more library and its per-arch switch are linked into every
-	// program, and --gc-sections drops both from a program that never calls
-	// thread_create().  When the config is off, the API does not exist at all
-	// (lib.h hides it), so a stale call is a link error rather than silence.
-	if b.Threads {
-		common = append(common, "thread.c", "thread_switch.S")
-	}
-
 	// Kernel threads are an experimental kernel feature with a small
 	// user-space shim (kthread.c).  featureDefines() supplies TOS_KTHREADS
 	// to both the kernel and every program, so the API exists exactly when
@@ -1951,13 +1941,7 @@ func (b *Builder) buildUser() ([]string, error) {
 			name == "aeabi.c" ||
 			name == "softfloat32.c" || name == "fix16.c" ||
 			name == "floatprint.c" || name == "faeabi.c" ||
-			name == "thread.c" || name == "kthread.c" {
-			continue
-		}
-		/* The thread demo needs the feature it demonstrates; leaving it in
-		 * an image built without threads would be a program that can only
-		 * say "off". */
-		if name == "threadtest.c" && !b.Threads {
+			name == "kthread.c" {
 			continue
 		}
 		if name == "mailtest.c" && !b.Mailbox {

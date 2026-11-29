@@ -40,7 +40,6 @@ type State struct {
 	MaxProcs      int
 	KStack        int
 	Opt           string
-	Threads       bool
 	HistBytes     int
 	ProcLite      bool
 	DevNodes      bool
@@ -88,7 +87,6 @@ func Load(c *build.Config, path string) *State {
 	s.MaxProcs = c.MaxProcs
 	s.KStack = c.KStack
 	s.Opt = c.Opt
-	s.Threads = c.Threads
 	s.HistBytes = c.HistBytes
 	s.ProcLite = c.ProcLite
 	s.DevNodes = c.DevNodes
@@ -314,9 +312,6 @@ func (s *State) Render() string {
 	}
 	if s.Opt != "" {
 		b.WriteString("opt = " + s.Opt + "\n")
-	}
-	if s.Threads {
-		b.WriteString("threads = 1\n")
 	}
 	if s.HistBytes != 512 {
 		b.WriteString(fmt.Sprintf("hist = %d\n", s.HistBytes))

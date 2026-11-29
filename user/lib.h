@@ -4,6 +4,7 @@
 #include "types.h"
 #include "tos.h"      /* TOS_PIN_*, the pin modes gpio_mode() takes */
 #include "tos_abi.h"  /* kernel/user ABI structs and their static asserts */
+#include "pt.h"       /* stackless protothreads, see user/pt.h */
 
 /* How much stack this program needs, when the board's default is not it.
  *
@@ -287,32 +288,6 @@ int poll(struct pollfd *fds, int nfds, int timeout_ms);
 int msg_send(int pid, const void *buf, int len);
 int msg_tryrecv(void *buf, int len);   /* bytes, -1 error, MSG_EAGAIN empty */
 int msg_recv(void *buf, int len);      /* blocks until one arrives */
-#endif
-
-#ifdef TOS_THREADS
-/* Cooperative user-space threads (menuconfig: Kernel -> Threads).  One
- * process runs one thread at a time; switching happens at co_yield(),
- * co_read() and mutex waits.  Four threads total, main included, and
- * each stack comes from the program's heap (TOS_HEAP).
- *
- * NOT RECOMMENDED for new code: use thread_create() (TOS_KTHREADS),
- * which the kernel schedules and whose stack it knows.  A cooperative
- * thread's stack is invisible to the kernel, so on the ports whose only
- * stack guard is the syscall check (x86, RP2040, RP2350-ARM) enabling
- * this feature also switches that check off for the main thread: a real
- * overrun in the image is no longer caught at a syscall.  What is left
- * is the library's own guard - 32 B canary + sp at each yield. */
-typedef struct { int locked; } co_mutex_t;
-
-int  co_create(void (*fn)(void *), void *arg, unsigned stack_bytes);
-void co_exit(int code) __attribute__((noreturn));
-int  co_join(int tid, int *code);
-int  co_self(void);
-int  co_yield(void);                 /* 1 if it switched */
-int  co_read(int fd, void *buf, int len); /* poll + yield, then read */
-void co_mutex_init(co_mutex_t *m);
-void co_mutex_lock(co_mutex_t *m);
-void co_mutex_unlock(co_mutex_t *m);
 #endif
 
 #ifdef TOS_KTHREADS

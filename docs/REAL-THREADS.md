@@ -5,20 +5,19 @@
 
 本文件是评估与路线，不是已完成的功能。测量工具是 `user/swcost.c`。
 
-## 1. 现在的线程是什么
+## 1. 线程模型
 
-`user/thread.c`（menuconfig `Kernel → Threads`，`threads = 1`）：
+**2026-11-29：旧的用户态协作线程 `co_create` 已删除。** 它的内存模型——线程栈
+藏在进程堆里、内核和 PMP 都看不见——一直没有一个干净的答案；现在由两层替代：
 
-- 纯用户态：一个线程 = 一段栈 + 保存的 `sp`，切换靠 `thread_switch.S` 压/弹
-  callee-saved 寄存器；**内核完全不知道线程存在**。
-- 上限 4 个（含 main），栈由程序自己的堆（`TOS_HEAP`）提供，默认每次
-  `co_create` 再从堆里切 2 KiB。
-- 切换只发生在 `co_yield()` / `co_read()`；普通 `read()`、`sleep()` 会把
-  **整个进程**挂起。
-- `co_mutex_lock` 是普通标志，不是原子操作——因为同进程线程不会同时跑。
-- 一个进程永远只在一个 CPU 上：SMP 目标上两个线程也无法并行。
+- **`thread_create`（`TOS_KTHREADS`）**：内核调度的真线程，独立栈（有栈区时由
+  栈区分配），阻塞只睡当前线程，tick 可抢占，SMP 上可并行。这是通用程序的选择。
+- **`user/pt.h`（protothread）**：无栈协程，一个状态字 + 一个被反复调用的函数；
+  没有线程栈、没有上下文切换，适合大量小状态机/协议/传感器流程。代价是局部变量
+  必须 static/state，普通函数里不能阻塞。
 
-代价：内核 0 B；每个用到的程序 +约 1 KiB 代码；每线程 2 KiB 栈（+ 堆里的管理结构）。
+`co_yield/co_read/co_mutex` 这组 API 不再存在；`swcost` 只保留 `getpid` 和
+`yield` 两条基线。旧的 `threads = 1` 配置和 `x86-threads.conf` 也一并删除。
 
 ## 2. "真多线程"要满足的条件
 
@@ -73,25 +72,24 @@
 
 ## 4. 成本模型与测量
 
-`user/swcost.c` 测三个基线（`clock_ns()` 前后取差，除以迭代数）：
+`user/swcost.c` 测两个基线（`clock_ns()` 前后取差，除以迭代数）：
 
 ```
 tos> swcost
 swcost: getpid  <a> ns/op      # 系统调用往返，不调度
 swcost: yield   <b> ns/op      # 完整调度路径（单任务时切到自己）
-swcost: thread  <c> ns/op      # 协作线程切换（需 threads = 1）
 tos> swcost & swcost           # 两个任务互相 yield：跨任务切换
 ```
 
-预期关系：`a < c < b`；真线程切换 ≈ `b`（同组时略低），因为走的就是同一条
-trap + `sched_switch` 路径。把这四个数填到下表，再和"每线程内存 +856 B"一起看：
+真线程切换 ≈ `b`（同组时略低），因为走的就是同一条 trap + `sched_switch`
+路径。把这几个数填到下表，再和"每线程内存 +856 B"一起看：
 
-| 目标 | getpid | yield（自） | yield（跨任务） | 协作线程 | 备注 |
-| --- | --- | --- | --- | --- | --- |
-| x86 (QEMU TCG) | 7.5 µs | 23 µs | ~20 µs | 32.5 µs | TCG 放大约一个数量级，只看相对值 |
-| rv32 (QEMU TCG) | 512 µs | 796 µs |  | — | TCG 下绝对值无意义；比例 1.55 |
-| **esp32c3（真机）** | **3.34 µs** | **12.62 µs** | ~12.6 µs | — | 160 MHz / 80 MHz APB，XIP 内核 |
-| rp2040 |  |  |  |  | 未接（本实验只做 RV32） |
+| 目标 | getpid | yield（自） | yield（跨任务） | 备注 |
+| --- | --- | --- | --- | --- |
+| x86 (QEMU TCG) | 7.5 µs | 23 µs | ~20 µs | TCG 放大约一个数量级，只看相对值 |
+| rv32 (QEMU TCG) | 512 µs | 796 µs |  | TCG 下绝对值无意义；比例 1.55 |
+| **esp32c3（真机）** | **3.34 µs** | **12.62 µs** | ~12.6 µs | 160 MHz / 80 MHz APB，XIP 内核 |
+| rp2040 |  |  |  | 未接（本实验只做 RV32） |
 
 QEMU/TCG 的绝对值没有参考意义（`getpid` 7.5 µs 里绝大部分是 TCG 的解释开销），
 但比例有意义：**一次 `yield` 约是系统调用往返的 1.5–3 倍**，量级与现有进程切换

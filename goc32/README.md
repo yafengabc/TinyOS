@@ -89,11 +89,11 @@ the same rule with `-Wvla -Werror=vla`.  Use a fixed-size buffer, or
 
 Feature defines follow the build. `goc32` reads
 `build/build-config-<target>.txt` (or the shared `build-config.txt`) written by
-`tos build` and applies the same user-program macros: `TOS_THREADS`,
+`tos build` and applies the same user-program macros: `TOS_KTHREADS`,
 `TOS_MAILBOX`, and one `TOS_<FEATURE>` per enabled menuconfig feature. With
-`TOS_THREADS` it also links `user/thread.c` and `user/thread_switch.S`; with
-`TOS_KTHREADS` it links `user/kthread.c`. `-no-build-defines` turns that off
-for a self-contained build of one file.
+`TOS_KTHREADS` it also links `user/kthread.c`; protothreads are the header
+`user/pt.h`, so they need no object. `-no-build-defines` turns the automatic
+import off for a self-contained build of one file.
 
 The compiler finds the TinyOS checkout by walking up from the input source (it
 looks for `user/lib.c`, `user/user.ld`, `include/tos.h`). Use `-tos DIR` or

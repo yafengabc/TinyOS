@@ -61,7 +61,7 @@ var configSchema = iniSchema{
 			"target": true, "heap": true, "max_procs": true, "kstack": true,
 			"opt": true, "user_opt": true,
 			"xip_code_offset": true, "xip_map_base": true,
-			"threads": true, "hist": true, "proc_lite": true, "devnodes": true,
+			"hist": true, "proc_lite": true, "devnodes": true,
 			"boot_trace": true, "panel": true, "fs_ro": true, "mailbox": true,
 			"features": true,
 		},

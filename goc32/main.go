@@ -311,18 +311,10 @@ func run(o options) error {
 			return err
 		}
 	}
-	// The optional user-space runtimes follow the same feature defines as
-	// `tos build`: threads add thread.c + thread_switch.S, kernel threads add
-	// kthread.c.  The linker's reachability pass drops them when the program
-	// does not call into them.
-	if hasDefine(defs, "TOS_THREADS") {
-		if err := build(filepath.Join(tos, "user", "thread.c"), 0); err != nil {
-			return err
-		}
-		if err := buildAsm(filepath.Join(tos, "user", "thread_switch.S"), arch, o, defs, &objs); err != nil {
-			return err
-		}
-	}
+	// The optional user-space runtime follows the same feature defines as
+	// `tos build`: kernel threads add kthread.c.  Protothreads are a header
+	// (user/pt.h), so they need no object.  The linker's reachability pass
+	// drops kthread.c when the program does not call into it.
 	if hasDefine(defs, "TOS_KTHREADS") {
 		if err := build(filepath.Join(tos, "user", "kthread.c"), 0); err != nil {
 			return err
@@ -415,7 +407,7 @@ func hasDefine(defs []string, name string) bool {
 // filterAsm applies the tiny preprocessor subset the hand-written .S files
 // use: #if/#ifdef/#ifndef/#elif/#else/#endif with defined(NAME), NAME, !, &&
 // and ||.  The C front end's preprocessor is not involved; in particular,
-// user/thread_switch.S picks its architecture this way.
+// the per-architecture crt0 and syscall shims pick their target this way.
 func filterAsm(src []byte, defs []string) []byte {
 	known := map[string]bool{}
 	for _, d := range defs {
@@ -560,7 +552,7 @@ func runtimeDefines(t target, user []string) []string {
 }
 
 // buildConfigDefines imports the -D flags `tos build` used for user programs
-// on the same target: TOS_THREADS, TOS_MAILBOX and one TOS_<FEATURE> per
+// on the same target: TOS_KTHREADS, TOS_MAILBOX and one TOS_<FEATURE> per
 // enabled menuconfig feature.  build/build-config.txt is written by the build
 // and records that exact list, so goc32 does not have to duplicate the
 // menuconfig-to-macro mapping.
@@ -735,7 +727,7 @@ const defaultHeapAsk = 8 * 1024
 
 var heapAPI = map[string]bool{
 	"malloc": true, "calloc": true, "realloc": true, "sbrk": true,
-	"thread_create": true, "co_create": true,
+	"thread_create": true,
 }
 
 // heapUsed is set by compileOne when an input module calls a heap API;

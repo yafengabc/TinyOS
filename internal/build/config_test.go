@@ -20,7 +20,7 @@ func writeConfig(t *testing.T, text string) string {
 func TestConfigRejectsInvalidValues(t *testing.T) {
 	cases := []string{
 		"[build]\nheap = 1x\n",
-		"[build]\nthreads = flase\n",
+		"[build]\nmailbox = flase\n",
 		"[build]\nheap = 9223372036854775807k\n",
 		"[features]\npwm = maybe\n",
 	}

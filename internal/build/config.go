@@ -56,11 +56,7 @@ type Config struct {
 	XipCodeOffset uint32
 	XipMapBase    uint32
 	XipMapBaseSet bool
-	// Threads compiles the cooperative user-space thread library (user/
-	// thread.c and its per-arch switch) into every program.  Off by default:
-	// a program that does not call thread_create() pays nothing either way,
-	// but the flag is the switch the images are reproducible from.
-	Threads bool
+
 	// Kernel trimming.  Each one is a compile-time switch: the code (and,
 	// for the .bss ones, the memory) is not in the image when it is off.  The
 	// defaults are the full feature set, so an old config keeps its image.
@@ -153,9 +149,6 @@ func LoadConfig(path string) (*Config, error) {
 			}
 			c.XipMapBase = uint32(n)
 			c.XipMapBaseSet = true
-		}
-		if c.Threads, err = parseOnOff(s["threads"]); err != nil {
-			return nil, bad("threads", err)
 		}
 		if raw, ok := s["hist"]; ok {
 			if c.HistBytes, err = parseSize(raw); err != nil {
@@ -296,7 +289,7 @@ func truthy(s string) (bool, error) {
 	return false, fmt.Errorf("invalid boolean %q", s)
 }
 
-// parseOnOff is the boolean form used by [build] keys such as threads.
+// parseOnOff is the boolean form used by [build] keys such as mailbox.
 // An absent key is off; a present but unrecognised value is an error rather
 // than a silent "off", which used to hide a typo like devnodes = flase.
 func parseOnOff(s string) (bool, error) {
@@ -455,7 +448,6 @@ func (b *Builder) ApplyConfig(c *Config) error {
 			b.Target.XipMapBase = c.XipCodeOffset
 		}
 	}
-	b.Threads = c.Threads
 	b.HistBytes = c.HistBytes
 	b.ProcLite = c.ProcLite
 	b.DevNodes = c.DevNodes
@@ -539,12 +531,6 @@ func (b *Builder) abs(p string) string {
 // featureDefines turns [features] into -DTOS_<NAME> flags.
 func (b *Builder) featureDefines() []string {
 	var defs []string
-	// Cooperative threads change the kernel's stack-guard policy (the
-	// main thread is skipped in process_stack_guard), so the flag has to
-	// reach process.c as well as the programs.
-	if b.Threads {
-		defs = append(defs, "-DTOS_THREADS")
-	}
 	for name, on := range b.Features {
 		if !on {
 			continue
@@ -569,7 +555,7 @@ func (b *Builder) feature(name string) bool {
 
 // userDefines is the set of -D flags every user program is compiled with.
 // goc32 reads the same list back from build/build-config.txt, so a program
-// built with `goc32` sees TOS_THREADS/TOS_MAILBOX/TOS_NET exactly like one
+// built with `goc32` sees TOS_KTHREADS/TOS_MAILBOX/TOS_NET exactly like one
 // built by `tos build`.
 // rccArchLabel spells out what rcc will emit, for build-config.txt.
 func rccArchLabel(arch string) string {

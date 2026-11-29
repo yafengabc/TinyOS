@@ -4596,18 +4596,6 @@ int process_stack_guard(const regs_t *r)
      * check and it runs on every port. */
     if (thread_is_main(p) && !plat_user_stack_guard())
         return 1;
-#ifdef TOS_THREADS
-    /* Cooperative threads multiplex the main kernel thread with their
-     * stacks in the process heap; a worker's sp at a syscall is outside
-     * the main stack by design and cannot be told from a real overrun.
-     * A threads image therefore trades this check for working
-     * cooperative threads - the config is opt-in and documented as not
-     * recommended (user/lib.h).  Worker kernel threads are not main and
-     * keep their own check. */
-    if (thread_is_main(p))
-        return 1;
-#endif
-
     low = in_area ? block_low + area_guard_bytes() : block_low;
     sp = r ? plat_frame_get_user_sp(r) : low;
     /* The canary is the low-4 hole for a window stack, or the block's own
