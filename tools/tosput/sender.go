@@ -121,8 +121,13 @@ func OpenSender(name string, baud int,
 //
 // Every write is checked: the Windows driver may accept only part of a
 // buffer, and a silently short write costs a whole retransmitted chunk.
+//
+// 128-byte pieces, not 256: the native USB CDC console buffers input in a
+// 256-byte ring (255 usable), so a 256-byte burst drops its last byte on
+// every line and no retry can recover it.  The UART is line-rate limited
+// anyway, so the smaller piece costs no throughput.
 func (s *Sender) writePaced(line []byte) error {
-	const piece = 256
+	const piece = 128
 	const gap = 2 * time.Millisecond
 	for off := 0; off < len(line); off += piece {
 		end := off + piece
