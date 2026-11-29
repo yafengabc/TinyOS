@@ -131,7 +131,8 @@ SysTick 每毫秒清 watchdog，而 MicroPython RP2 端口是 tickless。此项�
 `0x00fab000` 改为 `0x00fabaa0`（原值清零 `FREQ_RANGE`，`STATUS.STABLE` 起不来）。
 实测 Ctrl-D over CDC → 0.5 s 出现 `RPI-RP2`，accept 30/30 通过。证据见
 `docs/acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md`。本项转为 **FIXED**
-（UP 镜像已验；SMP 镜像同代码路径，待下次上板补测）。
+（UP 与 SMP 镜像均已上板验证：accept 30/30 ×2，Ctrl-D 均 0.5 s 出盘；SMP 启动带
+`[cpu1] took pid 2`）。
 
 ## 5b. USB：还有三件事
 

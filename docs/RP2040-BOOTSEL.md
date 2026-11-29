@@ -1,6 +1,7 @@
 # RP2040：Ctrl-D 进 BOOTSEL（实现说明与板测清单）
 
-状态：**已修复并上板验证**（2026-11-29，`267790d`，RP2040 Pico / USB CDC）。
+状态：**已修复并上板验证**（2026-11-29，`267790d`，RP2040 Pico / USB CDC；`rpi-pico`
+与 `rpi-pico-smp` 两个镜像均验，accept 30/30 ×2）。
 Ctrl-D 此前只在 UART0 上生效，板载 CDC 收到 `0x04` 后被当普通字节交给 shell；
 补上 CDC 路径后 Ctrl-D → 0.5 s 出现 `RPI-RP2`。证据见
 [`acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md`](acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md)。
