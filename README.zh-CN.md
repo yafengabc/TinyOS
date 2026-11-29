@@ -165,8 +165,9 @@ docs/       设计、指南，以及 open/history 两份日志
 
 ## 许可证
 
-第三方组件及其完整许可证文本见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-和 `LICENSES/`。
+TinyOS 采用 Apache License 2.0，见 [`LICENSE`](LICENSE) 和
+[`NOTICE`](NOTICE)。第三方组件及其完整许可证文本见
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 和 `LICENSES/`。
 
 ## 相关项目
 

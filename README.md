@@ -188,8 +188,10 @@ docs/       design, guides and the open/history logs
 
 ## Licensing
 
-Third-party components and their full license texts are listed in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `LICENSES/`.
+TinyOS is licensed under the Apache License 2.0; see [`LICENSE`](LICENSE)
+and [`NOTICE`](NOTICE).  Third-party components and their full license
+texts are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and
+`LICENSES/`.
 
 ## Related projects
 
