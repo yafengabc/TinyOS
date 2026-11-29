@@ -5,7 +5,8 @@
 Ctrl-D 此前只在 UART0 上生效，板载 CDC 收到 `0x04` 后被当普通字节交给 shell；
 补上 CDC 路径后 Ctrl-D → 0.5 s 出现 `RPI-RP2`。证据见
 [`acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md`](acceptance/2026-11-29-rp2040-ctrl-d-cdc-fix-267790d.md)。
-本文件保留为实现说明与操作清单。
+本文件保留为实现说明与操作清单；完整排查过程见
+[`RP2040-CTRL-D-FIX.md`](RP2040-CTRL-D-FIX.md)。
 
 ---
 
