@@ -114,9 +114,11 @@ SMP 镜像，在同一块板上都是打印 `[bootsel] ROM reset_usb_boot()` 后
 watchdog（`usbpump` 线程进 ROM，tick 不碰 USB，只在看到同一个魔数时触发）；③
 远端 `backup/main-local-2026-11-27` `07a3059` 整包镜像。①②都能打印
 `[bootsel] ROM reset_usb_boot()` 但不出盘；③打印 `Ctrl-D disabled`、连 ROM 都没进。
-三种方案连同更早的旧镜像对照在同一块板上全部失败，已撤销 speculative 源码改动，
-根因未定位，此项继续 OPEN。详见
-`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-8c0a768.md`。
+三种方案连同更早的旧镜像对照在同一块板上全部失败，已撤销 speculative 源码改动。
+随后用官方 MicroPython v1.29.0 在同一块板上执行 `machine.bootloader()` **成功出盘**，
+推翻了“板级/ROM 硬件问题”的推测；根因在 TinyOS 软件，尤其要注意 TinyOS 的 1 kHz
+SysTick 每毫秒清 watchdog，而 MicroPython RP2 端口是 tickless。此项继续 OPEN。详见
+`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-28c7eeb.md`。
 
 ## 5b. USB：还有三件事
 

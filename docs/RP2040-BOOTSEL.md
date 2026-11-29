@@ -189,7 +189,7 @@ ROM 入口都有效；watchdog 在调用前是 disabled（`ENABLE` bit30=0）。
 加上前一张卡的 HEAD/UP/SMP 与 `6b02e41` 旧镜像对照，四组软件路径在同一块板上全 FAIL。
 根因仍未定位，倾向板级或 ROM/watchdog 状态问题；不要凭推测继续改 poller 或中断源。
 细节与证据见
-`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-8c0a768.md`。
+`docs/acceptance/2026-11-29-rp2040-bootsel-fix-attempts-28c7eeb.md`。
 
 ---
 
