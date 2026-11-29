@@ -15,6 +15,9 @@ const uint32_t PLAT_RAM_BASE    = 0x80000000;   /* RAM starts at the kernel */
  * process.c never runs out. */
 const uint32_t PLAT_APP_MAX    = 0x81400000;
 const uint32_t PLAT_APP_GRAIN  = 0x00010000;   /* 64 KiB per step */
+
+/* TOR PMP has exact bounds, so the grain is the only alignment. */
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 0;
 /* Stack at the top of every task window, and the hole left under it.  See
  * kernel/platform.h for the four conditions this pair has to satisfy. */
 const uint32_t PLAT_STACK_BYTES = 32u * 1024u;

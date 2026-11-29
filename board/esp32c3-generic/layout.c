@@ -52,6 +52,11 @@ const uint32_t PLAT_RAM_TOP    = 0x403DC710;
  * constraints this grain has to satisfy. */
 const uint32_t PLAT_APP_MAX    = 0x403DC000;
 const uint32_t PLAT_APP_GRAIN  = 0x00001000;   /* 4 KiB per step  */
+
+/* The C3 uses TOR PMP: entries are exact address ranges, with no natural
+ * alignment or size rule, so a window only has to observe the grain.  The
+ * buddy rule is for NAPOT/MPU ports, where it buys region count and W^X. */
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 0;
 /* Stack at the top of every task window, and the hole left under it.  See
  * kernel/platform.h for the four conditions this pair has to satisfy.
  *
