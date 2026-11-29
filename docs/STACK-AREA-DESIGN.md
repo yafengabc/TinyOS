@@ -12,7 +12,7 @@ PMP/MPU 端口用硬件边界；RP2040 没有 MPU，canary 放在栈块自己的
 PMP，以及 RP2350 M33 的 PMSAv8 - 设 `PLAT_WIN_ALIGN_BUDDY = 0`，只按 grain
 对齐，避免 64 KiB buddy 对齐把大窗口贴到数据上界。RP2350 Hazard3（NAPOT）
 和 ARMv7-M MPU 的区域必须是自然对齐的 2 的幂，仍用 buddy，保住区域数和
-W^X。x86 仍是 `PLAT_STACK_AREA = 0` 的旧路径。RP2040 的 T3/T4 等上板。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
+W^X。x86 仍是 `PLAT_STACK_AREA = 0` 的旧路径。RP2040 的 T3 已过（30/30 ×2）、T4 10 分钟 PASS；console 交错见 #93。数字以 C3（rv32，4 KiB grain）为准，RP2350/RP2040 的验收卡里有
 实测。
 
 ## 1. 目标
@@ -144,8 +144,8 @@ stack       当前线程的栈窗
   栈区下会写穿相邻栈），MSTKERR 和普通 guard fault 都提 `TOS_STACK` 并杀；
 - x86 仍需要两套策略，不能“删掉所有 guard”：`PLAT_STACK_AREA` 仍为 0；
   RP2040 已用块内 canary（尽力而为，见 §6）；
-- 属于窗口模型的大改；C3/RP2350 实机已跑，RP2040 的 T3/T4 未接板，是
-  `NOT RUN`。
+- 属于窗口模型的大改；C3/RP2350/RP2040 实机都已跑过 T3/T4；RP2040 的
+  console prompt 交错仍是独立问题（#93），不是栈区失败。
 
 ## 9. 验收
 
@@ -159,7 +159,8 @@ stack       当前线程的栈窗
    的 1000 次 4K/16K 混合 create/join 在 C3 上 1.3 s 跑完，`live` 和
    `reserved` 回到基线；没有栈区的板子打印 `N/A`。不 join 的线程随进程退出
    一并归还也已覆盖；
-7. T1/T2 全过；RP2040/Pico 2 的 T3 是 `NOT RUN`（未接板），见验收卡片。
+7. T1/T2 全过；RP2040 的 T3 30/30 ×2、T4 10 分钟 PASS；Pico 2 的 T3/T4
+   见对应验收卡片。
 
 ## 10. 明确不做
 

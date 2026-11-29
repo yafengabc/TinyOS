@@ -1422,8 +1422,10 @@ csc 窗口不再跳到 0x20020000 压住栈区；Hazard3 NAPOT 和 ARMv7-M MPU �
 buddy 保 W^X）。Hazard3 的 `PLAT_APP_GRAIN=4 KiB`，4K 程序不再被撑成 16K；
 只有 `>32 KiB` 的窗口用 `PLAT_WIN_GRAIN_MAX` 回 buddy；PMP SNAP 用
 `PLAT_PMP_SNAP_GRAIN=16 KiB`，栈区给 NAPOT 16 KiB 块，`stack_align=0`。
-初值仍 16 KiB，16 KiB 栈临时长到 32 KiB、退出缩回。T3/T4 待上板。x86 的栈区
-暂不打算开，canary 留在旧布局。
+初值仍 16 KiB，16 KiB 栈临时长到 32 KiB、退出缩回。RP2040 在 `28c7eeb` 上
+T3 已过（rpi-pico / rpi-pico-smp 均 30/30），T4 10 分钟 36 cycles PASS；
+`killintos` console 交错本轮未复现但固件未修，另见 #93。x86 的栈区暂不打算开，
+canary 留在旧布局。
 
 ## 32. M33 SMP：被杀线程遗留的 pending SVCall 落到下一个任务（2026-11-28 报，2026-11-29 修）
 
