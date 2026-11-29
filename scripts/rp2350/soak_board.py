@@ -65,6 +65,19 @@ BUILTINS = {"ls", "ps", "free", "mem", "uptime", "help", "cat", "echo",
 # The stack-area row is optional (only boards with PLAT_STACK_AREA print it)
 # and deliberately not captured: its `peak` is a high-water mark, so a soak
 # that grew the area once would otherwise look like drift on every later run.
+def verdict_text(text):
+    """Drop the shell prompt for verdict matching only.
+
+    On the RP2040 USB CDC the prompt can be written from the other core in
+    the middle of a kernel line ("killintos> g", "piperace: otos> k"): the
+    words are split, not missing, and the kill/pipe work is complete.  The
+    raw transcript still goes to the log; the assertions below read this
+    cleaned copy so a console artifact is not reported as a behaviour
+    failure.  The interleaving itself is tracked separately.
+    """
+    return text.replace("tos> ", "")
+
+
 FREE = re.compile(
     r"kernel heap\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+).*?"
     r"SRAM\s+(\d+)\s+(\d+)\s+kernel\s+(\d+)\s+(\d+)\s+"
@@ -200,13 +213,14 @@ while True:
             died = "cycle %d, command %r: %r" % (c, cmd, e)
             break
         low = t.lower()
+        verdict = verdict_text(low)
         if cmd == "deep 3":
             # No implicit growth since 2026-11-28: the success condition is
             # the kill with the TOS_STACK guidance, on both arches.
-            if "declare tos_stack" in low and "killing" in low:
+            if "declare tos_stack" in verdict and "killing" in verdict:
                 deep_ok += 1
         elif cmd == "piperace":
-            if "piperace: ok" in low:
+            if "piperace: ok" in verdict:
                 race_ok += 1
         if "kernel panic" in low or "system halted" in low:
             died = "cycle %d, command %r: panic in output" % (c, cmd)
@@ -230,7 +244,8 @@ for ln in free_after.strip().splitlines():
     say("   " + ln.strip())
 
 rows = [m.groups()[:3] + m.groups()[4:]
-        for m in FREE.finditer(free_before + free_after)]
+        for m in FREE.finditer(verdict_text(free_before) +
+                               verdict_text(free_after))]
 problems = []
 if died:
     problems.append("board died - " + died)
