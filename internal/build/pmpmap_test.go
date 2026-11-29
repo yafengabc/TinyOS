@@ -71,6 +71,49 @@ func TestRP2350PmpWindowMap(t *testing.T) {
 	t.Logf("%s", strings.TrimSpace(text))
 }
 
+// TestRP2350SmallWindowGrain proves the 32 KiB placement threshold with one
+// NAPOT entry left spare: seven dynamic entries are built as six, and every
+// window up to 32 KiB must still keep a page-granular SPLIT map.
+func TestRP2350SmallWindowGrain(t *testing.T) {
+	root, err := FindRoot()
+	if err != nil {
+		t.Skip("not in the source tree")
+	}
+	cc, err := hostCC()
+	if err != nil {
+		t.Skip(err)
+	}
+
+	dir := t.TempDir()
+	copyFile(t, filepath.Join(root, "board", "rp2350rv-generic", "pmp_map.h"),
+		filepath.Join(dir, "pmp_map.h"))
+	copyFile(t, filepath.Join(root, "internal", "build", "testdata", "pmp_small_harness.c"),
+		filepath.Join(dir, "harness.c"))
+
+	exe := filepath.Join(dir, "harness")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	build := exec.Command(cc[0], append(cc[1:], "-std=c99", "-Wall", "-Wextra",
+		"-DPMP_ENTRIES=7", "-I", dir, filepath.Join(dir, "harness.c"),
+		"-o", exe)...)
+	build.Dir = dir
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("compiling the small-window harness failed: %v\n%s", err, out)
+	}
+
+	cmd := exec.Command(exe)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("small windows lost the SPLIT map: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "small: 0 failures") {
+		t.Fatalf("the small-window sweep did not pass:\n%s", out)
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+}
+
 // Guard against the harness and the board drifting apart: the host test is
 // only meaningful with the board's real grain, which `x` and the wheel both
 // read as a literal.

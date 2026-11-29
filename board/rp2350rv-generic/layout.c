@@ -7,13 +7,15 @@
  * file shadows so the RISC-V port can differ where its protection unit does.
  *
  * The Hazard3 uses PMP, not an MPU: the stack is its own NAPOT region whose
- * base must be aligned to its size, and kernel stack_request_ok() therefore
- * requires a stack hint that divides the window grain.  The on-board tools
- * (csc, rcc) ask for 16 KiB, so the grain here is 16 KiB - 384 KiB of task
- * windows is 24 of them, the number the ARM layout's comment already assumes.
- * board_check.c compares these three numbers with the generated
+ * base must be aligned to its size, and the on-board tools (csc, rcc) ask
+ * for 16 KiB.  PLAT_APP_GRAIN therefore stays 16 KiB: mklfs still checks a
+ * 16 KiB stack hint against it, and pmp_map()'s SNAP policy rounds the
+ * code/data split to it.  The stack area gives the stack its own 16 KiB
+ * NAPOT block, so data windows no longer have to share that grain; they are
+ * packed at 4 KiB (PLAT_WIN_GRAIN) and only switch to buddy alignment above
+ * 32 KiB.  board_check.c compares the stack/PMP numbers with the generated
  * board_config.h and refuses to boot on a mismatch, which is why the
- * RP2350-RV32 board configs carry the same grain and stack_align = 1. */
+ * RP2350-RV32 board configs keep grain 16 KiB and stack_align = 1. */
 
 const uint32_t PLAT_KERNEL_BASE = 0x20000000u;
 
@@ -21,6 +23,18 @@ const uint32_t PLAT_APP_MAX    = 0x20080000u;   /* 512 KiB striped SRAM   */
 const uint32_t PLAT_RAM_TOP    = 0x20080000u;
 const uint32_t PLAT_RAM_BASE   = 0x20000000u;
 const uint32_t PLAT_APP_GRAIN  = 0x00004000u;   /* 16 KiB, 24 windows     */
+
+/* Data windows are image+heap only (the stack has its own area), so they
+ * can be packed in 4 KiB even though the stack/PMP/mklfs grain stays 16 KiB.
+ * A 4 KiB program then takes 4 KiB, not 16.  Above 32 KiB the PMP SNAP map
+ * needs the buddy alignment: the host sweep in pmp_map_harness.c shows that
+ * with six dynamic entries (one spare of the seven) every split up to 32 KiB
+ * still fits SPLIT at 4 KiB bases; 36 KiB already has failures.  csc/rcc
+ * keep the 64/32 KiB buddy placement, so their SPLIT/SNAP maps are
+ * unchanged. */
+const uint32_t PLAT_WIN_GRAIN = 0x00001000u;   /* 4 KiB packing          */
+const uint32_t PLAT_WIN_BUDDY_MIN = 32u * 1024u;
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;       /* NAPOT above 32 KiB      */
 
 const uint32_t PLAT_STACK_BYTES = 4u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;

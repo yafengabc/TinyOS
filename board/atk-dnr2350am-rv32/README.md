@@ -8,12 +8,12 @@
 | 项 | 值 |
 | --- | --- |
 | CPU | Hazard3 RV32IMAC（M 模式唯一），单 hart 或双 hart |
-| SRAM | 520 KiB：前 128 KiB 内核，其后 384 KiB = 24 个 16 KiB 窗口 |
+| SRAM | 520 KiB：前 128 KiB 内核，其后 384 KiB = 96 个 4 KiB 数据窗（栈区另算） |
 | Flash | 4 MiB QSPI，XIP @ `0x10000000`；`.data` 由 `_start` 从 LMA 拷到 SRAM |
 | 启动 | ROM 扫前 4 KiB 找 `board/rp2350rv-generic/image_def.S` 的 PICOBIN（IMAGE_TYPE `0x1101` = EXE\|CPU_RISCV\|CHIP_RP2350），只跳到 ENTRY_POINT，**不搬任何段** |
 | UF2 | family `0xe48bff5a`（RISC-V Secure EXE），产物 `build/tinyos-atk-dnr2350am-rv32.uf2` |
 | 文件系统 | littlefs @ flash `0x80000`，镜像仍是 300 KiB（75 块），暂不拉伸 |
-| 任务窗口 | 16 KiB 粒度；窗口必须 2 的幂对齐（Hazard3 PMP 不支持 TOR） |
+| 任务窗口 | 数据窗 4 KiB 粒度，>32 KiB 走 buddy（Hazard3 PMP 不支持 TOR） |
 | 内存保护 | **有**：PMP NAPOT，每任务一个对齐窗口，U-mode 只能碰自己的 code/data/heap/stack |
 | 定时器 | Hazard3 machine timer：`mtime`/`mtimecmp` 在 SIO 块 `0xd0000000 + 0x1b0`，`mtimecmp` 是 core-local |
 

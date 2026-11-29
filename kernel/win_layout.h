@@ -5,10 +5,11 @@
  * (internal/build/testdata/win_layout_harness.c).  No locks, no globals: the
  * caller owns the proc table and the interrupts.
  *
- * A window is a run of `grain`-sized steps.  Its base has to observe the
- * board's grain (every backend accepts that) and, on parts where one NAPOT
- * entry describes the stack, the stack size - layout_check() already
- * guarantees the grain is a multiple of the stack size there.
+ * A window is a run of `grain`-sized steps: the caller passes the window
+ * packing grain, which on a stack-area board can be finer than the
+ * stack/PMP grain (Hazard3: 4 KiB windows over 16 KiB stacks).  When the
+ * stack is inside the window, layout_check() also makes the grain a
+ * multiple of the stack size.
  *
  * Placement has two goals that used to be one rule:
  *

@@ -38,20 +38,13 @@ extern const uint32_t PLAT_APP_MAX;
  * value is the *initial* reserve - the area grows in 16 KiB steps. */
 extern const uint32_t PLAT_STACK_AREA;
 
-/* Allocation granularity of task windows inside [APP_BASE, APP_MAX).
- *
- * A window is one task's slice of the flat address space: image at the
- * bottom, sbrk heap above it, stack at the top, so a synchronous exec never
- * overwrites its parent.  Its size is not fixed: exec() measures the image
- * (span), adds the stack and the guard hole, rounds up to this grain, and
- * asks for that much.  A shell takes one or two grains, an editor three or
- * four, and what is left over goes to whoever comes next - the flat model
- * has no page tables, so the kernel carves these out itself.
- *
- * The grain has to be a multiple of PLAT_STACK_BYTES: that is what keeps
- * every window's stack_low aligned to the stack size, which is what lets a
- * single NAPOT PMP entry describe the stack.  It also has to be big enough
- * to hold a stack, a guard hole and at least one page of image. */
+/* The board's stack/PMP/board_config grain.  On a port whose stack is still
+ * inside the window this is also the window packing step, and it has to be
+ * a multiple of PLAT_STACK_BYTES so stack_low stays aligned for a single
+ * NAPOT/MPU region.  On a stack-area port the stack has its own aligned
+ * block, so this value can stay coarse for the PMP map (Hazard3 keeps
+ * 16 KiB for SNAP and mklfs) while PLAT_WIN_GRAIN packs data windows
+ * finer.  See PLAT_WIN_GRAIN below. */
 extern const uint32_t PLAT_APP_GRAIN;
 
 /* Window placement preference.  1 tries the buddy alignment first (the
@@ -64,6 +57,19 @@ extern const uint32_t PLAT_APP_GRAIN;
  * usable gaps and can strand a large window against the stack area.  The
  * weak default is 1; the other ports override it in layout.c. */
 extern const uint32_t PLAT_WIN_ALIGN_BUDDY;
+
+/* Window packing grain.  This is separate from PLAT_APP_GRAIN because that
+ * value is also the stack/PMP/board_config grain: on the Hazard3 the stack
+ * stays a 16 KiB NAPOT block and mklfs still validates 16 KiB stack hints,
+ * while a data window is just image+heap and can be packed in 4 KiB.  Zero
+ * means "use PLAT_APP_GRAIN". */
+extern const uint32_t PLAT_WIN_GRAIN;
+
+/* Smallest window that still uses PLAT_WIN_ALIGN_BUDDY; below it the window
+ * is placed by PLAT_WIN_GRAIN.  Zero means "always buddy" when the flag is
+ * set.  The value is a PMP-map fact, not a preference: see the 32 KiB
+ * threshold measured by internal/build/testdata/pmp_map_harness.c. */
+extern const uint32_t PLAT_WIN_BUDDY_MIN;
 
 /* ---- boot ------------------------------------------------------------ */
 

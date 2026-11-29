@@ -19,16 +19,24 @@ ARM 那一层的 `layout.c`、`board_internal.h`、设备表驱动的 LED/按键
 | 启动 | 与 ARM 侧同一套 PICOBIN：ROM 扫前 4 KiB 找 IMAGE_DEF，从偏移 0 的向量表取栈/入口；没有第二级加载器 |
 | UF2 | family `0xe48bff59`，产物 `build/tinyos-rp2350rv-generic.uf2`（约 833 KiB（852,480 B）） |
 | 文件系统 | RAM disk，300 KiB（75 块），掉电即失 |
-| 任务窗口 | **16 KiB** 粒度，24 个窗口；栈 4 KiB、护栏 4 KiB、`stack_align = 1` |
+| 任务窗口 | 数据窗 **4 KiB** 粒度（96 个），栈/PMP 仍 16 KiB；栈 4 KiB、护栏 4 KiB、`stack_align = 1`；>32 KiB 走 buddy |
 | 内存保护 | **有**：PMP（NAPOT），代码 RO+X、数据/堆 RW、栈 RW，堆与栈之间留洞 |
 | 内核堆 | 32 KiB（`targets/rp2350rv-generic.conf`） |
 
-### 为什么窗口是 16 KiB 而 ARM 侧是 4 KiB
+### 为什么 PMP 是 16 KiB 而数据窗是 4 KiB
 
 Hazard3 的 PMP 只支持 NAPOT/NA4，不支持 TOR（`pmpcfg` 的 `A=1` 被 WARL 成 OFF），
 所以每一段窗口要拆成若干个自然对齐的二次幂块。栈必须是**自己的一块**，基址按大小
-对齐，于是内核要求栈提示值整除窗口粒度。板上自带的 `csc`/`rcc` 要 16 KiB 栈，
-所以这里的粒度是 16 KiB（384 KiB / 16 KiB = 24 个窗口），`stack_align = 1`。
+对齐；板上自带的 `csc`/`rcc` 要 16 KiB 栈，所以 `PLAT_APP_GRAIN` 和
+`stack_align = 1` 保持 16 KiB，mklfs 也用这个值检查栈提示。
+
+但栈已经在栈区里，数据窗只装 image + heap，不需要再跟 16 KiB 走。
+`PLAT_WIN_GRAIN = 4 KiB` 把它们按 4 KiB 紧密排列（384 KiB 是 96 个），
+`PLAT_WIN_BUDDY_MIN = 32 KiB` 以下不取 buddy，只有 csc/rcc 这类大窗口
+才回到 32/64 KiB 对齐。32 KiB 是 `pmp_map_harness` 用 6 个动态 NAPOT
+条目（7 个留 1 个备用）扫出来的：≤32 KiB 的任意 `wx` 都保持 SPLIT，36 KiB
+开始出现失败。`pmp_map()` 的 SNAP 仍按 16 KiB 取整，rcc 的 SPLIT/SNAP
+没有变。
 
 代价是块预算：8 个软件可写条目里 5 号是 trap vector，只剩 7 块要同时装下代码段、
 数据+堆、栈。窗口边界按页切，一段 `wx` 位置不巧就会拆出两段各带小尾巴的分解

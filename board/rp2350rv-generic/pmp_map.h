@@ -50,7 +50,9 @@
 #define PMP_W     0x02u
 #define PMP_X     0x04u
 
+#ifndef PMP_ENTRIES
 #define PMP_ENTRIES   8
+#endif
 #define PMP_VEC_ENTRY 5
 #define PMP_PAGE  0x1000u
 

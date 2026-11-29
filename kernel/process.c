@@ -421,6 +421,16 @@ __attribute__((weak)) const uint32_t PLAT_STACK_AREA = 0;
  * ranges and turn it off in layout.c (see platform.h). */
 __attribute__((weak)) const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;
 
+/* Window size/placement grain; 0 keeps the old "same as PLAT_APP_GRAIN"
+ * behaviour.  See platform.h for why the two values can differ. */
+__attribute__((weak)) const uint32_t PLAT_WIN_GRAIN = 0;
+__attribute__((weak)) const uint32_t PLAT_WIN_BUDDY_MIN = 0;
+
+static uint32_t win_grain(void)
+{
+    return PLAT_WIN_GRAIN ? PLAT_WIN_GRAIN : PLAT_APP_GRAIN;
+}
+
 #define STACK_AREA_UNIT   4096u
 #define STACK_AREA_STEP   (4u * STACK_AREA_UNIT)   /* 16 KiB grow/shrink step */
 #define STACK_AREA_MAX_BLOCKS 32u                  /* 128 KiB bitmap ceiling */
@@ -1994,8 +2004,8 @@ int process_user_ok(uint32_t addr, uint32_t len)
 /* ---- windows ---------------------------------------------------------
  *
  * A window is sized to the image that will live in it: exec() measures the
- * ELF (span), adds the stack and the guard hole, rounds up to the board's
- * grain and asks for exactly that.  The shell ends up with 32 KiB on a C3
+ * ELF (span), adds the heap, rounds up to the window packing grain and asks
+ * for exactly that.  The shell ends up with 32 KiB on a C3
  * instead of the 64 KiB every task used to reserve, and the difference goes
  * to the next program.
  *
@@ -2046,11 +2056,14 @@ static int win_alloc(thread_t *p, const struct mem_domain *dom, uint32_t bytes)
            largest power of two not exceeding the window); fall back to the
            grain when that wastes too much.  The C3 needs the fallback for a
            128 KiB window in a 224 KiB gap (issue #55); NAPOT/MPU boards get
-           the preferred placement so rcc keeps the SPLIT map.  See
-           win_layout.h for why both rules exist. */
-        uint32_t base = PLAT_WIN_ALIGN_BUDDY
-                            ? win_place(cand, next, bytes, dom->grain)
-                            : win_place_grain(cand, next, bytes, dom->grain);
+           the preferred placement so rcc keeps the SPLIT map.  A board may
+           also let small windows pack at PLAT_WIN_GRAIN and keep buddy only
+           from PLAT_WIN_BUDDY_MIN up; see win_layout.h. */
+        int buddy = PLAT_WIN_ALIGN_BUDDY &&
+                    (PLAT_WIN_BUDDY_MIN == 0 || bytes > PLAT_WIN_BUDDY_MIN);
+        uint32_t base = buddy
+                            ? win_place(cand, next, bytes, win_grain())
+                            : win_place_grain(cand, next, bytes, win_grain());
         if (base != 0) {
             PROC_RES(p)->win_base = base;
             PROC_RES(p)->win_size = bytes;
@@ -2116,8 +2129,8 @@ static uint32_t win_largest_free(const struct mem_domain *dom)
     /* Report the largest window that can actually start in this gap.  The
      * raw run length once said 224 KiB while a 128 KiB request still failed
      * under window-sized alignment, sending the next person looking for a
-     * leak (issue #55).  Windows are whole grains, so round down. */
-    return best - (dom->grain ? best % dom->grain : 0u);
+     * leak (issue #55).  Windows are whole packing grains, so round down. */
+    return best - (win_grain() ? best % win_grain() : 0u);
 }
 
 /* ---- creation -------------------------------------------------------- */
@@ -3057,14 +3070,14 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
         proc_retire(p);
         return NULL;
     }
-    uint32_t win;
-    if (align_up_ok(win_need, dom->grain, &win) < 0) {
+    uint32_t win, wgrain = win_grain();
+    if (align_up_ok(win_need, wgrain, &win) < 0) {
         kprintf("exec: '%s' window alignment overflows\n", path);
         proc_retire(p);
         return NULL;
     }
-    if (win < dom->grain)
-        win = dom->grain;
+    if (win < wgrain)
+        win = wgrain;
 
     /* Claim the stack before the data window.  The area grows downward by
      * asking the window table where the highest data window ends, so if the
@@ -3158,7 +3171,7 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     win_elf = span;
     if (PLAT_STACK_AREA != 0) {
         if (add_u32_ok(win_elf, asked_heap, &win_elf) < 0 ||
-            align_up_ok(win_elf, dom->grain, &win_elf) < 0) {
+            align_up_ok(win_elf, wgrain, &win_elf) < 0) {
             kprintf("exec: '%s' ELF window overflows\n", path);
             proc_retire(p);
             return NULL;
@@ -3166,13 +3179,13 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     } else if (add_u32_ok(win_elf, stk, &win_elf) < 0 ||
                add_u32_ok(win_elf, asked_heap, &win_elf) < 0 ||
                add_u32_ok(win_elf, HEAP_GUARD, &win_elf) < 0 ||
-               align_up_ok(win_elf, dom->grain, &win_elf) < 0) {
+               align_up_ok(win_elf, wgrain, &win_elf) < 0) {
         kprintf("exec: '%s' ELF window overflows\n", path);
         proc_retire(p);
         return NULL;
     }
-    if (win_elf < dom->grain)
-        win_elf = dom->grain;
+    if (win_elf < wgrain)
+        win_elf = wgrain;
     if (span != hint.span || asked_stack != hint.stack_ask ||
         asked_heap != hint.heap_ask || win_elf > win || raw_size > win) {
         kprintf("exec: '%s' window hint disagrees with its ELF\n", path);
