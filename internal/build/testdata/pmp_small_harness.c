@@ -20,7 +20,8 @@ typedef struct {
 #define PLAT_SEG_CODE 0
 #define PLAT_SEG_DATA 1
 
-static const uint32_t PLAT_APP_GRAIN = 16384u;
+static const uint32_t PLAT_APP_GRAIN = 4096u;
+static const uint32_t PLAT_PMP_SNAP_GRAIN = 16384u;
 
 #include "pmp_map.h"
 

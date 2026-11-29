@@ -22,12 +22,12 @@ base = rp2350rv-generic, rpi-pico2
 | 启动 | 与 ARM 侧同一套 PICOBIN；ROM 配 XIP、校验 IMAGE_DEF 后从向量表取栈/入口；无第二级加载器 |
 | UF2 | family `0xe48bff59`，产物 `build/tinyos-rpi-pico2-rv32.uf2`（约 2 MiB） |
 | 文件系统 | littlefs @ flash `0x80000` 到末尾；8 MiB 板上 `df` = **7,864,320** |
-| 任务窗口 | 数据窗 4 KiB 粒度（96 个），>32 KiB 走 buddy；栈/PMP 仍 16 KiB，`stack_align = 1` |
+| 任务窗口 | 数据窗 4 KiB 粒度（96 个），>32 KiB 走 buddy；栈区给 NAPOT 16 KiB 块，`stack_align = 0` |
 | 内存保护 | **有**：PMP（NAPOT）；代码 RO+X、数据/堆 RW、栈 RW，堆与栈之间留洞 |
 | 内核堆 | 32 KiB（`targets/rpi-pico2-rv32.conf`） |
 | 板载设备 | `led0`（GP25，高电平亮）、`uart0`（GP0/GP1）、`usb0`、`adc0..3`（GP26..29）、`flash0` |
 
-为什么栈/PMP 仍按 16 KiB、数据窗却按 4 KiB 紧密排列，为什么带 `rvc = auto`
+为什么窗口按 4 KiB 排列、PMP SNAP 仍按 16 KiB，为什么带 `rvc = auto`
 （取指不能跨两个 PMP 条目）、为什么 `mret` 回 M 态的内核线程不受 PMP 约束 ——
 都在 [`rp2350rv-generic` 的 README](../rp2350rv-generic/README.md) 里，这里不重复。
 

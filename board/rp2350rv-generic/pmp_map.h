@@ -4,7 +4,7 @@
  * built and exercised on the host (internal/build/testdata/pmp_map_harness.c
  * via pmpmap_test.go).  It has no MMIO and no assembly: the caller owns the
  * CSR writes, and the includer supplies plat_seg_t, PLAT_SEG_CODE and
- * PLAT_APP_GRAIN.
+ * PLAT_PMP_SNAP_GRAIN.
  *
  * Hazard3 supports NAPOT and NA4 but not TOR: pmpcfg A=1 is WARL-mapped to
  * OFF, so a TOR region never matches.  A window is therefore described by
@@ -180,7 +180,7 @@ static inline int pmp_layout(const plat_seg_t *segs, int n, uint32_t win_base,
          * it were code-only (the split starts at the first page that also
          * touches data), so they stay RX; the rest of the image is RWX.  A
          * hole page is still a hole. */
-        int step = (int)(PLAT_APP_GRAIN / PMP_PAGE);
+        int step = (int)(PLAT_PMP_SNAP_GRAIN / PMP_PAGE);
         int split = pages;
 
         if (step < 1)

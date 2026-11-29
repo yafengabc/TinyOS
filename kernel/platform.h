@@ -38,13 +38,14 @@ extern const uint32_t PLAT_APP_MAX;
  * value is the *initial* reserve - the area grows in 16 KiB steps. */
 extern const uint32_t PLAT_STACK_AREA;
 
-/* The board's stack/PMP/board_config grain.  On a port whose stack is still
- * inside the window this is also the window packing step, and it has to be
- * a multiple of PLAT_STACK_BYTES so stack_low stays aligned for a single
- * NAPOT/MPU region.  On a stack-area port the stack has its own aligned
- * block, so this value can stay coarse for the PMP map (Hazard3 keeps
- * 16 KiB for SNAP and mklfs) while PLAT_WIN_GRAIN packs data windows
- * finer.  See PLAT_WIN_GRAIN below. */
+/* Allocation granularity of task windows.  A window is image + heap (and,
+ * on a port without a stack area, the stack and guard hole), rounded up to
+ * this value; PLAT_WIN_ALIGN_BUDDY decides whether the base is packed at
+ * this grain or at a larger power of two.  It is also the stack/PMP grain
+ * on a port whose stack is still inside the window, so there it has to be a
+ * multiple of PLAT_STACK_BYTES.  On the Hazard3 the stack has its own NAPOT
+ * block and this is 4 KiB; PLAT_PMP_SNAP_GRAIN stays 16 KiB for the SNAP
+ * map. */
 extern const uint32_t PLAT_APP_GRAIN;
 
 /* Window placement preference.  1 tries the buddy alignment first (the
@@ -58,18 +59,19 @@ extern const uint32_t PLAT_APP_GRAIN;
  * weak default is 1; the other ports override it in layout.c. */
 extern const uint32_t PLAT_WIN_ALIGN_BUDDY;
 
-/* Window packing grain.  This is separate from PLAT_APP_GRAIN because that
- * value is also the stack/PMP/board_config grain: on the Hazard3 the stack
- * stays a 16 KiB NAPOT block and mklfs still validates 16 KiB stack hints,
- * while a data window is just image+heap and can be packed in 4 KiB.  Zero
- * means "use PLAT_APP_GRAIN". */
-extern const uint32_t PLAT_WIN_GRAIN;
+/* Largest window placed by PLAT_WIN_ALIGN_BUDDY's grain policy.  Above it
+ * the window uses buddy alignment.  Zero means "always buddy" when the flag
+ * is set.  The value is a PMP-map fact, not a preference: the 32 KiB
+ * threshold is measured with one NAPOT entry spare by
+ * internal/build/testdata/pmp_small_harness.c. */
+extern const uint32_t PLAT_WIN_GRAIN_MAX;
 
-/* Smallest window that still uses PLAT_WIN_ALIGN_BUDDY; below it the window
- * is placed by PLAT_WIN_GRAIN.  Zero means "always buddy" when the flag is
- * set.  The value is a PMP-map fact, not a preference: see the 32 KiB
- * threshold measured by internal/build/testdata/pmp_map_harness.c. */
-extern const uint32_t PLAT_WIN_BUDDY_MIN;
+/* Grain at which pmp_map()'s SNAP policy rounds the code/data split.  The
+ * window packing grain (PLAT_APP_GRAIN) can be finer, but SNAP needs the
+ * coarser value: on the Hazard3 a 4 KiB window grain with a 4 KiB SNAP step
+ * turns rcc's 96 KiB window into IMAGE (code RWX).  Only the RP2350 Hazard3
+ * includes pmp_map.h; zero is the fallback for a port that does not. */
+extern const uint32_t PLAT_PMP_SNAP_GRAIN;
 
 /* ---- boot ------------------------------------------------------------ */
 

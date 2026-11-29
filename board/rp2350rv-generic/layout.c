@@ -8,33 +8,34 @@
  *
  * The Hazard3 uses PMP, not an MPU: the stack is its own NAPOT region whose
  * base must be aligned to its size, and the on-board tools (csc, rcc) ask
- * for 16 KiB.  PLAT_APP_GRAIN therefore stays 16 KiB: mklfs still checks a
- * 16 KiB stack hint against it, and pmp_map()'s SNAP policy rounds the
- * code/data split to it.  The stack area gives the stack its own 16 KiB
- * NAPOT block, so data windows no longer have to share that grain; they are
- * packed at 4 KiB (PLAT_WIN_GRAIN) and only switch to buddy alignment above
- * 32 KiB.  board_check.c compares the stack/PMP numbers with the generated
- * board_config.h and refuses to boot on a mismatch, which is why the
- * RP2350-RV32 board configs keep grain 16 KiB and stack_align = 1. */
+ * for 16 KiB.  The stack area gives that block its own 16 KiB alignment, so
+ * data windows are packed at 4 KiB (PLAT_APP_GRAIN); the mklfs stack check
+ * and pmp_map()'s SNAP policy use PLAT_PMP_SNAP_GRAIN = 16 KiB instead.
+ * Windows above 32 KiB switch to buddy alignment (PLAT_WIN_GRAIN_MAX).
+ * board_check.c compares the stack/PMP numbers with the generated
+ * board_config.h and refuses to boot on a mismatch, so the RP2350-RV32
+ * board configs carry grain 4 KiB and stack_align = 0 (the area supplies
+ * the NAPOT alignment now). */
 
 const uint32_t PLAT_KERNEL_BASE = 0x20000000u;
 
 const uint32_t PLAT_APP_MAX    = 0x20080000u;   /* 512 KiB striped SRAM   */
 const uint32_t PLAT_RAM_TOP    = 0x20080000u;
 const uint32_t PLAT_RAM_BASE   = 0x20000000u;
-const uint32_t PLAT_APP_GRAIN  = 0x00004000u;   /* 16 KiB, 24 windows     */
+const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB data window      */
 
 /* Data windows are image+heap only (the stack has its own area), so they
- * can be packed in 4 KiB even though the stack/PMP/mklfs grain stays 16 KiB.
- * A 4 KiB program then takes 4 KiB, not 16.  Above 32 KiB the PMP SNAP map
- * needs the buddy alignment: the host sweep in pmp_map_harness.c shows that
- * with six dynamic entries (one spare of the seven) every split up to 32 KiB
- * still fits SPLIT at 4 KiB bases; 36 KiB already has failures.  csc/rcc
- * keep the 64/32 KiB buddy placement, so their SPLIT/SNAP maps are
- * unchanged. */
-const uint32_t PLAT_WIN_GRAIN = 0x00001000u;   /* 4 KiB packing          */
-const uint32_t PLAT_WIN_BUDDY_MIN = 32u * 1024u;
-const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;       /* NAPOT above 32 KiB      */
+ * are packed in 4 KiB; a 4 KiB program then takes 4 KiB, not 16.  The
+ * SNAP policy still rounds the code/data split at 16 KiB: with a 4 KiB
+ * SNAP step rcc's 96 KiB window loses SPLIT and becomes IMAGE (code RWX).
+ * Above 32 KiB data windows use buddy alignment; the host sweep in
+ * pmp_small_harness.c shows that with six dynamic NAPOT entries (one spare
+ * of the seven) every split up to 32 KiB still fits SPLIT at 4 KiB bases,
+ * while 36 KiB already fails.  csc/rcc keep the 64/32 KiB buddy placement
+ * and their SPLIT/SNAP maps. */
+const uint32_t PLAT_PMP_SNAP_GRAIN = 0x00004000u;  /* 16 KiB SNAP step   */
+const uint32_t PLAT_WIN_GRAIN_MAX = 32u * 1024u;   /* <=32K: 4 KiB       */
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;           /* >32K: buddy        */
 
 const uint32_t PLAT_STACK_BYTES = 4u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;

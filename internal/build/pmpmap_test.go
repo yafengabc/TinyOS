@@ -130,11 +130,12 @@ func TestRP2350PmpMapGrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	re := regexp.MustCompile(`PLAT_APP_GRAIN\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)u`)
-	value := func(src []byte, where string) uint64 {
+	value := func(name string, src []byte, where string) uint64 {
+		re := regexp.MustCompile(regexp.QuoteMeta(name) +
+			`\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)u`)
 		m := re.FindSubmatch(src)
 		if m == nil {
-			t.Fatalf("%s: PLAT_APP_GRAIN not found", where)
+			t.Fatalf("%s: %s not found", where, name)
 		}
 		v, err := strconv.ParseUint(string(m[1]), 0, 32)
 		if err != nil {
@@ -142,10 +143,18 @@ func TestRP2350PmpMapGrain(t *testing.T) {
 		}
 		return v
 	}
-	if got, want := value(harness, "harness"), value(layout, "layout.c"); got != want {
-		t.Fatalf("the harness maps with a %d-byte grain, the board uses %d", got, want)
+	for _, name := range []string{"PLAT_APP_GRAIN", "PLAT_PMP_SNAP_GRAIN"} {
+		got := value(name, harness, "harness")
+		want := value(name, layout, "layout.c")
+		if got != want {
+			t.Fatalf("the harness maps with %s=%d, the board uses %d",
+				name, got, want)
+		}
 	}
-	if want := uint64(16 * 1024); value(layout, "layout.c") != want {
-		t.Fatalf("board/rp2350rv-generic/layout.c no longer carries the 16 KiB grain the mapper is tuned for")
+	if want := uint64(4 * 1024); value("PLAT_APP_GRAIN", layout, "layout.c") != want {
+		t.Fatalf("board/rp2350rv-generic/layout.c no longer carries the 4 KiB window grain")
+	}
+	if want := uint64(16 * 1024); value("PLAT_PMP_SNAP_GRAIN", layout, "layout.c") != want {
+		t.Fatalf("board/rp2350rv-generic/layout.c no longer carries the 16 KiB SNAP grain")
 	}
 }

@@ -421,15 +421,9 @@ __attribute__((weak)) const uint32_t PLAT_STACK_AREA = 0;
  * ranges and turn it off in layout.c (see platform.h). */
 __attribute__((weak)) const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;
 
-/* Window size/placement grain; 0 keeps the old "same as PLAT_APP_GRAIN"
- * behaviour.  See platform.h for why the two values can differ. */
-__attribute__((weak)) const uint32_t PLAT_WIN_GRAIN = 0;
-__attribute__((weak)) const uint32_t PLAT_WIN_BUDDY_MIN = 0;
-
-static uint32_t win_grain(void)
-{
-    return PLAT_WIN_GRAIN ? PLAT_WIN_GRAIN : PLAT_APP_GRAIN;
-}
+/* Windows up to this size use PLAT_APP_GRAIN placement; larger ones use
+ * PLAT_WIN_ALIGN_BUDDY.  Zero means "always buddy" when that flag is set. */
+__attribute__((weak)) const uint32_t PLAT_WIN_GRAIN_MAX = 0;
 
 #define STACK_AREA_UNIT   4096u
 #define STACK_AREA_STEP   (4u * STACK_AREA_UNIT)   /* 16 KiB grow/shrink step */
@@ -2057,13 +2051,13 @@ static int win_alloc(thread_t *p, const struct mem_domain *dom, uint32_t bytes)
            grain when that wastes too much.  The C3 needs the fallback for a
            128 KiB window in a 224 KiB gap (issue #55); NAPOT/MPU boards get
            the preferred placement so rcc keeps the SPLIT map.  A board may
-           also let small windows pack at PLAT_WIN_GRAIN and keep buddy only
-           from PLAT_WIN_BUDDY_MIN up; see win_layout.h. */
+           also let small windows pack at PLAT_APP_GRAIN and keep buddy only
+           from PLAT_WIN_GRAIN_MAX up; see win_layout.h. */
         int buddy = PLAT_WIN_ALIGN_BUDDY &&
-                    (PLAT_WIN_BUDDY_MIN == 0 || bytes > PLAT_WIN_BUDDY_MIN);
+                    (PLAT_WIN_GRAIN_MAX == 0 || bytes > PLAT_WIN_GRAIN_MAX);
         uint32_t base = buddy
-                            ? win_place(cand, next, bytes, win_grain())
-                            : win_place_grain(cand, next, bytes, win_grain());
+                            ? win_place(cand, next, bytes, PLAT_APP_GRAIN)
+                            : win_place_grain(cand, next, bytes, PLAT_APP_GRAIN);
         if (base != 0) {
             PROC_RES(p)->win_base = base;
             PROC_RES(p)->win_size = bytes;
@@ -2130,7 +2124,7 @@ static uint32_t win_largest_free(const struct mem_domain *dom)
      * raw run length once said 224 KiB while a 128 KiB request still failed
      * under window-sized alignment, sending the next person looking for a
      * leak (issue #55).  Windows are whole packing grains, so round down. */
-    return best - (win_grain() ? best % win_grain() : 0u);
+    return best - (PLAT_APP_GRAIN ? best % PLAT_APP_GRAIN : 0u);
 }
 
 /* ---- creation -------------------------------------------------------- */
@@ -3070,7 +3064,7 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
         proc_retire(p);
         return NULL;
     }
-    uint32_t win, wgrain = win_grain();
+    uint32_t win, wgrain = PLAT_APP_GRAIN;
     if (align_up_ok(win_need, wgrain, &win) < 0) {
         kprintf("exec: '%s' window alignment overflows\n", path);
         proc_retire(p);
