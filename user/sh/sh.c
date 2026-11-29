@@ -212,6 +212,26 @@ static void print_prompt(void)
 
 /* ---- spawning programs ------------------------------------------------ */
 
+/* True when the name would resolve to something on the paths exec() tries:
+ * an explicit path as written, or for a bare name the current directory and
+ * /bin.  A program that exists but fails for its own reason (no window or
+ * stack, a bad image) must not be retried as a /bin/tools applet - that is
+ * how a real "needs a 16 KiB stack; the stack area is full" grew the
+ * misleading "tools: unknown applet csc". */
+static int program_exists(const char *name)
+{
+    struct stat st;
+    char path[TOS_PATH_MAX];
+
+    if (strchr(name, '/'))
+        return stat(name, &st) == 0;
+    if (stat(name, &st) == 0)
+        return 1;
+    if (snprintf(path, sizeof(path), "/bin/%s", name) >= (int)sizeof(path))
+        return 0;
+    return stat(path, &st) == 0;
+}
+
 /* exec only spawns a child; the caller decides whether to wait for it.
  *
  * No "bin/" prefix: exec() resolves a relative name against the cwd and looks
@@ -222,10 +242,10 @@ static int spawn(char *argv[], int argc)
 {
     int pid = exec(argv[0], argv, argc);
 
-    /* Not a program of its own: an applet in /bin/tools, dispatched on
-     * argv[0] (still the typed name).  The kernel only prints a not-found
-     * for explicit paths, so this retry does not shout first. */
-    if (pid < 0)
+    /* Only a name that is nowhere is an applet candidate.  A real program
+     * that failed keeps the kernel's one message and is not retried as
+     * /bin/tools. */
+    if (pid < 0 && !program_exists(argv[0]))
         pid = exec("/bin/tools", argv, argc);
     return pid;
 }
