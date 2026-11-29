@@ -415,6 +415,11 @@ static uint32_t ms_per_tick;
  */
 __attribute__((weak)) const uint32_t PLAT_STACK_AREA = 0;
 
+/* PMP/MPU ports keep the buddy alignment: it is what holds the protection
+ * map to a few regions and keeps .text read-only.  A flat port has no map
+ * to protect and turns it off in layout.c (see platform.h). */
+__attribute__((weak)) const uint32_t PLAT_WIN_ALIGN_BUDDY = 1;
+
 #define STACK_AREA_UNIT   4096u
 #define STACK_AREA_STEP   (4u * STACK_AREA_UNIT)   /* 16 KiB grow/shrink step */
 #define STACK_AREA_MAX_BLOCKS 32u                  /* 128 KiB bitmap ceiling */
@@ -2042,7 +2047,9 @@ static int win_alloc(thread_t *p, const struct mem_domain *dom, uint32_t bytes)
            128 KiB window in a 224 KiB gap (issue #55); NAPOT/MPU boards get
            the preferred placement so rcc keeps the SPLIT map.  See
            win_layout.h for why both rules exist. */
-        uint32_t base = win_place(cand, next, bytes, dom->grain);
+        uint32_t base = PLAT_WIN_ALIGN_BUDDY
+                            ? win_place(cand, next, bytes, dom->grain)
+                            : win_place_grain(cand, next, bytes, dom->grain);
         if (base != 0) {
             PROC_RES(p)->win_base = base;
             PROC_RES(p)->win_size = bytes;
@@ -2996,8 +3003,15 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
         return NULL;
     }
     /* The new thread is the process's main thread: it speaks for the
-     * resources from the first instruction (window, fd table, cwd). */
+     * resources from the first instruction (window, fd table, cwd).  Point
+     * proc->main at it *now*, not at the publish below: a failure after
+     * win_alloc() (a bad stack hint, a corrupt image, no room for the stack)
+     * calls proc_retire(), and only a main thread frees the window and the
+     * process entry.  Without this the failed exec leaked both, which is the
+     * "process or thread table full" seen on the RP2040 after a stack-area
+     * refusal (OPEN-ITEMS §31). */
     p->proc = pr;
+    p->proc->main = p;
 
     /* Everything the window needs is on the envelope.  No board value is
        stored in it: the default stack, guard and grain are ours, so the
@@ -3050,18 +3064,18 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     }
     if (win < dom->grain)
         win = dom->grain;
-    if (win_alloc(p, dom, win) != 0) {
-        kprintf("exec: '%s' needs a %u KiB window, the largest free block is %u KiB\n",
-                path, win / 1024u, win_largest_free(dom) / 1024u);
-        proc_retire(p);
-        return NULL;
-    }
-    uint32_t base = PROC_RES(p)->win_base;
 
+    /* Claim the stack before the data window.  The area grows downward by
+     * asking the window table where the highest data window ends, so if the
+     * new window were recorded first a large one could sit against the
+     * current lower edge and make growth impossible: on the RP2040 a 108 KiB
+     * `csc` window ended exactly at the 4 KiB hole, and the 16 KiB stack
+     * then could not grow the area to 32 KiB ("the stack area is full").
+     * Allocating the stack first grows the area while the data area is still
+     * empty, and the window afterwards sees the new, lower ceiling.  The
+     * window allocation is the one that can now fail, and proc_retire()
+     * gives the already-claimed block back. */
     if (PLAT_STACK_AREA != 0) {
-        /* Claim the stack now, while the window is already recorded: growth
-         * scans the window table, and proc_retire() below gives the block
-         * back on any failure from here on. */
         uint32_t low, sirq;
 
         sirq = plat_spin_lock_irqsave(&proc_lock);
@@ -3076,6 +3090,14 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
         p->stack_top = low + stk;
         p->stack_size = stk;
     }
+
+    if (win_alloc(p, dom, win) != 0) {
+        kprintf("exec: '%s' needs a %u KiB window, the largest free block is %u KiB\n",
+                path, win / 1024u, win_largest_free(dom) / 1024u);
+        proc_retire(p);
+        return NULL;
+    }
+    uint32_t base = PROC_RES(p)->win_base;
 
     /* The decompressor is given raw_size, so prove the destination really
      * has that many bytes before letting it write. */
@@ -3191,7 +3213,7 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
      * wait() names and what ps prints.  It has no worker yet. */
     p->tid = next_pid++;
     p->proc->pid = p->tid;
-    p->proc->main = p;
+    /* proc->main was claimed before the window; it is already p. */
     p->proc->live_threads = 0;   /* workers only; see thread_create() */
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 

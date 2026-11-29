@@ -36,6 +36,13 @@ const uint32_t PLAT_APP_MAX    = 0x20040000u;   /* 16 KiB boundary below the
 const uint32_t PLAT_RAM_TOP    = 0x20042000u;   /* true end: 264 KiB SRAM   */
 const uint32_t PLAT_RAM_BASE   = 0x20000000u;   /* .data/.bss start of SRAM  */
 const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB per step          */
+
+/* No protection unit, so there is no region map to keep small: pack a data
+ * window into the lowest gap that fits on a 4 KiB boundary.  The buddy rule
+ * would round a 108 KiB `csc` window up to 0x20020000 and leave 60 KiB
+ * unusable below it, then pin the window against the data ceiling where the
+ * stack area needs to grow. */
+const uint32_t PLAT_WIN_ALIGN_BUDDY = 0;
 /* Stack at the top of every task window, and the hole left under it.  See
  * kernel/platform.h for the four conditions this pair has to satisfy.
  * 8 KiB by default; a program that needs more asks for it in its image
@@ -43,12 +50,21 @@ const uint32_t PLAT_APP_GRAIN  = 0x00001000u;   /* 4 KiB per step          */
 const uint32_t PLAT_STACK_BYTES = 4u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;
 
-/* Top of the user region: 16 KiB of task stacks, growing in 16 KiB steps.
- * The RP2040 has no MPU, so the canary that catches an overflow lives in the
- * lowest word of each area block (kernel/process.c area_guard_bytes); the
- * bytes below a block are the allocator's, not a hole.  This is still a
- * best-effort guard: a single large frame can jump over the canary and land
- * in a neighbour, which is why the build-time frame audit matters here. */
+/* Top of the user region: 16 KiB of task stacks, growing in 16 KiB steps and
+ * shrinking back.  The RP2040 has no MPU, so the canary that catches an
+ * overflow lives in the lowest word of each area block (kernel/process.c
+ * area_guard_bytes); the bytes below a block are the allocator's, not a
+ * hole.  This is still a best-effort guard: a single large frame can jump
+ * over the canary and land in a neighbour, which is why the build-time frame
+ * audit matters here.
+ *
+ * 16 KiB is the resting size, not the ceiling: the shell holds one 4 KiB
+ * block, so a program with a 16 KiB stack grows the area to 32 KiB while it
+ * runs and the area shrinks when it exits.  Keeping the resting reserve
+ * small matters on a 264 KiB part - every reserved block is address space a
+ * data window cannot use, and `stack_area_min_blocks` stops the shrink at
+ * this value.  Growth must not be blocked by the new process's own data
+ * window, which is why exec() claims the stack before win_alloc(). */
 const uint32_t PLAT_STACK_AREA = 16u * 1024u;
 
 /* littlefs starts 512 KiB into the flash (the same offset as the ESP32-C3

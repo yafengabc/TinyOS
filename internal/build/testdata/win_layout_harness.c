@@ -89,7 +89,25 @@ int main(void)
         check(place(cand, next, g, rcc) == cand, "grain-only placement is worse", cand, 0);
     }
 
-    /* ---- 3. Exact-fit gaps always place, at the gap start ---- */
+    /* ---- 3. Flat ports: a large window must use the gap it is given ---- */
+    {
+        const uint32_t g = 4096u;
+        const uint32_t csc = 108u * 1024u;
+        const uint32_t gap_start = 0x20011000u;  /* one grain past sh */
+        const uint32_t gap_end = 0x2003b000u;    /* data ceiling + hole */
+
+        /* Grain-only keeps the 60 KiB below the 64 KiB boundary usable. */
+        check(win_place_grain(gap_start, gap_end, csc, g) == gap_start,
+              "flat placement uses the gap start",
+              win_place_grain(gap_start, gap_end, csc, g), gap_start);
+        /* The buddy rule skips it, lands on 0x20020000 and ends exactly at
+         * the ceiling - which is what blocked the stack area's growth. */
+        check(win_place(gap_start, gap_end, csc, g) == 0x20020000u,
+              "buddy placement strands the gap",
+              win_place(gap_start, gap_end, csc, g), 0x20020000u);
+    }
+
+    /* ---- 4. Exact-fit gaps always place, at the gap start ---- */
     for (uint32_t g = 4096u; g <= 65536u; g *= 2u) {
         for (uint32_t mult = 1u; mult <= 8u; mult++) {
             uint32_t bytes = g * mult;
@@ -104,7 +122,7 @@ int main(void)
         }
     }
 
-    /* ---- 4. Alignment is always a power of two, for align_up() ---- */
+    /* ---- 5. Alignment is always a power of two, for align_up() ---- */
     check(win_align(16u, 16u, 4096u) == 4096u, "grain is the floor",
           win_align(16u, 16u, 4096u), 4096u);
     check(win_align(96u * 1024u, 1u << 20, 4096u) == 64u * 1024u,
@@ -118,6 +136,6 @@ int main(void)
         printf("win layout: %d failures\n", failures);
         return 1;
     }
-    printf("win layout: ok (C3 fallback + Hazard3 buddy alignment + sweep)\n");
+    printf("win layout: ok (C3 fallback + Hazard3 buddy + flat grain + sweep)\n");
     return 0;
 }

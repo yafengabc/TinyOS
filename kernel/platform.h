@@ -54,6 +54,15 @@ extern const uint32_t PLAT_STACK_AREA;
  * to hold a stack, a guard hole and at least one page of image. */
 extern const uint32_t PLAT_APP_GRAIN;
 
+/* Window placement preference.  1 tries the buddy alignment first (the
+ * largest power of two not exceeding the window), because on a PMP/MPU port
+ * the base's low bits decide how many protection regions the window needs
+ * and whether .text can stay read-only.  0 uses the grain only: on a flat
+ * port there is no region map to protect, and a 64 KiB-aligned placement
+ * can skip over a usable gap and strand a large window against the stack
+ * area.  The weak default is 1; a flat port overrides it in layout.c. */
+extern const uint32_t PLAT_WIN_ALIGN_BUDDY;
+
 /* ---- boot ------------------------------------------------------------ */
 
 /* Runs before anything else: sets up the stack and enough of the console
