@@ -105,7 +105,7 @@ stack       当前线程的栈窗
 | 端口 | 行为 |
 |---|---|
 | C3（rv32 TOR） | 已启用；默认拒绝；栈块按 4 KiB 对齐，窗口外的栈段用 TOR 精确描述 |
-| RP2350 Hazard3（rv32 NAPOT） | 已启用；栈块是自然对齐的 2 的幂，一个 NAPOT 条目即可；`stack_align` 不再约束窗口顶 |
+| RP2350 Hazard3（rv32 NAPOT） | 已启用；栈块是自然对齐的 2 的幂，一个 NAPOT 条目即可；`stack_align` 不再约束窗口顶。数据窗用 `PLAT_WIN_GRAIN = 4 KiB` 紧密排列（4K 程序不再占 16K），`PLAT_WIN_BUDDY_MIN = 32 KiB` 以上才回 buddy；`PLAT_APP_GRAIN` 仍 16 KiB，给 NAPOT 栈、SNAP 和 mklfs 用 |
 | RP2350 M33（PMSAv8） | 已启用；栈块一个区域；保留 32 B landing（异常压栈失败时才有帧），guard 在块下；MSTKERR 现在也提 `declare TOS_STACK` |
 | RP2040（无 MPU） | 已启用；canary 放在栈块自己的最低字（块基），可用栈从 +4 开始；syscall 时检查 canary + sp。**尽力而为**：一个大帧仍可能跳过 canary 写进邻栈，构建期帧审计是另一道线；初值 16 KiB，16 KiB 栈运行时长到 32 KiB、退出缩回；`PLAT_APP_MAX` 下移到 16 KiB 边界，最后 8 KiB SRAM 留给对齐；`PLAT_WIN_ALIGN_BUDDY = 0`，数据窗只按 grain 对齐 |
 | x86 | 未启用（`PLAT_STACK_AREA = 0`）：栈仍在数据窗，保留 `plat_user_stack_guard()`（canary + syscall 时的 `sp` 检查）。它只是检测：下一次 syscall 时发现 sp 在栈外或 canary 被踩，然后杀任务；**不能阻止**一次大帧直接跳过栈窗写进邻栈 |
