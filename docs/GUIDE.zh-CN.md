@@ -830,7 +830,20 @@ sh 就是 32 KiB，嵌套几层就把并发空间吃掉了。嵌套深度上限 
 完整语法、限制表和实测输出见 `docs/SHELL-GUIDE.md` §1；体积与内存的取舍另见
 `docs/SCRIPT-DESIGN.md`。
 
+### 桌面上：tosstudio + csc / rvm / rcc
+
+[tosstudio](https://github.com/yafengabc/tosstudio) 把板上的 C 循环做成一个窗口：
+连上控制台，打开 littlefs 里的 `.c`，**F5** 调板上的 `csc`，**F6** 用 `rvm`
+解释，**F7** 用 `rcc` 生成原生码并运行；**Save**/**Get** 走 `xfer put/get`。
+0.6 的发布镜像默认带三件套（板级配置 `rir`）和 `xfer`，所以不用宿主编译器，
+也不用重烧镜像。exe 从
+[tosstudio Releases](https://github.com/yafengabc/tosstudio/releases) 下载；
+命令映射和板级预算见 `docs/TOOLCHAIN.md`。
+
 ## Python 子集解释器
+
+> 默认发布镜像**不包含** `bin/py`，也不保证 `files/demo.py` 这类示例可运行；
+> 下面描述的是解释器本身，启用它需要自建镜像。
 
 `bin/py` 是一个**用户程序**（不是内核功能）：它有自己的任务窗口、自己的堆、自己
 的栈，和 `sh` 一样是 `exec` 出来的普通任务，`^C` 也能打断它。

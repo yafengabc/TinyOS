@@ -28,7 +28,9 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
 | `rcc` | `user/rcc/rcc.c` + `user/rcc/rv32.inc` / `user/rcc/thumb2.inc` |
 
 三者都在 `internal/build` 的 `defaultUserExclude` 里，只有配置打开
-`[features] rir = true` 时才会进入镜像；发布镜像默认用 `csa` + `pvm`。
+`[features] rir = true` 时才会进入镜像；**发布镜像的板级配置默认打开 `rir`**
+（Pico 2、ATK、RP2040、C3 都是 `csc`/`rvm`/`rcc`），`csa` + `pvm` 只保留在
+对照配置里。
 
 测试/实验配置：
 
@@ -37,6 +39,22 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
 | `configs/esp32c3-rir.conf` | ESP32-C3，板上 `csc -> rvm -> rcc` |
 | `configs/rv32-rir.conf` | QEMU rv32，原生 RV32 冒烟 |
 | `configs/arm-rir.conf` | QEMU mps2（Cortex-M3），Thumb-2 后端 |
+
+## 在 tosstudio 里
+
+桌面上用 [`tosstudio`](https://github.com/yafengabc/tosstudio) 打开板上的 `.c`，
+三个快捷键对应上面的命令：
+
+| 键 | 动作 |
+|---|---|
+| **F5** | `csc <src.c> <src.rir>`（错误按 **F4** 跳转） |
+| **F6** | `rvm <src.rir>`（解释执行） |
+| **F7** | `rcc <src.rir> /bin/<name>`，然后运行原生程序 |
+| **Save / Get** | `xfer put/get`，在 PC 和 littlefs 之间传文件 |
+
+发布镜像默认带三件套和 `xfer`，所以装一个 tosstudio 就能完成“改一行 → 编译 →
+解释/原生”的循环，不需要宿主编译器。下载见
+[tosstudio Releases](https://github.com/yafengabc/tosstudio/releases)。
 
 ## 板级能力（`csc`/`rcc` 的静态预算）
 

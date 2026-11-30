@@ -57,12 +57,14 @@ Artifacts 默认保留 30 天。
 
 ### 标签发布
 
-推送一个 `v*` 标签（例如 `v0.1.0`）时，所有镜像会自动附加到对应的
-GitHub Release 上，长期保存：
+推送一个 `v*` 标签（例如 `v0.6.0`）时，所有镜像会自动附加到对应的
+GitHub Release 上，长期保存；同一个 Release 还会带 `tinyos-sdk-windows-amd64.zip` /
+`tinyos-sdk-linux-amd64.tar.gz`（toscc + 头文件 + 运行时）和
+`tinyos-tools-*.zip` / `.tar.gz`（tosput 等宿主工具）：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 ## ESP32-C3 刷写

@@ -72,10 +72,10 @@ go test ./... -count=1
 
 ## 3. T1：构建矩阵
 
-至少覆盖 CI 的 7 个目标；改构建系统/`Targets`/`config.go` 时跑全部可构建目标：
+至少覆盖 CI 的 11 个目标；改构建系统/`Targets`/`config.go` 时跑全部可构建目标：
 
 ```sh
-go run ./cmd/tos build all          # 15 个目标逐个构建；失败会汇总后非零退出
+go run ./cmd/tos build all          # 18 个目标逐个构建；失败会汇总后非零退出
 ```
 
 `build all` 不应用 `-config`/`tos.conf`：镜像配置是逐目标的，要带 config 就单独

@@ -4,7 +4,7 @@
 [![Latest release](https://img.shields.io/github/v/release/yafengabc/TinyOS)](https://github.com/yafengabc/TinyOS/releases)
 
 A small preemptive 32-bit operating system written in **C and assembly**, with
-one kernel and one userland shared by **12 build targets** — from a Cortex-M0+
+one kernel and one userland shared by **18 build targets** — from a Cortex-M0+
 with 264 KiB of RAM to QEMU and a PC. Programs run in **user mode** (x86 ring 3,
 RISC-V U-mode, ARM Thread/PSP), each inside a window of its own, so a crashing
 program takes only itself down.
@@ -27,10 +27,9 @@ build/test toolchain written in Go — small enough to read end to end.
   ARMv7-M and ARMv8-M. No libLLVM, no cgo, and no external toolchain: its
   assembler and linker live in `internal/as` and `internal/ld`. A `.tos`
   dropped into `build/fs-stage/bin/` is installed by the ramdisk rebuild.
-  (toscc's code is larger than clang's; that is fine — release images and
-  the prebuilt `msh` stay on clang, and toscc is the fast single-file loop.)
-  release images stay on clang.)
-- **One kernel, one userland, 12 targets** — including both instruction sets of
+  (toscc's code is larger than clang's; that is fine — release images stay on
+  clang, and toscc is the fast single-file loop.)
+- **One kernel, one userland, 18 targets** — including both instruction sets of
   the same RP2350 silicon, and a PC.
 - **Readable size** — the kernel is ~70 KiB of flash and ~45 KiB of RAM, and the
   whole system is a repository you can read end to end.
@@ -64,11 +63,11 @@ baseline used to tell "SMP-specific" from "ordinary" bugs.
 - **User mode with real isolation, no MMU** — every task gets a window
   (image + stack + guard hole) enforced by PMSAv8 (M33), PMP TOR (C3), PMP
   NAPOT (Hazard3), or a software stack canary (M0+, x86). 4 KiB granularity, so
-  a small tool costs 16 KiB and `msh` stays at 16 KiB.
-- **A real userland** — PIE ELF programs loaded from littlefs: `msh` plus `sh`
-  with pipes and redirection, 40+ tools (`ls dd df free ps cat wc edit gpio adc
-  pwm spi i2c dma pio crash deep piperace`), a Python interpreter (`py`), and
-  demos for threads, pipes, mailboxes and signals.
+  a small tool costs 16 KiB.
+- **A real userland** — PIE ELF programs loaded from littlefs: `sh` with pipes
+  and redirection, 40+ tools (`ls dd df free ps cat wc edit gpio adc
+  pwm spi i2c dma pio crash deep piperace`), and demos for threads, pipes,
+  mailboxes and signals. (`msh` source is frozen; `py` is not in default images.)
 - **Filesystems that survive** — littlefs 2.x on flash, on an ATA disk (x86) or
   embedded; a block cache in front of the driver; a **single one-piece flash
   image** on the C3 (`esptool write-flash 0x0`).
@@ -106,8 +105,8 @@ python scripts/esp-c3/flash.py --full -p /dev/ttyACM0
 go run ./cmd/tostest smoke -target rv32
 ```
 
-The shell that comes up is `msh`; try `ls`, `cat readme.txt`, `ps`, `free`,
-`echo hi > /f`, `cat /f | wc`, `deep 3`, `prot stack`, `py demo.py`.
+The shell that comes up is `sh`; try `ls`, `cat readme.txt`, `ps`, `free`,
+`echo hi > /f`, `cat /f | wc`, `deep 3`, `prot stack`.
 
 ## The fast loop
 
@@ -126,6 +125,18 @@ console and needs no kernel support beyond `ttyraw()`. `xfer get` runs the
 same thing the other way, which is how `tosstudio` downloads a file. See
 [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) for the frame format and why
 stop-and-wait is mandatory on a UART with no flow control.
+
+## Desktop loop: tosstudio + csc / rvm / rcc
+
+[tosstudio](https://github.com/yafengabc/tosstudio) is the Windows editor for
+the same loop: connect the console, open a `.c` from littlefs, and press
+**F5** to run the board's `csc`, **F6** to interpret with `rvm`, **F7** to
+compile with `rcc` and run the native program. **Save**/**Get** use
+`xfer put/get`, so a file moves in either direction without a reflash.
+
+The 0.6 release images already ship `csc`/`rvm`/`rcc` (the board configs
+enable `rir`) and `xfer`; no host compiler is needed. Download the exe from
+the [tosstudio releases](https://github.com/yafengabc/tosstudio/releases).
 
 The feature defines from the last `tos build` (`TOS_KTHREADS`, `TOS_MAILBOX`,
 `TOS_NET`, ...) are reused automatically, and the kthread runtime is linked
@@ -161,6 +172,7 @@ ATK-DNRP2350AM all four images (M33 and Hazard3, single and SMP) stream a
 | [`docs/SHELL-GUIDE.md`](docs/SHELL-GUIDE.md) | Shell, tools and the userland API |
 | [`docs/PIO.md`](docs/PIO.md) | The PIO loader and its console |
 | [`docs/CI.md`](docs/CI.md) | Images, releases, the QEMU gate, toolchain pinning |
+| [`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md) | `csc` / `rvm` / `rcc` and the tosstudio loop |
 | [`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md) | What is still open, right now |
 | [`docs/HISTORY.md`](docs/HISTORY.md) | Every closed item, with the measurement that closed it |
 | [`docs/NUTTX-COMPARE.md`](docs/NUTTX-COMPARE.md) | NuttX/Zephyr comparison notes |
@@ -171,7 +183,8 @@ ATK-DNRP2350AM all four images (M33 and Hazard3, single and SMP) stream a
   protection (same shape as the M0+ port before its software guard).
 - **Cortex-M33 `deep 6`** still faults: exception entry needs a writable landing
   strip below the stack and only 2.5 KiB of the guard hole is left writable.
-- **RP2040 USB CDC** is still being brought up; the UART console is the way in.
+- **RP2040 USB CDC** works with DTR asserted (0.6 uses one ordered TX ring);
+  UART0 remains available as the second console.
 - No MMU anywhere: "protection" means a window per task, not virtual memory.
 
 ## Repository layout
@@ -181,7 +194,7 @@ kernel/     scheduler, processes, tty/console, littlefs glue, devfs, procfs
 arch/       x86, rv32 and arm ports (trap entry, user mode, PMP/MPU)
 board/      one directory per board: clocks, console, layout, flash
 drivers/    uart, gpio, adc, pwm, spi, i2c, dma, pio, usb, wifi, display
-user/       the userland: msh, sh, 40+ tools, libc, a Python interpreter
+user/       the userland: sh, 40+ tools, libc (msh source is frozen; py is not in default images)
 cmd/        tos (build/flash/package) and tostest (QEMU harness)
 internal/   build system, image packers, filesystem image builder
 docs/       design, guides and the open/history logs

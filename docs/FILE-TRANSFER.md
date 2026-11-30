@@ -24,6 +24,8 @@ tosstudio -cli COM13 get /a.bin a.bin
 tosstudio -cli COM13 put a.bin /a.bin
 ```
 
+tosstudio 下载：<https://github.com/yafengabc/tosstudio/releases>。
+
 宿主发送时先试 `xfer put`；如果板子回 `exec: 'xfer' not found`（改名前的
 镜像只有 `rx`），`tosput`/`tosstudio` 自动退回旧命令 `rx /path`，所以旧镜像
 仍然可以被更新。反向的 `get` 只存在于新镜像。

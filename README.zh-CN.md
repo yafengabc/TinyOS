@@ -4,7 +4,7 @@
 [![Latest release](https://img.shields.io/github/v/release/yafengabc/TinyOS)](https://github.com/yafengabc/TinyOS/releases)
 
 一个用 **C + 汇编** 写的极简 32 位抢占式操作系统：**一套内核、一套用户态**，覆盖
-**12 个构建目标**——从 264 KiB RAM 的 Cortex-M0+ 到 QEMU 和 PC。程序跑在**用户态**
+**18 个构建目标**——从 264 KiB RAM 的 Cortex-M0+ 到 QEMU 和 PC。程序跑在**用户态**
 （x86 ring 3 / RISC-V U-mode / ARM Thread+PSP），各自运行在自己的内存窗口里，**程序
 运行失败会被系统杀死而不拖累整个系统**。
 
@@ -13,7 +13,7 @@
 
 ## 哪儿不一样
 
-- **不需要 SDK**。12 个目标——M0+、M33、Hazard3、RV32、i386——全都由**同一个
+- **不需要 SDK**。18 个目标——M0+、M33、Hazard3、RV32、i386——全都由**同一个
   `clang` + `ld.lld`** 构建，别的不需要。没有 pico-sdk 安装、没有 ESP-IDF 安装、
   没有厂商构建系统：boot2 桩、ROM 函数表、pad 寄存器、TinyUSB 要的那层 pico-sdk
   形状的门面，都 vendored 在 `third_party/` 和 `board/` 里。**加一块板子是加一个
@@ -22,7 +22,7 @@
 - 通过tosput命令+串口传到内置的littlsfs文件系统，然后直接通过shell运行。**不需
   要外部工具链**：（toscc 编译的代码比 clang 大一些，大约1.3倍的体积；这没关系
   ——发布镜像和预编译的程序继续用 clang，toscc 负责快速单文件开发。）
-- **一套内核、一套用户态、12 个目标**——包括同一颗 RP2350 硅片上的两种指令集，
+- **一套内核、一套用户态、18 个目标**——包括同一颗 RP2350 硅片上的两种指令集，
   以及一台 PC。
 - **小到能读完**——内核约 70 KiB flash、约 45 KiB RAM，整个系统是一个下午能从头
   读到尾的仓库。
@@ -53,10 +53,10 @@ blob。
   flash 停核握手、每核 SCB/MPU 状态。
 - **无 MMU 的用户态隔离**——每个任务一个窗口（镜像 + 栈 + 护栏洞），由 PMSAv8
   （M33）、PMP TOR（C3）、PMP NAPOT（Hazard3）或软件栈哨兵（M0+、x86）保证。
-  粒度 4 KiB：小工具 16 KiB，`msh` 也是 16 KiB。
-- **一套真用户态**——从 littlefs 加载的 PIE ELF：`msh` 加带管道/重定向的 `sh`，
+  粒度 4 KiB：小工具 16 KiB。
+- **一套真用户态**——从 littlefs 加载的 PIE ELF：带管道/重定向的 `sh`，
   40 多个工具（`ls dd df free ps cat wc edit gpio adc pwm spi i2c dma pio crash deep
-  piperace`），一个 Python 解释器（`py`），以及线程、管道、邮箱、信号的示例。
+  piperace`），以及线程、管道、邮箱、信号的示例。（`msh` 源码已冻结；`py` 不进默认镜像。）
 - **可保留的文件系统**——flash / ATA / 内嵌三种后端上的 littlefs 2.x，驱动前有
   块缓存；C3 上还有**一体刷机镜像**（`esptool write-flash 0x0` 一次写完）。
 - **接口**——devfs（`/dev/gpio4`、`/dev/lcd0`…）配 `ioctl` 设备模型、procfs
@@ -89,8 +89,8 @@ python scripts/esp-c3/flash.py --full -p /dev/ttyACM0
 go run ./cmd/tostest smoke -target rv32
 ```
 
-起来的是 `msh`，可以试 `ls`、`cat readme.txt`、`ps`、`free`、`echo hi > /f`、
-`cat /f | wc`、`deep 3`、`prot stack`、`py demo.py`。
+起来的是 `sh`，可以试 `ls`、`cat readme.txt`、`ps`、`free`、`echo hi > /f`、
+`cat /f | wc`、`deep 3`、`prot stack`。
 
 ## 快速循环（不重刷镜像）
 
@@ -108,6 +108,17 @@ CRC32），所以任何有控制台的板子都能用，内核侧只需要 `ttyr
 协议反着跑，`tosstudio` 的 "Get" 就是这样下载文件的。帧格式以及"为什么
 没有硬件流控的 UART 上停等是必须的"见
 [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md)。
+
+## 桌面循环：tosstudio + csc / rvm / rcc
+
+[tosstudio](https://github.com/yafengabc/tosstudio) 把同一条循环放进一个窗口：
+连上控制台，打开 littlefs 里的 `.c`，**F5** 调板上的 `csc`，**F6** 用 `rvm`
+解释，**F7** 用 `rcc` 生成原生码并运行；**Save**/**Get** 走 `xfer put/get`，
+不重刷镜像就能双向传文件。
+
+0.6 的发布镜像已经带 `csc`/`rvm`/`rcc`（板级配置默认 `rir`）和 `xfer`，
+不需要宿主编译器。exe 从
+[tosstudio Releases](https://github.com/yafengabc/tosstudio/releases) 下载。
 
 上一次 `tos build` 的功能宏（`TOS_KTHREADS`、`TOS_MAILBOX`、`TOS_NET` 等）会
 自动复用；构建配置打开 kthread 时，运行时会一起链接。clang 生成的目标码仍比
@@ -138,6 +149,7 @@ PIO 17/17；RP2040 1000 轮 `dd`+`rm`。
 | [`docs/SHELL-GUIDE.md`](docs/SHELL-GUIDE.md) | shell、工具与用户态 API |
 | [`docs/PIO.md`](docs/PIO.md) | PIO 装载器与控制台用法 |
 | [`docs/CI.md`](docs/CI.md) | 镜像、发布、QEMU 门禁、工具链固定 |
+| [`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md) | `csc` / `rvm` / `rcc` 与 tosstudio 循环 |
 | [`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md) | **现在**还开着什么 |
 | [`docs/HISTORY.md`](docs/HISTORY.md) | 所有已关闭的条目，以及关掉它的那次实测 |
 | [`docs/NUTTX-COMPARE.md`](docs/NUTTX-COMPARE.md) | 与 NuttX/Zephyr 的对照笔记 |
@@ -148,7 +160,7 @@ PIO 17/17；RP2040 1000 轮 `dd`+`rm`。
   一样）；
 - **Cortex-M33 的 `deep 6`** 仍会 fault：异常入口需要在栈下面有一块可写着陆区，而
   护栏洞只留了 2.5 KiB；
-- **RP2040 的 USB CDC** 还在调试，串口是进系统的路；
+- **RP2040 的 USB CDC** 需要置位 DTR；0.6 已用单一有序 TX 环，UART0 仍可作为第二控制台；
 - 任何地方都没有 MMU："保护"指每任务一个窗口，不是虚拟内存。
 
 ## 仓库结构
@@ -158,7 +170,7 @@ kernel/     调度、进程、tty/控制台、littlefs 胶水、devfs、procfs
 arch/       x86 / rv32 / arm 端口（trap 入口、用户态、PMP/MPU）
 board/      每块板一个目录：时钟、控制台、布局、flash
 drivers/    uart、gpio、adc、pwm、spi、i2c、dma、pio、usb、wifi、显示
-user/       用户态：msh、sh、40+ 工具、libc、一个 Python 解释器
+user/       用户态：sh、40+ 工具、libc（msh 源码已冻结；py 不进默认镜像）
 cmd/        tos（构建/烧写/打包）与 tostest（QEMU 测试台）
 internal/   构建系统、镜像打包、文件系统镜像生成
 docs/       设计、指南，以及 open/history 两份日志
