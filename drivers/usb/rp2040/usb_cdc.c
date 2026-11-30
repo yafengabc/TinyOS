@@ -29,6 +29,7 @@
 #include "arm_memmap.h"
 #include "scs.h"
 #include "usb_cdc.h"
+#include "cpu.h"
 
 #include "tusb.h"
 #include "device/usbd_pvt.h"
@@ -680,67 +681,78 @@ static void usb_rxq_fill(void)
  * drain works from a snapshot, so a producer that keeps writing - including
  * putc called from inside the pump - only ever defers bytes to the next
  * pass. */
-#if defined(TOS_MAX_CPUS) && TOS_MAX_CPUS > 1
-#define USB_TX_CORES 2
-#else
-#define USB_TX_CORES 1
-#endif
-/* Bytes buffered per core: one pump pass (the tick moves up to this much per
- * millisecond).  The writer is paced, not the ring enlarged - board/rpi-pico
- * implements plat_console_can_take(), so console_write_some() returns a short
- * count when the ring is full and write_all() yields, exactly like the RP2350.
- * Same size as that port and for the same reason: the ring is a cushion
- * between two 1 ms pumps, not a place to park a file.  (It was 1536 for a
- * while, sized to swallow `cat /readme.txt` un-paced - which only holds until
- * the next file is bigger.)
+/* Bytes the console has written, waiting for the state machine.
+ *
+ * putc is called from the tick, the echo path and hardware paths, always with
+ * interrupts masked.  It must not take the USB lock (the other core can hold
+ * it for a whole state-machine pass) and must not enter TinyUSB.
+ *
+ * One ring, not one per core: a per-core ring is drained in a fixed core
+ * order, so a prompt enqueued after a program's last line can overtake it
+ * ("tos>done" on SMP, which also makes a prompt-terminated test read stop
+ * before the tail of `ls`).  The producer takes only tx_lock; the pump takes
+ * tx_lock while it already holds the USB lock, so the order is USB -> tx and
+ * no path goes the other way.  IRQs are masked while tx_lock is held so the
+ * tick cannot re-enter it on this core; the other core spins for the few
+ * instructions of an append.
+ *
+ * 1 KiB covers a burst while the pump is between passes.  The writer is paced,
+ * not the ring enlarged - board/rpi-pico implements plat_console_can_take(),
+ * so console_write_some() returns a short count when the ring is full and
+ * write_all() yields, exactly like the RP2350.  A full ring drops the byte,
+ * which is the console contract.
  *
  * Fault and panic reports do not come through here at all: the M0+ runs
  * HardFault above every interrupt, so nothing could drain them while the
  * handler printed; plat_console_mirror() sends those reports to UART0 only. */
-#define USB_TX_Q 256
-static volatile uint8_t  usb_txq[USB_TX_CORES][USB_TX_Q];
-static volatile uint16_t usb_txq_head[USB_TX_CORES], usb_txq_tail[USB_TX_CORES];
+#define USB_TX_Q 1024
+static volatile int      tx_lock;
+static volatile uint8_t  usb_txq[USB_TX_Q];
+static volatile uint16_t usb_txq_head, usb_txq_tail;
 
-/* 1 = stored, 0 = the ring is full. */
-static int usb_txq_put(uint32_t id, uint8_t c)
+/* 1 = stored, 0 = the ring is full.  Caller holds tx_lock. */
+static int usb_txq_put(uint8_t c)
 {
-    uint16_t h, n;
+    uint16_t h = usb_txq_head;
+    uint16_t n = (uint16_t)((h + 1u) % USB_TX_Q);
 
-    if (id >= USB_TX_CORES)
-        id = 0;                         /* a core with no ring of its own */
-    h = usb_txq_head[id];
-    n = (uint16_t)((h + 1u) % USB_TX_Q);
-
-    if (n == usb_txq_tail[id])
+    if (n == usb_txq_tail)
         return 0;
-    usb_txq[id][h] = c;
+    usb_txq[h] = c;
     __asm__ volatile("dmb" ::: "memory");   /* the byte before the head */
-    usb_txq_head[id] = n;
+    usb_txq_head = n;
     return 1;
 }
 
-/* Move queued bytes into TinyUSB.  Lock held, core 0.  tud_cdc_write_flush()
- * hands what is queued to the endpoint and never waits for the host, so this
- * stays bounded. */
+static int usb_txq_room(void)
+{
+    uint16_t h = usb_txq_head, t = usb_txq_tail;
+
+    return (int)((USB_TX_Q - 1u) -
+                 (uint16_t)((h + USB_TX_Q - t) % USB_TX_Q));
+}
+
+/* Move queued bytes into TinyUSB.  The USB lock is held (core 0); tx_lock is
+ * nested inside it.  tud_cdc_write_flush() hands what is queued to the
+ * endpoint and never waits for the host, so this stays bounded. */
 static void usb_txq_drain(void)
 {
     uint32_t moved = 0;
+    uint32_t irq = plat_irq_save();
 
-    for (uint32_t id = 0; id < USB_TX_CORES; id++) {
-        uint16_t h = usb_txq_head[id];          /* snapshot */
-
-        __asm__ volatile("dmb" ::: "memory");
-        while (usb_txq_tail[id] != h) {
-            if (!tud_cdc_write_available()) {
-                tud_cdc_write_flush();
-                if (!tud_cdc_write_available())
-                    break;                      /* host behind: keep the rest */
-            }
-            tud_cdc_write_char((char)usb_txq[id][usb_txq_tail[id]]);
-            usb_txq_tail[id] = (uint16_t)((usb_txq_tail[id] + 1u) % USB_TX_Q);
-            moved++;
+    plat_spin_acquire(&tx_lock);
+    while (usb_txq_tail != usb_txq_head) {
+        if (!tud_cdc_write_available()) {
+            tud_cdc_write_flush();
+            if (!tud_cdc_write_available())
+                break;                      /* host behind: keep the rest */
         }
+        tud_cdc_write_char((char)usb_txq[usb_txq_tail]);
+        usb_txq_tail = (uint16_t)((usb_txq_tail + 1u) % USB_TX_Q);
+        moved++;
     }
+    plat_spin_release(&tx_lock);
+    plat_irq_restore(irq);
     if (moved || tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE)
         tud_cdc_write_flush();
     g_usb_stat[3] += moved;
@@ -849,28 +861,26 @@ void usb_cdc_putc(char c)
     if (!g_hw_ready || !tud_mounted())
         return;
 
-    /* No lock, no TinyUSB, no waiting: append to this core's ring and let
-     * the pump move it out.  A full ring drops the byte and counts it; a
-     * caller that must not lose output gets a short write() and retries. */
-    if (!usb_txq_put((uint32_t)plat_cpu_id() & 1u, (uint8_t)c))
+    /* One short critical section: append to the shared ring; the pump moves
+     * it out.  IRQs are masked so this core's tick/echo cannot re-enter the
+     * lock.  A full ring drops the byte and counts it; a caller that must
+     * not lose output gets a short write() and retries. */
+    uint32_t irq = plat_irq_save();
+    plat_spin_acquire(&tx_lock);
+    if (!usb_txq_put((uint8_t)c))
         g_usb_stat[2]++;
+    plat_spin_release(&tx_lock);
+    plat_irq_restore(irq);
 }
 
 
 int usb_cdc_tx_room(void)
 {
-    uint32_t id;
-
     if (!g_hw_ready)
         return 0;
-    id = (uint32_t)plat_cpu_id() & 1u;
-    if (id >= USB_TX_CORES)
-        id = 0;
-    /* What this core's ring can still take, not TinyUSB's free space:
-     * reading the state machine's FIFO without the lock is what this design
-     * avoids, and the two differ by at most one pump pass. */
-    return (int)((USB_TX_Q - 1u) -
-                 ((usb_txq_head[id] + USB_TX_Q - usb_txq_tail[id]) % USB_TX_Q));
+    /* The ring, not TinyUSB's FIFO: the FIFO is the pump's state and is read
+     * under the USB lock.  A stale answer is at most one pump pass old. */
+    return usb_txq_room();
 }
 
 void usb_cdc_flush(void)
@@ -878,6 +888,10 @@ void usb_cdc_flush(void)
     uint32_t tok;
 
     if (!g_hw_ready)
+        return;
+    /* TinyUSB is core 0's; a flush on the other core leaves the bytes for the
+     * pump's next pass instead of touching the controller from here. */
+    if (plat_cpu_id() != 0)
         return;
     /* Callers include the panic path, which runs masked: take the section
      * only if it is free.  When the other core holds it the bytes are not
