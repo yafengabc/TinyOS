@@ -135,16 +135,15 @@ class Board:
 
     def write_paced(self, data, piece=None, gap=None):
         """Send a protocol line in small writes with tiny gaps.  Mirrors
-        sender.go: 128-byte pieces, because the native USB CDC console's
-        input ring is 256 bytes (255 usable) and a 256-byte burst drops its
-        last byte on every line.  A socket session has no baud rate, so QEMU
-        hands the whole write to the 16550 at once and its 16-byte FIFO
-        overruns on anything larger; 8-byte pieces keep the model alive (a
-        hardware UART is paced by the wire itself)."""
+        sender.go: an unbroken burst longer than the 128-byte RX FIFO used to
+        overrun before the interrupt-driven drain landed.  A socket session
+        has no baud rate, so QEMU hands the whole write to the 16550 at once
+        and its 16-byte FIFO overruns on anything larger; 8-byte pieces keep
+        the model alive (a hardware UART is paced by the wire itself)."""
         if piece is None:
-            piece = 8 if self.socket else 128
+            piece = 8 if self.socket else 256
         if gap is None:
-            gap = 0.005 if self.socket else 0.002
+            gap = 0.005 if self.socket else 0.001
         for off in range(0, len(data), piece):
             end = min(off + piece, len(data))
             self.s.write(data[off:end])
