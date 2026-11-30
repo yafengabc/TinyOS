@@ -277,13 +277,13 @@ static int as_int(py_value v, int32_t *out)
 static void out_str(const char *s)
 {
     if (s)
-        write(1, s, (int)strlen(s));
+        write_all(1, s, (int)strlen(s));
 }
 
 static void out_bytes(const char *s, uint32_t n)
 {
     if (s && n)
-        write(1, s, (int)n);
+        write_all(1, s, (int)n);
 }
 
 /* Build a string value from two pieces.  py_new_strn() allocates the bytes

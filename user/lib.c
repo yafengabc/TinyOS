@@ -314,7 +314,14 @@ void puts(const char *s)
 void putchar(int c)
 {
     char ch = (char)c;
-    write(1, &ch, 1);
+    /* console_write_some() returns 0 when the RP2 CDC ring is full so the
+     * caller can yield and let the 1 kHz pump drain it.  A raw write() here
+     * throws that byte away: `ls /bin` prints its two separating spaces with
+     * two putchar() calls, and both vanish when the ring fills between them
+     * ("screen  sh" -> "screensh") on CDC *and* UART0, since they share this
+     * console path.  write_all() retries, and the kernel's 250-tick cut-off
+     * keeps a host that never reads from wedging the writer. */
+    write_all(1, &ch, 1);
 }
 
 /* Print a signed decimal integer.  Builds the digits in a small stack

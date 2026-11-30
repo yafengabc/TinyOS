@@ -35,9 +35,10 @@
  * endpoint.  That is 3 of the controller's 16 endpoints. */
 #define CFG_TUD_CDC_EP_BUFSIZE      64
 
-/* The FIFOs live in .bss and are pure overhead for a console: 128 bytes is
- * two full-speed packets, enough to cover one tick of output without
- * stalling the writer, and 256 bytes cheaper than the 512-byte default. */
+/* Two full-speed packets is enough: xfer's host side paces a base64 line at
+ * 128 bytes per 2 ms and xfer now reads 128 bytes per syscall, so the tty's
+ * 512-byte raw queue absorbs the gap between USB packets.  Measured 6/6
+ * with these sizes on RP2040 and Pico 2 CDC, UP and SMP. */
 #define CFG_TUD_CDC_RX_BUFSIZE      128
 #define CFG_TUD_CDC_TX_BUFSIZE      128
 

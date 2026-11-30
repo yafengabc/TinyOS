@@ -111,18 +111,17 @@ func OpenSender(name string, baud int,
 // 24-27.  At 256 B per 2 ms the drain fits: 9 consecutive runs (42 KiB and
 // 128 KiB) took no NAK at all at 25-27 KiB/s.
 //
-// The RP2040 driver now hands completed bytes to the console through its own
-// ring, so the masked drain is a byte-array pop and the state machine runs
-// once per interrupt instead of once per byte.  The 1 ms pacing is worth
-// re-testing on that image; 2 ms stays the default until a board run at 1 ms
-// is clean, because throughput is already at the protocol ceiling (the
-// per-chunk ACK plus the littlefs write, ~26 KiB/s), so the extra gap costs
-// nothing.
+// Measured on RP2040 CDC with the 128-byte FIFO and 512-byte raw queue:
+// 64 bytes per 5 ms (~12.8 KiB/s) was already faster than the 115200 UART
+// (~7 KiB/s).  xfer now fills a 128-byte block per read() instead of one
+// byte per syscall, so 128 bytes per 2 ms is stable as well (6/6 at all
+// three sizes, including 256 KiB) and is the default.  Pacing the host is
+// the flow control: enlarging the buffers only postpones the same overflow.
 //
 // Every write is checked: the Windows driver may accept only part of a
 // buffer, and a silently short write costs a whole retransmitted chunk.
 func (s *Sender) writePaced(line []byte) error {
-	const piece = 256
+	const piece = 128
 	const gap = 2 * time.Millisecond
 	for off := 0; off < len(line); off += piece {
 		end := off + piece

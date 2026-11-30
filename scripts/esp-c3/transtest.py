@@ -144,15 +144,19 @@ class Board:
 
     def write_paced(self, data, piece=None, gap=None):
         """Send a protocol line in small writes with tiny gaps.  Mirrors
-        sender.go: an unbroken burst longer than the 128-byte RX FIFO used to
-        overrun before the interrupt-driven drain landed.  A socket session
-        has no baud rate, so QEMU hands the whole write to the 16550 at once
-        and its 16-byte FIFO overruns on anything larger; 8-byte pieces keep
-        the model alive (a hardware UART is paced by the wire itself)."""
+        sender.go: 128 bytes per 2 ms (~64 KiB/s) is the default now that
+        xfer reads a 128-byte block per syscall instead of one byte at a
+        time; the 128-byte CDC FIFO plus the tty's 512-byte raw queue keep
+        up at that cadence.  A socket session has no baud rate, so QEMU
+        hands the whole write to the 16550 at once and its 16-byte FIFO
+        overruns on anything larger; 8-byte pieces keep the model alive.
+        XFER_PIECE/XFER_GAP override the cadence for tests."""
         if piece is None:
-            piece = 8 if self.socket else 256
+            env_piece = int(os.environ.get("XFER_PIECE", "0"))
+            piece = env_piece if env_piece > 0 else (8 if self.socket else 128)
         if gap is None:
-            gap = 0.005 if self.socket else 0.001
+            env_gap = os.environ.get("XFER_GAP")
+            gap = float(env_gap) if env_gap else (0.005 if self.socket else 0.002)
         for off in range(0, len(data), piece):
             end = min(off + piece, len(data))
             self.s.write(data[off:end])
