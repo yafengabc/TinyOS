@@ -161,50 +161,26 @@ static uint32_t crc32_feed(uint32_t crc, const unsigned char *p, int n)
 
 /* Read one \n-terminated line in raw mode.  Returns the length without
  * the newline, or -1 if the line outran the buffer (lost bytes: the
- * caller answers NAK and the host retries the chunk).
- *
- * The bytes come in 128-byte reads, not one at a time.  UART at 115200 is
- * slow enough for a read(0, &c, 1) loop, but the native USB CDC console is
- * not line-rate limited: at 64 KiB/s a syscall per byte is the bottleneck,
- * the tty raw ring fills behind it and drops bytes.  A buffered read drains
- * the ring in chunks and is the same code on every console. */
-#define INBUF 128
-
-static unsigned char inbuf[INBUF];
-static int in_len, in_pos;
-
-static int xfer_getc(int *c)
-{
-    if (in_pos >= in_len) {
-        int n = read(0, inbuf, INBUF);
-
-        if (n <= 0) {
-            /* Nothing in the queue yet; the tick refills it.  A tight
-               loop here would burn the CPU the tty needs, so yield. */
-            yield();
-            return 0;
-        }
-        in_pos = 0;
-        in_len = n;
-    }
-    *c = inbuf[in_pos++];
-    return 1;
-}
-
+ * caller answers NAK and the host retries the chunk). */
 static int read_line(char *line)
 {
     int len = 0;
 
     for (;;) {
-        int c;
+        char c;
+        int n = read(0, &c, 1);
 
-        if (!xfer_getc(&c))
+        if (n <= 0) {
+            /* Nothing in the queue yet; the tick refills it.  A tight
+               loop here would burn the CPU the tty needs, so yield. */
+            yield();
             continue;
+        }
         if (c == '\n')
             return len;
         if (len >= LINE_MAX - 1)
-            return -1;       /* the sender retries; the tail resyncs as NAKs */
-        line[len++] = (char)c;
+            return -1;
+        line[len++] = c;
     }
 }
 
