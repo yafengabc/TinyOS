@@ -1516,3 +1516,27 @@ trap 不往用户 PSP 压帧，Hazard3 没有这个组合；M33 单核命中率�
 4. **板子专属的时序 bug 要有“可观测的边界”**：MSTKERR、pending exception、
    准备帧（`pc` 奇数）、stale pending-start word 都是可以打日志的点；把这
    四样做成一次调试镜像的固定 dump，下次少走两天。
+
+## 33. ATK 面板：raw 跳过镜像 + 脏行刷新的上板验收（2026-12-01）
+
+`f751ef5` 让 raw 模式（`xfer`、`edit`）不再逐字符镜像到面板；`92a3282` 把
+cooked 输出也改成影子网格 + 脏行位，`screen_tick()` 每 5 个 1 kHz tick 用
+`plat_display_row()` 刷一次脏行（`console_shutdown()` 再补一次）。
+QEMU 没有 ST7789，这两项只能上 ATK 验；本机没有 ATK 板（COM4 是 C3 的
+CH343），所以 T3 `NOT RUN`，证据卡
+[`2026-12-01-lcd-dirty-rows-qemu-c3-92a3282.md`](acceptance/2026-12-01-lcd-dirty-rows-qemu-c3-92a3282.md)。
+
+板上要跑（默认 `build all` 镜像即可）：
+
+```sh
+python scripts/rp2350/accept33.py --image atk-dnr2350am-smp \
+  --uf2 build/tinyos-atk-dnr2350am-smp.uf2      # 面板镜像开着跑一遍
+# xfer get 计时（raw 路径，不再画屏）：tosstudio -cli COM26 get，对比 0.6.0 的秒级/块
+# 交互观感：ls /bin、cat 大文件、edit、^C
+# panic 最后一屏：crash 后确认最后一行已经到面板
+```
+
+判据：`xfer get` 与 `put` 同量级（不再按字符计秒）；`cat`/粘贴/`edit` 不拖
+慢 tick（`uptime` 仍 1000 Hz、`piperace`/soak 不回归）；滚动不丢行；
+`screen mirror off` + `fb` 行为不变。结果写一张
+`docs/acceptance/2026-12-0X-lcd-dirty-rows-atk-<sha>.md` 并在本节链接。
