@@ -159,6 +159,10 @@ no READY from xfer: board's xfer speaks 512-byte chunks, this tool 1024
   所以已经跑到 **81%**。再往上只能改协议（窗口化，不等 ACK 连发）或换口。
 - 块尺寸是**发送端的选择**（`len` 字段自描述），接收端只受 `CHUNK`（1024）/
   `LINE_MAX`（1536）限制；再大要同步改 `user/xfer.c` 并重烧镜像。
+- **面板镜像在 raw 模式下自动跳过**：`xfer`（以及 `edit`）把控制台当字节流，
+  不是 teletype。以前 ATK 上 `lcdconsole` 开着时，每个 base64 字符都要画一个
+  LCD cell，1 KiB 的 `get` 块会慢到秒级；现在 cooked/交互输出仍然镜像，
+  raw 传输不再付这个代价。
 
 **未验证**：本机没有插原生 USB 口（只插了 CH343），所以 USJ 的两条中断路径
 （RX 中断、TX 环 + IN_EMPTY 中断）只做了代码级的对称实现，没在真机上跑到

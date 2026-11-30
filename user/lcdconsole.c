@@ -9,7 +9,8 @@
  * Handy around a framebuffer program: turn mirroring off first so the
  * shell prompt does not scroll the picture away, then draw with `fb`.
  * `screen mirror on|off` does the same thing; this command is the short
- * spelling, plus a status query. */
+ * spelling, plus a status query.  Raw-mode programs (xfer, edit) bypass
+ * the mirror automatically: their byte stream is not a teletype. */
 
 int main(int argc, char **argv)
 {

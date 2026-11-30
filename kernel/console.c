@@ -4,6 +4,7 @@
 #include "process.h"
 #include "cpu.h"
 #include "string.h"
+#include "tty.h"
 #include "plat/irq.h"
 
 /* Architecture independent console: formatting + routing to the platform's
@@ -64,7 +65,13 @@ static spin_t         out_lock = SPIN_INIT;
 static void con_putc(char c)
 {
     plat_console_putc(c);
-    screen_mirror_putc(c);
+    /* A raw-mode reader owns the byte stream (xfer's base64 lines, edit's
+     * screen).  Mirroring every byte to the panel is wrong there - the
+     * program is not drawing a teletype - and expensive: one SPI cell
+     * transaction per character turned a 1 KiB xfer chunk into seconds on
+     * the ATK panel.  Cooked/interactive output keeps the mirror. */
+    if (!tty_is_raw())
+        screen_mirror_putc(c);
 }
 
 static void out_char_as(char c, int who)
