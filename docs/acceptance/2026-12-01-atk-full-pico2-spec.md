@@ -108,6 +108,10 @@ xfer 的 GET 是板子持续输出的路径，刷屏把 write() 拖到 0.3 KiB/s
 **结论**：ATK 上跑 xfer 必须先 `lcdconsole off`；这是板级外设干扰，不是 xfer 或
 USB 驱动的缺陷，最终树 `84f883e` 不需要改。
 
+**后续（2026-12-01）**：该限制已在 `f751ef5`（`console: skip the LCD mirror while
+the tty is raw`）修复——raw 模式下不再镜像到面板，ATK 不必手工关屏。复测见
+[2026-12-01-atk-retest-f751ef5-lcd-raw.md](2026-12-01-atk-retest-f751ef5-lcd-raw.md)。
+
 ## 与 Pico 2 规格的对照
 
 | 项 | Pico 2 | ATK |
