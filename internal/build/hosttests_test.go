@@ -41,14 +41,17 @@ var hostHarnesses = []hostHarness{
 	{
 		// The panel text layer: tab expansion, wrapping, scrolling and the
 		// last-column TAB that lived forever on the ATK board (5260d28).
-		// The harness's stub panel counts cells and exits on a runaway, so
-		// that regression fails instead of hanging T0.
+		// Painting is deferred now (putc marks dirty rows, screen_flush
+		// sends them), so the harness flushes and counts rows.  The stub
+		// panel exits on a runaway, so the regression fails instead of
+		// hanging T0.
 		name: "screen_harness.c",
 		srcs: []string{"kernel/screen.c"},
 		shim: map[string]string{
 			"types.h": "#include <stdint.h>\n#include <stddef.h>\n",
-			"cpu.h":   "typedef int spin_t;\n#define SPIN_INIT 0\n" +
-				"void spin_lock(spin_t *s);\nvoid spin_unlock(spin_t *s);\n",
+			"cpu.h": "typedef int spin_t;\n#define SPIN_INIT 0\n" +
+				"void spin_lock(spin_t *s);\nvoid spin_unlock(spin_t *s);\n" +
+				"int spin_trylock(spin_t *s);\n",
 			// screen.c reaches the panel only through these (kernel/hwdev.h);
 			// the harness implements them.
 			"hwdev.h": "#include <stdint.h>\n" +

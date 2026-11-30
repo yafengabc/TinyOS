@@ -47,6 +47,19 @@ static int  inverted;
 static int  mirror_on;
 static int  ready;
 static char cells[SCREEN_MAX_ROWS][SCREEN_MAX_COLS];
+static uint32_t dirty_rows;      /* rows whose cells changed since the last paint */
+static unsigned flush_ticks;     /* tick divider for screen_tick() */
+
+static void mark_row(int row)
+{
+    if (row >= 0 && row < rows && row < 32)
+        dirty_rows |= 1u << row;
+}
+
+static void mark_all(void)
+{
+    dirty_rows = rows >= 32 ? 0xffffffffu : ((1u << rows) - 1u);
+}
 
 static void paint_cell(int col, int row)
 {
@@ -70,12 +83,6 @@ static void paint_row(int row)
             paint_cell(c, row);
 }
 
-static void paint_all(void)
-{
-    for (int r = 0; r < rows; r++)
-        paint_row(r);
-}
-
 static void clear_buffer(char fill)
 {
     for (int r = 0; r < rows; r++)
@@ -94,7 +101,7 @@ static void scroll_up(void)
     memmove(cells[0], cells[1], (size_t)(rows - 1) * SCREEN_MAX_COLS);
     for (int c = 0; c < cols; c++)
         cells[rows - 1][c] = ' ';
-    paint_all();
+    mark_all();
 }
 
 static void newline(void)
@@ -124,7 +131,7 @@ static void putc_locked(char c)
             cx = cols - 1;
         }
         cells[cy][cx] = ' ';
-        paint_cell(cx, cy);
+        mark_row(cy);
         return;
     }
     if (c == '\t') {
@@ -141,7 +148,7 @@ static void putc_locked(char c)
         c = '?';         /* the font is ASCII; show a marker, not garbage */
 
     cells[cy][cx] = c;
-    paint_cell(cx, cy);
+    mark_row(cy);
     if (++cx >= cols)
         newline();
 }
@@ -217,6 +224,7 @@ void screen_clear(uint16_t color)
     spin_lock(&lock);
     bg = color;
     clear_buffer(' ');
+    dirty_rows = 0;
     cx = cy = 0;
     plat_display_clear(0, color);
     spin_unlock(&lock);
@@ -243,6 +251,49 @@ void screen_mirror_putc(char c)
     screen_putc(c);
 }
 
+/* Paint every row that changed since the last pass.  Called from the tick
+ * (screen_tick) and from console_shutdown, never from the console write
+ * path: putc only updates the shadow buffer and a dirty bit, so a writer
+ * never waits for SPI.  Holding the screen lock while paint_row queues its
+ * DMA is bounded - the CPU only queues the window, it does not poll the
+ * wire.
+ *
+ * Try, never wait: the tick must not spin behind a console writer on the
+ * other core, and console_shutdown runs while the machine is dying - if the
+ * fault left this lock held, waiting would trade a visible panic for a
+ * silent hang.  A skipped pass keeps the dirty bits, so the next tick
+ * retries. */
+void screen_flush(void)
+{
+    uint32_t d;
+    int r;
+
+    if (!ready)
+        return;
+    if (!spin_trylock(&lock))
+        return;
+    d = dirty_rows;
+    dirty_rows = 0;
+    for (r = 0; r < rows; r++)
+        if (d & (1u << r))
+            paint_row(r);
+    spin_unlock(&lock);
+}
+
+/* Coalesce bursts: a row is at most ~0.8 ms of DMA, and repainting one row
+ * for every typed character would be worse than the old cell paint.  Five
+ * ticks (5 ms at the 1 kHz tick) keeps typing snappy and turns a `cat` or a
+ * paste into one row transaction instead of one per character. */
+void screen_tick(void)
+{
+    if (!ready || !dirty_rows)
+        return;
+    if (++flush_ticks < 5)
+        return;
+    flush_ticks = 0;
+    screen_flush();
+}
+
 void screen_cursor(int col, int row)
 {
     if (!ready)
@@ -267,7 +318,7 @@ void screen_colors(uint16_t f, uint16_t b)
     spin_lock(&lock);
     fg = f;
     bg = b;
-    paint_all();
+    mark_all();
     spin_unlock(&lock);
 }
 
@@ -280,7 +331,7 @@ void screen_invert(int on)
         return;
     spin_lock(&lock);
     inverted = on != 0;
-    paint_all();
+    mark_all();
     spin_unlock(&lock);
 }
 
@@ -297,6 +348,8 @@ int  screen_rows(void) { return 0; }
 void screen_mirror(int on) { (void)on; }
 int  screen_mirror_on(void) { return 0; }
 void screen_mirror_putc(char c) { (void)c; }
+void screen_flush(void) { }
+void screen_tick(void) { }
 void screen_cursor(int col, int row) { (void)col; (void)row; }
 int  screen_cursor_col(void) { return 0; }
 int  screen_cursor_row(void) { return 0; }

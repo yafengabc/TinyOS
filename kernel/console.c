@@ -120,6 +120,7 @@ void console_adopt_line(void)
 void console_shutdown(void)
 {
     plat_console_flush();
+    screen_flush();
     plat_irq_disable();
 }
 

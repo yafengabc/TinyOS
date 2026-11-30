@@ -114,6 +114,9 @@ int  screen_mirror_on(void);
  * what console.c calls from out_char(), so it must not block on anything
  * but the panel itself and must never print. */
 void screen_mirror_putc(char c);
+/* Paint the rows marked dirty by putc; called from the tick and shutdown. */
+void screen_flush(void);
+void screen_tick(void);
 
 /* Cursor, colours and inverse video, the parts LCD_OP_* exposes. */
 void screen_cursor(int col, int row);

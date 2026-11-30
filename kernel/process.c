@@ -5,6 +5,7 @@
 #include "elf.h"
 #include "ramdisk.h"
 #include "console.h"
+#include "hwdev.h"
 #include "string.h"
 #include "heap.h"
 #include "mem_domain.h"
@@ -1623,6 +1624,7 @@ void process_tick(regs_t *r)
     if (cpu_id() == 0) {
         tty_poll();
         console_echo_tick();
+        screen_tick();
         process_console_kick();
 
         /* Control characters act on the foreground task - whoever is blocked

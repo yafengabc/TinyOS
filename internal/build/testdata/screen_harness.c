@@ -10,6 +10,14 @@
  * The stub panel counts every painted cell and exits the moment one case goes
  * over budget, so that regression fails fast instead of hanging the test.
  *
+ * Painting itself is deferred now: putc_locked() only writes the shadow grid
+ * and sets a dirty bit; screen_flush() (called from the tick, and here
+ * explicitly) sends each dirty row as one plat_display_row() window.  So a
+ * case asserts cursor movement after the put(s), then counts *rows* after a
+ * flush, not cells.  A runaway tab would show up as an unbounded cursor walk
+ * and, if the code ever loops, as a go-test timeout; the tab expansion itself
+ * is a counted loop, not a column comparison.
+ *
  * The Go side (internal/build/hosttests_test.go) compiles this against the
  * real screen.c and requires exit status 0 plus "screen ok" in the output.
  */
@@ -23,6 +31,8 @@
 /* Public API of the module under test. */
 int  screen_init(void);
 void screen_putc(char c);
+void screen_flush(void);
+void screen_tick(void);
 void screen_cursor(int col, int row);
 int  screen_cursor_col(void);
 int  screen_cursor_row(void);
@@ -134,6 +144,7 @@ int plat_display_backlight_get(int idx)
 /* Single-threaded host: the lock is a no-op. */
 void spin_lock(spin_t *s) { (void)s; }
 void spin_unlock(spin_t *s) { (void)s; }
+int  spin_trylock(spin_t *s) { (void)s; return 1; }
 
 /* ---- cases -------------------------------------------------------------- */
 
@@ -149,52 +160,89 @@ int main(void)
 
     /* A tab at column 0 fills to the first stop. */
     screen_cursor(0, 0);
-    paints = 0;
+    paints = rows_painted = 0;
     screen_putc('\t');
     check(screen_cursor_col() == 4 && screen_cursor_row() == 0, "tab at 0 lands on 4");
-    check(paints == 4, "tab at 0 paints 4 cells");
+    check(rows_painted == 0, "putc defers painting to the flush");
+    screen_flush();
+    check(rows_painted == 1, "tab at 0 flushes the one row it touched");
 
     /* Mid-line: 37 -> 40 wraps to the next row. */
     screen_cursor(37, 0);
-    paints = 0;
+    paints = rows_painted = 0;
     screen_putc('\t');
-    check(paints == 3, "tab at 37 paints 3 cells");
     check(screen_cursor_col() == 0 && screen_cursor_row() == 1, "tab at 37 wraps");
+    screen_flush();
+    check(rows_painted == 1, "tab at 37 flushes the row it wrote, not the new one");
 
     /* The regression: the last column.  One cell fits, then the wrap must
      * stop the expansion.  Before 5260d28 this painted until the watchdog. */
     screen_cursor(COLS - 1, 2);
-    paints = 0;
+    paints = rows_painted = 0;
     screen_putc('\t');
-    check(paints == 1, "tab at the last column paints one cell");
     check(screen_cursor_col() == 0 && screen_cursor_row() == 3,
           "tab at the last column wraps to the next row");
-    if (paints > 4)
-        fail("tab at the last column expanded more than one stop");
+    screen_flush();
+    check(rows_painted == 1, "tab at the last column flushes one row");
 
-    /* Last row: the wrap scrolls; it must stay bounded and keep the cursor
-     * on the last row. */
+    /* Last row: the wrap scrolls, so every row changes and the flush paints
+     * the whole screen once - through the row hook, not cell by cell. */
     screen_cursor(COLS - 1, ROWS - 1);
-    paints = 0;
-    rows_painted = 0;
+    paints = rows_painted = 0;
     screen_putc('\t');
     check(screen_cursor_row() == ROWS - 1, "tab on the last row keeps the row");
-    check(rows_painted == ROWS, "scroll repaints every row once");
-    if (paints > 4)
-        fail("tab on the last row expanded more than one stop");
+    check(rows_painted == 0, "a scroll is deferred too");
+    screen_flush();
+    check(rows_painted == ROWS, "scroll flushes every row once");
+    check(paints == 0, "rows go out through the row hook, not cell by cell");
 
-    /* Ordinary text still advances, and a newline still wraps. */
+    /* Ordinary text still advances, reaches the panel on flush, and a
+     * newline still wraps. */
     screen_cursor(0, 4);
+    paints = rows_painted = 0;
     screen_putc('x');
     check(screen_cursor_col() == 1, "a character advances the cursor");
+    screen_flush();
+    check(rows_painted == 1, "one character flushes one row");
+    check(grid[4][0] == 'x', "the flushed row carries the character");
+
+    screen_cursor(0, 4);
     screen_putc('\n');
     check(screen_cursor_col() == 0 && screen_cursor_row() == 5, "newline wraps");
+
+    /* Backspace blanks the cell it leaves and repaints only that row. */
+    screen_cursor(5, 7);
+    screen_putc('q');
+    screen_flush();
+    check(grid[7][5] == 'q', "the character is on the row");
+    paints = rows_painted = 0;
+    screen_putc('\b');
+    check(screen_cursor_col() == 5, "backspace moves left");
+    screen_flush();
+    check(rows_painted == 1, "backspace flushes one row");
+    check(grid[7][5] == ' ', "backspace blanks the cell it left");
 
     /* Backspace at (0,0) must not underflow. */
     screen_cursor(0, 0);
     screen_putc('\b');
     check(screen_cursor_col() == 0 && screen_cursor_row() == 0,
           "backspace at 0,0 stays at 0,0");
+    screen_flush();
+
+    /* The tick coalesces: four ticks after a change paint nothing, the fifth
+     * flushes the row once, and a clean screen never repaints. */
+    screen_cursor(2, 8);
+    screen_putc('k');
+    paints = rows_painted = 0;
+    for (int i = 0; i < 4; i++)
+        screen_tick();
+    check(rows_painted == 0, "the tick waits for the divider");
+    screen_tick();
+    check(rows_painted == 1, "the fifth tick flushes the dirty row once");
+    check(grid[8][2] == 'k', "the tick's flush carries the character");
+    screen_tick();
+    check(rows_painted == 1, "a clean screen is not repainted");
+    check(paints == 0, "every flush used the row hook");
 
     if (failures) {
         printf("FAIL %d case(s)\n", failures);

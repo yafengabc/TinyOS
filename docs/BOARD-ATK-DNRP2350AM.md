@@ -120,8 +120,16 @@ int plat_display_backlight(int idx, int on);
 
 `kernel/console.c` 的 `con_putc()` 是内核里字符的唯一出口：UART 收到什么，
 屏上也写什么，包括按键回显。默认开启，`screen mirror off` 可以关掉。
-代价是每个字符多约 150 µs，`cat` 大文件会明显变慢——这是「把屏当终端」的
-真实成本，不是 bug。
+
+写字符本身不再碰 SPI：`screen_putc()` 只更新 640 B 影子网格并置脏行位，
+`screen_tick()` 在 1 kHz tick 里每 5 个 tick（约 5 ms）把脏行各发一次
+`plat_display_row()`。一行只花一个窗口 + 一次 DMA（约 0.8 ms 总线时间），
+所以 `cat`、粘贴和 `edit` 的屏上开销从“每字符一次 cell 事务”降到“每行一次”；
+滚动把全部行标脏，下一拍整屏刷一次。
+
+raw 模式（`xfer` 的 base64 行、`edit` 的整屏字节流）**不镜像**：那是程序的
+字节流，不是 teletype，逐字符画屏既没有意义又慢——ATK 上 1 KiB 的
+`xfer get` 块曾被这个镜像拖到秒级。cooked/交互输出仍然镜像。
 
 ### 用户态
 
