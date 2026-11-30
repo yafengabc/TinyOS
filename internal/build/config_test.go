@@ -32,7 +32,7 @@ func TestConfigRejectsInvalidValues(t *testing.T) {
 }
 
 // The release image is the one users flash.  xfer is the console file mover
-// tosput and tosedit drive to read and write a file; excluding it (as 79b9aad
+// tosput and tosstudio drive to read and write a file; excluding it (as 79b9aad
 // did by accident with rx, issue #81) makes every upload fail on a release
 // image.
 func TestReleaseConfigKeepsXfer(t *testing.T) {
@@ -41,7 +41,7 @@ func TestReleaseConfigKeepsXfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.UserExclude["xfer"] {
-		t.Fatal("configs/release.conf excludes xfer: tosput/tosedit cannot move files on a release image")
+		t.Fatal("configs/release.conf excludes xfer: tosput/tosstudio cannot move files on a release image")
 	}
 }
 

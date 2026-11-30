@@ -123,7 +123,7 @@ tos> foo
 `tosput` speaks the same line protocol as the on-board `xfer put` (raw mode,
 stop-and-wait, CRC32 over what reached flash), so it works on any board with a
 console and needs no kernel support beyond `ttyraw()`. `xfer get` runs the
-same thing the other way, which is how `tosedit` downloads a file. See
+same thing the other way, which is how `tosstudio` downloads a file. See
 [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) for the frame format and why
 stop-and-wait is mandatory on a UART with no flow control.
 

@@ -105,7 +105,7 @@ tos> foo
 
 `tosput` 和板上的 `xfer put` 说同一套行协议（raw 模式、停等流控、对**落盘字节**算
 CRC32），所以任何有控制台的板子都能用，内核侧只需要 `ttyraw()`。`xfer get` 把同一套
-协议反着跑，`tosedit` 的 "Get" 就是这样下载文件的。帧格式以及"为什么
+协议反着跑，`tosstudio` 的 "Get" 就是这样下载文件的。帧格式以及"为什么
 没有硬件流控的 UART 上停等是必须的"见
 [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md)。
 

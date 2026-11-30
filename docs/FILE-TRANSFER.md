@@ -1,7 +1,7 @@
-# 通过控制台传文件：tosput / tosedit + xfer
+# 通过控制台传文件：tosput / tosstudio + xfer
 
 一台只有一根 USB 线的板子怎么把文件放进 littlefs？答案是走控制台：宿主的
-GUI 工具（`tools/tosput`、`tosedit`）和板上的程序（`user/xfer.c`，镜像里叫
+GUI 工具（`tools/tosput`、`tosstudio`）和板上的程序（`user/xfer.c`，镜像里叫
 `bin/xfer`）说同一种行协议。零内核改动——raw 模式（`ttyraw()`，`edit` 已经在
 用）就是全部的内核依赖。
 
@@ -19,13 +19,13 @@ xfer /path           等同于 put（旧命令行兼容）
 tosput-gui.exe         GUI：选串口、选文件、Send
 tosput COM13 a.bin /a.bin         同一协议的命令行版（测试/脚本用）
 
-tosedit 工具栏 "Get"               把板上文件存到 PC（另存对话框选本地名）
-tosedit -cli COM13 get /a.bin a.bin
-tosedit -cli COM13 put a.bin /a.bin
+tosstudio 工具栏 "Get"               把板上文件存到 PC（另存对话框选本地名）
+tosstudio -cli COM13 get /a.bin a.bin
+tosstudio -cli COM13 put a.bin /a.bin
 ```
 
 宿主发送时先试 `xfer put`；如果板子回 `exec: 'xfer' not found`（改名前的
-镜像只有 `rx`），`tosput`/`tosedit` 自动退回旧命令 `rx /path`，所以旧镜像
+镜像只有 `rx`），`tosput`/`tosstudio` 自动退回旧命令 `rx /path`，所以旧镜像
 仍然可以被更新。反向的 `get` 只存在于新镜像。
 
 ## 协议
