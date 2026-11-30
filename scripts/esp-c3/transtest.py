@@ -32,7 +32,13 @@ cross-checks both of those.
     scripts/esp-c3/transtest.py COM4
     scripts/esp-c3/transtest.py COM4 --sizes 1024,16384,65536
     scripts/esp-c3/transtest.py COM4 --no-reset      # board already booted
+    scripts/esp-c3/transtest.py COM29 --dtr --no-reset   # RP2040/Pico 2 CDC
     scripts/esp-c3/transtest.py socket://127.0.0.1:5599 --no-reset   # QEMU
+
+DTR matters: on the native USB CDC console a low DTR reads as "no host" and
+the board drops its console output (READY/ACK/DONE all vanish).  The C3
+devkit's CH343 instead wires DTR/RTS to the auto-download circuit, which is
+why the default is low and CDC ports must pass --dtr.
 
 The board must be flashed with a TinyOS image that contains bin/xfer in its
 littlefs ramdisk (rebuild with: go run ./cmd/tos build -target esp32c3-generic).
@@ -79,7 +85,7 @@ def b64_raw(b):
 
 
 class Board:
-    def __init__(self, port, baud=115200):
+    def __init__(self, port, baud=115200, dtr=False):
         # pyserial's URL form also accepts a QEMU chardev:
         #   socket://127.0.0.1:5599
         if "://" in port:
@@ -89,7 +95,10 @@ class Board:
             self.s = serial.Serial(port, baud, timeout=0.1)
             self.socket = False
         try:
-            self.s.dtr = False
+            # DTR low means "no host" to the native USB CDC console, which
+            # then drops output.  The C3 devkit's CH343 needs it low (it is
+            # wired to the auto-download circuit), hence the flag.
+            self.s.dtr = bool(dtr)
             self.s.rts = False
         except (AttributeError, OSError):
             pass                     # socket:// has no modem lines
@@ -327,6 +336,9 @@ def main():
     ap.add_argument("--remote", default="/transtest.bin",
                     help="remote path the board writes to")
     ap.add_argument("--no-reset", action="store_true")
+    ap.add_argument("--dtr", action="store_true",
+                    help="assert DTR: required on the native USB CDC console, "
+                         "where DTR low makes the board drop console output")
     args = ap.parse_args()
 
     try:
@@ -337,7 +349,7 @@ def main():
     if not sizes:
         sizes = [1024]
 
-    b = Board(args.port)
+    b = Board(args.port, dtr=args.dtr)
     if not args.no_reset:
         b.reset()
         boot = b.read_until_prompt(25.0)
