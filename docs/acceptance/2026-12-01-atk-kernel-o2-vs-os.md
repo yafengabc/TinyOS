@@ -3,6 +3,7 @@
 ```text
 commit:            0c32ffe（源码不变，只改 targets/atk-dnr2350am-smp.conf 的 opt）
 change:            内核 opt = -Os → -O2；user_opt 两版都是 -O2
+                   （M33 SMP 与 RV32 SMP 各做一遍，RV32 结果见「补充」一节）
 baseline:          0c32ffe 默认镜像（内核 -Os）
 target/config:     atk-dnr2350am-smp，build all 默认镜像
 board/port/image:  ATK-DNRP2350AM；CDC COM26（2E8A:000A）
@@ -33,20 +34,44 @@ toolchain:         go 1.27.1；clang 23.1.4（thumbv8m.main）
 | **内核 text** | **105694 B** | **146740 B** | **+41 KB（+38.8%）** |
 | 内核 bss | 137768 B | 137768 B | 不变 |
 
+## 补充：RV32 SMP 同口径对照（同日补测）
+
+M33 的结果出来后，按同样方式对 `atk-dnr2350am-rv32-smp` 做了一遍（`opt = -Os` →
+`-O2`，`user_opt` 两版都是 `-O2`）：
+
+| 指标 | 内核 `-Os` | 内核 `-O2` | 变化 |
+|---|---|---|---|
+| CoreMark | 461 iter/s | 461 | **0** |
+| smpbench single | 208 ms | 215 ms | +3.4% |
+| smpbench speedup | 1.92x | 1.92x | — |
+| `piperace 1 256` | 103 ms / 2485 | **85 ms / 3011** | **−17.5%** |
+| `mbench pipe` 1 MiB | 19 ms / 53894 | 27 ms / 37925 | **+42.1%（变慢）** |
+| memcpy 2 MiB | 5 ms / 409600 | 8 ms / 256000 | **+60%（变慢）** |
+| memset 2 MiB | 4 ms / 512000 | 5 ms / 409600 | +25%（变慢） |
+| memmove 2044 KiB | 5 ms / 408800 | 8 ms / 255500 | **+60%（变慢）** |
+| `fsbench` 512 KiB | 54–56 ms / 9142–9481 | 69 ms / 7420 | **+23%（变慢）** |
+| 内核 text | 107080 B | 127610 B | **+20530 B（+19.2%）** |
+
+**RV32 的 `-O2` 反而更慢，且两次复测完全一致**（mem 8 ms、`mbench pipe` 27 ms、
+fs 69 ms；`-Os` 侧同样复测稳定在 5 ms / 54 ms）。用户态代码两版相同，所以差异只能
+来自系统层：内核体积 107 → 127 KB 改变了 flash 布局 / ramdisk 位置 / XIP cache 行为。
+**结论与 M33 相反：RV32 不建议开 `-O2`**，机理待用 objdump 与 padding A/B 单独定位。
+
 ## 结论
 
-1. **内核 `-O2` 的收益集中在走内核代码的路径**：pipe 一次拷贝翻倍（89→41 ms），
+1. **M33 的内核 `-O2` 收益集中在走内核代码的路径**：pipe 一次拷贝翻倍（89→41 ms），
    `piperace` 少 28%，`fsbench` 少 15%，CoreMark +4.7%，smpbench 单核少 7 ms。
-   这些是 `kernel/pipe.c`、镜像层、调度/系统调用被 `-O2` 展开的结果。
-2. **`memcpy`/`memset` 完全不受影响**（13→14 ms、9→10 ms，属噪声波动）——它们是
-   用户态 `user/lib.c` 的函数，两版都是 `-O2`。所以 **M33 的拷贝慢不是 `-Os` 造成的**，
-   M33(157 MB/s) 与 RV32(409 MB/s) 的 2.6× 差距要往 ISA/代码生成或其他地方找，
-   不是这个开关能解决的。
+   这些是 `kernel/pipe.c`、镜像层、调度/系统调用被 `-O2` 展开的结果。**RV32 上没有
+   这个收益**，只有 `piperace` 变快（−17.5%），`mbench pipe` 反而慢 42%。
+2. **M33 上 `memcpy`/`memset` 完全不受影响**（13→14 ms、9→10 ms，噪声波动）——它们是
+   用户态 `user/lib.c`，两版都是 `-O2`。但 **RV32 上同一份用户代码却慢了 60%**
+   （5→8 ms），说明这部分还受系统层（内核体积 → flash 布局 / XIP cache）影响，
+   不能只用优化等级解释，也不能据此认定 M33 的拷贝慢是 `-Os` 造成的。
 3. **代价是内核 text +41 KB（+38.8%）**。ATK 的 flash 是 4 MiB、内核只有 100–150 KB，
    空间上完全放得下；但如果目标是压 `-Oz`/小镜像，`-O2` 会明显反向。
-4. 真正的取舍：**pipe/fs 类是常走路径，2 倍值得那 41 KB；拷贝本身没变**。要不要改
-   target 默认值属于策略决定，我没有动仓库里的 `targets/*.conf`（实验后已恢复
-   `opt = -Os`，工作区干净）。
+4. 真正的取舍（**M33 限定**）：pipe/fs 是常走路径，2 倍值得那 41 KB；RV32 上 `-O2`
+   全面变慢，建议保持 `-Os`。要不要改 target 默认值属于策略决定，我没有动仓库里的
+   `targets/*.conf`（实验后已恢复 `opt = -Os`，`build all` 18/18，工作区干净）。
 
 ## 复现
 
