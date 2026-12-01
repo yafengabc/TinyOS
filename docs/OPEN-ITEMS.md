@@ -1698,4 +1698,16 @@ dump：`sp=exc=lr=0x2001058c`（`proc_lock` 地址）、`cfsr=0x8200` MSTKERR、
 try-gate，**第三条**）**仍未修复，保持 OPEN**。screen try-lock 修复本身有效
 且保留（消除一条独立死锁、恢复 fault dump 可取证）。
 
-详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.6。
+**第三条已修（2026-12-02，验收卡 §6.7）**：根因是
+`plat_prepare_user_frame()` 把 `frame->kern_sp = CPU_KSTACK_TOP(plat_cpu_id())`
+——内核栈每核独立，栈顶却被固化在"**准备帧的那个核**"上。任务由 `sched_pick()`
+选中时两核都能选它，`arm_resume` 的 `mov sp,r3` 于是把 MSP 设成**另一个核的
+内核栈顶**：两核在同一 16 KiB 块里向下压栈、互相覆盖，输的一方穿过邻核块落进
+`.bss`（`proc_lock` 正是池下第一个对象）→ 下一次异常入口压栈 MSTKERR →
+`pc=0`。这解释了审计镜像 `sp=0x2001bf40` 落在 cpu1 栈块内却由 cpu0 判越界。
+修复：`arm_frame_priv()`（`arm_resume` 第一条指令、运行在恢复核上）把**用户帧**的
+`kern_sp` 重基线到当前核栈顶（Handler/内核线程帧不动，它们从 MSP 自身展开）。
+验证：默认 SMP 镜像 `piperace 4 32` 连跑 400+300 cycles **全过，零 panic 零复位**
+（修复前分别在第 56/163/169 轮崩）。
+
+详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.7。

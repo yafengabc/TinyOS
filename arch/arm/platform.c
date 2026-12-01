@@ -1438,6 +1438,30 @@ regs_t *arm_frame_priv(regs_t *f)
     process_frame_resume(f);
 
     f->priv = process_current_is_kernel() ? 1u : 0u;
+
+    /* The kernel stack is PER CORE (CPU_KSTACK_TOP(id)), and this is the last
+     * moment before arm_resume moves f->kern_sp into MSP.  A user frame's
+     * kern_sp is chosen when the frame is prepared - plat_prepare_user_frame()
+     * stamps the preparing core's stack top, and a frame that blocked keeps
+     * whatever its last trap recorded - but the task may be picked by the
+     * OTHER core (sched_pick is per-CPU and a READY task can run anywhere).
+     * Resuming it there leaves two cores carving frames out of one 16 KiB
+     * block: they overwrite each other's saved registers, and the loser's
+     * stack walks down through the neighbour's block and into .bss below the
+     * pool.  That is the `sp=0x2001bf40` panic (inside cpu1's block, reported
+     * by cpu0's kstack_check) and the `sp=exc=lr=0x2001058c` dump that follows
+     * it - 0x2001058c is &proc_lock, the first .bss object under the pool, so
+     * the next exception entry stacks its frame over the process table and
+     * fails with MSTKERR, leaving pc=0.
+     *
+     * Re-base it to THIS core's stack top.  Only user frames: a Handler-mode
+     * or kernel-thread frame (EXC_RETURN without bit 2) is unwound from MSP
+     * itself, so its kern_sp must keep pointing at the frame it was built on.
+     * For a user frame the hardware frame comes back from PSP (f->hw), so MSP
+     * is pure scratch - nothing on it has to survive the exception return. */
+    if (frame_is_user(f))
+        f->kern_sp = CPU_KSTACK_TOP((uint32_t)plat_cpu_id());
+
     return f;
 }
 
