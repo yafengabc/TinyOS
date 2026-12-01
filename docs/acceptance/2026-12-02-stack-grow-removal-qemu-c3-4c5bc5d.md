@@ -1,7 +1,7 @@
 # 清理：删除栈自动增长的死代码（2026-12-02）
 
 ```text
-commit:            0646b58（测试期望单独一条：7a9651c）
+commit:            4c5bc5d（测试期望单独一条：bb0db3f）
 change:            删除 process_stack_grow() / plat_window_grow_reserve() 与 exec 窗口里的
                    grow 项；溢出统一打印 "declare TOS_STACK() for the depth you need;
                    killing"；/proc/stack 去掉 ", grown on a fault"
@@ -49,7 +49,7 @@ instead"）把每块板的 `plat_window_grow_reserve()` 都改回 0，`exec` 也
 - `user/lib.h`、`user/deep.c`、`user/stk.c`、`user/py/py_mem.c`：注释跟着改
   （deep 不再说自己会被 "grown"，stk 说明没有 growth 可退）。
 
-`cmd/tostest/emutest.go` 的期望值改动放在单独一条（`7a9651c`）：deep 现在
+`cmd/tostest/emutest.go` 的期望值改动放在单独一条（`bb0db3f`）：deep 现在
 在 4 KiB 默认栈上被杀，同时顺手修了 4 个在本改动之前就已经过期的 cell
 （窗口分档 / 栈区 / 线程名 / sleep 消息），原因写在提交说明里。
 
