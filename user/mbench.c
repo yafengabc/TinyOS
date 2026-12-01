@@ -112,6 +112,37 @@ static int selfcheck(void)
     return 0;
 }
 
+/* Same interval, two clocks: uptime() counts scheduler ticks, clock_ms()
+ * reads the free-running hardware counter.  A port that re-arms its tick in
+ * software (rv32, C3 TIMG) loses the handler's own latency on every tick, so
+ * a busy system can make the tick fall behind wall time - and any benchmark
+ * timed with uptime() then reports less time than really passed.  Idle and
+ * under load is the pair worth comparing. */
+static int clock_probe(void)
+{
+    unsigned t0, h0, t1, h1;
+
+    t0 = uptime();
+    h0 = clock_ms();
+    sleep(1000);
+    t1 = uptime();
+    h1 = clock_ms();
+    printf("clock idle: sleep 1000 -> tick %u ms, hardware %u ms\n",
+           t1 - t0, h1 - h0);
+
+    memset(a, 0xa5, BUF);
+    t0 = uptime();
+    h0 = clock_ms();
+    for (int i = 0; i < REPS; i++)
+        memcpy(b, a, BUF);
+    t1 = uptime();
+    h1 = clock_ms();
+    printf("clock load: 2 MiB copy -> tick %u ms, hardware %u ms\n",
+           t1 - t0, h1 - h0);
+    sink = a[0] + b[0];
+    return 0;
+}
+
 static int mem_bench(void)
 {
     int t0, ms;
@@ -200,5 +231,7 @@ int main(int argc, char *argv[])
          "memcpy/memset/memmove)\n");
     if (argc >= 2 && !strcmp(argv[1], "pipe"))
         return pipe_bench();
+    if (argc >= 2 && !strcmp(argv[1], "clock"))
+        return clock_probe();
     return mem_bench();
 }
