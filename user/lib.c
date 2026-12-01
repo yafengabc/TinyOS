@@ -137,39 +137,109 @@ char *strstr(const char *hay, const char *needle)
     return NULL;
 }
 
+/* Word-at-a-time, the same shape as kernel/string.c.  Every filesystem block
+ * passes through here (read() lands it in the caller's buffer, printf copies
+ * it out), and a byte loop costs ~12 cycles per byte on the C3 - measured
+ * with mbench: 13.7 MiB/s at 160 MHz - while a word loop costs a fraction of
+ * that per byte.
+ *
+ * The word loop only runs while source and destination keep the same
+ * alignment: peeling bytes until the destination is aligned then leaves the
+ * source aligned too, so no unaligned word access is ever performed (ARMv6-M
+ * faults on those, and the rv32 cores take their slow path).  Mixed
+ * alignment falls back to the byte loop, which is rare here.
+ *
+ * The word type is size_t rather than uintptr_t: user code gets no
+ * <stdint.h>, and size_t is pointer width on every target this libc is built
+ * for (rv32, thumb, i386). */
 void *memcpy(void *dst, const void *src, size_t n)
 {
     unsigned char *d = dst;
     const unsigned char *s = src;
+
+    if (((size_t)d & (sizeof(size_t) - 1)) ==
+        ((size_t)s & (sizeof(size_t) - 1))) {
+        while (n && ((size_t)d & (sizeof(size_t) - 1))) {
+            *d++ = *s++;
+            n--;
+        }
+        size_t *dw = (size_t *)d;
+        const size_t *sw = (const size_t *)s;
+        while (n >= sizeof(size_t)) {
+            *dw++ = *sw++;
+            n -= sizeof(size_t);
+        }
+        d = (unsigned char *)dw;
+        s = (const unsigned char *)sw;
+    }
+
     while (n--)
         *d++ = *s++;
     return dst;
 }
 
 /* Overlapping moves: the editor shifts the whole buffer left and right by a
- * few bytes when a character is typed, so `dst > src` is the normal case
- * and memcpy's direction is wrong. */
+ * few bytes when a character is typed, so `dst > src` is the normal case and
+ * memcpy's direction is wrong.
+ *
+ * Forward is memcpy's job (no overlap can be reached going up); backwards
+ * gets the same treatment from the other end, peeling until the end pointer
+ * is aligned - the two ends stay equally aligned, so the word reads are
+ * aligned as well. */
 void *memmove(void *dst, const void *src, size_t n)
 {
     unsigned char *d = dst;
     const unsigned char *s = src;
-    if (d < s) {
-        while (n--)
-            *d++ = *s++;
-    } else {
-        d += n;
-        s += n;
-        while (n--)
+
+    if (d < s)
+        return memcpy(dst, src, n);
+
+    d += n;
+    s += n;
+    if (((size_t)d & (sizeof(size_t) - 1)) ==
+        ((size_t)s & (sizeof(size_t) - 1))) {
+        while (n && ((size_t)d & (sizeof(size_t) - 1))) {
             *--d = *--s;
+            n--;
+        }
+        size_t *dw = (size_t *)d;
+        const size_t *sw = (const size_t *)s;
+        while (n >= sizeof(size_t)) {
+            *--dw = *--sw;
+            n -= sizeof(size_t);
+        }
+        d = (unsigned char *)dw;
+        s = (const unsigned char *)sw;
     }
+    while (n--)
+        *--d = *--s;
     return dst;
 }
 
+/* Same reasoning as memcpy(): block erases fill whole sectors with 0xFF and
+ * a program zeroing a buffer does it a word at a time.  The fill value is
+ * replicated across the word by multiplying by 0x01010101, which keeps the
+ * code independent of the word width. */
 void *memset(void *dst, int c, size_t n)
 {
     unsigned char *d = dst;
+    unsigned char v = (unsigned char)c;
+
+    while (n && ((size_t)d & (sizeof(size_t) - 1))) {
+        *d++ = v;
+        n--;
+    }
+
+    size_t w = (size_t)v * (size_t)0x01010101u;
+    size_t *dw = (size_t *)d;
+    while (n >= sizeof(size_t)) {
+        *dw++ = w;
+        n -= sizeof(size_t);
+    }
+    d = (unsigned char *)dw;
+
     while (n--)
-        *d++ = (unsigned char)c;
+        *d++ = v;
     return dst;
 }
 

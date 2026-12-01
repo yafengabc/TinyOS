@@ -35,6 +35,74 @@ static void report(const char *tag, int ms, int kib)
     printf("\n");
 }
 
+/* Correctness before speed.  The word loops only run when the two pointers
+ * happen to be equally aligned, so the cases that break are exactly the ones
+ * a hand test does not think of: every relative offset, every length around
+ * the word size, and the wrap at the end of the peeled region.  Each case is
+ * compared against a byte-by-byte reference over the whole destination.
+ */
+#define CHK (128 + 8)
+
+static unsigned char src[CHK], dst[CHK], ref[CHK];
+
+static int same(void)
+{
+    for (int i = 0; i < CHK; i++)
+        if (dst[i] != ref[i])
+            return 0;
+    return 1;
+}
+
+static int selfcheck(void)
+{
+    for (int so = 0; so < 4; so++)
+        for (int dof = 0; dof < 4; dof++)
+            for (int n = 0; n <= 96; n++) {
+                for (int i = 0; i < CHK; i++)
+                    src[i] = (unsigned char)(i * 13 + 7);
+
+                memset(dst, 0xEE, CHK);
+                memset(ref, 0xEE, CHK);
+                for (int i = 0; i < n; i++)
+                    ref[dof + i] = src[so + i];
+                memcpy(dst + dof, src + so, n);
+                if (!same())
+                    return 1;
+
+                memset(dst, 0x00, CHK);
+                memset(ref, 0x00, CHK);
+                for (int i = 0; i < n; i++)
+                    ref[dof + i] = 0x5a;
+                memset(dst + dof, 0x5a, n);
+                if (!same())
+                    return 2;
+
+                /* Backwards (overlapping, destination above the source) and
+                 * forwards with a gap: both must equal the reference. */
+                memset(dst, 0x11, CHK);
+                memset(ref, 0x11, CHK);
+                for (int i = 0; i < n; i++)
+                    ref[8 + dof + i] = src[so + i];
+                memmove(dst + 8 + dof, src + so, n);
+                if (!same())
+                    return 3;
+
+                /* Destination above the source, overlapping by one byte: the
+                 * editor's shift.  A patterned buffer, not a uniform fill -
+                 * a uniform one cannot tell a forward copy from a backward
+                 * one.  The reference walks from the top, which is what a
+                 * correct backward copy has to do. */
+                for (int i = 0; i < CHK; i++)
+                    ref[i] = dst[i] = (unsigned char)(i * 7 + 3);
+                for (int i = n - 1; i >= 0; i--)
+                    ref[dof + 1 + i] = ref[dof + i];
+                memmove(dst + dof + 1, dst + dof, n);
+                if (!same())
+                    return 4;
+            }
+    return 0;
+}
+
 static int mem_bench(void)
 {
     int t0, ms;
@@ -113,6 +181,14 @@ static int pipe_bench(void)
 
 int main(int argc, char *argv[])
 {
+    int bad = selfcheck();
+
+    if (bad) {
+        printf("mbench: selfcheck FAILED at case %d\n", bad);
+        return 1;
+    }
+    puts("mbench: selfcheck ok (4 offsets x 4 offsets x 0..96 bytes, "
+         "memcpy/memset/memmove)\n");
     if (argc >= 2 && !strcmp(argv[1], "pipe"))
         return pipe_bench();
     return mem_bench();
