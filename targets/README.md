@@ -40,15 +40,22 @@ have to read them from somewhere anyway.
   this list.  Only `esp32c3-generic` sets it today: 5 reps of `dd` (400K
   write / read+verify / 800K write) and `csc` came out within noise of `-O2`
   on COM4 while the app image went 100.7 -> 81.6 KiB (issue #56).
-- **heap**: the kernel heap holds one decompressed program image at a time and
-  littlefs's working set.  Since exec() streams the LZ4 block straight into
-  the task window, the peak is much smaller than it used to be; the numbers
-  here are still the ones the boards were validated with, and shrinking them
-  needs its own measurement, not a guess.
+- **heap**: the kernel heap holds littlefs's working set, pipe rings, exec argv
+  and the file caches.  Since exec() streams the LZ4 block straight into the
+  task window, the old reason for a large arena ("one decompressed program
+  image") is gone, and `free` reports the peak so the number can be checked
+  instead of argued about: on the C3 the peak is 9568 bytes with three
+  concurrent pipes plus every cache and argv buffer open.  A pipe is the
+  largest single allocation (2088 B) and `MAX_THREADS` caps how many can exist,
+  which is what makes the arithmetic worst case (~21 KiB) a bound rather than a
+  guess.  Wifi is the exception: the C3 blob mallocs into this heap, so an
+  image with `features = ... wifi` has to size its own number.
 - **rpi-pico / rpi-pico-smp**: `max_procs = 8`, `kstack = 8k` - a proc_t is ~792 B
   and the shell only ever runs a few tasks; the four slots it drops return
   3 KiB of .bss.
-- **esp32c3-generic**: `max_procs = 8` and an 80 KiB heap; `board/esp32c3-generic/board.conf`
+- **esp32c3-generic**: `max_procs = 8` and a 32 KiB heap (peak 9.4 KiB
+  measured, see above; the arena is .bss, so each 16 KiB returned is another
+  16 KiB window); `board/esp32c3-generic/board.conf`
   supplies `xip_flash_base`, which is what selects `kernel-xip.ld`.
 - **rp2350 family**: 60 KiB on ARM (validated size), 32 KiB on the RISC-V
   image.  `atk-dnr2350am-rv32-smp` keeps the same 32 KiB: the second kernel stack comes
