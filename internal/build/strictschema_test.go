@@ -111,7 +111,6 @@ func TestFeatureAllowlistCoversCode(t *testing.T) {
 	// Features with no feature() call site: they are consumed as defines.
 	defineOnly := map[string]bool{
 		"ktask_test":        true, // -DTOS_KTASK_TEST: kernel/process.c selftest
-		"sched_audit":       true, // -DTOS_SCHED_AUDIT: kernel/process.c audit record
 		"softfloat-min":     true, // -DTOS_SOFTFLOAT_MIN in user/softfloat32.c
 		"usb_pump":          true, // -DTOS_USB_PUMP: the pump as a kernel thread
 		"usb_pump_fallback": true, // -DTOS_USB_PUMP_FALLBACK: opt-in fallback state

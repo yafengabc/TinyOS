@@ -275,7 +275,6 @@ static regs_t *dispatch(regs_t *r);
 
 regs_t *syscall_dispatch(regs_t *r)
 {
-    sched_audit_stub(4);
 #if defined(__riscv) || defined(__arm__)
     /* A kernel thread's SVC is the OSI block/yield/exit, not a user syscall.
      * On rv32 the kernel thread traps with cause ECALL_M and its port routes
@@ -293,12 +292,7 @@ regs_t *syscall_dispatch(regs_t *r)
     /* Whatever the syscall did - including waiting for a child, for the
        console or for a sleep - this is the last point at which the task's
        kernel stack is still needed, so a stop request lands here. */
-    {
-        regs_t *nr = process_suspend(dispatch(r));
-
-        sched_audit_return(nr);
-        return nr;
-    }
+    return process_suspend(dispatch(r));
 }
 
 static regs_t *dispatch(regs_t *r)

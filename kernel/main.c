@@ -111,13 +111,6 @@ void kmain(void)
     plat_boot_stage(8u);
     screen_banner();
 
-    /* Debug images only (`[features] sched_audit = true`): the record the
-     * previous boot left in .noinit when the scheduler's invariants broke.
-     * Prints nothing in a normal build, and nothing when the last boot was
-     * clean - it sits after the banner so the report cannot be mistaken for
-     * part of the bring-up markers. */
-    sched_audit_report();
-
     /* Everything a secondary CPU touches exists from here on: the process
      * table, the console and the board's timer.  On a uniprocessor this
      * prints nothing and returns immediately; on the SMP build it wakes the

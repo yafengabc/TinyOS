@@ -181,14 +181,6 @@ int plat_fault_is_user(void *frame);
  * bottom, because nothing else will. */
 uint32_t plat_frame_get_user_sp(const regs_t *r);
 
-/* The kernel stack pointer this frame resumes on, or 0 when the port has no
- * such number (rv32 and x86 keep the kernel stack per task / behind a TSS, so
- * the frame carries no hint of it).  Used by the scheduler audit to notice a
- * frame that was clobbered while its slot was off-CPU: on the RP2350 the soak
- * crash resumes with this word full of .bss (0x2001bd48) and the first
- * instruction the core executes is a push onto it. */
-uint32_t plat_frame_get_kernel_sp(const regs_t *r);
-
 /* Stop the machine. */
 void plat_panic_halt(void) __attribute__((noreturn));
 

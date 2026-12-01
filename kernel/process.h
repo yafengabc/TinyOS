@@ -18,33 +18,6 @@
 void     process_init(void);
 void     process_start_shell(const char *path) __attribute__((noreturn));
 
-/* Scheduler audit (`[features] sched_audit = true`, debug images only): print
- * what the previous boot caught in .noinit - a task picked while another core
- * owned it, a state transition the table refused, or a frame that was not a
- * frame.  A no-op in every other build, so kmain() can call it
- * unconditionally.  See the implementation in process.c for why the record
- * has to be written before the crash rather than read from the fault dump. */
-void     sched_audit_report(void);
-
-/* The port calls this from its resume path with the frame it is about to
- * restore (ARM: arm_frame_priv(), which arm_resume runs first).  Empty in a
- * normal build - a macro, not a call, so the resume path pays nothing. */
-#ifndef TOS_SCHED_AUDIT
-#define TOS_SCHED_AUDIT 0
-#endif
-#if TOS_SCHED_AUDIT
-void     process_frame_resume(regs_t *f);
-void     sched_audit_stub(int n);
-void     sched_audit_return(regs_t *f);
-void     sched_audit_syscall(int nr);
-#else
-#define process_frame_resume(f) ((void)(f))
-#define sched_audit_stub(n)     ((void)(n))
-#define sched_audit_return(f)   ((void)(f))
-#define sched_audit_syscall(nr) ((void)(nr))
-#define sched_audit_prepare(t, sp, site) ((void)(t), (void)(sp), (void)(site))
-#endif
-
 /* Trap entry points.  Both return the frame to resume: usually the one that
  * came in, but a switch (or a blocked syscall) hands back another task's. */
 regs_t  *syscall_dispatch(regs_t *r);

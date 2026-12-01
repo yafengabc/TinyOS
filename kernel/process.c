@@ -312,22 +312,7 @@ typedef struct thread {
      * sp from the frame address itself. */
     regs_t   saved;
     regs_t  *kframe;
-
-#if TOS_SCHED_AUDIT
-    /* What plat_prepare_user_frame() was told when it built `saved`, and what
-     * the thread's stack looked like at that moment.  A frame and a stack that
-     * disagree at resume time mean the slot was handed out again (or the
-     * stack was moved) after the frame was built - the difference between a
-     * prepared frame that is wrong and a right frame for a stale thread. */
-    uint32_t prep_sp, prep_top, prep_size;
-#endif
 } thread_t;
-
-#if TOS_SCHED_AUDIT
-/* Declared here rather than in process.h: it takes a thread_t, which only
- * this file defines, and only this file calls it. */
-void sched_audit_prepare(thread_t *t, uint32_t sp, int site);
-#endif
 
 /* The id a syscall or /proc reports for this task: the process id for a
  * user thread, its own id for a kernel thread (which has no process). */
@@ -393,30 +378,12 @@ static int proc_state_transition_ok(int from, int to)
     return 0;
 }
 
-/* Scheduler audit, debug builds only (the implementation and the reasoning
- * sit next to the scheduler counters): record a rejected state transition
- * before halting, since the halt itself prints nothing. */
-#ifndef TOS_SCHED_AUDIT
-#define TOS_SCHED_AUDIT 0
-#endif
-#if TOS_SCHED_AUDIT
-static void sa_record_state(const thread_t *p, int to);
-#endif
-
 static void proc_set_state(thread_t *p, int st)
 {
     /* Called from sched_switch(), which runs inside the tick interrupt and
      * from paths that already hold proc_lock with interrupts masked.  A
      * printing assert here could deadlock on the console lock, so halt
      * without printing: a broken transition is unrecoverable anyway. */
-#if TOS_SCHED_AUDIT
-    /* The halt is silent, so an audit build records the pair in .noinit
-     * first: from the outside a rejected transition looks exactly like a
-     * hang plus a watchdog reset, which is the shape of the M33 soak
-     * failure.  See the scheduler-audit block below. */
-    if (!proc_state_transition_ok(p->state, st))
-        sa_record_state(p, st);
-#endif
     KASSERT_HALT(proc_state_transition_ok(p->state, st));
     p->state = st;
 }
@@ -1161,528 +1128,6 @@ static volatile uint32_t sched_ticks;     /* timer ticks seen           */
 static volatile uint32_t sched_prot;      /* protection units programmed */
 #endif
 
-/* ---- scheduler audit (debug builds only) --------------------------------
- *
- * `[features] sched_audit = true` compiles this in; nothing else does.  The
- * M33 soak reset (docs/acceptance/2026-12-01-atk-unrolled-copy-crash.md §8)
- * is a scheduler/pipe race, and a fault dump cannot name it: the fault lands
- * in .bss long after the frame that caused it has been destroyed, and the
- * registers it reports belong to whatever was restored last.  So this records
- * the invariant at the moment it breaks, into .noinit - which _start does not
- * clear and a watchdog reset does not wipe - and the next boot prints it as
- * one [AUDIT] line.  Same design as kernel/diag.h, different question.
- *
- * Four sites, because the suspects are different things:
- *
- *   PICK   sched_pick() handed us a task another core already owned (READY
- *          with cpu >= 0).  Everything under proc_lock is supposed to make
- *          that impossible, so a hit means a path mutates the slot without
- *          the lock.
- *   STATE  proc_set_state() refused a transition.  That path halts without
- *          printing today (KASSERT_HALT: the caller may hold the console
- *          lock), so from the outside it is indistinguishable from a hang
- *          and a watchdog reset - exactly the shape of the soak failure.
- *   FRAME  the frame about to be resumed for a user task has a stack pointer
- *          outside the task's own stack.  That is the soak crash's signature
- *          (sp 0x1775 / 0x1000451f) caught one step earlier, with the task
- *          and both cores still in hand.
- *   STORE  the live trap frame being copied into a slot is already bad.  The
- *          pair FRAME/STORE is the A/B that matters: a STORE hit means the
- *          kernel stack under the trap was corrupted (the frame words hold
- *          kernel return addresses, so MSP was shifted); a FRAME hit with no
- *          STORE means somebody wrote the slot while it was off-CPU.
- *
- * A ring of the last claims rides along: when a hit fires, the record shows
- * what was moving on both cores immediately before. */
-
-#if TOS_SCHED_AUDIT
-#ifndef TOS_NOINIT
-#define TOS_NOINIT __attribute__((section(".noinit")))
-#endif
-
-#define SA_MAGIC 0x53415544u            /* "SAUD": written last, read first */
-#define SA_RING  8
-
-#define SA_PICK    1
-#define SA_STATE   2
-#define SA_FRAME   3
-#define SA_STORE   4
-#define SA_RESUME  5                    /* frame handed to arm_resume      */
-#define SA_RET     6                    /* what a trap handler returned    */
-#define SA_PREP    7                    /* a user frame was built with an sp
-                                         * outside the thread's own stack   */
-
-/* SA_FRAME/SA_STORE/SA_RESUME sub-codes: what was wrong. */
-#define SA_SP_USER 1                    /* user sp left the task's stack   */
-#define SA_SP_KERN 2                    /* kernel sp left the stack pool   */
-#define SA_SP_PTR  3                    /* the frame pointer is not a frame */
-
-/* Two kinds of event, because the question "when did it go bad" needs both:
- * a PICK says who started running here, a STORE says what frame was written
- * into whose slot.  Between a good STORE and a bad resume there is a window
- * in which the slot belonged to nobody - and if the last STORE already shows
- * the bad word, the corruption came from the kernel stack under the trap. */
-#define SA_EV_PICK  0
-#define SA_EV_STORE 1
-#define SA_EV_PREP  2
-#define SA_EV_SYS   3
-
-struct sa_ring {
-    uint8_t  kind;
-    uint8_t  cpu;
-    int16_t  tid;
-    uint32_t hw;                /* STORE: the frame's hw, as stored */
-};
-
-struct sa_rec {
-    uint32_t magic;
-    uint32_t site;
-    uint32_t hits;
-    int32_t  cpu;
-    int32_t  tid, state, own, prio;     /* the task we were about to run   */
-    int32_t  ptid, pstate, pown;        /* the task we came from           */
-    int32_t  from, to;                  /* SA_STATE only                   */
-    int32_t  ocpu, otid, ostate;        /* what the neighbour core ran     */
-    int32_t  sub;                       /* SA_FRAME: SA_SP_*               */
-    int32_t  sp, stop, ssize;           /* SA_FRAME: the frame's sp vs its stack */
-    uint32_t psp, ptop, psize;          /* what prepare was told, and that stack */
-    uint32_t raw_t, raw_prev;           /* the pointers as they arrived    */
-    struct sa_ring ring[SA_RING];
-    uint32_t ring_at;
-};
-
-TOS_NOINIT static struct sa_rec g_sa;
-
-/* Which trap stub was running (1 tick, 2 pendsv, 3 fault, 4 svc).  arm_resume
- * is reached by a tail jump from one of four stubs, and the frame it is handed
- * comes from whichever one just returned - so a bogus pointer is only
- * actionable once the stub is known. */
-TOS_NOINIT static uint32_t g_sa_stub;
-
-void sched_audit_stub(int n)
-{
-    g_sa_stub = (uint32_t)n;
-}
-
-/* The six tail jumps in arch/arm/start.S, one record each: how many times
- * that site jumped this boot, the frame pointer it held, and the MSP it held
- * it on.  Written from the exception stubs, so the shape is fixed and there is
- * no lock - `n` is a plain increment (two cores can race it, which only ever
- * loses a count, never the last r0) and the two payload words follow it.
- *
- * Read the other way round: if arm_frame_priv() reported a bad frame, and the
- * site that just ran holds the same bad value in r0, the corruption was
- * already in the stub; if it holds a good frame, the value changed on the way
- * into arm_resume.  A garbage MSP with a good r0 is the third case - the
- * frame was built somewhere it does not belong (run 8: &proc_lock). */
-struct sa_tail {
-    uint32_t n;
-    uint32_t r0;
-    uint32_t msp;
-};
-
-TOS_NOINIT struct sa_tail g_sa_tail_1;
-TOS_NOINIT struct sa_tail g_sa_tail_2;
-TOS_NOINIT struct sa_tail g_sa_tail_3;
-TOS_NOINIT struct sa_tail g_sa_tail_4;
-TOS_NOINIT struct sa_tail g_sa_tail_5;
-TOS_NOINIT struct sa_tail g_sa_tail_6;
-
-/* In jump order, so the index in the report is the number in the asm. */
-static struct sa_tail *const sa_tails[] = {
-    &g_sa_tail_1, &g_sa_tail_2, &g_sa_tail_3,
-    &g_sa_tail_4, &g_sa_tail_5, &g_sa_tail_6,
-};
-
-/* Push one claim into the ring.  Called from sched_switch() with the table
- * lock held, so it runs on one core at a time. */
-static void sa_ring_add(int kind, const thread_t *t, uint32_t hw)
-{
-    struct sa_ring *e = &g_sa.ring[g_sa.ring_at % SA_RING];
-
-    e->kind = (uint8_t)kind;
-    e->cpu = (uint8_t)cpu_id();
-    e->tid = (int16_t)(t ? thread_pid(t) : -1);
-    e->hw = hw;
-    g_sa.ring_at = (g_sa.ring_at + 1u) % SA_RING;
-}
-
-static void sa_ring_push(const thread_t *t, const thread_t *prev)
-{
-    (void)prev;
-    sa_ring_add(SA_EV_PICK, t, 0);
-}
-
-
-/* Is this one of the table's slots?  The recorder has to survive the very
- * corruption it is called to report: the 22:51 run died inside sa_record on
- * `prev->proc` with prev = 0x02625a00, which cost the whole record.  So the
- * pointers are range-checked before anything is read through them, and the
- * raw values are kept either way. */
-static int sa_is_slot(const thread_t *p)
-{
-    uint32_t q = (uint32_t)(uintptr_t)p;
-
-    return q >= (uint32_t)(uintptr_t)&threads[0] &&
-           q < (uint32_t)(uintptr_t)&threads[MAX_THREADS];
-}
-
-static int sa_record(int site, const thread_t *t, const thread_t *prev)
-{
-    if (g_sa.magic == SA_MAGIC && g_sa.site != 0) {
-        g_sa.hits++;
-        return 0;               /* the first hit is the one with context */
-    }
-    if (!sa_is_slot(t))
-        t = NULL;
-    if (!sa_is_slot(prev))
-        prev = NULL;
-
-    g_sa.site = (uint32_t)site;
-    g_sa.hits = 1;
-    g_sa.cpu = (int)cpu_id();
-    g_sa.raw_t = (uint32_t)(uintptr_t)t;
-    g_sa.raw_prev = (uint32_t)(uintptr_t)prev;
-    g_sa.tid = t ? thread_pid(t) : -1;
-    g_sa.state = t ? t->state : -1;
-    g_sa.own = t ? t->cpu : -1;
-    g_sa.prio = t ? t->prio : -1;
-    g_sa.ptid = prev ? thread_pid(prev) : -1;
-    g_sa.pstate = prev ? prev->state : -1;
-    g_sa.pown = prev ? prev->cpu : -1;
-    g_sa.ocpu = -1;
-    g_sa.otid = -1;
-    g_sa.ostate = -1;
-    {
-        int me = (int)cpu_id();
-#if MAX_CPUS > 1
-        int other = me ? 0 : 1;
-        if (other < (int)cpu_count && sa_is_slot(cpus[other].cur)) {
-            g_sa.ocpu = other;
-            g_sa.otid = thread_pid(cpus[other].cur);
-            g_sa.ostate = (int)cpus[other].cur->state;
-        }
-#else
-        (void)me;
-#endif
-    }
-    g_sa.magic = SA_MAGIC;      /* last: the report's "is it valid" gate */
-    return 1;
-}
-
-/* A user task must resume on its own stack.  The M33 soak reset resumes with
- * a stack pointer nowhere near it (0x1775 in the 2026-12-01 run, 0x1000451f -
- * a flash address - in the first one), so the fault lands wherever the
- * garbage happens to point.  Checking here is worth more than any dump of the
- * fault itself: it runs on the core doing the resume, with both the thread
- * and its predecessor in hand.
- *
- * If this fires, the frame was already broken before the task ran - the
- * scheduler claimed a slot somebody else had been writing.  If it never fires
- * while the board still dies, the frame goes bad after the resume, and the
- * suspect is whatever shares that task's memory (its stack area, the slot of
- * a live neighbour, the kernel stack under it). */
-static int sa_frame_bad(const thread_t *t, const regs_t *f, int32_t *sp_out,
-                        int32_t *top_out, int32_t *size_out)
-{
-    thread_t *g;
-    uint32_t top, size, sp, win_end;
-    int own;
-
-    if (!t->proc)
-        return 0;                   /* kernel thread: frame on its own stack */
-    g = PROC_GROUP(t);
-    /* The same rule apply_protection() uses: a thread has a stack of its own
-     * only when it sits above the process window (a stack-area block),
-     * otherwise the stack is the group's.  Comparing against the wrong one
-     * is how a false positive would look, so the two must not drift. */
-    win_end = g->proc->win_base + g->proc->win_size;
-    own = t->stack_size && t->stack_top > win_end;
-    top = own ? t->stack_top : g->stack_top;
-    size = own ? t->stack_size : g->stack_size;
-    if (!top || !size)
-        return 0;
-    sp = plat_frame_get_user_sp(f);
-    *sp_out = (int32_t)sp;
-    *top_out = (int32_t)top;
-    *size_out = (int32_t)size;
-    return sp > top || sp < top - size;
-}
-
-/* Check the frame and, if it is bad, record it - the pair is one operation
- * because the numbers only mean anything next to the record they belong to.
- * Two words are checked because the crash shows the two halves of a frame
- * failing independently: the 22:16 run died with a user sp of 0x1775 and a
- * kernel sp of 0x2001058c (a .bss address, outside the stack pool), while
- * the 22:31 run died with the user sp holding process_read+1 - a kernel
- * return address - and a kernel sp that was still inside the pool. */
-static void sa_check_frame(const thread_t *t, const thread_t *prev,
-                           const regs_t *f)
-{
-    int32_t sp, top, size;
-    uint32_t ksp;
-
-    if (sa_frame_bad(t, f, &sp, &top, &size)) {
-        if (sa_record(SA_FRAME, t, prev)) {
-            g_sa.sub = SA_SP_USER;
-            g_sa.sp = sp;
-            g_sa.stop = top;
-            g_sa.ssize = size;
-        }
-        return;
-    }
-    ksp = plat_frame_get_kernel_sp(f);
-    if (!ksp)
-        return;                     /* port keeps no kernel sp in the frame */
-    if (ksp >= (uint32_t)(uintptr_t)__kernel_stack &&
-        ksp <= (uint32_t)(uintptr_t)__kernel_stack_top)
-        return;
-    if (sa_record(SA_FRAME, t, prev)) {
-        g_sa.sub = SA_SP_KERN;
-        g_sa.sp = (int32_t)ksp;
-        g_sa.stop = (int32_t)(uint32_t)(uintptr_t)__kernel_stack_top;
-        g_sa.ssize = (int32_t)KSTACK_POOL_BYTES;
-    }
-}
-
-/* The port calls this from its resume path with the frame it is about to
- * restore (ARM: arm_frame_priv(), which arm_resume runs first).  This is the
- * one gate every resume passes through - a tick or an SVC that decides not to
- * switch hands back the live trap frame without ever entering sched_switch(),
- * so the checks there cannot cover it.
- *
- * Two questions, in order: is this a frame at all (a slot in the table, or the
- * live frame on the kernel stack), and does the frame it describes stay on
- * the task's own stacks.  The 22:38 run failed the first one: arm_resume was
- * entered with r0 = 0x2d, which read f->hw from the vector table and then
- * stored through it. */
-#if TOS_SCHED_AUDIT
-void process_frame_resume(regs_t *f)
-{
-    uint32_t p = (uint32_t)(uintptr_t)f;
-    uint32_t lo = (uint32_t)(uintptr_t)&threads[0];
-    uint32_t hi = (uint32_t)(uintptr_t)&threads[MAX_THREADS];
-    uint32_t ks = (uint32_t)(uintptr_t)__kernel_stack;
-    uint32_t kt = (uint32_t)(uintptr_t)__kernel_stack_top;
-    const thread_t *t = current;
-    int32_t sp, top, size;
-    uint32_t ksp;
-
-    if (p >= lo && p < hi)
-        t = &threads[(p - lo) / sizeof(thread_t)];
-    else if (p < ks || p >= kt) {
-        /* Not a slot and not on a kernel stack: there is nothing to read
-         * from it, so record the pointer itself and stop looking. */
-        if (sa_record(SA_RESUME, current, NULL)) {
-            g_sa.sub = SA_SP_PTR;
-            g_sa.sp = (int32_t)p;
-            g_sa.stop = (int32_t)ks;
-            g_sa.ssize = (int32_t)(kt - ks);
-        }
-        return;
-    }
-    /* Only a frame that returns to Thread mode on PSP carries a user stack
-     * pointer in the word the port reports: a Handler-mode frame's "hw" is
-     * the kernel stack address under it, and comparing that against a task's
-     * stack is meaningless (first version of this check: 6 207 false hits
-     * on one boot, all of them the shell's own tick frame). */
-    if (t && t->proc && plat_fault_is_user(f) &&
-        sa_frame_bad(t, f, &sp, &top, &size)) {
-        if (sa_record(SA_RESUME, t, NULL)) {
-            g_sa.sub = SA_SP_USER;
-            g_sa.sp = sp;
-            g_sa.stop = top;
-            g_sa.ssize = size;
-            g_sa.psp = t->prep_sp;
-            g_sa.ptop = t->prep_top;
-            g_sa.psize = t->prep_size;
-        }
-        return;
-    }
-    /* A frame built by the trap entry carries exactly its own address + 88
-     * (that word is what arm_resume moves into sp); a prepared or re-based
-     * one carries one of the CPUs' stack tops.  Anything else is a frame that
-     * will move MSP somewhere it does not belong - the 22:56 run had it move
-     * to &proc_lock (0x2001058c), after which the next trap built its frame
-     * on top of the process table. */
-    ksp = plat_frame_get_kernel_sp(f);
-    if (ksp) {
-        int ok;
-
-        if (p >= lo && p < hi)
-            /* A slot: whatever its last trap recorded, or the top this CPU
-             * re-based it to - both live in the stack pool. */
-            ok = (ksp >= ks && ksp <= kt);
-        else
-            /* A live frame: the trap entry stored its own address + 88. */
-            ok = (ksp == p + sizeof(regs_t));
-        if (!ok && sa_record(SA_RESUME, t, NULL)) {
-            g_sa.sub = SA_SP_KERN;
-            g_sa.sp = (int32_t)ksp;
-            g_sa.stop = (int32_t)p;
-            g_sa.ssize = (int32_t)sizeof(regs_t);
-        }
-    }
-}
-#endif /* TOS_SCHED_AUDIT */
-
-/* proc_set_state() refused a transition: it is about to halt without a
- * word, so this is the only place the pair is ever written down. */
-static void sa_record_state(const thread_t *p, int to)
-{
-    if (sa_record(SA_STATE, p, NULL)) {
-        g_sa.from = p->state;
-        g_sa.to = to;
-    }
-}
-
-/* The live frame is about to be saved into `t`'s slot.  If it is already bad
- * there is no point blaming the slot: the corruption happened above us, on
- * the kernel stack the trap was taken on. */
-static void sa_check_store(const thread_t *t, const regs_t *f)
-{
-    int32_t sp, top, size;
-
-    sa_ring_add(SA_EV_STORE, t, plat_frame_get_user_sp(f));
-    if (sa_frame_bad(t, f, &sp, &top, &size) && sa_record(SA_STORE, t, NULL)) {
-        g_sa.sub = SA_SP_USER;
-        g_sa.sp = sp;
-        g_sa.stop = top;
-        g_sa.ssize = size;
-    }
-}
-
-/* A trap handler's return value, checked where it is produced - so a bad
- * frame is attributed to the path that returned it instead of only being seen
- * one jump later.  The 23:32 hit had arm_resume receive 0x02625a00 (again
- * 40 000 000, the spin limit) from the fault path, and the slot stores just
- * before it were all fine: this separates "process_exit returned it" from
- * "the jump to arm_resume lost it". */
-void sched_audit_return(regs_t *f)
-{
-    uint32_t p = (uint32_t)(uintptr_t)f;
-    uint32_t lo = (uint32_t)(uintptr_t)&threads[0];
-    uint32_t hi = (uint32_t)(uintptr_t)&threads[MAX_THREADS];
-    uint32_t ks = (uint32_t)(uintptr_t)__kernel_stack;
-    uint32_t kt = (uint32_t)(uintptr_t)__kernel_stack_top;
-
-    if ((p >= lo && p < hi) || (p >= ks && p < kt))
-        return;
-    if (sa_record(SA_RET, current, NULL)) {
-        g_sa.sub = SA_SP_PTR;
-        g_sa.sp = (int32_t)p;
-        g_sa.stop = (int32_t)ks;
-        g_sa.ssize = (int32_t)(kt - ks);
-    }
-}
-
-/* Every syscall, in the ring.  One store, and the only way to know which of
- * the dozen `return process_x(...)` arms handed back a frame - the run that
- * resumed a NULL frame had the last site-3 jump carrying r0 = 0, and nothing
- * in that chain returns 0 on purpose. */
-void sched_audit_syscall(int nr)
-{
-    sa_ring_add(SA_EV_SYS, current, (uint32_t)nr);
-}
-
-/* plat_prepare_user_frame() was just called for `t` with this sp.  Two jobs:
- * keep the numbers in the slot (so a resume that disagrees can say which
- * number moved), and refuse silently-wrong input here, where it is cheap -
- * a frame built above the stack top reaches the MPU as an instant fault and
- * looks, from the fault dump, exactly like a corrupted frame. */
-void sched_audit_prepare(thread_t *t, uint32_t sp, int site)
-{
-    uint32_t low = t->stack_top - t->stack_size;
-
-    t->prep_sp = sp;
-    t->prep_top = t->stack_top;
-    t->prep_size = t->stack_size;
-    sa_ring_add(SA_EV_PREP, t, sp);
-
-    if (!t->stack_size || (sp <= t->stack_top && sp >= low))
-        return;
-    if (sa_record(SA_PREP, t, NULL)) {
-        g_sa.sub = SA_SP_USER;
-        g_sa.sp = (int32_t)sp;
-        g_sa.stop = (int32_t)t->stack_top;
-        g_sa.ssize = (int32_t)t->stack_size;
-        g_sa.from = site;
-    }
-}
-
-/* Print what the previous boot caught, then clear it so a later power-on
- * does not report it as fresh.  Called once, from kmain() after the banner. */
-void sched_audit_report(void)
-{
-    /* The tail probes stand on their own: they are written on every jump, so
-     * a reset that broke no invariant still leaves a trail of where the last
-     * frames came from.  Printed first, then cleared like the rest. */
-    for (unsigned i = 0; i < sizeof(sa_tails) / sizeof(sa_tails[0]); i++) {
-        struct sa_tail *tp = sa_tails[i];
-
-        if (!tp->n)
-            continue;
-        kprintf("[AUDIT] tail%u n=%u r0=0x%08x msp=0x%08x\n",
-                i + 1, (unsigned)tp->n, (unsigned)tp->r0, (unsigned)tp->msp);
-        tp->n = 0;
-        tp->r0 = 0;
-        tp->msp = 0;
-    }
-
-    if (g_sa.magic != SA_MAGIC || g_sa.site == 0) {
-        g_sa.magic = 0;
-        return;
-    }
-    kprintf("[AUDIT] site=%u hits=%u cpu=%d task=%d state=%d own=%d prio=%d"
-            " ptr=0x%08x\n",
-            (unsigned)g_sa.site, (unsigned)g_sa.hits, (int)g_sa.cpu,
-            (int)g_sa.tid, (int)g_sa.state, (int)g_sa.own, (int)g_sa.prio,
-            (unsigned)g_sa.raw_t);
-    kprintf("[AUDIT] stub=%u prev=%d state=%d own=%d ptr=0x%08x  from=%d to=%d"
-            "  other=cpu%d/%d/%d\n",
-            (unsigned)g_sa_stub,
-            (int)g_sa.ptid, (int)g_sa.pstate, (int)g_sa.pown,
-            (unsigned)g_sa.raw_prev, (int)g_sa.from, (int)g_sa.to,
-            (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);
-    if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE ||
-        g_sa.site == SA_RESUME || g_sa.site == SA_RET ||
-        g_sa.site == SA_PREP)
-        kprintf("[AUDIT] frame %s=0x%08x range=0x%08x..0x%08x\n",
-                g_sa.sub == SA_SP_PTR ? "pointer"
-                : g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
-                (unsigned)g_sa.sp, (unsigned)(g_sa.stop - g_sa.ssize),
-                (unsigned)g_sa.stop);
-    if (g_sa.site == SA_PREP || g_sa.psize)
-        kprintf("[AUDIT] prepare sp=0x%08x stack=0x%08x..0x%08x site=%d\n",
-                (unsigned)g_sa.psp,
-                (unsigned)(g_sa.ptop - g_sa.psize), (unsigned)g_sa.ptop,
-                (int)g_sa.from);
-    for (unsigned i = 0; i < SA_RING; i++) {
-        unsigned k = (g_sa.ring_at + i) % SA_RING;
-
-        if (g_sa.ring[k].kind == SA_EV_STORE)
-            kprintf("[AUDIT] ring%u cpu%d store tid=%d usp=0x%08x\n", i,
-                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
-                    (unsigned)g_sa.ring[k].hw);
-        else if (g_sa.ring[k].kind == SA_EV_PREP)
-            kprintf("[AUDIT] ring%u cpu%d prep  tid=%d sp=0x%08x\n", i,
-                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
-                    (unsigned)g_sa.ring[k].hw);
-        else if (g_sa.ring[k].kind == SA_EV_SYS)
-            kprintf("[AUDIT] ring%u cpu%d sys   tid=%d nr=%u\n", i,
-                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
-                    (unsigned)g_sa.ring[k].hw);
-        else
-            kprintf("[AUDIT] ring%u cpu%d pick  tid=%d\n", i,
-                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid);
-    }
-    g_sa.site = 0;
-    g_sa.magic = 0;
-}
-#else
-void sched_audit_report(void) { }
-#endif /* TOS_SCHED_AUDIT */
-
 static void apply_protection(thread_t *p)
 {
     thread_t *g = PROC_GROUP(p);
@@ -1912,9 +1357,6 @@ static regs_t *sched_switch(regs_t *r)
              * return value and as duplicated/missing 128-byte blocks in
              * `piperace 4 64`. */
             if (prev && prev->state == ST_RUNNING && prev->cpu == cpu_id()) {
-#if TOS_SCHED_AUDIT
-                sa_check_store(prev, r);
-#endif
                 prev->saved = *r;
                 prev->kframe = r;
                 proc_set_state(prev, ST_READY);
@@ -1962,12 +1404,6 @@ static regs_t *sched_switch(regs_t *r)
                 quantum = QUANTUM;
                 spin_unlock(&proc_lock);
                 apply_protection(prev);
-#if TOS_SCHED_AUDIT
-                sa_check_frame(prev, NULL,
-                               !prev->proc ? (prev->kframe ? prev->kframe
-                                                           : &prev->saved)
-                                           : &prev->saved);
-#endif
                 return !prev->proc ? (prev->kframe ? prev->kframe : &prev->saved)
                                       : &prev->saved;
             }
@@ -1976,17 +1412,6 @@ static regs_t *sched_switch(regs_t *r)
         next = sched_pick();
         waiting = proc_waiting() || other_cpu_busy();
         if (next) {
-#if TOS_SCHED_AUDIT
-            /* sched_pick() only ever returns a READY task, and a READY task
-             * is not owned by anybody: `cpu` goes to -1 before the state
-             * does, and only the picker of a task stamps its id back.  Both
-             * happen under this lock, so a hit here means some path writes
-             * the slot without it - record it before this CPU starts running
-             * the task the other core thinks it owns. */
-            if (next->state != ST_READY || next->cpu >= 0)
-                sa_record(SA_PICK, next, prev);
-            sa_ring_push(next, prev);
-#endif
 #ifdef TOS_KTHREADS
             if (next == prev)
                 sched_self++;
@@ -2012,18 +1437,8 @@ static regs_t *sched_switch(regs_t *r)
              * leave that frame behind before it touches a C stack. */
             if (!next->proc) {
                 KTASK_SET_SP(next->stack_top);
-#if TOS_SCHED_AUDIT
-                sa_check_frame(next, prev,
-                               next->kframe ? next->kframe : &next->saved);
-#endif
                 return next->kframe ? next->kframe : &next->saved;
             }
-#if TOS_SCHED_AUDIT
-            /* Last chance to catch a frame that was clobbered while the slot
-             * was off-CPU.  Recorded here, not by the fault handler: this is
-             * the only place that knows which task it is. */
-            sa_check_frame(next, prev, &next->saved);
-#endif
             /* Leave interrupts closed: the caller is trap exit and mret
                restores MIE from MPIE, which is the state we came in with. */
             return &next->saved;
@@ -2073,9 +1488,6 @@ static regs_t *block_locked(regs_t *r, int st, uint32_t irq)
 {
     thread_t *p = current;
 
-#if TOS_SCHED_AUDIT
-    sa_check_store(p, r);
-#endif
     p->saved = *r;
     /* Woken by something unexpected?  Better a failed syscall than the
        syscall number handed back as a result. */
@@ -3902,7 +3314,6 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     /* The frame this task will resume on.  Nothing else is needed to start
        it: the trap epilogue restores exactly this. */
     plat_prepare_user_frame(&p->saved, entry, sp);
-    sched_audit_prepare(p, sp, 1);              /* 1 = exec */
 
     /* Publish it.  The state store is the last write and it happens under
        the table lock, so a scheduler on another CPU either sees a free slot
@@ -4733,7 +4144,6 @@ int process_thread_create(uint32_t entry, uint32_t arg,
     p->start_ns = plat_now_ns();
 
     plat_prepare_user_frame(&p->saved, entry, ustack);
-    sched_audit_prepare(p, ustack, 2);          /* 2 = thread_create */
     plat_frame_set_arg(&p->saved, arg);
 
     irq = plat_spin_lock_irqsave(&proc_lock);
@@ -5462,9 +4872,6 @@ static regs_t *block_on_pipe_locked(regs_t *r, struct pipe *p, int dir,
 {
     thread_t *me = current;
 
-#if TOS_SCHED_AUDIT
-    sa_check_store(me, r);
-#endif
     me->saved = *r;
     plat_frame_set_ret(&me->saved, (uint32_t)-1);
     me->wpipe = p;

@@ -1717,3 +1717,11 @@ try-gate，**第三条**）**仍未修复，保持 OPEN**。screen try-lock 修�
 （修复前分别在第 56/163/169 轮崩）。
 
 详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.7。
+
+**审计设施已删除（2026-12-02，`<AUDIT_COMMIT>`）**：三条原因都定位并修复后，
+这套“把不变量写进 `.noinit`、下次启动打印 `[AUDIT]`”的脚手架完成了使命，
+连同 `[features] sched_audit`、`configs/sched-audit.conf`、`plat_frame_get_kernel_sp()`
+和 ARM `tail_resume` 里的探针一起删掉（`kernel/process.c` −592 行）。
+历史证据保留在 `acceptance/2026-12-01-sched-audit-m33-fd51864.md` 与
+`acceptance/2026-12-01-atk-unrolled-copy-crash.md`；若将来再遇到“故障转储指不到
+现场”的 SMP 竞态，按同样的 `.noinit` 思路重开即可。

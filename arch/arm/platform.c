@@ -117,7 +117,6 @@ static void arm_drop_pending_svc(void)
 /* Called from every fault stub.  Returns the frame to resume with. */
 regs_t *arm_handle_fault(regs_t *f)
 {
-    sched_audit_stub(3);
 #if TOS_DIAG
     /* Name this in the stall record.  Everything the handler prints goes
      * through the console, whose lock the other core may be holding, so a
@@ -305,12 +304,7 @@ regs_t *arm_handle_fault(regs_t *f)
         }
 #endif
         plat_console_mirror(1);
-        {
-            regs_t *nx = process_exit(f, 139);
-
-            sched_audit_return(nx);
-            return nx;
-        }
+        return process_exit(f, 139);
     }
 
     plat_console_mirror(0);             /* dying: primary sink only */
@@ -386,7 +380,6 @@ static void arm_pend_deferred(void)
  * loop is never reached when some task is ready. */
 regs_t *arm_handle_pendsv(regs_t *f)
 {
-    sched_audit_stub(2);
     board_poll_deferred();
     return f;
 }
@@ -395,8 +388,6 @@ regs_t *arm_handle_pendsv(regs_t *f)
 regs_t *arm_handle_tick(regs_t *f)
 {
     int from_user = frame_is_user(f);
-
-    sched_audit_stub(1);
 
 #if TOS_DIAG
     {
@@ -484,12 +475,7 @@ regs_t *arm_handle_tick(regs_t *f)
     if (plat_cpu_id() == 0 && board_poll_installed())
         arm_pend_deferred();
 
-    {
-        regs_t *nx = process_resched(f);
-
-        sched_audit_return(nx);
-        return nx;
-    }
+    return process_resched(f);
 }
 
 /* ---- boot ------------------------------------------------------------ */
@@ -1428,12 +1414,6 @@ void plat_prepare_user_frame(regs_t *frame, uint32_t entry, uint32_t sp)
  * to execute it. */
 regs_t *arm_frame_priv(regs_t *f)
 {
-    /* First instruction of arm_resume, so this is the last gate every resume
-     * passes through - including the two that never enter sched_switch(): a
-     * tick or an SVC that decides not to switch hands back the live trap
-     * frame.  Empty unless the image was built with sched_audit. */
-    process_frame_resume(f);
-
     f->priv = process_current_is_kernel() ? 1u : 0u;
 
     /* The kernel stack is PER CORE (CPU_KSTACK_TOP(id)), and this is the last
@@ -1520,13 +1500,6 @@ uint32_t plat_frame_get_user_sp(const regs_t *r)
     /* The core stacked the exception frame on the PSP, so the user sp before
      * the trap is one frame above the copy start.S keeps. */
     return r->hw + ARM_HW_SIZE;
-}
-
-uint32_t plat_frame_get_kernel_sp(const regs_t *r)
-{
-    /* arm_trap_enter stores the MSP the frame was built on; arm_resume moves
-     * that word back into sp, so this is the stack the core resumes on. */
-    return r->kern_sp;
 }
 
 int plat_fault_is_user(void *frame)
