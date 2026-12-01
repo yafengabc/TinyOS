@@ -36,6 +36,12 @@ toolchain:         go 1.27.1；clang 23.1.4（thumbv8m.main）
 
 ## 补充：RV32 SMP 同口径对照（同日补测）
 
+> **本节的数字已作废（2026-12-01 晚）**：那次测量跑在丢时的 tick 上（`uptime` 数 tick，
+> 高负载下少报 74%），所以 `memcpy 5→8 ms`、"慢 60%" 都是假象。按 mtime 重测后，
+> RV32 的 `-O2` 是**零收益**：拷贝 24/24 ms 不变、pipe 38→44 ms、fs 87→95 ms。
+> 见 [`2026-12-01-atk-clock-issue95.md`](2026-12-01-atk-clock-issue95.md) §4 与
+> `PERF-REPORT-2026-12-01.md` §5.2。下文保留作为过程记录。
+
 M33 的结果出来后，按同样方式对 `atk-dnr2350am-rv32-smp` 做了一遍（`opt = -Os` →
 `-O2`，`user_opt` 两版都是 `-O2`）：
 

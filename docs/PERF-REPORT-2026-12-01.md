@@ -37,12 +37,19 @@ method:       bench.py 的 workloads（pipe / ring / mem / fs / exec），每个
 | CDC `xfer get` 提升 | **8.3 → 34.7 KiB/s（≈4.2×）**，其中固件贡献到 ~27，脚本修正再到 ~35 |
 | `lcdconsole on` 阻塞输出 | 修复前 GET 0.3 KiB/s 并 stalled；修复后开屏无影响 |
 | 内核 `-O2`（M33） | pipe **−54%**、piperace **−28%**、fs **−15%**，代价 text +39% |
-| 内核 `-O2`（RV32） | pipe(piperace) −17%，但 **memcpy/memmove +60%、fs +23%**，不可用 |
+| 内核 `-O2`（RV32） | 拷贝与 CoreMark **完全不变**，pipe +15.8%、fs +9.2% 反而变慢，零收益 |
+| RV32 vs M33（时钟修正后） | pipe 2.34× 快，但 memcpy/memset/memmove **慢 1.7–2×**，各有所长 |
 | T4 调度吞吐 | 48 → **58 cycles**（脏行刷新后稳定），#93 判据全程 0 次交错 |
 | 功能回归 | T3 四镜像 18/20/19/21 **六轮不变**；kthreads 全 `all ok` |
 
 一句话：**这轮优化的实质收益在输出路径（console sink）和 pipe/fs，不在 CPU 和拷贝；
-M33 与 RV32 对内核 `-O2` 的反应相反，不能一刀切。**
+M33 与 RV32 对内核 `-O2` 的反应相反，不能一刀切；而且在 `e6d2782` 修好 uptime 之前，
+RV32 的所有基准数字都是 tick 丢时造成的假象。**
+
+> **时钟修正说明（2026-12-01 晚）**：本报表 RV32 一列的原始值来自 `uptime()` 数 tick
+> 的实现，而该实现高负载下丢时 74%（`e6d2782` 之后修好，但引入了 tick 快 62 倍的回归，
+> 已在本机补一行修复）。修正后的 RV32 数据见 §4、§5.2；旧值已替换。
+> 证据与完整 12 组数据见 [`acceptance/2026-12-01-atk-clock-issue95.md`](acceptance/2026-12-01-atk-clock-issue95.md)。
 
 ---
 
@@ -88,24 +95,32 @@ T4 列的 `48 → 58` 是脏行刷新的直接结果：写者不再等 SPI 刷�
 
 ---
 
-## 4. 内核基准绝对值（`0c32ffe`，内核 `-Os`）
+## 4. 内核基准绝对值（`0c32ffe`，内核 `-Os`，时钟已修正）
+
+> **2026-12-01 晚修正**：RV32 一列的原始数字（memcpy 5 ms、pipe 19 ms…）是在
+> `e6d2782` 之前测的，那时 `uptime()` 数的是调度 tick，而 tick 在高负载下丢时 74%，
+> 于是所有 RV32 数字都被少报。`e6d2782` 把 uptime 改成读 mtime 后，用宿主秒表校准
+> 并复测，得到下表；旧值全部作废。详见
+> [`acceptance/2026-12-01-atk-clock-issue95.md`](acceptance/2026-12-01-atk-clock-issue95.md)。
 
 板端计时，5 次中位，单位 ms / KiB/s：
 
-| workload | M33 SMP | RV32 SMP | RV32/M33 |
+| workload | M33 SMP | RV32 SMP（重测） | RV32/M33 |
 |---|---|---|---|
-| `piperace 1 256` | 165 ms / 1551 | **103 ms / 2485** | 1.60× |
-| `mbench pipe`（1024 KiB） | 89 ms / 11505 | **19 ms / 53894** | **4.68×** |
-| `mbench` memcpy（2048 KiB） | 13 ms / 157538 | **5 ms / 409600** | 2.60× |
-| `mbench` memset（2048 KiB） | 9 ms / 227555 | **4 ms / 512000** | 2.25× |
-| `mbench` memmove（2044 KiB） | 12 ms / 170333 | **5 ms / 408800** | 2.40× |
-| `fsbench` 512 KiB | 97 ms / 5278 | **56 ms / 9142** | 1.73× |
+| `piperace 1 256` | 165 ms / 1551 | **118 ms / 2169** | 1.40× |
+| `mbench pipe`（1024 KiB） | 89 ms / 11505 | **38 ms / 26947** | 2.34× |
+| `mbench` memcpy（2048 KiB） | 13 ms / 157538 | **24 ms / 85333** | **0.58×** |
+| `mbench` memset（2048 KiB） | 9 ms / 227555 | **15 ms / 136533** | **0.60×** |
+| `mbench` memmove（2044 KiB） | 12 ms / 170333 | **24 ms / 85166** | **0.50×** |
+| `fsbench` 512 KiB | 97 ms / 5278 | **87 ms / 5885** | 1.11× |
 
 两个镜像都打印 `mbench: selfcheck ok (4 offsets × 4 offsets × 0..96 bytes)`，
 字宽拷贝在非对齐组合上没有破坏语义。
 
-**RV32 在每一项上都快于 M33，pipe 快 4.7×**。这是两套 ISA + 编译器既有差异，
-不是本批次引入；但 M33 的 memcpy 只有 RV32 的 38%，说明 M33 侧还有余量。
+**RV32 与 M33 各有胜负**：pipe 与 piperace 是 RV32 快（2.34× / 1.40×），
+`memcpy`/`memset`/`memmove` 反而是 M33 快 1.7–2 倍，`fsbench` 基本持平。
+这与两边生成的代码一致——RV32 的用户态拷贝退化成单字循环，M33 是 4 字展开；
+而 pipe 走内核整段拷贝，RV32 的 ISA/编译更占优。
 
 ### 4.1 这轮优化本身改变了什么
 
@@ -144,33 +159,38 @@ USB 传输也不吃 memcpy，所以综合指标看不到变化；收益只体现
 
 ### 5.2 RV32 SMP（`atk-dnr2350am-rv32-smp`）
 
+> 这一节在 2026-12-01 晚按修正后的时钟重测过。原表的 `-Os`/`-O2` 两列都来自
+> 丢时的 tick（`memcpy 5 / 8 ms`），已全部作废；下表是 mtime 计时下的真实值。
+
 | 指标 | 内核 `-Os` | 内核 `-O2` | 变化 |
 |---|---|---|---|
 | CoreMark | 461 iter/s | 461 | **0** |
-| smpbench single | 208 ms | 215 ms | +3.4% |
-| smpbench speedup | 1.92x | 1.92x | — |
-| `piperace 1 256` | 103 ms / 2485 | **85 ms / 3011** | **−17.5%** |
-| `mbench pipe` 1 MiB | 19 ms / 53894 | 27 ms / 37925 | **+42.1%（变慢）** |
-| memcpy 2 MiB | 5 ms / 409600 | 8 ms / 256000 | **+60%（变慢）** |
-| memset 2 MiB | 4 ms / 512000 | 5 ms / 409600 | +25%（变慢） |
-| memmove 2044 KiB | 5 ms / 408800 | 8 ms / 255500 | **+60%（变慢）** |
-| `fsbench` 512 KiB | 54–56 ms / 9142–9481 | 69 ms / 7420 | **+23%（变慢）** |
+| smpbench single | 208 ms | 219 ms | +5.3%（略慢） |
+| smpbench speedup | 1.92x | 1.95x | — |
+| `piperace 1 256` | 118 ms / 2169 | 121 ms / 2115 | +2.5%（略慢） |
+| `mbench pipe` 1 MiB | 38 ms / 26947 | 44 ms / 23272 | **+15.8%（变慢）** |
+| memcpy 2 MiB | 24 ms / 85333 | 24 ms / 85333 | **0** |
+| memset 2 MiB | 15 ms / 136533 | 16 ms / 128000 | +6.7% |
+| memmove 2044 KiB | 24 ms / 85166 | 24 ms / 85166 | **0** |
+| `fsbench` 512 KiB | 87 ms / 5885 | 95 ms / 5389 | **+9.2%（变慢）** |
 | 内核 text | 107080 B | 127610 B | **+20530 B（+19.2%）** |
 
-RV32 的 `-O2` 结果**复测两次完全一致**（mem 8 ms、mbench pipe 27 ms、fs 69 ms），
-`-Os` 也复测稳定（mem 5 ms、fs 54 ms），所以这不是单次偶发。
+**RV32 上内核 `-O2` 没有任何收益**：CoreMark 持平、拷贝持平、pipe 与 fs 反而慢
+8–16%，代价是 text +19%。这与 M33 的结论相反（那边 pipe 快 54%、fs 快 15%）。
 
 ### 5.3 怎么解读
 
-1. **两个架构的反应方向相反**。M33：pipe 翻倍、piperace −28%、fs −15%，全是收益。
-   RV32：只有 `piperace` 变快（−17%），`mbench pipe` 反而慢 42%，memcpy/memmove 慢 60%。
+1. **M33 有实质收益，RV32 没有**。M33：pipe −54%、piperace −28%、fs −15.5%，全是收益。
+   RV32：CoreMark 持平、三种拷贝**完全不变**（24/24、15/16、24/24 ms），
+   `mbench pipe` 慢 15.8%、fs 慢 9.2%——纯亏。
 2. **CoreMark 在两架构上都几乎不受影响**（M33 +4.7%，RV32 0%）。CoreMark 是纯用户态
    计算，两次 M33 抽样差异没在 RV32 上复现，所以 M33 的 +4.7% 更可能落在噪声区间，
    不宜当成内核 O2 的收益。
-3. **RV32 的退化只能来自系统层**：用户态 `mbench.c` 两版都是 `-O2`、指令应完全相同，
-   变的只有内核体积（107 → 127 KB）和随之而来的 flash 布局 / ramdisk 位置 / XIP cache
-   行为。RP2350 的代码与数据都经 XIP cache 取，内核长 19% 会把用户程序和 ramdisk
-   在 flash 里整体后移。这一点尚未逐条定位，属于待验证假设。
+3. **RV32 上变慢的是走内核的那几条路径**：用户态 `mbench.c` 两版都是 `-O2`、指令相同，
+   所以拷贝一行不变是符合预期的；变的是 pipe 与镜像层——它们本来应该因为内核被展开
+   而变快，实际却慢了。合理的解释是内核从 107 KB 涨到 127 KB 之后，flash 布局 /
+   ramdisk 位置 / XIP cache 的代价压过了 `-O2` 的收益。这一点尚未逐条定位，
+   属于待验证假设（可用"内核填 padding 但保持 `-Os`"做 A/B 隔离体积因素）。
 4. **代价**：M33 text +39%、RV32 text +19%。ATK 的 flash 够放，但和 `-Oz`/小镜像目标
    方向相反。
 
