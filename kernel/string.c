@@ -36,13 +36,17 @@ void *memcpy(void *dst, const void *src, size_t n)
          * the same one-word loop at -Os and -O2.  Four independent loads also
          * give the pipeline something to overlap.
          *
-         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
-         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
-         * stack descriptor) and runs 40 cycles clean without it; the same
-         * build is clean on RV32, and M0+/i386 were never validated with it.
-         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
-         * a statement that the block itself is wrong. */
-#if !defined(__arm__) && !defined(__i386__)
+         * This used to be held back on ARM while the M33 soak was dying of
+         * a resets-within-2-10-cycles bug that looked like the copy block
+         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
+         * plat_prepare_user_frame() stamped the frame's kern_sp with the
+         * PREPARING core's kernel stack top, so a task resumed on the other
+         * core ran on its neighbour's 16 KiB block, and the two cores
+         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
+         * arm_frame_priv()).  With that fixed the unrolled block is back on
+         * ARM: M0+ stays byte/word-at-a-time because it was never measured
+         * with it, and i386 has its own reason to keep the simple loop. */
+#if !defined(TOS_ARM_M0P) && !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw[0] = sw[0];
             dw[1] = sw[1];
@@ -95,13 +99,17 @@ void *memmove(void *dst, const void *src, size_t n)
          * the same one-word loop at -Os and -O2.  Four independent loads also
          * give the pipeline something to overlap.
          *
-         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
-         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
-         * stack descriptor) and runs 40 cycles clean without it; the same
-         * build is clean on RV32, and M0+/i386 were never validated with it.
-         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
-         * a statement that the block itself is wrong. */
-#if !defined(__arm__) && !defined(__i386__)
+         * This used to be held back on ARM while the M33 soak was dying of
+         * a resets-within-2-10-cycles bug that looked like the copy block
+         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
+         * plat_prepare_user_frame() stamped the frame's kern_sp with the
+         * PREPARING core's kernel stack top, so a task resumed on the other
+         * core ran on its neighbour's 16 KiB block, and the two cores
+         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
+         * arm_frame_priv()).  With that fixed the unrolled block is back on
+         * ARM: M0+ stays byte/word-at-a-time because it was never measured
+         * with it, and i386 has its own reason to keep the simple loop. */
+#if !defined(TOS_ARM_M0P) && !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw -= 4;
             sw -= 4;
@@ -155,13 +163,17 @@ void *memset(void *dst, int c, size_t n)
          * the same one-word loop at -Os and -O2.  Four independent loads also
          * give the pipeline something to overlap.
          *
-         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
-         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
-         * stack descriptor) and runs 40 cycles clean without it; the same
-         * build is clean on RV32, and M0+/i386 were never validated with it.
-         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
-         * a statement that the block itself is wrong. */
-#if !defined(__arm__) && !defined(__i386__)
+         * This used to be held back on ARM while the M33 soak was dying of
+         * a resets-within-2-10-cycles bug that looked like the copy block
+         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
+         * plat_prepare_user_frame() stamped the frame's kern_sp with the
+         * PREPARING core's kernel stack top, so a task resumed on the other
+         * core ran on its neighbour's 16 KiB block, and the two cores
+         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
+         * arm_frame_priv()).  With that fixed the unrolled block is back on
+         * ARM: M0+ stays byte/word-at-a-time because it was never measured
+         * with it, and i386 has its own reason to keep the simple loop. */
+#if !defined(TOS_ARM_M0P) && !defined(__i386__)
     while (n >= 4 * sizeof(uintptr_t)) {
         dw[0] = w;
         dw[1] = w;

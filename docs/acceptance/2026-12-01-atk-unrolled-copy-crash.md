@@ -206,3 +206,36 @@ HardFault: pc=0x20010738 lr=0x20010738 cfsr=0x00020000 hfsr=0x40000000
   3. 有了 1/2 的取向，再决定往 `block_on_pipe_locked()`/`pipe_deliver_locked()` 的
      `prev->cpu` 认领窗口里查，还是往 `fd_close_in()` 的引用计数路径查。
 - 展开版在这条竞态修好之前不要合并；RV32 侧不受影响，可以保留收益。
+
+## 9. 竞态修好之后：展开已恢复，M33 700 轮全过（2026-12-02）
+
+§8.6 的"展开版不要合并"是**等到根因修好为止**；根因已修，本轮把展开重新放开。
+
+**根因回顾**（详见
+[`2026-12-01-sched-audit-m33-fd51864.md`](2026-12-01-sched-audit-m33-fd51864.md) §6.7，
+commit `6ccb223`）：不是拷贝语义、也不是 §8.5 猜的管道 block/wake 窗口，而是
+`plat_prepare_user_frame()` 把帧的 `kern_sp` 固化成"**准备帧的那个核**"的内核栈顶。
+内核栈每核独立（16 KiB/核），任务被 `sched_pick()` 放到另一核时 `arm_resume` 的
+`mov sp,r3` 就装上邻核的栈顶 → 两核在同一块里互相压栈覆盖 → 输的一方落进 `.bss`
+（`proc_lock` 是池下第一个对象）→ 异常入口 MSTKERR → `pc=0`。展开块只是让临界区
+更短、单位时间 block/wake 更密，把这个窗口撞得更勤——所以它看起来像"展开导致的"。
+
+**改动**：`kernel/string.c` / `user/lib.c` 的 6 处 gate 由
+`#if !defined(__arm__) && !defined(__i386__)` 改为
+`#if !defined(TOS_ARM_M0P) && !defined(__i386__)`——M33 恢复 4 字展开，
+M0+（从未用该块验证过）与 i386 仍保持逐字/逐字循环。
+
+**反汇编确认**（带符号构建，`memcpy@0x10009cf4`）：`0x10009d30` 起是 4 字展开循环
+（`ldr [r1,#0..12]` / `str [r4,#0..12]`，一次 16 字节），块确实编进了 ARM 镜像。
+
+**验证**（默认 SMP 镜像 `unroll-smp-run1.uf2`，`piperace 4 32`）：
+
+| 轮次 | 结果 |
+|---|---|
+| run1 400 cycles | **全过**（`all 400 cycles ok`） |
+| run2 300 cycles | **全过**（`all 300 cycles ok`） |
+| UART0 取证 | 0 次 `PANIC`/`EXCEPTION`/`[STALL]`/`[PREV]`，1436 次 `verified 32 KiB` |
+
+对比 §1/§8.4 的展开版历史（**2–10 轮内必崩**，4 次复现），累计 700 轮零崩溃。
+结论：**展开块本身没问题，此前的崩溃是每核内核栈顶的 SMP 缺陷**；§8.5 的 ARM gate
+可以撤销。
