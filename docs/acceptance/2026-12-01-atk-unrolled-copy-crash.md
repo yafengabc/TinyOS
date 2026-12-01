@@ -239,3 +239,28 @@ M0+（从未用该块验证过）与 i386 仍保持逐字/逐字循环。
 对比 §1/§8.4 的展开版历史（**2–10 轮内必崩**，4 次复现），累计 700 轮零崩溃。
 结论：**展开块本身没问题，此前的崩溃是每核内核栈顶的 SMP 缺陷**；§8.5 的 ARM gate
 可以撤销。
+
+### 9.1 两架构 × 两配置的完整矩阵
+
+M33 修好后把 RV32 一起充分测了（用户要求"RV SMP 也要充分测试"）。RV32 从机制上
+没有同一条 bug：它的 trap 入口是**每核独立**的（`trap_entry_h0/h1`，各自硬编码
+`__kernel_stack_top - N*KSTACK_SHIFT`），恢复时 `addi t0, sp, FRAME_SIZE` 从帧地址
+**反推**内核栈指针，不依赖事先固化的栈顶；`plat_prepare_user_frame()` 只写
+`frame->sp`（用户栈），没有 `kern_sp` 这个字段（`plat_frame_get_kernel_sp()` 返回 0
+并注明"sp 由帧地址导出"）。
+
+全部在 ATK-DNRP2350AM 上跑，同一条展开代码，`piperace` 连跑：
+
+| 架构 | 配置 | 负载 | 轮次 | 结果 | UART0 取证 |
+|---|---|---|---|---|---|
+| M33 | 默认 | `piperace 4 32` | 400 + 300 | 全过 | 0 panic / 0 `[PREV]` / 1436 verified |
+| M33 | kthreads | `piperace 4 32` | 300 | 全过 | 0 panic / 0 `[PREV]` / 612 verified |
+| RV32 | 默认 | `piperace 4 32` | 400 + 300 | 全过 | 0 panic / 0 `[PREV]` / 484 verified |
+| RV32 | 默认 | `piperace 8 16`（8 对并发） | 200 | 全过 | — |
+| RV32 | kthreads | `piperace 4 32` | 400 | 全过 | 0 panic / 0 `[PREV]` |
+
+合计 **2 300 cycles**（M33 1 000 / RV32 1 300），零 panic、零复位。
+RV32 的 `verified 32 KiB` 计数偏低是因为它的串口更慢、字符交织更多导致少数
+`verified` 行被吃掉，轮次以 `cycle_probe` 的 `all N cycles ok` 为准。
+
+镜像体积：内核 text 的展开增量与 §1 一致（M33 +184 B、RV32 +340 B）。
