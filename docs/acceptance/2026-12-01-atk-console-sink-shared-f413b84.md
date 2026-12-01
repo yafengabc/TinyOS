@@ -58,3 +58,7 @@ T4 的 `killintos> g`、`piperace: otos> k`、行内 `tos> ` 均 **0 次**；upt
 行为完全不变：CDC `get` 仍是 26–27 KiB/s，UART0 仍是 8.2，面板开屏不影响 cooked
 输出，T3/T4/kthreads 全过。RP2040 / Pico 2 未接，未跑；两块板的 `plat_console_*`
 改为调用同一份策略，`build all` 覆盖了构建。
+
+> **后续修正（2026-12-01，`1f5de2c`）**：本卡测得的 CDC GET 26.4–26.9 KiB/s 实际是旧
+> `transtest` 的 `read(1)` 宿主上限。换块读脚本后同一镜像为 34.7–35.5 KiB/s，见
+> [2026-12-01-atk-block-read-1f5de2c.md](2026-12-01-atk-block-read-1f5de2c.md)。
