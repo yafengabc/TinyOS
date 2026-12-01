@@ -12,6 +12,8 @@
  *   mbench pipe    1 MiB through a pipe in one task, 2 KiB blocks (one full
  *                  ring), so the number is the ring itself and not the
  *                  scheduler: no other task is runnable while it runs
+ *   mbench mem 256 the same three, 256 MiB per phase - seconds per phase, so
+ *   mbench pipe 16 a millisecond stops being 10% of the answer
  *
  * Times come from uptime() (ms since boot, from the hardware counter, not
  * the 10 ms scheduler tick).  Each phase prints a checksum so the compiler
@@ -19,7 +21,7 @@
  */
 
 #define BUF   4096
-#define REPS  512                       /* 2 MiB per phase, 4 KiB blocks */
+#define REPS  512                       /* default: 2 MiB per phase, 4 KiB blocks */
 
 TOS_HEAP(2 * BUF + 128);                /* two buffers + allocator headers */
 
@@ -27,12 +29,26 @@ static unsigned char a[BUF];
 static unsigned char b[BUF];
 static int sink;
 
-static void report(const char *tag, int ms, int kib)
+/* 2 MiB lands in 5..13 ms here, so one millisecond of quantisation is 8..20%
+ * of the number - wide enough to invent a difference between two builds that
+ * do identical work.  An optional trailing size in MiB stretches every phase
+ * until a run lasts a second or more, where a millisecond is worth 0.1%.
+ * The default stays 2 MiB so bench_atk.py and the older reports keep
+ * comparing like with like. */
+static int reps = REPS;                 /* 4 KiB blocks per phase */
+static int mib;                         /* per-phase MiB, 0 = default */
+
+static void report(const char *tag, int ms, uint32_t hw, int kib)
 {
     printf("%s: %d KiB in %d ms", tag, kib, ms);
     if (ms > 0)
         printf("  %d KiB/s", (int)((long)kib * 1000 / ms));
     printf("\n");
+    /* Only when scaled.  On the default run the two clocks never disagree by
+     * more than the rounding and the extra line would just confuse anything
+     * parsing "N ms" out of the output. */
+    if (mib)
+        printf("%s: hardware clock %u ms\n", tag, hw);
 }
 
 /* Correctness before speed.  The word loops only run when the two pointers
@@ -146,29 +162,36 @@ static int clock_probe(void)
 static int mem_bench(void)
 {
     int t0, ms;
+    uint32_t h0, hw;
 
     memset(a, 0xa5, BUF);
     memset(b, 0x5a, BUF);
 
     t0 = uptime();
-    for (int i = 0; i < REPS; i++)
+    h0 = clock_ms();
+    for (int i = 0; i < reps; i++)
         memcpy(b, a, BUF);
     ms = uptime() - t0;
-    report("memcpy", ms, BUF * REPS / 1024);
+    hw = clock_ms() - h0;
+    report("memcpy", ms, hw, BUF * reps / 1024);
 
     t0 = uptime();
-    for (int i = 0; i < REPS; i++)
+    h0 = clock_ms();
+    for (int i = 0; i < reps; i++)
         memset(b, i, BUF);
     ms = uptime() - t0;
-    report("memset", ms, BUF * REPS / 1024);
+    hw = clock_ms() - h0;
+    report("memset", ms, hw, BUF * reps / 1024);
 
     /* The editor's normal case: destination above the source, so memmove
      * takes its backwards branch. */
     t0 = uptime();
-    for (int i = 0; i < REPS; i++)
+    h0 = clock_ms();
+    for (int i = 0; i < reps; i++)
         memmove(b + 8, b, BUF - 8);
     ms = uptime() - t0;
-    report("memmove", ms, (BUF - 8) * REPS / 1024);
+    hw = clock_ms() - h0;
+    report("memmove", ms, hw, (BUF - 8) * reps / 1024);
 
     sink = a[1] + b[2];
     return 0;
@@ -177,10 +200,13 @@ static int mem_bench(void)
 #define PBLK   2048                     /* one full pipe ring */
 #define PTOTAL (1024 * 1024)
 
+static int ptotal = PTOTAL;             /* bytes through the pipe */
+
 static int pipe_bench(void)
 {
     static unsigned char pbuf[PBLK];
     int fds[2], t0, ms, done = 0;
+    uint32_t h0, hw;
 
     if (pipe(fds) < 0) {
         puts("mbench: no pipe\n");
@@ -190,7 +216,8 @@ static int pipe_bench(void)
         pbuf[i] = (unsigned char)(i * 7);
 
     t0 = uptime();
-    while (done < PTOTAL) {
+    h0 = clock_ms();
+    while (done < ptotal) {
         int n = write(fds[1], pbuf, PBLK);
         int got = 0;
 
@@ -211,17 +238,53 @@ static int pipe_bench(void)
         done += n;
     }
     ms = uptime() - t0;
-    report("pipe", ms, done / 1024);
+    hw = clock_ms() - h0;
+    report("pipe", ms, hw, done / 1024);
 
     close(fds[0]);
     close(fds[1]);
     sink = pbuf[0];
-    return done == PTOTAL ? 0 : 1;
+    return done == ptotal ? 0 : 1;
+}
+
+/* Size in MiB, from either position: "mbench 256", "mbench mem 256",
+ * "mbench pipe 16".  Nothing numeric means the original 2 MiB / 1 MiB. */
+static int scan_scale(int argc, char *argv[])
+{
+    for (int i = 1; i < argc && i <= 2; i++) {
+        const char *s = argv[i];
+        long n = 0;
+        int digits = 0, ok = 1;
+
+        for (; *s; s++) {
+            if (*s < '0' || *s > '9') {
+                ok = 0;
+                break;
+            }
+            n = n * 10 + (*s - '0');
+            digits++;
+            if (n > 1024) {             /* keep reps inside an int */
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok || !digits || n <= 0)
+            continue;
+        mib = (int)n;
+        reps = (int)(n * 1024L * 1024L / BUF);
+        ptotal = (int)(n * 1024L * 1024L);
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char *argv[])
 {
-    int bad = selfcheck();
+    int bad;
+
+    if (scan_scale(argc, argv))
+        printf("mbench: %d MiB per phase\n", mib);
+    bad = selfcheck();
 
     if (bad) {
         printf("mbench: selfcheck FAILED at case %d\n", bad);

@@ -1,5 +1,11 @@
 # 四字展开 vs 单字循环：ATK-DNRP2350AM 基准对比（2026-12-02）
 
+> **已被 [`PERF-UNROLL-LONG-2026-12-02.md`](PERF-UNROLL-LONG-2026-12-02.md) 修正。**
+> 这份每项只有 2 MiB（5–13 ms），1 ms 量化占 8–20%：绝对吞吐偏高 10–18%，
+> `memset` 的 1.80× 实际是 1.58×，`memmove` 的 1.30× 是 1.24×，`pipe` 的 1.67× 是 1.26×。
+> RV32 的「两版差异」不存在——两张图整包 MD5 相同，差异是噪声。
+> 结论方向（`memcpy` ≈1.3×、RV32 未受影响）不变；数字以长负载那份为准。
+
 ```text
 board:        ATK-DNRP2350AM（RP2350A，M33 @150 MHz / Hazard3 RV32 @150 MHz）
 ports:        CDC COM26（2E8A:000A）+ UART0 COM14（CH343 1A86:55D3）
