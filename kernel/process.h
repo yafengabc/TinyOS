@@ -34,8 +34,10 @@ void     sched_audit_report(void);
 #endif
 #if TOS_SCHED_AUDIT
 void     process_frame_resume(regs_t *f);
+void     sched_audit_stub(int n);
 #else
 #define process_frame_resume(f) ((void)(f))
+#define sched_audit_stub(n)     ((void)(n))
 #endif
 
 /* Trap entry points.  Both return the frame to resume: usually the one that

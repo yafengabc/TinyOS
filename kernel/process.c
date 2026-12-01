@@ -1227,6 +1227,17 @@ struct sa_rec {
 
 TOS_NOINIT static struct sa_rec g_sa;
 
+/* Which trap stub was running (1 tick, 2 pendsv, 3 fault, 4 svc).  arm_resume
+ * is reached by a tail jump from one of four stubs, and the frame it is handed
+ * comes from whichever one just returned - so a bogus pointer is only
+ * actionable once the stub is known. */
+TOS_NOINIT static uint32_t g_sa_stub;
+
+void sched_audit_stub(int n)
+{
+    g_sa_stub = (uint32_t)n;
+}
+
 /* Push one claim into the ring.  Called from sched_switch() with the table
  * lock held, so it runs on one core at a time. */
 static void sa_ring_push(const thread_t *t, const thread_t *prev)
@@ -1484,8 +1495,9 @@ void sched_audit_report(void)
             (unsigned)g_sa.site, (unsigned)g_sa.hits, (int)g_sa.cpu,
             (int)g_sa.tid, (int)g_sa.state, (int)g_sa.own, (int)g_sa.prio,
             (unsigned)g_sa.raw_t);
-    kprintf("[AUDIT] prev=%d state=%d own=%d ptr=0x%08x  from=%d to=%d"
+    kprintf("[AUDIT] stub=%u prev=%d state=%d own=%d ptr=0x%08x  from=%d to=%d"
             "  other=cpu%d/%d/%d\n",
+            (unsigned)g_sa_stub,
             (int)g_sa.ptid, (int)g_sa.pstate, (int)g_sa.pown,
             (unsigned)g_sa.raw_prev, (int)g_sa.from, (int)g_sa.to,
             (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);

@@ -117,6 +117,7 @@ static void arm_drop_pending_svc(void)
 /* Called from every fault stub.  Returns the frame to resume with. */
 regs_t *arm_handle_fault(regs_t *f)
 {
+    sched_audit_stub(3);
 #if TOS_DIAG
     /* Name this in the stall record.  Everything the handler prints goes
      * through the console, whose lock the other core may be holding, so a
@@ -383,6 +384,7 @@ static void arm_pend_deferred(void)
  * loop is never reached when some task is ready. */
 regs_t *arm_handle_pendsv(regs_t *f)
 {
+    sched_audit_stub(2);
     board_poll_deferred();
     return f;
 }
@@ -391,6 +393,8 @@ regs_t *arm_handle_pendsv(regs_t *f)
 regs_t *arm_handle_tick(regs_t *f)
 {
     int from_user = frame_is_user(f);
+
+    sched_audit_stub(1);
 
 #if TOS_DIAG
     {

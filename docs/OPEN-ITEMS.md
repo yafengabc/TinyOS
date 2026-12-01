@@ -1652,7 +1652,17 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 （`0xf24584b1`/`0x494011d0`）。**结论：帧内容与内核代码/内核调用栈混在一起，
 而损坏不发生在任何调度器边界上。**
 
-下一步的插桩清单（`FRAME` 覆盖面之外）：`syscall_dispatch`/`process_resched`/
-`plat_enter_user` 的返回帧校验、`arm_resume` 入口的帧指针对齐与区间断言、
-审计构建专用的 `saved` 哨兵字。详见
-[`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §4。
+**第二轮（`cb96c4f`）把门挪到了 `arm_resume` 入口**（`arm_frame_priv()`），
+覆盖 tick/SVC 直接返回的那两条不走 `sched_switch()` 的路径，两次命中：
+
+- `arm_resume` 收到的帧指针是 **1**（`piperace 4 32` 第 77 轮，cpu 0，`current`
+  是合法 RUNNING 任务）；
+- `stub=3`（**故障处理路径**）交回的帧里，任务的用户 sp 是 `0x20079dc8`，在自己
+  栈 `0x2007e000..0x2007f000` 下方 16 KiB，紧接着内核自己判定的也是
+  `exception frame could not be stacked`。
+
+同时修掉审计自身两个缺陷：Handler 模式帧不能拿 `hw` 当 PSP（一次启动误报 6207 次）；
+`sa_record()` 必须先验指针再解引用（第 7 轮死在 `prev->proc`，`prev` 是 40 000 000，
+正好是自旋上限常量）。**未定案**：`user_sp` 判据还没和 `process_stack_grow()` 对齐，
+长过栈的任务可能误判；下一轮按 `apply_protection()` 的 `own_stack` 口径重写。
+详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5。

@@ -275,6 +275,7 @@ static regs_t *dispatch(regs_t *r);
 
 regs_t *syscall_dispatch(regs_t *r)
 {
+    sched_audit_stub(4);
 #if defined(__riscv) || defined(__arm__)
     /* A kernel thread's SVC is the OSI block/yield/exit, not a user syscall.
      * On rv32 the kernel thread traps with cause ECALL_M and its port routes
