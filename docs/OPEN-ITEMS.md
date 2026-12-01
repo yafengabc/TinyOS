@@ -1540,3 +1540,35 @@ python scripts/rp2350/accept33.py --image atk-dnr2350am-smp \
 慢 tick（`uptime` 仍 1000 Hz、`piperace`/soak 不回归）；滚动不丢行；
 `screen mirror off` + `fb` 行为不变。结果写一张
 `docs/acceptance/2026-12-0X-lcd-dirty-rows-atk-<sha>.md` 并在本节链接。
+
+## 34. CDC 的 `xfer get` 计时：控制台 sink 选择 + 宿主块读（2026-12-01）
+
+CDC 上的 `xfer get` 以前只有 ~11.5 KB/s，原因不是协议（块是 1024 B、CRC 只在
+末尾算一次），而是每个控制台字节还要同步写进 115200 的 UART0 并等它的 FIFO。
+`2be3711` 改成“谁在输入，谁就是控制台”：CDC 在用时 UART 降级为 best-effort，
+UART 一有输入立刻切回，10 s 无 CDC 输入自动回落，fault/panic 报告固定走
+UART。`ee80c64` 把 `tosput` 的控制台读从 1 字节一次改成 4 KiB 块读
+（`tosstudio` 同样改动，带单测）。
+
+QEMU 和 C3 都碰不到 RP2 的 CDC，所以这条要上板量：
+
+```sh
+# ATK（ARM 或 RV32 都行），默认 build all 镜像
+tosstudio -cli COM26 put big.bin /big.bin
+time tosstudio -cli COM26 get /big.bin big.bin      # 64 KiB
+tosstudio -cli COM26 get /big.bin big.bin            # 再跑一次，排除缓存
+# 对照：UART0 同一命令应保持 ~7 KiB/s，且两路字节一致
+```
+
+看三件事：
+
+1. **时钟**：64 KiB 的 `get` 从 ~6 s 降到 1.5 s 左右（预测 40 KB/s；USB 全速
+   64 KB/s ÷ base64 4/3，再减每块一次 ACK）。实测值写进卡片，别用预测。
+2. **UART 仍完整**：CDC 传输期间同时抓 UART0 会看到 best-effort 的丢字，
+   这是设计；但传输结束 10 s 后（或一敲 UART 键）UART 必须恢复逐字节完整——
+   用 `accept33.py` 在 UART0 上跑一遍确认。
+3. **fault/panic 仍完整**：CDC 会话里 `crash`，UART0 上要看到完整 dump。
+
+如果 1.5 s 还不够，下一步才是协议层：ACK 改成每 N 块一次（USB 有 CRC 和重传，
+停等本来是为无流控的 UART 设计的），能再省掉每块 1–3 ms 的往返。本轮不动协议，
+因为旧镜像/旧宿主混用时 `READY <chunk>` 会直接拒绝对接。
