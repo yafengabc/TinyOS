@@ -12,8 +12,9 @@ host:              Windows / Git Bash
 T0:                PARTIAL — go vet 干净；go test 1 个既有失败（pinned 源漂移，
                    基线上同样失败），其余 PASS
 T1:                PASS — build all 18/18
+T2:                PASS — smoke rv32/rv32smp/arm 均 SMOKE TEST OK；soak 3 周期 3/3
 T3:                PASS — 两镜像 clock/uptime/mbench/identity 全量，12 组数据见下
-T4:                NOT RUN（本轮只验时钟）
+T4:                PASS — RV32 SMP 10 分钟 / 67 cycles，#93 判据 0 次
 ```
 
 ## 1. 结论先行
@@ -162,10 +163,23 @@ deadline"，但把"重写 compare"也一起放进了条件里：没推进的 har
 
 验证：tick 982 Hz（`ticks` 增量 4128 / 4.202 s）、`sleep 1000` → 1016 ms、12 组两列一致。
 
-## 6. 没跑的
+## 6. T2 / T4（修复后补跑）
 
-- **T2/T4**：本轮只验时钟，`NOT RUN`（板级改动应补 QEMU smoke/soak 与 10 分钟 T4）。
-- **RV32 `-O2` 复测**：需要按正确时钟重跑，`NOT RUN`。
+```text
+T2  smoke rv32 / rv32smp / arm        SMOKE TEST OK
+T2  soak --cycles 3 --targets ...     rv32 / rv32smp / arm 3/3 PASS
+T4  atk-dnr2350am-rv32-smp 10 min     PASS  67 cycles / 10 commands
+    killintos> g 0 次；piperace: otos> k 0 次；piperace: ok 67
+    uptime 610.553 s，与 608.3 s 的 soak 窗口吻合（tick 已回到 1 kHz）
+```
+
+`build/95-t4-rv32-smp.log`（本地）。67 cycles 与此前 tick 正常时期的 67 一致，
+说明这次修复没有改变调度吞吐，只是把被放大的 tick 计数纠正回来。
+
+## 7. 没跑的
+
+- **RV32 `-O2` 的系统级复测**：已按正确时钟重跑一遍（见 §4 与报表 §5.2），
+  但只跑了基准与 CoreMark/smpbench，没有跑 T3/T4。
 - **Pico 2 RV32**：同一份 board 文件，构建通过，`NOT RUN`（板不在本机）。
-- **T0 的 pinned 失败**：`user/csc|rvm|rcc` 与兄弟仓库 `tinyos-script` 漂移，
+- **T0 的 pinned 失败**：`user/` 下三个脚本引擎源与兄弟仓库 `tinyos-script` 漂移，
   在 `062ac2d` 上同样失败，属既有问题，与本改动无关。
