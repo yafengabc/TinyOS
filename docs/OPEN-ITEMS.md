@@ -1614,3 +1614,25 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 - 若 hardware 仍 >1000，说明 tick handler 本身超过一拍（`sleep` 会变长），
   是另一个问题：需要在 `plat_timer_tick()` 里量 handler 时间，或把
   `g_ticks` 改成由 mtime 推算。
+
+## 36. M33 soak 在手写展开拷贝下复位：板侧结论是 SMP 竞态（2026-12-01）
+
+`3a3916c` 的四字展开在 ATK M33 SMP 上 2–10 轮 soak 内复位（HardFault pc/lr 在
+`.bss`、INVSTATE；`process_stack_check` 打出 `stack_top` 是一个内核地址
+`0x2001bf80`，`sp` 是 flash 指针|1）。RV32 同镜像 20 轮干净，QEMU 三目标也干净。
+板侧的 A/B 与故障转储在
+[`acceptance/2026-12-01-atk-unrolled-copy-crash.md`](acceptance/2026-12-01-atk-unrolled-copy-crash.md)，
+复测计划在 issue #96。
+
+**板侧结论：不是展开本身的错，是 SMP 竞态被更快的 churn 暴露**（18–20 轮“单个
+变体通过”对 2–10 轮的 MTBF 没有统计力度）。所以 `90bb59c` 只做止血，不等于
+“展开有害”：
+
+- 四字块只留给 RISC-V（`#if !defined(__arm__) && !defined(__i386__)`），
+  M33/M0+/i386 回到 `3a3916c` 之前的单字循环；
+- 同一提交修掉 `memmove` 反向块内升序的真 bug（host 穷举 555 例失败 → 降序 0 例），
+  并新增 `copies_harness.c`（对齐 × 长度 × 重叠 -40..+40，旧顺序会红）；
+- x86 仍需要 204 扇区的启动预算（`104064 > 103936`），`PLAT_LFS_LBA = 205` 保持。
+
+**打开这个门之前**：竞态修好、并在 M33 上跑到 40+ 轮干净之后再恢复四字块。
+快速版是唯一稳定的 reproducer，板侧调试时直接用同样的一行 `#if` 打开。
