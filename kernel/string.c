@@ -26,6 +26,20 @@ void *memcpy(void *dst, const void *src, size_t n)
         }
         uintptr_t *dw = (uintptr_t *)d;
         const uintptr_t *sw = (const uintptr_t *)s;
+        /* Four words per pass, written out rather than left to the
+         * optimiser: clang unrolls this at -O2 for Thumb-2 but not for
+         * rv32, so on rv32 -Os and -O2 produced the same one-word loop and
+         * the kernel -O2 run showed no copy gain there at all.  Four
+         * independent loads also give the pipeline something to overlap. */
+        while (n >= 4 * sizeof(uintptr_t)) {
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            dw += 4;
+            sw += 4;
+            n -= 4 * sizeof(uintptr_t);
+        }
         while (n >= sizeof(uintptr_t)) {
             *dw++ = *sw++;
             n -= sizeof(uintptr_t);
@@ -39,26 +53,55 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 
+/* Forward is memcpy's job (no overlap can be reached going up).  Backwards
+ * gets the same word treatment from the other end: peel until the end pointer
+ * is aligned, copy whole words downwards, then the tail.  This used to be a
+ * byte loop in both directions, so every editor buffer shift and every
+ * overlapping move ran at one byte per iteration. */
 void *memmove(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
     const uint8_t *s = src;
-    if (d < s) {
-        while (n--)
-            *d++ = *s++;
-    } else {
-        d += n;
-        s += n;
-        while (n--)
+
+    if (d < s)
+        return memcpy(dst, src, n);
+
+    d += n;
+    s += n;
+    if (((uintptr_t)d & (sizeof(uintptr_t) - 1)) ==
+        ((uintptr_t)s & (sizeof(uintptr_t) - 1))) {
+        while (n && ((uintptr_t)d & (sizeof(uintptr_t) - 1))) {
             *--d = *--s;
+            n--;
+        }
+        uintptr_t *dw = (uintptr_t *)d;
+        const uintptr_t *sw = (const uintptr_t *)s;
+        while (n >= 4 * sizeof(uintptr_t)) {
+            dw -= 4;
+            sw -= 4;
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            n -= 4 * sizeof(uintptr_t);
+        }
+        while (n >= sizeof(uintptr_t)) {
+            *--dw = *--sw;
+            n -= sizeof(uintptr_t);
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
     }
+    while (n--)
+        *--d = *--s;
     return dst;
 }
 
 /* Same reasoning as memcpy(): block erases fill whole sectors with 0xFF and
  * littlefs zeroes 4 KiB buffers, so the word loop pays for itself at once.
- * The fill value is replicated across the word by multiplying by 0x01010101,
- * which keeps the code independent of pointer width. */
+ * The fill value is replicated byte by byte, not with 0x01010101: that
+ * constant only works for a four-byte word.  Four words per pass for the same
+ * reason as memcpy - the rv32 backend does not unroll it for us. */
 void *memset(void *dst, int c, size_t n)
 {
     uint8_t *d = dst;
@@ -69,8 +112,20 @@ void *memset(void *dst, int c, size_t n)
         n--;
     }
 
-    uintptr_t w = (uintptr_t)v * (uintptr_t)0x01010101u;
+    uintptr_t w = 0;
     uintptr_t *dw = (uintptr_t *)d;
+
+    for (unsigned i = 0; i < sizeof(uintptr_t); i++)
+        w = (w << 8) | (uintptr_t)v;
+
+    while (n >= 4 * sizeof(uintptr_t)) {
+        dw[0] = w;
+        dw[1] = w;
+        dw[2] = w;
+        dw[3] = w;
+        dw += 4;
+        n -= 4 * sizeof(uintptr_t);
+    }
     while (n >= sizeof(uintptr_t)) {
         *dw++ = w;
         n -= sizeof(uintptr_t);

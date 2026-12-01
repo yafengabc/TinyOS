@@ -165,6 +165,19 @@ void *memcpy(void *dst, const void *src, size_t n)
         }
         size_t *dw = (size_t *)d;
         const size_t *sw = (const size_t *)s;
+        /* Four words per pass, spelled out: clang unrolls this for Thumb-2
+         * at -O2 but not for rv32, so on rv32 the one-word loop was what the
+         * board actually ran at every -O level (mbench: same time at -Os and
+         * -O2).  Four independent loads also overlap in the pipeline. */
+        while (n >= 4 * sizeof(size_t)) {
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            dw += 4;
+            sw += 4;
+            n -= 4 * sizeof(size_t);
+        }
         while (n >= sizeof(size_t)) {
             *dw++ = *sw++;
             n -= sizeof(size_t);
@@ -204,6 +217,15 @@ void *memmove(void *dst, const void *src, size_t n)
         }
         size_t *dw = (size_t *)d;
         const size_t *sw = (const size_t *)s;
+        while (n >= 4 * sizeof(size_t)) {
+            dw -= 4;
+            sw -= 4;
+            dw[0] = sw[0];
+            dw[1] = sw[1];
+            dw[2] = sw[2];
+            dw[3] = sw[3];
+            n -= 4 * sizeof(size_t);
+        }
         while (n >= sizeof(size_t)) {
             *--dw = *--sw;
             n -= sizeof(size_t);
@@ -238,6 +260,14 @@ void *memset(void *dst, int c, size_t n)
 
     for (unsigned i = 0; i < sizeof(size_t); i++)
         w = (w << 8) | (size_t)v;
+    while (n >= 4 * sizeof(size_t)) {
+        dw[0] = w;
+        dw[1] = w;
+        dw[2] = w;
+        dw[3] = w;
+        dw += 4;
+        n -= 4 * sizeof(size_t);
+    }
     while (n >= sizeof(size_t)) {
         *dw++ = w;
         n -= sizeof(size_t);
