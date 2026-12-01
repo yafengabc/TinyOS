@@ -218,8 +218,11 @@ void *memmove(void *dst, const void *src, size_t n)
 
 /* Same reasoning as memcpy(): block erases fill whole sectors with 0xFF and
  * a program zeroing a buffer does it a word at a time.  The fill value is
- * replicated across the word by multiplying by 0x01010101, which keeps the
- * code independent of the word width. */
+ * replicated byte by byte instead of multiplied by 0x01010101: that constant
+ * only replicates across a four-byte word, and the comment used to claim
+ * otherwise.  Every current target (rv32, thumb, i386) has a 4-byte size_t,
+ * so the loop folds to the same constant, but the code no longer depends on
+ * it. */
 void *memset(void *dst, int c, size_t n)
 {
     unsigned char *d = dst;
@@ -230,8 +233,11 @@ void *memset(void *dst, int c, size_t n)
         n--;
     }
 
-    size_t w = (size_t)v * (size_t)0x01010101u;
+    size_t w = 0;
     size_t *dw = (size_t *)d;
+
+    for (unsigned i = 0; i < sizeof(size_t); i++)
+        w = (w << 8) | (size_t)v;
     while (n >= sizeof(size_t)) {
         *dw++ = w;
         n -= sizeof(size_t);

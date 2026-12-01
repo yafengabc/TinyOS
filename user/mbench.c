@@ -53,6 +53,15 @@ static int same(void)
     return 1;
 }
 
+/* The reference must not be built with the function under test: a memset
+ * that skipped its peeled head would damage both buffers the same way and
+ * the comparison would pass. */
+static void set_ref(unsigned char *p, unsigned char v, int n)
+{
+    for (int i = 0; i < n; i++)
+        p[i] = v;
+}
+
 static int selfcheck(void)
 {
     for (int so = 0; so < 4; so++)
@@ -62,7 +71,7 @@ static int selfcheck(void)
                     src[i] = (unsigned char)(i * 13 + 7);
 
                 memset(dst, 0xEE, CHK);
-                memset(ref, 0xEE, CHK);
+                set_ref(ref, 0xEE, CHK);
                 for (int i = 0; i < n; i++)
                     ref[dof + i] = src[so + i];
                 memcpy(dst + dof, src + so, n);
@@ -70,7 +79,7 @@ static int selfcheck(void)
                     return 1;
 
                 memset(dst, 0x00, CHK);
-                memset(ref, 0x00, CHK);
+                set_ref(ref, 0, CHK);
                 for (int i = 0; i < n; i++)
                     ref[dof + i] = 0x5a;
                 memset(dst + dof, 0x5a, n);
@@ -80,7 +89,7 @@ static int selfcheck(void)
                 /* Backwards (overlapping, destination above the source) and
                  * forwards with a gap: both must equal the reference. */
                 memset(dst, 0x11, CHK);
-                memset(ref, 0x11, CHK);
+                set_ref(ref, 0x11, CHK);
                 for (int i = 0; i < n; i++)
                     ref[8 + dof + i] = src[so + i];
                 memmove(dst + 8 + dof, src + so, n);
