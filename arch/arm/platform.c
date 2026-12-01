@@ -1481,6 +1481,13 @@ uint32_t plat_frame_get_user_sp(const regs_t *r)
     return r->hw + ARM_HW_SIZE;
 }
 
+uint32_t plat_frame_get_kernel_sp(const regs_t *r)
+{
+    /* arm_trap_enter stores the MSP the frame was built on; arm_resume moves
+     * that word back into sp, so this is the stack the core resumes on. */
+    return r->kern_sp;
+}
+
 int plat_fault_is_user(void *frame)
 {
     return frame_is_user((const regs_t *)frame);

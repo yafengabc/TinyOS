@@ -380,12 +380,30 @@ static int proc_state_transition_ok(int from, int to)
     return 0;
 }
 
+/* Scheduler audit, debug builds only (the implementation and the reasoning
+ * sit next to the scheduler counters): record a rejected state transition
+ * before halting, since the halt itself prints nothing. */
+#ifndef TOS_SCHED_AUDIT
+#define TOS_SCHED_AUDIT 0
+#endif
+#if TOS_SCHED_AUDIT
+static void sa_record_state(const thread_t *p, int to);
+#endif
+
 static void proc_set_state(thread_t *p, int st)
 {
     /* Called from sched_switch(), which runs inside the tick interrupt and
      * from paths that already hold proc_lock with interrupts masked.  A
      * printing assert here could deadlock on the console lock, so halt
      * without printing: a broken transition is unrecoverable anyway. */
+#if TOS_SCHED_AUDIT
+    /* The halt is silent, so an audit build records the pair in .noinit
+     * first: from the outside a rejected transition looks exactly like a
+     * hang plus a watchdog reset, which is the shape of the M33 soak
+     * failure.  See the scheduler-audit block below. */
+    if (!proc_state_transition_ok(p->state, st))
+        sa_record_state(p, st);
+#endif
     KASSERT_HALT(proc_state_transition_ok(p->state, st));
     p->state = st;
 }
@@ -1130,6 +1148,262 @@ static volatile uint32_t sched_ticks;     /* timer ticks seen           */
 static volatile uint32_t sched_prot;      /* protection units programmed */
 #endif
 
+/* ---- scheduler audit (debug builds only) --------------------------------
+ *
+ * `[features] sched_audit = true` compiles this in; nothing else does.  The
+ * M33 soak reset (docs/acceptance/2026-12-01-atk-unrolled-copy-crash.md §8)
+ * is a scheduler/pipe race, and a fault dump cannot name it: the fault lands
+ * in .bss long after the frame that caused it has been destroyed, and the
+ * registers it reports belong to whatever was restored last.  So this records
+ * the invariant at the moment it breaks, into .noinit - which _start does not
+ * clear and a watchdog reset does not wipe - and the next boot prints it as
+ * one [AUDIT] line.  Same design as kernel/diag.h, different question.
+ *
+ * Four sites, because the suspects are different things:
+ *
+ *   PICK   sched_pick() handed us a task another core already owned (READY
+ *          with cpu >= 0).  Everything under proc_lock is supposed to make
+ *          that impossible, so a hit means a path mutates the slot without
+ *          the lock.
+ *   STATE  proc_set_state() refused a transition.  That path halts without
+ *          printing today (KASSERT_HALT: the caller may hold the console
+ *          lock), so from the outside it is indistinguishable from a hang
+ *          and a watchdog reset - exactly the shape of the soak failure.
+ *   FRAME  the frame about to be resumed for a user task has a stack pointer
+ *          outside the task's own stack.  That is the soak crash's signature
+ *          (sp 0x1775 / 0x1000451f) caught one step earlier, with the task
+ *          and both cores still in hand.
+ *   STORE  the live trap frame being copied into a slot is already bad.  The
+ *          pair FRAME/STORE is the A/B that matters: a STORE hit means the
+ *          kernel stack under the trap was corrupted (the frame words hold
+ *          kernel return addresses, so MSP was shifted); a FRAME hit with no
+ *          STORE means somebody wrote the slot while it was off-CPU.
+ *
+ * A ring of the last claims rides along: when a hit fires, the record shows
+ * what was moving on both cores immediately before. */
+
+#if TOS_SCHED_AUDIT
+#ifndef TOS_NOINIT
+#define TOS_NOINIT __attribute__((section(".noinit")))
+#endif
+
+#define SA_MAGIC 0x53415544u            /* "SAUD": written last, read first */
+#define SA_RING  8
+
+#define SA_PICK   1
+#define SA_STATE  2
+#define SA_FRAME  3
+#define SA_STORE  4
+
+/* SA_FRAME sub-codes: which half of the frame was wrong. */
+#define SA_SP_USER 1                    /* user sp left the task's stack   */
+#define SA_SP_KERN 2                    /* kernel sp left the stack pool   */
+
+struct sa_ring {
+    uint8_t  cpu;
+    uint8_t  state;
+    int16_t  tid;
+    int16_t  prev_tid;
+    uint8_t  pad[2];
+};
+
+struct sa_rec {
+    uint32_t magic;
+    uint32_t site;
+    uint32_t hits;
+    int32_t  cpu;
+    int32_t  tid, state, own, prio;     /* the task we were about to run   */
+    int32_t  ptid, pstate, pown;        /* the task we came from           */
+    int32_t  from, to;                  /* SA_STATE only                   */
+    int32_t  ocpu, otid, ostate;        /* what the neighbour core ran     */
+    int32_t  sub;                       /* SA_FRAME: SA_SP_*               */
+    int32_t  sp, stop, ssize;           /* SA_FRAME: the frame's sp vs its stack */
+    struct sa_ring ring[SA_RING];
+    uint32_t ring_at;
+};
+
+TOS_NOINIT static struct sa_rec g_sa;
+
+/* Push one claim into the ring.  Called from sched_switch() with the table
+ * lock held, so it runs on one core at a time. */
+static void sa_ring_push(const thread_t *t, const thread_t *prev)
+{
+    struct sa_ring *e = &g_sa.ring[g_sa.ring_at % SA_RING];
+
+    e->cpu = (uint8_t)cpu_id();
+    e->state = (uint8_t)(t ? t->state : 0);
+    e->tid = (int16_t)(t ? thread_pid(t) : -1);
+    e->prev_tid = (int16_t)(prev ? thread_pid(prev) : -1);
+    g_sa.ring_at = (g_sa.ring_at + 1u) % SA_RING;
+}
+
+static int sa_record(int site, const thread_t *t, const thread_t *prev)
+{
+    if (g_sa.magic == SA_MAGIC && g_sa.site != 0) {
+        g_sa.hits++;
+        return 0;               /* the first hit is the one with context */
+    }
+
+    g_sa.site = (uint32_t)site;
+    g_sa.hits = 1;
+    g_sa.cpu = (int)cpu_id();
+    g_sa.tid = t ? thread_pid(t) : -1;
+    g_sa.state = t ? t->state : -1;
+    g_sa.own = t ? t->cpu : -1;
+    g_sa.prio = t ? t->prio : -1;
+    g_sa.ptid = prev ? thread_pid(prev) : -1;
+    g_sa.pstate = prev ? prev->state : -1;
+    g_sa.pown = prev ? prev->cpu : -1;
+    g_sa.ocpu = -1;
+    g_sa.otid = -1;
+    g_sa.ostate = -1;
+    {
+        int me = (int)cpu_id();
+#if MAX_CPUS > 1
+        int other = me ? 0 : 1;
+        if (other < (int)cpu_count && cpus[other].cur) {
+            g_sa.ocpu = other;
+            g_sa.otid = thread_pid(cpus[other].cur);
+            g_sa.ostate = (int)cpus[other].cur->state;
+        }
+#else
+        (void)me;
+#endif
+    }
+    g_sa.magic = SA_MAGIC;      /* last: the report's "is it valid" gate */
+    return 1;
+}
+
+/* A user task must resume on its own stack.  The M33 soak reset resumes with
+ * a stack pointer nowhere near it (0x1775 in the 2026-12-01 run, 0x1000451f -
+ * a flash address - in the first one), so the fault lands wherever the
+ * garbage happens to point.  Checking here is worth more than any dump of the
+ * fault itself: it runs on the core doing the resume, with both the thread
+ * and its predecessor in hand.
+ *
+ * If this fires, the frame was already broken before the task ran - the
+ * scheduler claimed a slot somebody else had been writing.  If it never fires
+ * while the board still dies, the frame goes bad after the resume, and the
+ * suspect is whatever shares that task's memory (its stack area, the slot of
+ * a live neighbour, the kernel stack under it). */
+static int sa_frame_bad(const thread_t *t, const regs_t *f, int32_t *sp_out,
+                        int32_t *top_out, int32_t *size_out)
+{
+    thread_t *g;
+    uint32_t top, size, sp;
+
+    if (!t->proc)
+        return 0;                   /* kernel thread: frame on its own stack */
+    g = PROC_GROUP(t);
+    top = t->stack_top;
+    size = t->stack_size;
+    if (!top || !size) {            /* stack belongs to the process */
+        top = g->stack_top;
+        size = g->stack_size;
+    }
+    if (!top || !size)
+        return 0;
+    sp = plat_frame_get_user_sp(f);
+    *sp_out = (int32_t)sp;
+    *top_out = (int32_t)top;
+    *size_out = (int32_t)size;
+    return sp > top || sp < top - size;
+}
+
+/* Check the frame and, if it is bad, record it - the pair is one operation
+ * because the numbers only mean anything next to the record they belong to.
+ * Two words are checked because the crash shows the two halves of a frame
+ * failing independently: the 22:16 run died with a user sp of 0x1775 and a
+ * kernel sp of 0x2001058c (a .bss address, outside the stack pool), while
+ * the 22:31 run died with the user sp holding process_read+1 - a kernel
+ * return address - and a kernel sp that was still inside the pool. */
+static void sa_check_frame(const thread_t *t, const thread_t *prev,
+                           const regs_t *f)
+{
+    int32_t sp, top, size;
+    uint32_t ksp;
+
+    if (sa_frame_bad(t, f, &sp, &top, &size)) {
+        if (sa_record(SA_FRAME, t, prev)) {
+            g_sa.sub = SA_SP_USER;
+            g_sa.sp = sp;
+            g_sa.stop = top;
+            g_sa.ssize = size;
+        }
+        return;
+    }
+    ksp = plat_frame_get_kernel_sp(f);
+    if (!ksp)
+        return;                     /* port keeps no kernel sp in the frame */
+    if (ksp >= (uint32_t)(uintptr_t)__kernel_stack &&
+        ksp <= (uint32_t)(uintptr_t)__kernel_stack_top)
+        return;
+    if (sa_record(SA_FRAME, t, prev)) {
+        g_sa.sub = SA_SP_KERN;
+        g_sa.sp = (int32_t)ksp;
+        g_sa.stop = (int32_t)(uint32_t)(uintptr_t)__kernel_stack_top;
+        g_sa.ssize = (int32_t)KSTACK_POOL_BYTES;
+    }
+}
+
+/* proc_set_state() refused a transition: it is about to halt without a
+ * word, so this is the only place the pair is ever written down. */
+static void sa_record_state(const thread_t *p, int to)
+{
+    if (sa_record(SA_STATE, p, NULL)) {
+        g_sa.from = p->state;
+        g_sa.to = to;
+    }
+}
+
+/* The live frame is about to be saved into `t`'s slot.  If it is already bad
+ * there is no point blaming the slot: the corruption happened above us, on
+ * the kernel stack the trap was taken on. */
+static void sa_check_store(const thread_t *t, const regs_t *f)
+{
+    int32_t sp, top, size;
+
+    if (sa_frame_bad(t, f, &sp, &top, &size) && sa_record(SA_STORE, t, NULL)) {
+        g_sa.sub = SA_SP_USER;
+        g_sa.sp = sp;
+        g_sa.stop = top;
+        g_sa.ssize = size;
+    }
+}
+
+/* Print what the previous boot caught, then clear it so a later power-on
+ * does not report it as fresh.  Called once, from kmain() after the banner. */
+void sched_audit_report(void)
+{
+    if (g_sa.magic != SA_MAGIC || g_sa.site == 0) {
+        g_sa.magic = 0;
+        return;
+    }
+    kprintf("[AUDIT] site=%u hits=%u cpu=%d task=%d state=%d own=%d prio=%d\n",
+            (unsigned)g_sa.site, (unsigned)g_sa.hits, (int)g_sa.cpu,
+            (int)g_sa.tid, (int)g_sa.state, (int)g_sa.own, (int)g_sa.prio);
+    kprintf("[AUDIT] prev=%d state=%d own=%d  from=%d to=%d  other=cpu%d/%d/%d\n",
+            (int)g_sa.ptid, (int)g_sa.pstate, (int)g_sa.pown,
+            (int)g_sa.from, (int)g_sa.to,
+            (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);
+    if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE)
+        kprintf("[AUDIT] frame %s=0x%08x range=0x%08x..0x%08x\n",
+                g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
+                (unsigned)g_sa.sp, (unsigned)(g_sa.stop - g_sa.ssize),
+                (unsigned)g_sa.stop);
+    for (unsigned i = 0; i < SA_RING; i++) {
+        unsigned k = (g_sa.ring_at + i) % SA_RING;
+        kprintf("[AUDIT] ring%u cpu%d tid=%d state=%d prev=%d\n", i,
+                (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
+                (int)g_sa.ring[k].state, (int)g_sa.ring[k].prev_tid);
+    }
+    g_sa.site = 0;
+    g_sa.magic = 0;
+}
+#else
+void sched_audit_report(void) { }
+#endif /* TOS_SCHED_AUDIT */
+
 static void apply_protection(thread_t *p)
 {
     thread_t *g = PROC_GROUP(p);
@@ -1359,6 +1633,9 @@ static regs_t *sched_switch(regs_t *r)
              * return value and as duplicated/missing 128-byte blocks in
              * `piperace 4 64`. */
             if (prev && prev->state == ST_RUNNING && prev->cpu == cpu_id()) {
+#if TOS_SCHED_AUDIT
+                sa_check_store(prev, r);
+#endif
                 prev->saved = *r;
                 prev->kframe = r;
                 proc_set_state(prev, ST_READY);
@@ -1406,6 +1683,12 @@ static regs_t *sched_switch(regs_t *r)
                 quantum = QUANTUM;
                 spin_unlock(&proc_lock);
                 apply_protection(prev);
+#if TOS_SCHED_AUDIT
+                sa_check_frame(prev, NULL,
+                               !prev->proc ? (prev->kframe ? prev->kframe
+                                                           : &prev->saved)
+                                           : &prev->saved);
+#endif
                 return !prev->proc ? (prev->kframe ? prev->kframe : &prev->saved)
                                       : &prev->saved;
             }
@@ -1414,6 +1697,17 @@ static regs_t *sched_switch(regs_t *r)
         next = sched_pick();
         waiting = proc_waiting() || other_cpu_busy();
         if (next) {
+#if TOS_SCHED_AUDIT
+            /* sched_pick() only ever returns a READY task, and a READY task
+             * is not owned by anybody: `cpu` goes to -1 before the state
+             * does, and only the picker of a task stamps its id back.  Both
+             * happen under this lock, so a hit here means some path writes
+             * the slot without it - record it before this CPU starts running
+             * the task the other core thinks it owns. */
+            if (next->state != ST_READY || next->cpu >= 0)
+                sa_record(SA_PICK, next, prev);
+            sa_ring_push(next, prev);
+#endif
 #ifdef TOS_KTHREADS
             if (next == prev)
                 sched_self++;
@@ -1439,8 +1733,18 @@ static regs_t *sched_switch(regs_t *r)
              * leave that frame behind before it touches a C stack. */
             if (!next->proc) {
                 KTASK_SET_SP(next->stack_top);
+#if TOS_SCHED_AUDIT
+                sa_check_frame(next, prev,
+                               next->kframe ? next->kframe : &next->saved);
+#endif
                 return next->kframe ? next->kframe : &next->saved;
             }
+#if TOS_SCHED_AUDIT
+            /* Last chance to catch a frame that was clobbered while the slot
+             * was off-CPU.  Recorded here, not by the fault handler: this is
+             * the only place that knows which task it is. */
+            sa_check_frame(next, prev, &next->saved);
+#endif
             /* Leave interrupts closed: the caller is trap exit and mret
                restores MIE from MPIE, which is the state we came in with. */
             return &next->saved;
@@ -1490,6 +1794,9 @@ static regs_t *block_locked(regs_t *r, int st, uint32_t irq)
 {
     thread_t *p = current;
 
+#if TOS_SCHED_AUDIT
+    sa_check_store(p, r);
+#endif
     p->saved = *r;
     /* Woken by something unexpected?  Better a failed syscall than the
        syscall number handed back as a result. */
@@ -4998,6 +5305,9 @@ static regs_t *block_on_pipe_locked(regs_t *r, struct pipe *p, int dir,
 {
     thread_t *me = current;
 
+#if TOS_SCHED_AUDIT
+    sa_check_store(me, r);
+#endif
     me->saved = *r;
     plat_frame_set_ret(&me->saved, (uint32_t)-1);
     me->wpipe = p;

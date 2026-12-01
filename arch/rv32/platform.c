@@ -450,6 +450,14 @@ uint32_t plat_frame_get_user_sp(const regs_t *r)
     return r->sp;
 }
 
+uint32_t plat_frame_get_kernel_sp(const regs_t *r)
+{
+    /* The rv32 port gives every task its own kernel stack block and derives
+     * sp from the frame address, so there is no separate word to check. */
+    (void)r;
+    return 0;
+}
+
 int plat_fault_is_user(void *frame)
 {
     return from_user((const regs_t *)frame);

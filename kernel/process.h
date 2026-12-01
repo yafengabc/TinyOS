@@ -18,6 +18,14 @@
 void     process_init(void);
 void     process_start_shell(const char *path) __attribute__((noreturn));
 
+/* Scheduler audit (`[features] sched_audit = true`, debug images only): print
+ * what the previous boot caught in .noinit - a task picked while another core
+ * owned it, or a state transition the table refused.  An empty function in
+ * every other build, so kmain() can call it unconditionally.  See the
+ * implementation in process.c for why the record has to be written before the
+ * crash rather than read from the fault dump. */
+void     sched_audit_report(void);
+
 /* Trap entry points.  Both return the frame to resume: usually the one that
  * came in, but a switch (or a blocked syscall) hands back another task's. */
 regs_t  *syscall_dispatch(regs_t *r);
