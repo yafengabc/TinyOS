@@ -103,10 +103,10 @@ QEMU/TCG 的绝对值没有参考意义（`getpid` 7.5 µs 里绝大部分是 TC
 - **线程 = `proc_t` 槽 + `leader` 指针**。槽本身的 `win_size = 0`（不占窗口），
   `apply_protection()` 沿 `PROC_GROUP()` 用组首的窗口编程 PMP，所以同组线程的
   保护视图完全一致，切换时不需要重编程。
-- **栈**：用户库 `user/kthread.c` 用 `sbrk()` 从组堆里切一块，栈顶传给内核；
+- **栈**：用户库 `user/thread.c` 用 `sbrk()` 从组堆里切一块，栈顶传给内核；
   因为堆边界是共享的（`process_sbrk()` 改的是组首的 `brk`），所有线程的
   PMP data 区域自动覆盖这些栈。
-- **入口**：用户侧 `kthread_trampoline(fn, arg)` 调完用户函数后 `thread_exit(0)`；
+- **入口**：用户侧 `thread_trampoline(fn, arg)` 调完用户函数后 `thread_exit(0)`；
   内核只需要 `plat_prepare_user_frame(entry, sp)` + `a0 = arg`。
 - **退出/join**：线程退出时把自己的 code 记在槽里（`ST_THREAD_ZOMBIE`）。有 joiner
   在 `ST_WAIT_THREAD` 等就当场把 code 写进它的帧和用户指针，然后回收槽；没人等就
@@ -208,7 +208,7 @@ threadbench: sleep() in main, sibling kept running
 - 开启时：flash **+4,712 B**，RAM **+208 B**（8 槽 × 8 B 的组状态 + 线程状态/对齐）。
 - 运行时占用的是**进程表槽位**：一个线程 = 一个 `proc_t`（864 B，主线 856 B）。
   C3 只有 8 槽，4 个线程后剩 4 个。
-- 用户侧：`kthread.c` 目标文件 1,496 B，只有调用它的程序才链接；`threadbench`
+- 用户侧：`thread.c` 目标文件 1,496 B，只有调用它的程序才链接；`threadbench`
   2,822 B，只出现在开 kthreads 的构建里。
 
 ## 4.7 边界测试（`kthreadtest`）

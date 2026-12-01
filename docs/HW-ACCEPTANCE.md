@@ -267,7 +267,7 @@ prodcons        # 期望校验和一致，无阻塞卡死
 的实测都接近 100%）；`prodcons` 输出校验和且能返回提示符。
 
 已知的两个 SMP 边界（`docs/REAL-THREADS.md`）：`sbrk` 只重编程当前核的 PMP，
-所以堆必须在 `kthread_create` 之前分配；`close()` 撞上阻塞中的 `read/write` 没有
+所以堆必须在 `	hread_create` 之前分配；`close()` 撞上阻塞中的 `read/write` 没有
 引用计数保护。如果 `kthreadtest` 在这两项上挂住，**不是新 bug**，记录现象即可。
 
 然后同样跑一遍 RISC-V 双核：

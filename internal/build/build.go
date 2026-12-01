@@ -1728,7 +1728,7 @@ var heapAPI = map[string]bool{
 // heapUse reports whether any of a program's own objects references a heap
 // API, and whether one of them already carries a TOS_HEAP note (type 2 in
 // .note.tos).  Common objects are not scanned: lib.c defines malloc whether
-// or not the program calls it, and kthread.c only allocates when the program
+// or not the program calls it, and thread.c only allocates when the program
 // calls thread_create(), which its own object shows.
 func heapUse(objs []string) (uses, declares bool, err error) {
 	for _, path := range objs {
@@ -1890,11 +1890,11 @@ func (b *Builder) buildUser() ([]string, error) {
 		"softfloat32.c"}
 
 	// Kernel threads are an experimental kernel feature with a small
-	// user-space shim (kthread.c).  featureDefines() supplies TOS_KTHREADS
+	// user-space shim (thread.c).  featureDefines() supplies TOS_KTHREADS
 	// to both the kernel and every program, so the API exists exactly when
 	// the kernel can honour it.
 	if b.feature("kthreads") {
-		common = append(common, "kthread.c")
+		common = append(common, "thread.c")
 	}
 
 	// The numeric runtimes are size-sensitive and not on any hot kernel path;
@@ -1941,7 +1941,7 @@ func (b *Builder) buildUser() ([]string, error) {
 			name == "aeabi.c" ||
 			name == "softfloat32.c" || name == "fix16.c" ||
 			name == "floatprint.c" || name == "faeabi.c" ||
-			name == "kthread.c" {
+			name == "thread.c" {
 			continue
 		}
 		if name == "mailtest.c" && !b.Mailbox {

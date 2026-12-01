@@ -91,7 +91,7 @@ Feature defines follow the build. `goc32` reads
 `build/build-config-<target>.txt` (or the shared `build-config.txt`) written by
 `tos build` and applies the same user-program macros: `TOS_KTHREADS`,
 `TOS_MAILBOX`, and one `TOS_<FEATURE>` per enabled menuconfig feature. With
-`TOS_KTHREADS` it also links `user/kthread.c`; protothreads are the header
+`TOS_KTHREADS` it also links `user/thread.c`; protothreads are the header
 `user/pt.h`, so they need no object. `-no-build-defines` turns the automatic
 import off for a self-contained build of one file.
 

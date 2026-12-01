@@ -198,7 +198,7 @@ soak rv32+arm 2/2；`kthreadtest` 在 ARM MPU 与 RV32 PMP 上新增：
   return，两个块一起漏。`kthreadtest` 的 200 次 create/join 用例在 96 KiB 窗口里
   第 2 次左右就 `thread_create` 失败，随后 yield 用例也建不出线程：
   `heap ... -> ... (stopped early)` + `FAILED (6 failure(s))`。
-- **修法**（`user/kthread.c`）：一张 `KT_TRACK 24` 的表记录 `{tid, base, rec}`；
+- **修法**（`user/thread.c`）：一张 `KT_TRACK 24` 的表记录 `{tid, base, rec}`；
   `join` 返回 0 后 `free(rec)`、`free(base)`（内核在返回前已经退休槽，栈上不会再有人
   跑）；`SYS_THREAD_CREATE` 失败则立刻把两个块还掉。表满只丢 bookkeeping，线程照跑；
   和用户库其余部分一样，这个表不是线程安全的。

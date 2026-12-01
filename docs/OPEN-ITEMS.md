@@ -514,7 +514,7 @@ RV32 上 goc32 版 `msh` 需要 20 KiB 窗口这件事，不需要去追平 clan
 
 功能宏已经跟着构建走：`tos build` 在 `build/build-config-<target>.txt` 里记下
 用户程序的 `-D` 列表，`goc32` 自动导入（`TOS_KTHREADS`、`TOS_MAILBOX`、
-`TOS_<FEATURE>`），并在启用时一起链接 `kthread.c`。用 `-config` 打开
+`TOS_<FEATURE>`），并在启用时一起链接 `thread.c`。用 `-config` 打开
 kthreads/mailbox/net 构建后，`goc32` 编出的 `gmail`（mailtest）在 QEMU 上
 跑通；`-no-build-defines` 可以关掉自动导入。
 

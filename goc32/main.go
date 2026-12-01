@@ -312,11 +312,11 @@ func run(o options) error {
 		}
 	}
 	// The optional user-space runtime follows the same feature defines as
-	// `tos build`: kernel threads add kthread.c.  Protothreads are a header
+	// `tos build`: kernel threads add thread.c.  Protothreads are a header
 	// (user/pt.h), so they need no object.  The linker's reachability pass
-	// drops kthread.c when the program does not call into it.
+	// drops thread.c when the program does not call into it.
 	if hasDefine(defs, "TOS_KTHREADS") {
-		if err := build(filepath.Join(tos, "user", "kthread.c"), 0); err != nil {
+		if err := build(filepath.Join(tos, "user", "thread.c"), 0); err != nil {
 			return err
 		}
 	}

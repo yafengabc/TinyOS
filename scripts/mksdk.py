@@ -31,15 +31,15 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# The runtime every program links, in the order build.go uses.  kthread.c is
-# pulled in only when a program asks for it (behind TOS_KTHREADS in lib.h);
-# the cooperative thread.c/thread_switch.S were removed when lib.h moved to
-# the stackless pt.h.
+# The runtime every program links, in the order build.go uses.  thread.c is
+# the kernel-thread shim (TOS_KTHREADS, see lib.h) and is listed separately
+# below; the cooperative thread runtime that once used the same file name was
+# removed when lib.h moved to the stackless pt.h.
 RUNTIME_C = [
     "lib.c", "syscall.c", "heap.c", "aeabi.c", "fix16.c", "floatprint.c",
     "faeabi.c", "softfloat32.c",
 ]
-RUNTIME_EXTRA = ["kthread.c"]
+RUNTIME_EXTRA = ["thread.c"]
 CRT0 = ["crt0_arm.S", "crt0_rv32.S", "crt0_x86.S"]
 USER_HEADERS = ["lib.h", "pt.h", "heap.h", "fix16.h", "softfloat32.h"]
 

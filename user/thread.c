@@ -19,7 +19,7 @@
 #include "lib.h"
 #include "usys.h"       /* tos_sys0/1/2/3: arch-specific ecall/int 0x80 */
 
-struct kstart {
+struct thread_start {
     void (*fn)(void *);
     void *arg;
 };
@@ -34,18 +34,18 @@ struct kstart {
  *
  * Not thread-safe: two threads calling thread_create()/join() at the same
  * time race on this table, like the rest of the user-space library. */
-#define KT_TRACK 40
+#define THREAD_TRACK 40
 
 static struct {
     int tid;
     char *base;
-    struct kstart *rec;
-} kt[KT_TRACK];
+    struct thread_start *rec;
+} track[THREAD_TRACK];
 
 /* First code to run on the new stack: call the user function, then exit
  * through the kernel.  Keeping this in user space means the kernel only has
  * to know "entry, arg, sp" - no per-architecture return-address fixing. */
-static void kthread_trampoline(struct kstart *s)
+static void thread_trampoline(struct thread_start *s)
 {
     void (*fn)(void *) = s->fn;
     void *arg = s->arg;
@@ -57,7 +57,7 @@ static void kthread_trampoline(struct kstart *s)
 int thread_create(void (*fn)(void *), void *arg, unsigned stack_bytes)
 {
     unsigned bytes, kbytes, top = 0;
-    struct kstart *s;
+    struct thread_start *s;
     struct tos_thread_stack st;
     char *base = 0;
     int tid, slot = -1;
@@ -75,14 +75,14 @@ int thread_create(void (*fn)(void *), void *arg, unsigned stack_bytes)
      * 32-byte hardware exception frame just below the initial sp, so anything
      * parked at the top of the stack would be overwritten before the first
      * instruction runs. */
-    s = (struct kstart *)malloc(sizeof(*s));
+    s = (struct thread_start *)malloc(sizeof(*s));
     if (!s)
         return -1;
     s->fn = fn;
     s->arg = arg;
 
-    for (int i = 0; i < KT_TRACK; i++) {
-        if (kt[i].tid == 0) {
+    for (int i = 0; i < THREAD_TRACK; i++) {
+        if (track[i].tid == 0) {
             slot = i;
             break;
         }
@@ -94,7 +94,7 @@ int thread_create(void (*fn)(void *), void *arg, unsigned stack_bytes)
      * is the only option. */
     st.top = 0;
     st.size = kbytes;
-    tid = tos_sys3(SYS_THREAD_CREATE, (int)kthread_trampoline, (int)s,
+    tid = tos_sys3(SYS_THREAD_CREATE, (int)thread_trampoline, (int)s,
                    (int)&st);
     if (tid == -2) {
         /* 32 bytes of slack below the usable stack: the kernel writes the
@@ -107,7 +107,7 @@ int thread_create(void (*fn)(void *), void *arg, unsigned stack_bytes)
         top = ((unsigned)base + bytes + 32u) & ~15u;
         st.top = top;
         st.size = bytes;
-        tid = tos_sys3(SYS_THREAD_CREATE, (int)kthread_trampoline, (int)s,
+        tid = tos_sys3(SYS_THREAD_CREATE, (int)thread_trampoline, (int)s,
                        (int)&st);
     }
     if (tid <= 0) {
@@ -118,11 +118,11 @@ int thread_create(void (*fn)(void *), void *arg, unsigned stack_bytes)
         return -1;
     }
     if (slot >= 0) {
-        kt[slot].tid = tid;
-        kt[slot].base = base;       /* 0 when the kernel owns the stack */
-        kt[slot].rec = s;
+        track[slot].tid = tid;
+        track[slot].base = base;       /* 0 when the kernel owns the stack */
+        track[slot].rec = s;
     }
-    /* else: more threads than KT_TRACK.  Creation itself succeeded, so the
+    /* else: more threads than THREAD_TRACK.  Creation itself succeeded, so the
      * thread runs; only the bookkeeping (and later the free) is missing. */
     return tid;
 }
@@ -135,12 +135,12 @@ int thread_join(int tid, int *code)
      * running on the stack.  Free after the call, not before: the kernel
      * writes the exit code through `code` on the way out. */
     if (rc == 0) {
-        for (int i = 0; i < KT_TRACK; i++) {
-            if (kt[i].tid == tid) {
-                free(kt[i].rec);
-                if (kt[i].base)
-                    free(kt[i].base);   /* kernel-owned stacks are already back */
-                kt[i].tid = 0;
+        for (int i = 0; i < THREAD_TRACK; i++) {
+            if (track[i].tid == tid) {
+                free(track[i].rec);
+                if (track[i].base)
+                    free(track[i].base);   /* kernel-owned stacks are already back */
+                track[i].tid = 0;
                 break;
             }
         }
