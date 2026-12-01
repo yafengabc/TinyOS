@@ -18,15 +18,13 @@ method:       bench.py 的 workloads（pipe / ring / mem / fs / exec），每个
 > 与 `docs/BENCH.md` 的区别：那份测的是脚本引擎（pvm/rvm/rcc/goc32）的毫秒数，
 > 本报表测的是内核与 libc 层（memcpy/pipe/fs/调度）的吞吐。
 
-> **2026-12-01 更正：RV32 列的 `uptime` 当时不可用。** `board/rp2350rv-generic`
-> 是唯一一个用调度 tick 算 `uptime()` 的端口，而它的 tick 在 ISR 里重排、只在
-> cpu 0 累加。ATK RV32 SMP 上用 `mbench clock` 实测：空闲 1000 tick = 1020 ms，
-> 满载 2 MiB 拷贝 tick 报 25 ms、硬件计数器报 **43 ms**（丢时 42%）。所以本报表
-> 里 RV32 的 mbench/piperace/fsbench 数字**偏快**，RV32 并不比 M33 快：
-> memcpy 真实 43 ms，比 M33 的 13 ms 慢（和生成的代码一致——RV32 是单字循环，
-> M33 是 4 字展开）。`e6d2782` 已把 RV32 的 `uptime` 改成硬件计数器、tick 改累积
-> deadline；RV32 列需要在复测后重写，RV32 的内核 `-O2` 对照同理。证据与复测命令
-> 见 issue #95 与 `docs/acceptance/2026-12-01-rv32-uptime-mtime-qemu-c3-e6d2782.md`。
+> **2026-12-01 后续（`3a3916c`）：拷贝循环已经手工展开。** 下面 RV32 的 24 ms 是
+> `0cabf86` 之后的真实值（`e6d2782` 的 uptime 修复 + tick 重装修正）；更早的
+> 5 ms/43 ms 分别是丢时 tick 和 tick 风暴下的读数，不要再用。RV32 的 `-O2` 对
+> 拷贝零收益是编译器行为：clang 在 Thumb-2 上把字循环展开 4×，在 rv32 上不展开
+> （`kernel/string.c` 的 memcpy 49 → 51 条指令）。所以 `kernel/string.c` 与
+> `user/lib.c` 现在直接写成 4 字/迭代：C3 实测 memcpy 34→20 ms、memset 24→11、
+> memmove 37→24、pipe 48→30。ATK 两列在下一次复测后更新。
 
 ---
 
