@@ -1636,3 +1636,23 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 
 **打开这个门之前**：竞态修好、并在 M33 上跑到 40+ 轮干净之后再恢复四字块。
 快速版是唯一稳定的 reproducer，板侧调试时直接用同样的一行 `#if` 打开。
+
+### 36.1 第一轮插桩（2026-12-01 晚，`fd51864`）
+
+`sched_audit` 设施把“哪个不变量先破”写进 `.noinit`，下一次启动打印成 `[AUDIT]`。
+五轮 / 330 次 `piperace 4 32`、四次复位，**四个不变量全绿**：
+
+- `PICK`（任务被别人抢先认领）、`STATE`（迁移表拒绝）——零命中，调度器账本清白；
+- `FRAME`/`STORE`（恢复前帧、存现场帧的 sp 越界）——零命中，槽在调度器可见的
+  边界上都还是完整的。
+
+但第五轮把故障指令逼出来了：`pc` 落在 `arm_resume` 的 `str r2,[r1,#0]`，
+`r1 = frame->hw`，`cfsr=UNALIGNED`。前几轮同一位置的字分别是
+`apply_protection+1`、`pipe_read+1`、`process_read+1`，这一轮直接是代码半字对
+（`0xf24584b1`/`0x494011d0`）。**结论：帧内容与内核代码/内核调用栈混在一起，
+而损坏不发生在任何调度器边界上。**
+
+下一步的插桩清单（`FRAME` 覆盖面之外）：`syscall_dispatch`/`process_resched`/
+`plat_enter_user` 的返回帧校验、`arm_resume` 入口的帧指针对齐与区间断言、
+审计构建专用的 `saved` 哨兵字。详见
+[`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §4。
