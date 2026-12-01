@@ -293,7 +293,12 @@ regs_t *syscall_dispatch(regs_t *r)
     /* Whatever the syscall did - including waiting for a child, for the
        console or for a sleep - this is the last point at which the task's
        kernel stack is still needed, so a stop request lands here. */
-    return process_suspend(dispatch(r));
+    {
+        regs_t *nr = process_suspend(dispatch(r));
+
+        sched_audit_return(nr);
+        return nr;
+    }
 }
 
 static regs_t *dispatch(regs_t *r)

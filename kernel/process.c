@@ -314,7 +314,22 @@ typedef struct thread {
      * sp from the frame address itself. */
     regs_t   saved;
     regs_t  *kframe;
+
+#if TOS_SCHED_AUDIT
+    /* What plat_prepare_user_frame() was told when it built `saved`, and what
+     * the thread's stack looked like at that moment.  A frame and a stack that
+     * disagree at resume time mean the slot was handed out again (or the
+     * stack was moved) after the frame was built - the difference between a
+     * prepared frame that is wrong and a right frame for a stale thread. */
+    uint32_t prep_sp, prep_top, prep_size;
+#endif
 } thread_t;
+
+#if TOS_SCHED_AUDIT
+/* Declared here rather than in process.h: it takes a thread_t, which only
+ * this file defines, and only this file calls it. */
+void sched_audit_prepare(thread_t *t, uint32_t sp, int site);
+#endif
 
 /* The id a syscall or /proc reports for this task: the process id for a
  * user thread, its own id for a kernel thread (which has no process). */
@@ -1196,6 +1211,8 @@ static volatile uint32_t sched_prot;      /* protection units programmed */
 #define SA_STORE   4
 #define SA_RESUME  5                    /* frame handed to arm_resume      */
 #define SA_RET     6                    /* what a trap handler returned    */
+#define SA_PREP    7                    /* a user frame was built with an sp
+                                         * outside the thread's own stack   */
 
 /* SA_FRAME/SA_STORE/SA_RESUME sub-codes: what was wrong. */
 #define SA_SP_USER 1                    /* user sp left the task's stack   */
@@ -1209,6 +1226,8 @@ static volatile uint32_t sched_prot;      /* protection units programmed */
  * the bad word, the corruption came from the kernel stack under the trap. */
 #define SA_EV_PICK  0
 #define SA_EV_STORE 1
+#define SA_EV_PREP  2
+#define SA_EV_SYS   3
 
 struct sa_ring {
     uint8_t  kind;
@@ -1228,6 +1247,7 @@ struct sa_rec {
     int32_t  ocpu, otid, ostate;        /* what the neighbour core ran     */
     int32_t  sub;                       /* SA_FRAME: SA_SP_*               */
     int32_t  sp, stop, ssize;           /* SA_FRAME: the frame's sp vs its stack */
+    uint32_t psp, ptop, psize;          /* what prepare was told, and that stack */
     uint32_t raw_t, raw_prev;           /* the pointers as they arrived    */
     struct sa_ring ring[SA_RING];
     uint32_t ring_at;
@@ -1245,6 +1265,36 @@ void sched_audit_stub(int n)
 {
     g_sa_stub = (uint32_t)n;
 }
+
+/* The six tail jumps in arch/arm/start.S, one record each: how many times
+ * that site jumped this boot, the frame pointer it held, and the MSP it held
+ * it on.  Written from the exception stubs, so the shape is fixed and there is
+ * no lock - `n` is a plain increment (two cores can race it, which only ever
+ * loses a count, never the last r0) and the two payload words follow it.
+ *
+ * Read the other way round: if arm_frame_priv() reported a bad frame, and the
+ * site that just ran holds the same bad value in r0, the corruption was
+ * already in the stub; if it holds a good frame, the value changed on the way
+ * into arm_resume.  A garbage MSP with a good r0 is the third case - the
+ * frame was built somewhere it does not belong (run 8: &proc_lock). */
+struct sa_tail {
+    uint32_t n;
+    uint32_t r0;
+    uint32_t msp;
+};
+
+TOS_NOINIT struct sa_tail g_sa_tail_1;
+TOS_NOINIT struct sa_tail g_sa_tail_2;
+TOS_NOINIT struct sa_tail g_sa_tail_3;
+TOS_NOINIT struct sa_tail g_sa_tail_4;
+TOS_NOINIT struct sa_tail g_sa_tail_5;
+TOS_NOINIT struct sa_tail g_sa_tail_6;
+
+/* In jump order, so the index in the report is the number in the asm. */
+static struct sa_tail *const sa_tails[] = {
+    &g_sa_tail_1, &g_sa_tail_2, &g_sa_tail_3,
+    &g_sa_tail_4, &g_sa_tail_5, &g_sa_tail_6,
+};
 
 /* Push one claim into the ring.  Called from sched_switch() with the table
  * lock held, so it runs on one core at a time. */
@@ -1264,6 +1314,7 @@ static void sa_ring_push(const thread_t *t, const thread_t *prev)
     (void)prev;
     sa_ring_add(SA_EV_PICK, t, 0);
 }
+
 
 /* Is this one of the table's slots?  The recorder has to survive the very
  * corruption it is called to report: the 22:51 run died inside sa_record on
@@ -1444,6 +1495,9 @@ void process_frame_resume(regs_t *f)
             g_sa.sp = sp;
             g_sa.stop = top;
             g_sa.ssize = size;
+            g_sa.psp = t->prep_sp;
+            g_sa.ptop = t->prep_top;
+            g_sa.psize = t->prep_size;
         }
         return;
     }
@@ -1524,10 +1578,59 @@ void sched_audit_return(regs_t *f)
     }
 }
 
+/* Every syscall, in the ring.  One store, and the only way to know which of
+ * the dozen `return process_x(...)` arms handed back a frame - the run that
+ * resumed a NULL frame had the last site-3 jump carrying r0 = 0, and nothing
+ * in that chain returns 0 on purpose. */
+void sched_audit_syscall(int nr)
+{
+    sa_ring_add(SA_EV_SYS, current, (uint32_t)nr);
+}
+
+/* plat_prepare_user_frame() was just called for `t` with this sp.  Two jobs:
+ * keep the numbers in the slot (so a resume that disagrees can say which
+ * number moved), and refuse silently-wrong input here, where it is cheap -
+ * a frame built above the stack top reaches the MPU as an instant fault and
+ * looks, from the fault dump, exactly like a corrupted frame. */
+void sched_audit_prepare(thread_t *t, uint32_t sp, int site)
+{
+    uint32_t low = t->stack_top - t->stack_size;
+
+    t->prep_sp = sp;
+    t->prep_top = t->stack_top;
+    t->prep_size = t->stack_size;
+    sa_ring_add(SA_EV_PREP, t, sp);
+
+    if (!t->stack_size || (sp <= t->stack_top && sp >= low))
+        return;
+    if (sa_record(SA_PREP, t, NULL)) {
+        g_sa.sub = SA_SP_USER;
+        g_sa.sp = (int32_t)sp;
+        g_sa.stop = (int32_t)t->stack_top;
+        g_sa.ssize = (int32_t)t->stack_size;
+        g_sa.from = site;
+    }
+}
+
 /* Print what the previous boot caught, then clear it so a later power-on
  * does not report it as fresh.  Called once, from kmain() after the banner. */
 void sched_audit_report(void)
 {
+    /* The tail probes stand on their own: they are written on every jump, so
+     * a reset that broke no invariant still leaves a trail of where the last
+     * frames came from.  Printed first, then cleared like the rest. */
+    for (unsigned i = 0; i < sizeof(sa_tails) / sizeof(sa_tails[0]); i++) {
+        struct sa_tail *tp = sa_tails[i];
+
+        if (!tp->n)
+            continue;
+        kprintf("[AUDIT] tail%u n=%u r0=0x%08x msp=0x%08x\n",
+                i + 1, (unsigned)tp->n, (unsigned)tp->r0, (unsigned)tp->msp);
+        tp->n = 0;
+        tp->r0 = 0;
+        tp->msp = 0;
+    }
+
     if (g_sa.magic != SA_MAGIC || g_sa.site == 0) {
         g_sa.magic = 0;
         return;
@@ -1544,17 +1647,31 @@ void sched_audit_report(void)
             (unsigned)g_sa.raw_prev, (int)g_sa.from, (int)g_sa.to,
             (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);
     if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE ||
-        g_sa.site == SA_RESUME || g_sa.site == SA_RET)
+        g_sa.site == SA_RESUME || g_sa.site == SA_RET ||
+        g_sa.site == SA_PREP)
         kprintf("[AUDIT] frame %s=0x%08x range=0x%08x..0x%08x\n",
                 g_sa.sub == SA_SP_PTR ? "pointer"
                 : g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
                 (unsigned)g_sa.sp, (unsigned)(g_sa.stop - g_sa.ssize),
                 (unsigned)g_sa.stop);
+    if (g_sa.site == SA_PREP || g_sa.psize)
+        kprintf("[AUDIT] prepare sp=0x%08x stack=0x%08x..0x%08x site=%d\n",
+                (unsigned)g_sa.psp,
+                (unsigned)(g_sa.ptop - g_sa.psize), (unsigned)g_sa.ptop,
+                (int)g_sa.from);
     for (unsigned i = 0; i < SA_RING; i++) {
         unsigned k = (g_sa.ring_at + i) % SA_RING;
 
         if (g_sa.ring[k].kind == SA_EV_STORE)
             kprintf("[AUDIT] ring%u cpu%d store tid=%d usp=0x%08x\n", i,
+                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
+                    (unsigned)g_sa.ring[k].hw);
+        else if (g_sa.ring[k].kind == SA_EV_PREP)
+            kprintf("[AUDIT] ring%u cpu%d prep  tid=%d sp=0x%08x\n", i,
+                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
+                    (unsigned)g_sa.ring[k].hw);
+        else if (g_sa.ring[k].kind == SA_EV_SYS)
+            kprintf("[AUDIT] ring%u cpu%d sys   tid=%d nr=%u\n", i,
                     (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
                     (unsigned)g_sa.ring[k].hw);
         else
@@ -3804,6 +3921,7 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     /* The frame this task will resume on.  Nothing else is needed to start
        it: the trap epilogue restores exactly this. */
     plat_prepare_user_frame(&p->saved, entry, sp);
+    sched_audit_prepare(p, sp, 1);              /* 1 = exec */
 
     /* Publish it.  The state store is the last write and it happens under
        the table lock, so a scheduler on another CPU either sees a free slot
@@ -4634,6 +4752,7 @@ int process_thread_create(uint32_t entry, uint32_t arg,
     p->start_ns = plat_now_ns();
 
     plat_prepare_user_frame(&p->saved, entry, ustack);
+    sched_audit_prepare(p, ustack, 2);          /* 2 = thread_create */
     plat_frame_set_arg(&p->saved, arg);
 
     irq = plat_spin_lock_irqsave(&proc_lock);

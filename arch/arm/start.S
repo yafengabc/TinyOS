@@ -25,6 +25,15 @@
  */
 
     .syntax unified
+
+/* The scheduler audit (kernel/process.c, `[features] sched_audit = true`,
+ * debug images only) also probes this file: each tail jump records the frame
+ * pointer it is about to hand to arm_resume.  Undefined here unless the build
+ * passes -DTOS_SCHED_AUDIT, which is 0 for every production image. */
+#ifndef TOS_SCHED_AUDIT
+#define TOS_SCHED_AUDIT 0
+#endif
+
     /* The CPU is chosen by the build's -mcpu= flag (cortex-m3 for the MPS2
        board, cortex-m0plus for the RP2040), so do not pin it here. */
     .thumb
@@ -393,7 +402,34 @@ arm_enter_user:
        +/-2 KiB of the ARMv6-M 16-bit B.  Load the address and bx instead;
        BL would work too (arm_resume replaces lr from the frame), but this
        says "tail call" plainly.  r3 is scratch at every site below. */
-    .macro tail_resume
+    .macro tail_resume site
+#if TOS_SCHED_AUDIT
+    /* Zero stores on the normal path.  The first audit version wrote three
+     * words on *every* jump (~500 000 per boot) and the board never crashed
+     * again: the stores were wide enough to move the instruction-level race
+     * out of its window.  Record only an implausible frame pointer - every
+     * bad value seen (0, 1, 0x02625a00) is below 0x20000000, every good one
+     * (a threads[] slot or a live frame on a kernel stack) is above it.
+     * One compare + one branch on the hot path, no memory traffic.  MSP is
+     * checked with the pair so a frame rebuilt over .bss (MSP = &proc_lock)
+     * is caught even when r0 itself looks fine.  r1/r2/r3 are scratch:
+     * arm_resume reloads everything from the frame. */
+    ldr     r2, =0x20000000
+    cmp     r0, r2
+    bhs     1f
+    b       9f
+1:  mrs     r1, msp
+    cmp     r1, r2
+    bhs     8f
+9:  ldr     r2, =g_sa_tail_\site
+    ldr     r1, [r2]
+    adds    r1, #1
+    str     r1, [r2]
+    str     r0, [r2, #4]
+    mrs     r1, msp
+    str     r1, [r2, #8]
+8:
+#endif
     ldr     r3, =arm_resume
     bx      r3
     .endm
@@ -426,7 +462,7 @@ arm_svc:
     beq     .Lsvc_start
 
 .Lsvc_drop:
-    tail_resume
+    tail_resume 1
 
 .Lsvc_start:
     pending_slot r1
@@ -500,7 +536,7 @@ arm_svc:
        exception return restores CONTROL.SPSEL from it.  arm_resume also
        sets CONTROL.nPRIV on the way out, so the task starts unprivileged
        with only the MPU regions plat_task_protect() installed. */
-    tail_resume
+    tail_resume 2
 2:  /* Not this CPU's launch: drop the stale word and dispatch the syscall
        against the frame the SVC actually interrupted. */
     movs    r4, #0
@@ -508,7 +544,7 @@ arm_svc:
     b       .Lsvc_dispatch
 .Lsvc_dispatch:
     bl      syscall_dispatch
-    tail_resume
+    tail_resume 3
 
     .thumb_func
 arm_systick:
@@ -516,7 +552,7 @@ arm_systick:
     movs    r1, #15
     bl      arm_trap_enter
     bl      arm_handle_tick
-    tail_resume
+    tail_resume 4
 
 /* A plain peripheral interrupt.  BL writes its return address into LR, so
  * the EXC_RETURN value the core left there has to be banked first - without
@@ -566,7 +602,7 @@ arm_pendsv:
     movs    r1, #14
     bl      arm_trap_enter          /* r0 = kernel frame                */
     bl      arm_handle_pendsv       /* deferred device work, no switch  */
-    tail_resume
+    tail_resume 5
 
     .thumb_func
 arm_default_handler:
@@ -576,7 +612,7 @@ arm_default_handler:
 arm_fault:
     bl      arm_trap_enter
     bl      arm_handle_fault
-    tail_resume
+    tail_resume 6
 
 /* -------------------------------------------------------------------- */
 /* Entry for a secondary core.

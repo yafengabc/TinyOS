@@ -1671,4 +1671,18 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 跳到 `arm_resume`”这一段**。第 13/14 轮同镜像 600 cycles 全过：审计足以改变时序，
 **绿跑不能当作修好的证据**。
 
-详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6。
+**第二条原因已闭合（2026-12-02，第 16–24 轮 + 默认镜像对照）**：第四轮 `tail` 探针
+在 SVC 出口抓到 `r0=0`（`tail3 r0=0 msp=合法`），静态排查确认 `process_exit`/
+`sched_switch`/`dispatch` 的所有 C 返回路径都不产生 0/1/40 000 000——坏值不是被
+返回的，是异常尾链里 r0/MSP 被覆盖。重探针（每次 jump 写 3 字、每次 syscall 写环）
+把窗口抹掉（320 轮全绿），改成**正常路径零内存写**的条件探针后第 8 轮即崩：
+审计镜像是 **cpu0 内核栈溢出约 576 B**（`sp=2001bf40` < cpu0 下界 `2001c1d8`）→
+`kstack_check` panic → 两核 MSP=`proc_lock`；**默认无审计镜像第 169 轮同样崩**，
+两核 MSP 都被写成 `kernel/screen.c` 的 `lock`（`0x2001715c`），栈帧落在
+`usb_cdc_putc`/`plat_console_primary_putc` 的 console 输出链上。结论：与展开拷贝
+时序窗口独立，第二条是 **SMP 下 console 输出（USB CDC + screen 锁，关中断 spin）
+与管道调度高频竞争时内核栈/MSP 被破坏**；调度器账本、拷贝语义、栈增长全排除。
+坏的从来不是任务槽，是陷阱帧的 MSP——指向 `.bss` 锁地址后，异常把寄存器帧写进
+变量区，转储里的 `pc/hw` 全是代码字和锁地址。
+
+详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.5。
