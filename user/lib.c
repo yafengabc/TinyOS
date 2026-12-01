@@ -169,6 +169,18 @@ void *memcpy(void *dst, const void *src, size_t n)
          * at -O2 but not for rv32, so on rv32 the one-word loop was what the
          * board actually ran at every -O level (mbench: same time at -Os and
          * -O2).  Four independent loads also overlap in the pipeline. */
+        /* Four words per pass, written out rather than left to the optimiser:
+         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
+         * the same one-word loop at -Os and -O2.  Four independent loads also
+         * give the pipeline something to overlap.
+         *
+         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
+         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
+         * stack descriptor) and runs 40 cycles clean without it; the same
+         * build is clean on RV32, and M0+/i386 were never validated with it.
+         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
+         * a statement that the block itself is wrong. */
+#if !defined(__arm__) && !defined(__i386__)
         while (n >= 4 * sizeof(size_t)) {
             dw[0] = sw[0];
             dw[1] = sw[1];
@@ -178,6 +190,8 @@ void *memcpy(void *dst, const void *src, size_t n)
             sw += 4;
             n -= 4 * sizeof(size_t);
         }
+#endif
+
         while (n >= sizeof(size_t)) {
             *dw++ = *sw++;
             n -= sizeof(size_t);
@@ -217,15 +231,33 @@ void *memmove(void *dst, const void *src, size_t n)
         }
         size_t *dw = (size_t *)d;
         const size_t *sw = (const size_t *)s;
+        /* Four words per pass, written out rather than left to the optimiser:
+         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
+         * the same one-word loop at -Os and -O2.  Four independent loads also
+         * give the pipeline something to overlap.
+         *
+         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
+         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
+         * stack descriptor) and runs 40 cycles clean without it; the same
+         * build is clean on RV32, and M0+/i386 were never validated with it.
+         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
+         * a statement that the block itself is wrong. */
+#if !defined(__arm__) && !defined(__i386__)
         while (n >= 4 * sizeof(size_t)) {
             dw -= 4;
             sw -= 4;
-            dw[0] = sw[0];
-            dw[1] = sw[1];
-            dw[2] = sw[2];
+            /* Descending inside the block: with dst only 4/8/12 bytes above
+             * src, storing word 0 first overwrites sw[1..3] before they are
+             * read.  The single-word loop below descends for the same reason;
+             * the block has to match it. */
             dw[3] = sw[3];
+            dw[2] = sw[2];
+            dw[1] = sw[1];
+            dw[0] = sw[0];
             n -= 4 * sizeof(size_t);
         }
+#endif
+
         while (n >= sizeof(size_t)) {
             *--dw = *--sw;
             n -= sizeof(size_t);
@@ -260,6 +292,18 @@ void *memset(void *dst, int c, size_t n)
 
     for (unsigned i = 0; i < sizeof(size_t); i++)
         w = (w << 8) | (size_t)v;
+        /* Four words per pass, written out rather than left to the optimiser:
+         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
+         * the same one-word loop at -Os and -O2.  Four independent loads also
+         * give the pipeline something to overlap.
+         *
+         * Not on ARM/i386: the ATK M33 soak resets within 2-10 cycles with
+         * this block (HardFault pc in .bss, INVSTATE, a corrupted thread
+         * stack descriptor) and runs 40 cycles clean without it; the same
+         * build is clean on RV32, and M0+/i386 were never validated with it.
+         * OPEN-ITEMS section 36 - a stopgap until the M33 cause is known, not
+         * a statement that the block itself is wrong. */
+#if !defined(__arm__) && !defined(__i386__)
     while (n >= 4 * sizeof(size_t)) {
         dw[0] = w;
         dw[1] = w;
@@ -268,6 +312,8 @@ void *memset(void *dst, int c, size_t n)
         dw += 4;
         n -= 4 * sizeof(size_t);
     }
+#endif
+
     while (n >= sizeof(size_t)) {
         *dw++ = w;
         n -= sizeof(size_t);

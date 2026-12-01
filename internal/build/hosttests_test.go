@@ -72,6 +72,17 @@ var hostHarnesses = []hostHarness{
 		},
 	},
 	{
+		// The kernel copy routines: alignment x length x overlap, because a
+		// hand-unrolled memmove that stores its block upwards corrupts any
+		// destination 4/8/12 bytes above the source (3a3916c).
+		name: "copies_harness.c",
+		srcs: []string{"kernel/string.c"},
+		hdrs: []string{"kernel/string.h"},
+		shim: map[string]string{
+			"types.h": "#include <stdint.h>\n#include <stddef.h>\n",
+		},
+	},
+	{
 		name: "pipe_harness.c",
 		srcs: []string{"kernel/pipe.c"},
 		hdrs: []string{"kernel/pipe.h"},
