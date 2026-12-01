@@ -2,6 +2,12 @@
 #include "board_config.h"
 #include "pmp_map.h"
 
+/* kernel/cpu.h is deliberately not included (it re-declares
+ * __kernel_stack_top with a type this file spells differently); the two
+ * spin calls are all the tick deadline needs. */
+void plat_spin_acquire(volatile int *v);
+void plat_spin_release(volatile int *v);
+
 /* Park-skeleton hooks (issue #17).  Defined before rp_park.h so the shared
  * RP_PARK_OWNER_TAKE / RP_PARK_PARKED_LOOP macros pick them up.  They name
  * symbols declared later in this file, which is fine: a macro expands only at
@@ -1094,6 +1100,16 @@ static void led_toggle(void)
 
 static volatile uint64_t g_ticks;
 static uint32_t g_interval;
+/* Next compare deadline.  This port re-arms the machine timer from the ISR,
+ * so computing it as "now + interval" turned every handler-entry latency into
+ * extra period: measured on the ATK, 1000 ticks took 1020 ms idle and a
+ * memcpy load stretched them to 1.7 ms each.  Adding to the previous deadline
+ * keeps the cadence; if the handler fell a whole tick or more behind, jump to
+ * "now + interval" instead of firing a burst. */
+static uint64_t g_next_cmp;
+/* Both harts take the same machine-timer interrupt, so exactly one of them
+ * may advance the shared deadline; the section is a few instructions. */
+static volatile int g_cmp_lock;
 
 static uint64_t mtime_read(void)
 {
@@ -1140,7 +1156,8 @@ void plat_timer_init(uint32_t hz)
     mmio_write32(SIO_MTIMEH, 0u);
     mtime_set_cmp(0xFFFFFFFFFFFFFFFFull);
 
-    mtime_set_cmp(mtime_read() + g_interval);
+    g_next_cmp = mtime_read() + g_interval;
+    mtime_set_cmp(g_next_cmp);
     timer_unmask();
     mmio_write32(SIO_MTIME_CTRL,
                  SIO_MTIME_CTRL_EN | SIO_MTIME_CTRL_FULLSPEED);
@@ -1150,7 +1167,8 @@ void plat_timer_start_cpu(void)
 {
     if (g_interval == 0)
         return;
-    mtime_set_cmp(mtime_read() + g_interval);
+    g_next_cmp = mtime_read() + g_interval;
+    mtime_set_cmp(g_next_cmp);
     timer_unmask();
 }
 
@@ -1166,12 +1184,17 @@ uint32_t plat_tick_hz(void)
 
 uint32_t plat_uptime_ms(void)
 {
-    /* 32-bit arithmetic only: a 64/32 variable divide would pull in
-     * compiler-rt, and the RV32 kernel links with -nostdlib.  At 1 kHz this
-     * wraps after 49 days, the same as the ARM port. */
-    uint32_t hz = plat_tick_hz();
-
-    return hz ? ((uint32_t)g_ticks * 1000u) / hz : 0;
+    /* From the clock, not the tick count.  This was the only board still
+     * deriving uptime from g_ticks, and a tick that is re-armed in the ISR
+     * loses time whenever the handler is late: measured on the ATK (RV32 SMP)
+     * with mbench clock, 1000 ticks = 1020 ms idle and 25 tick-ms vs 43
+     * hardware-ms under a memcpy load.  Every other port (C3 SYSTIMER, QEMU
+     * mtime, ARM TIMER) already reads a free-running counter; the numbers in
+     * a benchmark have to be wall time, not "how many ticks we managed".
+     *
+     * plat_now_ns() already does the 64-bit scaling; truncating its low ms
+     * word wraps after 49 days, the same as the ARM port. */
+    return (uint32_t)(plat_now_ns() / 1000000ull);
 }
 
 uint64_t plat_now_ns(void)
@@ -1215,7 +1238,21 @@ void plat_timer_tick(void)
         if (g_usb_ready)
             usb_cdc_tx_kick();
     }
-    mtime_set_cmp(mtime_read() + g_interval);
+    /* Advance the deadline, do not restart it from "now": see g_next_cmp.
+     * Only the hart that finds it due advances it, so a second hart taking
+     * the same interrupt does not add a second interval. */
+    {
+        uint64_t now = mtime_read();
+
+        plat_spin_acquire(&g_cmp_lock);
+        if ((int64_t)(now - g_next_cmp) >= 0) {
+            g_next_cmp += g_interval;
+            if ((int64_t)(now - g_next_cmp) >= 0)
+                g_next_cmp = now + g_interval;   /* do not fire a burst */
+            mtime_set_cmp(g_next_cmp);
+        }
+        plat_spin_release(&g_cmp_lock);
+    }
 
     if (plat_cpu_id() == 0 && ((uint32_t)g_ticks % 1000u) == 0u &&
         !plat_led_owned())
