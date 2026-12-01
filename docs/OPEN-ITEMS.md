@@ -1718,7 +1718,7 @@ try-gate，**第三条**）**仍未修复，保持 OPEN**。screen try-lock 修�
 
 详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.7。
 
-**审计设施已删除（2026-12-02，`<AUDIT_COMMIT>`）**：三条原因都定位并修复后，
+**审计设施已删除（2026-12-02，`671c4e8`）**：三条原因都定位并修复后，
 这套“把不变量写进 `.noinit`、下次启动打印 `[AUDIT]`”的脚手架完成了使命，
 连同 `[features] sched_audit`、`configs/sched-audit.conf`、`plat_frame_get_kernel_sp()`
 和 ARM `tail_resume` 里的探针一起删掉（`kernel/process.c` −592 行）。
