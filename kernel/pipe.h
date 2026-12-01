@@ -30,7 +30,13 @@
  * own leaf lock inside struct pipe.  Lock order is proc_lock then that one,
  * never the other way round.  See docs/CONCURRENCY.md for the global table. */
 
+/* A power of two on purpose: the ring index is a mask (PIPE_MASK), not a
+ * modulo.  `% size` costs a hardware divide on rv32 (remu, multi-cycle and
+ * not pipelined on the small cores) and a call to __udivsi3 on Cortex-M0+,
+ * once per byte moved - and the bytes are moved inside the proc_lock
+ * critical section, so the cost is paid with interrupts off. */
 #define PIPE_SIZE 2048          /* bytes per pipe (heap allocated) */
+#define PIPE_MASK (PIPE_SIZE - 1)
 #define PIPE_EPIPE (-2)         /* no readers left                  */
 #define PIPE_EAGAIN (-1)        /* would block (or nothing to read)  */
 

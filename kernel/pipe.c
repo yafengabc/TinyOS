@@ -4,16 +4,18 @@
 #include "platform.h"
 #include "string.h"
 
+_Static_assert((PIPE_SIZE & PIPE_MASK) == 0,
+               "PIPE_SIZE must be a power of two: the ring index is a mask");
+
 /* Ring buffer with one reader end and one writer end (multiple tasks may
  * hold each end; the buffer itself does not care).  See pipe.h for the
  * division of labour with process.c and for the locking rule: the ring is
  * covered by proc_lock, the reference counters have a lock of their own. */
 
 struct pipe {
-    uint32_t head;          /* next byte to read  */
-    uint32_t tail;          /* next byte to write */
-    uint32_t count;         /* bytes in the buffer */
-    uint32_t size;
+    uint32_t head;          /* next byte to read, always in [0, PIPE_SIZE)  */
+    uint32_t tail;          /* next byte to write, likewise                */
+    uint32_t count;         /* bytes in the buffer                         */
     uint32_t readers;       /* open read ends  */
     uint32_t writers;       /* open write ends */
     /* Only readers/writers are covered by this.  They are the one part of a
@@ -35,7 +37,6 @@ struct pipe *pipe_create(void)
     if (!p)
         return NULL;
     memset(p, 0, sizeof(*p));
-    p->size = PIPE_SIZE;
     return p;
 }
 
@@ -106,6 +107,12 @@ uint32_t pipe_writers(struct pipe *p)
     return n;
 }
 
+/* Copy whole runs instead of bytes: the run up to the wrap is contiguous in
+ * the ring, so one memcpy (word-at-a-time, kernel/string.c) replaces a
+ * byte loop that also did a divide per byte.  Everything here still runs
+ * with proc_lock held and interrupts off, which is the other half of the
+ * point - the critical section is now O(bytes / word) rather than O(bytes
+ * x divide). */
 int pipe_read(struct pipe *p, void *buf, uint32_t len)
 {
     uint8_t *dst = buf;
@@ -117,9 +124,17 @@ int pipe_read(struct pipe *p, void *buf, uint32_t len)
         return p->writers ? PIPE_EAGAIN : 0;    /* empty, or EOF */
 
     while (n < len && p->count > 0) {
-        dst[n++] = p->buf[p->head];
-        p->head = (p->head + 1) % p->size;
-        p->count--;
+        uint32_t head = p->head & PIPE_MASK;
+        uint32_t chunk = PIPE_SIZE - head;      /* bytes before the wrap */
+
+        if (chunk > p->count)
+            chunk = p->count;
+        if (chunk > len - n)
+            chunk = len - n;
+        memcpy(dst + n, p->buf + head, chunk);
+        p->head = (head + chunk) & PIPE_MASK;
+        p->count -= chunk;
+        n += chunk;
     }
     return (int)n;
 }
@@ -134,10 +149,19 @@ int pipe_write(struct pipe *p, const void *buf, uint32_t len)
     if (p->readers == 0)
         return PIPE_EPIPE;                      /* nobody left to read */
 
-    while (n < len && p->count < p->size) {
-        p->buf[p->tail] = src[n++];
-        p->tail = (p->tail + 1) % p->size;
-        p->count++;
+    while (n < len && p->count < PIPE_SIZE) {
+        uint32_t tail = p->tail & PIPE_MASK;
+        uint32_t chunk = PIPE_SIZE - tail;      /* bytes before the wrap */
+        uint32_t room = PIPE_SIZE - p->count;
+
+        if (chunk > room)
+            chunk = room;
+        if (chunk > len - n)
+            chunk = len - n;
+        memcpy(p->buf + tail, src + n, chunk);
+        p->tail = (tail + chunk) & PIPE_MASK;
+        p->count += chunk;
+        n += chunk;
     }
     return n ? (int)n : PIPE_EAGAIN;
 }
@@ -149,5 +173,5 @@ int pipe_readable(struct pipe *p)
 
 int pipe_writable(struct pipe *p)
 {
-    return p->readers > 0 && p->count < p->size;
+    return p->readers > 0 && p->count < PIPE_SIZE;
 }

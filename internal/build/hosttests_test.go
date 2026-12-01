@@ -80,7 +80,7 @@ var hostHarnesses = []hostHarness{
 			"cpu.h":      "typedef int spin_t;\n",
 			"heap.h":     "void *kmalloc(unsigned int n);\nvoid kfree(void *p);\n",
 			"platform.h": "uint32_t plat_spin_lock_irqsave(spin_t *s);\nvoid plat_spin_unlock_irqrestore(spin_t *s, uint32_t irq);\n",
-			"string.h":   "#include <stddef.h>\nvoid *memset(void *d, int c, size_t n);\nint memcmp(const void *a, const void *b, size_t n);\n",
+			"string.h":   "#include <stddef.h>\nvoid *memset(void *d, int c, size_t n);\nvoid *memcpy(void *d, const void *s, size_t n);\nint memcmp(const void *a, const void *b, size_t n);\n",
 		},
 	},
 }
