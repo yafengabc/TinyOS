@@ -1,7 +1,7 @@
 # 清理：删除调度器审计脚手架（2026-12-02）
 
 ```text
-commit:            671c4e8
+commit:            cb2fcb4
 change:            删除 [features] sched_audit 及其全部代码：.noinit 记录/环、
                    ARM tail_resume 探针、sched_audit_* 钩子、
                    plat_frame_get_kernel_sp()、configs/sched-audit.conf
