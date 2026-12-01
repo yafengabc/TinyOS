@@ -1417,6 +1417,12 @@ void plat_prepare_user_frame(regs_t *frame, uint32_t entry, uint32_t sp)
  * to execute it. */
 regs_t *arm_frame_priv(regs_t *f)
 {
+    /* First instruction of arm_resume, so this is the last gate every resume
+     * passes through - including the two that never enter sched_switch(): a
+     * tick or an SVC that decides not to switch hands back the live trap
+     * frame.  Empty unless the image was built with sched_audit. */
+    process_frame_resume(f);
+
     f->priv = process_current_is_kernel() ? 1u : 0u;
     return f;
 }

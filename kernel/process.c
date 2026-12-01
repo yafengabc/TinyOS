@@ -1190,14 +1190,16 @@ static volatile uint32_t sched_prot;      /* protection units programmed */
 #define SA_MAGIC 0x53415544u            /* "SAUD": written last, read first */
 #define SA_RING  8
 
-#define SA_PICK   1
-#define SA_STATE  2
-#define SA_FRAME  3
-#define SA_STORE  4
+#define SA_PICK    1
+#define SA_STATE   2
+#define SA_FRAME   3
+#define SA_STORE   4
+#define SA_RESUME  5                    /* frame handed to arm_resume      */
 
-/* SA_FRAME sub-codes: which half of the frame was wrong. */
+/* SA_FRAME/SA_STORE/SA_RESUME sub-codes: what was wrong. */
 #define SA_SP_USER 1                    /* user sp left the task's stack   */
 #define SA_SP_KERN 2                    /* kernel sp left the stack pool   */
+#define SA_SP_PTR  3                    /* the frame pointer is not a frame */
 
 struct sa_ring {
     uint8_t  cpu;
@@ -1218,6 +1220,7 @@ struct sa_rec {
     int32_t  ocpu, otid, ostate;        /* what the neighbour core ran     */
     int32_t  sub;                       /* SA_FRAME: SA_SP_*               */
     int32_t  sp, stop, ssize;           /* SA_FRAME: the frame's sp vs its stack */
+    uint32_t raw_t, raw_prev;           /* the pointers as they arrived    */
     struct sa_ring ring[SA_RING];
     uint32_t ring_at;
 };
@@ -1237,16 +1240,35 @@ static void sa_ring_push(const thread_t *t, const thread_t *prev)
     g_sa.ring_at = (g_sa.ring_at + 1u) % SA_RING;
 }
 
+/* Is this one of the table's slots?  The recorder has to survive the very
+ * corruption it is called to report: the 22:51 run died inside sa_record on
+ * `prev->proc` with prev = 0x02625a00, which cost the whole record.  So the
+ * pointers are range-checked before anything is read through them, and the
+ * raw values are kept either way. */
+static int sa_is_slot(const thread_t *p)
+{
+    uint32_t q = (uint32_t)(uintptr_t)p;
+
+    return q >= (uint32_t)(uintptr_t)&threads[0] &&
+           q < (uint32_t)(uintptr_t)&threads[MAX_THREADS];
+}
+
 static int sa_record(int site, const thread_t *t, const thread_t *prev)
 {
     if (g_sa.magic == SA_MAGIC && g_sa.site != 0) {
         g_sa.hits++;
         return 0;               /* the first hit is the one with context */
     }
+    if (!sa_is_slot(t))
+        t = NULL;
+    if (!sa_is_slot(prev))
+        prev = NULL;
 
     g_sa.site = (uint32_t)site;
     g_sa.hits = 1;
     g_sa.cpu = (int)cpu_id();
+    g_sa.raw_t = (uint32_t)(uintptr_t)t;
+    g_sa.raw_prev = (uint32_t)(uintptr_t)prev;
     g_sa.tid = t ? thread_pid(t) : -1;
     g_sa.state = t ? t->state : -1;
     g_sa.own = t ? t->cpu : -1;
@@ -1261,7 +1283,7 @@ static int sa_record(int site, const thread_t *t, const thread_t *prev)
         int me = (int)cpu_id();
 #if MAX_CPUS > 1
         int other = me ? 0 : 1;
-        if (other < (int)cpu_count && cpus[other].cur) {
+        if (other < (int)cpu_count && sa_is_slot(cpus[other].cur)) {
             g_sa.ocpu = other;
             g_sa.otid = thread_pid(cpus[other].cur);
             g_sa.ostate = (int)cpus[other].cur->state;
@@ -1346,6 +1368,84 @@ static void sa_check_frame(const thread_t *t, const thread_t *prev,
     }
 }
 
+/* The port calls this from its resume path with the frame it is about to
+ * restore (ARM: arm_frame_priv(), which arm_resume runs first).  This is the
+ * one gate every resume passes through - a tick or an SVC that decides not to
+ * switch hands back the live trap frame without ever entering sched_switch(),
+ * so the checks there cannot cover it.
+ *
+ * Two questions, in order: is this a frame at all (a slot in the table, or the
+ * live frame on the kernel stack), and does the frame it describes stay on
+ * the task's own stacks.  The 22:38 run failed the first one: arm_resume was
+ * entered with r0 = 0x2d, which read f->hw from the vector table and then
+ * stored through it. */
+#if TOS_SCHED_AUDIT
+void process_frame_resume(regs_t *f)
+{
+    uint32_t p = (uint32_t)(uintptr_t)f;
+    uint32_t lo = (uint32_t)(uintptr_t)&threads[0];
+    uint32_t hi = (uint32_t)(uintptr_t)&threads[MAX_THREADS];
+    uint32_t ks = (uint32_t)(uintptr_t)__kernel_stack;
+    uint32_t kt = (uint32_t)(uintptr_t)__kernel_stack_top;
+    const thread_t *t = current;
+    int32_t sp, top, size;
+    uint32_t ksp;
+
+    if (p >= lo && p < hi)
+        t = &threads[(p - lo) / sizeof(thread_t)];
+    else if (p < ks || p >= kt) {
+        /* Not a slot and not on a kernel stack: there is nothing to read
+         * from it, so record the pointer itself and stop looking. */
+        if (sa_record(SA_RESUME, current, NULL)) {
+            g_sa.sub = SA_SP_PTR;
+            g_sa.sp = (int32_t)p;
+            g_sa.stop = (int32_t)ks;
+            g_sa.ssize = (int32_t)(kt - ks);
+        }
+        return;
+    }
+    /* Only a frame that returns to Thread mode on PSP carries a user stack
+     * pointer in the word the port reports: a Handler-mode frame's "hw" is
+     * the kernel stack address under it, and comparing that against a task's
+     * stack is meaningless (first version of this check: 6 207 false hits
+     * on one boot, all of them the shell's own tick frame). */
+    if (t && t->proc && plat_fault_is_user(f) &&
+        sa_frame_bad(t, f, &sp, &top, &size)) {
+        if (sa_record(SA_RESUME, t, NULL)) {
+            g_sa.sub = SA_SP_USER;
+            g_sa.sp = sp;
+            g_sa.stop = top;
+            g_sa.ssize = size;
+        }
+        return;
+    }
+    /* A frame built by the trap entry carries exactly its own address + 88
+     * (that word is what arm_resume moves into sp); a prepared or re-based
+     * one carries one of the CPUs' stack tops.  Anything else is a frame that
+     * will move MSP somewhere it does not belong - the 22:56 run had it move
+     * to &proc_lock (0x2001058c), after which the next trap built its frame
+     * on top of the process table. */
+    ksp = plat_frame_get_kernel_sp(f);
+    if (ksp) {
+        int ok;
+
+        if (p >= lo && p < hi)
+            /* A slot: whatever its last trap recorded, or the top this CPU
+             * re-based it to - both live in the stack pool. */
+            ok = (ksp >= ks && ksp <= kt);
+        else
+            /* A live frame: the trap entry stored its own address + 88. */
+            ok = (ksp == p + sizeof(regs_t));
+        if (!ok && sa_record(SA_RESUME, t, NULL)) {
+            g_sa.sub = SA_SP_KERN;
+            g_sa.sp = (int32_t)ksp;
+            g_sa.stop = (int32_t)p;
+            g_sa.ssize = (int32_t)sizeof(regs_t);
+        }
+    }
+}
+#endif /* TOS_SCHED_AUDIT */
+
 /* proc_set_state() refused a transition: it is about to halt without a
  * word, so this is the only place the pair is ever written down. */
 static void sa_record_state(const thread_t *p, int to)
@@ -1379,16 +1479,21 @@ void sched_audit_report(void)
         g_sa.magic = 0;
         return;
     }
-    kprintf("[AUDIT] site=%u hits=%u cpu=%d task=%d state=%d own=%d prio=%d\n",
+    kprintf("[AUDIT] site=%u hits=%u cpu=%d task=%d state=%d own=%d prio=%d"
+            " ptr=0x%08x\n",
             (unsigned)g_sa.site, (unsigned)g_sa.hits, (int)g_sa.cpu,
-            (int)g_sa.tid, (int)g_sa.state, (int)g_sa.own, (int)g_sa.prio);
-    kprintf("[AUDIT] prev=%d state=%d own=%d  from=%d to=%d  other=cpu%d/%d/%d\n",
+            (int)g_sa.tid, (int)g_sa.state, (int)g_sa.own, (int)g_sa.prio,
+            (unsigned)g_sa.raw_t);
+    kprintf("[AUDIT] prev=%d state=%d own=%d ptr=0x%08x  from=%d to=%d"
+            "  other=cpu%d/%d/%d\n",
             (int)g_sa.ptid, (int)g_sa.pstate, (int)g_sa.pown,
-            (int)g_sa.from, (int)g_sa.to,
+            (unsigned)g_sa.raw_prev, (int)g_sa.from, (int)g_sa.to,
             (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);
-    if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE)
+    if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE ||
+        g_sa.site == SA_RESUME)
         kprintf("[AUDIT] frame %s=0x%08x range=0x%08x..0x%08x\n",
-                g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
+                g_sa.sub == SA_SP_PTR ? "pointer"
+                : g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
                 (unsigned)g_sa.sp, (unsigned)(g_sa.stop - g_sa.ssize),
                 (unsigned)g_sa.stop);
     for (unsigned i = 0; i < SA_RING; i++) {
