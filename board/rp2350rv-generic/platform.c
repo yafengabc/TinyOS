@@ -1240,7 +1240,12 @@ void plat_timer_tick(void)
     }
     /* Advance the deadline, do not restart it from "now": see g_next_cmp.
      * Only the hart that finds it due advances it, so a second hart taking
-     * the same interrupt does not add a second interval. */
+     * the same interrupt does not add a second interval.  Every hart
+     * re-arms the shared compare afterwards: compare is one register for
+     * both harts, and a hart that returns without writing it comes back
+     * into the handler with MTIP still set, spinning at the handler's own
+     * speed (measured 62 kHz on the ATK, which made 1000 ticks pass in
+     * 35 ms). */
     {
         uint64_t now = mtime_read();
 
@@ -1249,8 +1254,8 @@ void plat_timer_tick(void)
             g_next_cmp += g_interval;
             if ((int64_t)(now - g_next_cmp) >= 0)
                 g_next_cmp = now + g_interval;   /* do not fire a burst */
-            mtime_set_cmp(g_next_cmp);
         }
+        mtime_set_cmp(g_next_cmp);
         plat_spin_release(&g_cmp_lock);
     }
 
