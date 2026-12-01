@@ -1545,7 +1545,7 @@ python scripts/rp2350/accept33.py --image atk-dnr2350am-smp \
 
 CDC 上的 `xfer get` 以前只有 ~11.5 KB/s，原因不是协议（块是 1024 B、CRC 只在
 末尾算一次），而是每个控制台字节还要同步写进 115200 的 UART0 并等它的 FIFO。
-`2be3711` 改成“谁在输入，谁就是控制台”：CDC 在用时 UART 降级为 best-effort，
+`5fcc846` 改成“谁在输入，谁就是控制台”：CDC 在用时 UART 降级为 best-effort，
 UART 一有输入立刻切回，10 s 无 CDC 输入自动回落，fault/panic 报告固定走
 UART。`ee80c64` 把 `tosput` 的控制台读从 1 字节一次改成 4 KiB 块读
 （`tosstudio` 同样改动，带单测）。

@@ -1,7 +1,7 @@
 # CDC 传输提速：控制台按输入选主 sink + 宿主块读（2026-12-01）
 
 ```text
-commit:            ee80c64（板级 `2be3711`，宿主 `ee80c64`）
+commit:            ee80c64（板级 `5fcc846`，宿主 `ee80c64`）
 change:            CDC 会话不再被 115200 UART 拖住；tosput/tosstudio 按 4 KiB 读控制台
 baseline:          92a3282（LCD 脏行刷新）
 target/config:     build all 默认镜像（18/18，config = target defaults）
