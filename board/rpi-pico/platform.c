@@ -571,8 +571,46 @@ static void usb_dump(const char *tag)
     dbg_uart_puts("\n");
 }
 
+/* The fault and panic reports go to UART0 only.  On the M0+ a HardFault runs
+ * above every interrupt, so while the handler prints neither the USB interrupt
+ * (which completes an IN transfer) nor the tick (which pumps the CDC ring) can
+ * run: a CDC mirror would receive the first packet and then stall the port
+ * until it was reopened.  UART0 needs no interrupt - the controller clocks the
+ * bytes out - so it keeps the whole dump. */
+static volatile int g_cdc_muted;
+
+/* Which console the user is actually on.  Output is mirrored to UART0 and to
+ * USB CDC, but the PL011 leg runs at 115200 and plat_console_putc() waits
+ * for its FIFO: that is fine when the UART is the console, and it was
+ * silently capping every CDC session at the UART rate - `xfer get` on CDC
+ * moved at ~11.5 KB/s no matter what the USB link could do.  The console
+ * that has delivered input is the one somebody is looking at, so it gets
+ * priority and the other sink becomes best effort (a byte that does not fit
+ * is dropped).  UART input wins immediately, boot starts on UART, and
+ * plat_console_init() clears the state so a warm reset does not inherit the
+ * previous session. */
+static volatile int g_in_from_usb;
+static volatile uint32_t g_usb_in_ms;   /* tick of the last USB byte */
+
+/* How long a USB session keeps the UART leg non-blocking without any input:
+ * an xfer get ACKs every chunk (tens of ms), so a live transfer never lapses;
+ * an idle editor does, and a later UART-only script gets its prompt back
+ * byte for byte. */
+#define CONSOLE_USB_FRESH_MS 10000u
+
+static int console_sink_usb(void)
+{
+    if (!g_in_from_usb || g_cdc_muted || !usb_cdc_configured())
+        return 0;
+    return (uint32_t)((uint32_t)plat_ticks() - g_usb_in_ms) <
+           CONSOLE_USB_FRESH_MS;
+}
+
 void plat_console_init(void)
 {
+    g_in_from_usb = 0;
+    g_usb_in_ms = 0;
+    g_cdc_muted = 0;
     dbg_uart_puts("[console] uart0 primary\n");
     /* This argument scales the bounded enumeration wait; it is the CPU
      * clock, not the USB PHY's 48 MHz. */
@@ -585,14 +623,6 @@ void plat_console_init(void)
         led_set(0);
 }
 
-/* The fault and panic reports go to UART0 only.  On the M0+ a HardFault runs
- * above every interrupt, so while the handler prints neither the USB interrupt
- * (which completes an IN transfer) nor the tick (which pumps the CDC ring) can
- * run: a CDC mirror would receive the first packet and then stall the port
- * until it was reopened.  UART0 needs no interrupt - the controller clocks the
- * bytes out - so it keeps the whole dump. */
-static volatile int g_cdc_muted;
-
 void plat_console_mirror(int on)
 {
     g_cdc_muted = on ? 0 : 1;
@@ -604,6 +634,14 @@ void plat_console_putc(char c)
     /* Harvest input on every console write too: during early boot the tick
      * is still masked, so this is the only place Ctrl-D can be seen. */
     bootsel_poll_uart();
+    if (console_sink_usb()) {
+        /* The host is on USB; do not wait for the 115200 UART.  The serial
+         * log is a tap in this session, not the console. */
+        usb_cdc_putc(c);
+        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
+            mmio_write32(RP_UART_DR, (uint8_t)c);
+        return;
+    }
     /* Bounded wait: a gated clk_peri can leave FR stuck at "FIFO full", and
      * dropping every byte would turn the boot log into a black box.  Write
      * even if the bound expires. */
@@ -662,8 +700,10 @@ int plat_console_getchar(void)
      * own interrupt before handing the watchdog to the ROM.  See
      * bootsel_enter_rom(). */
     c = uart0_getchar();
-    if (c >= 0)
+    if (c >= 0) {
+        g_in_from_usb = 0;           /* somebody is typing on the UART */
         return c;
+    }
 
     /* Only the driver's completed-byte ring: this function runs from
      * tty_poll(), which is called with interrupts masked (the tick and the
@@ -671,6 +711,10 @@ int plat_console_getchar(void)
      * from the tick, never here - entering TinyUSB from a masked console read
      * is what deadlocked the other ARM port under SMP. */
     c = usb_cdc_getchar();
+    if (c >= 0) {
+        g_in_from_usb = 1;           /* the host on USB is the reader */
+        g_usb_in_ms = (uint32_t)plat_ticks();
+    }
     /* Ctrl-D over the USB CDC console is the usual way in.  The ROM call is
      * not made here (see above): flag it and let core 0's next tick do the
      * handover. */

@@ -105,8 +105,39 @@ no READY from xfer: board's xfer speaks 512-byte chunks, this tool 1024
 (stale filesystem image): flash without --keep-fs
 ```
 
-`NAK` 的 `r1` 也补了 `n=<行长>`，下次再看到"片段从中间开始"能立刻判断是
+`NAK` 的 `r1` 也补了 `n=<行长>`，下次再看到“片段从中间开始”能立刻判断是
 截断（`n` 正好等于某个上限）还是真丢字节。
+
+## 两个控制台：谁在打字，谁就是控制台
+
+RP2040 / RP2350 的板子同时有 UART0（115200）和 USB CDC，控制台输出默认
+两边都写。问题在于 UART 那一路是**同步等 FIFO** 的：每个字符先写 PL011，
+满了就自旋。于是 CDC 会话也被钉在 115200 ≈ 11.5 KB/s——`xfer get` 看起来
+“和 UART 一样快”，64 KiB 要六秒，跟 USB 全速的能力没有关系。
+
+现在板级 `plat_console_putc()` 按**最近是谁在输入**选主控制台：
+
+- 最近一个输入字节来自 CDC（`plat_console_getchar()` 里打时间戳），CDC 就是
+  主控制台：UART 降级为 best-effort，FIFO 满就丢，**不再等**；
+- 收到 UART 输入立即切回 UART 优先，行为与以前逐字节一致；
+- 开机默认 UART；`plat_console_init()` 清状态，热复位不继承上一次会话；
+- 10 s 没有 CDC 输入就自动回落（`CONSOLE_USB_FRESH_MS`）。`xfer get` 每块都
+  回 ACK，几十毫秒一次，所以真正的传输期间不会掉档；而一个之后才跑的
+  UART 脚本能拿到完整的提示符。
+
+fault / panic 报告固定走 UART（`plat_console_mirror(0)`）：报告是在关中断的
+上下文里打印的，CDC 环根本排不出去，写到环里只会把 dump 截掉。
+
+预期（待 ATK 实测）：CDC `get` 从 ~11 KB/s 提到 40 KB/s 左右 = USB 全速
+64 KB/s ÷ base64 4/3，再减去每块一次 ACK 往返。UART0 的 7.7 KiB/s 不变。
+
+## 宿主侧：按块读，不按字节读
+
+`tosput` / `tosstudio` 以前 `readLine()` 用 1 字节缓冲：Windows 上每次
+`Read()` 都要 `CreateEvent + ReadFile + CloseHandle`，一条 1377 字符的 D 行
+就是 1377 次内核往返，和 USB 传输本身同量级。现在两边都按 4 KiB 读、
+保留跨行的余量（`tosstudio` 的 `serial_test.go` 有跨块断行、pattern 跨块、
+CRLF、超时四类用例）。
 
 ## 尺寸的来历：曾经的瓶颈在内核的**输出**路径
 
@@ -154,9 +185,9 @@ no READY from xfer: board's xfer speaks 512-byte chunks, this tool 1024
 - **粘贴的行数不再受"接收 FIFO 溢出"限制**：内核在 trap 里关着中断读 flash，
   128 B 的 FIFO 只存 11 ms 的输入，而 C3 的 UART 溢出后会装聋。现在溢出会
   复位 FIFO，块设备每次读写前先排空控制台，盲窗从"整个 exec"降到"一个扇区"。
-- 吞吐 **7.0 KiB/s**（64 KiB 实测 ~9.4 s，CRC 通过；原 1.0 KiB/s，**7 倍**）。
-  理论上限：115200 → 11.52 KB/s，base64 4/3 膨胀后有效载荷 ≈ 8.6 KiB/s，
-  所以已经跑到 **81%**。再往上只能改协议（窗口化，不等 ACK 连发）或换口。
+- 吞吐：**UART0 路径 7.0 KiB/s**（64 KiB 实测 ~9.4 s，CRC 通过；原 1.0 KiB/s，
+  **7 倍**）。理论上限：115200 → 11.52 KB/s，base64 4/3 膨胀后有效载荷
+  ≈ 8.6 KiB/s，所以已经跑到 **81%**。CDC 不再受这条线限制，见下面“两个控制台”。
 - 块尺寸是**发送端的选择**（`len` 字段自描述），接收端只受 `CHUNK`（1024）/
   `LINE_MAX`（1536）限制；再大要同步改 `user/xfer.c` 并重烧镜像。
 - **面板镜像在 raw 模式下自动跳过**：`xfer`（以及 `edit`）把控制台当字节流，

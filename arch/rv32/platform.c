@@ -175,16 +175,22 @@ regs_t *trap_handler(regs_t *f)
             return process_exit(f, 139);
         }
 
-        /* A user program trapped: kill it and keep the system alive. */
+        /* A user program trapped: kill it and keep the system alive.  One
+         * report, one sink (see arm/platform.c): the CDC ring cannot drain
+         * while the reporter runs with interrupts masked, so the report goes
+         * to UART0 and the mirror is restored before the task is reaped. */
+        plat_console_mirror(0);
         kprintf("\n[pid %d] %s at 0x%08x", process_current_pid(),
                 cause_name(cause), f->mepc);
         if ((cause == RV_MCAUSE_LOAD_FAULT ||
              cause == RV_MCAUSE_STORE_FAULT) && f->mtval)
             kprintf(" (address 0x%08x)", f->mtval);
         kprintf("\n");
+        plat_console_mirror(1);
         return process_exit(f, 139);
     }
 
+    plat_console_mirror(0);             /* dying: primary sink only */
     kprintf("\n*** RV32 TRAP ***\n");
     kprintf("%s: mcause=0x%x mepc=0x%x mtval=0x%x\n",
             cause_name(cause), cause, f->mepc, f->mtval);

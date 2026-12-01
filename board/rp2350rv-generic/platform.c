@@ -655,14 +655,63 @@ int plat_gpio_drive_probe(uint32_t *out)
     return 1;
 }
 
+/* Which console the user is actually on.  Output is mirrored to UART0 and to
+ * USB CDC, but the PL011 leg runs at 115200 and plat_console_putc() waits
+ * for its FIFO: that is fine when the UART is the console, and it was
+ * silently capping every CDC session at the UART rate - `xfer get` on CDC
+ * moved at ~11.5 KB/s no matter what the USB link could do.  The console
+ * that has delivered input is the one somebody is looking at, so it gets
+ * priority and the other sink becomes best effort (a byte that does not fit
+ * is dropped).  UART input wins immediately, boot starts on UART, and
+ * plat_console_init() clears the state so a warm reset does not inherit the
+ * previous session. */
+static volatile int g_in_from_usb;
+static volatile uint32_t g_usb_in_ms;   /* tick of the last USB byte */
+static volatile int g_uart_only;   /* fault/panic report: UART is the sink */
+
 void plat_console_init(void)
 {
+    g_in_from_usb = 0;
+    g_usb_in_ms = 0;
+    g_uart_only = 0;
     uart_init();
+}
+
+/* How long a USB session keeps the UART leg non-blocking without any input:
+ * an xfer get ACKs every chunk (tens of ms), so a live transfer never lapses;
+ * an idle editor does, and a later UART-only script gets its prompt back
+ * byte for byte. */
+#define CONSOLE_USB_FRESH_MS 10000u
+
+static int console_sink_usb(void)
+{
+    if (!g_in_from_usb || g_uart_only || !g_usb_ready ||
+        !usb_cdc_configured())
+        return 0;
+    return (uint32_t)((uint32_t)plat_ticks() - g_usb_in_ms) <
+           CONSOLE_USB_FRESH_MS;
+}
+
+/* The fault and panic reports go to UART0 only: the CDC ring cannot drain
+ * while the reporter holds the CPU with interrupts masked, so the report
+ * belongs to the sink that clocks itself out. */
+void plat_console_mirror(int on)
+{
+    g_uart_only = on ? 0 : 1;
 }
 
 void plat_console_putc(char c)
 {
     uint32_t spins;
+
+    if (console_sink_usb()) {
+        /* The host is on USB; do not wait for the 115200 UART.  The serial
+         * log is a tap in this session, not the console. */
+        usb_cdc_putc(c);
+        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
+            mmio_write32(RP_UART_DR, (uint8_t)c);
+        return;
+    }
 
     /* The PL011 FIFO must never stall the kernel forever: a board with no
      * adapter still has to reach the USB console. */
@@ -671,7 +720,7 @@ void plat_console_putc(char c)
             break;
     }
     mmio_write32(RP_UART_DR, (uint8_t)c);
-    if (g_usb_ready)
+    if (g_usb_ready && !g_uart_only)
         usb_cdc_putc(c);
 }
 
@@ -772,6 +821,8 @@ int plat_console_getchar(void)
     if (plat_cpu_id() == 0 && g_usb_ready) {
         c = usb_cdc_getchar();
         if (c >= 0) {
+            g_in_from_usb = 1;      /* the host on USB is the reader */
+            g_usb_in_ms = (uint32_t)plat_ticks();
             /* Ctrl-D over CDC: same ROM reboot as the UART path below. */
             if (c == BOOTSEL_MAGIC_CHAR)
                 rom_enter_bootsel();
@@ -782,6 +833,7 @@ int plat_console_getchar(void)
     if (mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)
         return -1;
     c = (int)(mmio_read32(RP_UART_DR) & 0xffu);
+    g_in_from_usb = 0;              /* somebody is typing on the UART */
     if (c == BOOTSEL_MAGIC_CHAR)
         rom_enter_bootsel();
     return c;

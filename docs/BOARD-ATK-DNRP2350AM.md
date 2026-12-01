@@ -131,6 +131,15 @@ raw 模式（`xfer` 的 base64 行、`edit` 的整屏字节流）**不镜像**�
 字节流，不是 teletype，逐字符画屏既没有意义又慢——ATK 上 1 KiB 的
 `xfer get` 块曾被这个镜像拖到秒级。cooked/交互输出仍然镜像。
 
+### 两个控制台：UART0 与 USB CDC
+
+板子同时接 UART0（115200）和 USB CDC，输出默认两边都写。UART 那一路是同步
+等 FIFO 的，如果无条件等，CDC 会话也会被钉在 11.5 KB/s。所以板级
+`plat_console_putc()` 按“最近是谁在输入”选主控制台：CDC 在用时 UART 变成
+best-effort（满了就丢，不再等），UART 一有输入立即切回；10 s 无 CDC 输入
+自动回落；fault/panic 报告固定走 UART。细节见
+[`FILE-TRANSFER.md`](FILE-TRANSFER.md) 的“两个控制台”一节。
+
 ### 用户态
 
 ```sh
