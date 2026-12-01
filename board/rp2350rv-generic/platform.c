@@ -102,6 +102,7 @@
 
 #include "rp2350_xosc.h"   /* XOSC is a chip fact shared with the ARM port */
 #include "console.h"
+#include "console_sink.h"
 #include "usb_cdc.h"
 #include "process.h"
 #include "string.h"
@@ -655,63 +656,17 @@ int plat_gpio_drive_probe(uint32_t *out)
     return 1;
 }
 
-/* Which console the user is actually on.  Output is mirrored to UART0 and to
- * USB CDC, but the PL011 leg runs at 115200 and plat_console_putc() waits
- * for its FIFO: that is fine when the UART is the console, and it was
- * silently capping every CDC session at the UART rate - `xfer get` on CDC
- * moved at ~11.5 KB/s no matter what the USB link could do.  The console
- * that has delivered input is the one somebody is looking at, so it gets
- * priority and the other sink becomes best effort (a byte that does not fit
- * is dropped).  UART input wins immediately, boot starts on UART, and
- * plat_console_init() clears the state so a warm reset does not inherit the
- * previous session. */
-static volatile int g_in_from_usb;
-static volatile uint32_t g_usb_in_ms;   /* tick of the last USB byte */
-static volatile int g_uart_only;   /* fault/panic report: UART is the sink */
-
 void plat_console_init(void)
 {
-    g_in_from_usb = 0;
-    g_usb_in_ms = 0;
-    g_uart_only = 0;
+    console_sink_reset();
     uart_init();
 }
 
-/* How long a USB session keeps the UART leg non-blocking without any input:
- * an xfer get ACKs every chunk (tens of ms), so a live transfer never lapses;
- * an idle editor does, and a later UART-only script gets its prompt back
- * byte for byte. */
-#define CONSOLE_USB_FRESH_MS 10000u
-
-static int console_sink_usb(void)
-{
-    if (!g_in_from_usb || g_uart_only || !g_usb_ready ||
-        !usb_cdc_configured())
-        return 0;
-    return (uint32_t)((uint32_t)plat_ticks() - g_usb_in_ms) <
-           CONSOLE_USB_FRESH_MS;
-}
-
-/* The fault and panic reports go to UART0 only: the CDC ring cannot drain
- * while the reporter holds the CPU with interrupts masked, so the report
- * belongs to the sink that clocks itself out. */
-void plat_console_mirror(int on)
-{
-    g_uart_only = on ? 0 : 1;
-}
-
-void plat_console_putc(char c)
+/* Two consoles: UART0 (115200, blocking) and USB CDC.  The policy - which
+ * one paces output - is console_sink.c; this is only the hardware. */
+void plat_console_primary_putc(char c)
 {
     uint32_t spins;
-
-    if (console_sink_usb()) {
-        /* The host is on USB; do not wait for the 115200 UART.  The serial
-         * log is a tap in this session, not the console. */
-        usb_cdc_putc(c);
-        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
-            mmio_write32(RP_UART_DR, (uint8_t)c);
-        return;
-    }
 
     /* The PL011 FIFO must never stall the kernel forever: a board with no
      * adapter still has to reach the USB console. */
@@ -720,8 +675,34 @@ void plat_console_putc(char c)
             break;
     }
     mmio_write32(RP_UART_DR, (uint8_t)c);
-    if (g_usb_ready && !g_uart_only)
-        usb_cdc_putc(c);
+}
+
+/* Best effort, used while the host is on USB: one character that does not
+ * fit the transmitter is dropped, never waited for. */
+void plat_console_primary_tryc(char c)
+{
+    if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
+        mmio_write32(RP_UART_DR, (uint8_t)c);
+}
+
+void plat_console_secondary_putc(char c)
+{
+    usb_cdc_putc(c);
+}
+
+int plat_console_secondary_ready(void)
+{
+    return g_usb_ready && usb_cdc_configured();
+}
+
+int plat_console_secondary_room(void)
+{
+    return usb_cdc_tx_room();
+}
+
+void plat_console_putc(char c)
+{
+    console_sink_putc(c);
 }
 
 /* Set from plat_reboot() before the console is shut down.  A machine that is
@@ -782,21 +763,10 @@ int plat_console_tx_room(void)
     return (mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF) ? 0 : 16;
 }
 
-/* Same contract as board/rp2350-generic: the CDC sink drops when its buffer is
- * full, so the console write() path has to come back short while it is.  The
- * pump that empties it now runs at the tick's return to U-mode (see the
- * "PendSV" comment in arch/rv32/platform.c), which is what makes pacing pay
- * off here.  The room query on this port reports the TinyUSB FIFO - the ring
- * is refilled from it by the tick's usb_cdc_tx_kick() - and that is the
- * tighter of the two, so a writer paced on it never reaches the ring's
- * drop-on-full threshold. */
-int plat_console_can_take(int need)
-{
-    if (g_usb_ready && usb_cdc_configured() && usb_cdc_tx_room() < need)
-        return 0;
-    return 1;
-}
-
+/* The CDC room query on this port reports the TinyUSB FIFO - the ring is
+ * refilled from it by the tick's usb_cdc_tx_kick() - and that is the tighter
+ * of the two, so a writer paced on it never reaches the ring's drop-on-full
+ * threshold.  Pacing itself is console_sink_can_take(). */
 extern void (*g_idle_poll)(void);       /* kernel/process.c: idle hook */
 
 /* Runs the polled USB controller's state machine from the scheduler's idle
@@ -821,8 +791,7 @@ int plat_console_getchar(void)
     if (plat_cpu_id() == 0 && g_usb_ready) {
         c = usb_cdc_getchar();
         if (c >= 0) {
-            g_in_from_usb = 1;      /* the host on USB is the reader */
-            g_usb_in_ms = (uint32_t)plat_ticks();
+            console_sink_note(1);   /* the host on USB is the reader */
             /* Ctrl-D over CDC: same ROM reboot as the UART path below. */
             if (c == BOOTSEL_MAGIC_CHAR)
                 rom_enter_bootsel();
@@ -833,7 +802,7 @@ int plat_console_getchar(void)
     if (mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)
         return -1;
     c = (int)(mmio_read32(RP_UART_DR) & 0xffu);
-    g_in_from_usb = 0;              /* somebody is typing on the UART */
+    console_sink_note(0);           /* somebody is typing on the UART */
     if (c == BOOTSEL_MAGIC_CHAR)
         rom_enter_bootsel();
     return c;

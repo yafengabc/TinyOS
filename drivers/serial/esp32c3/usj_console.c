@@ -103,6 +103,16 @@ int usj_getchar(void)
     return (int)(mmio_read32(USJ_BASE + USJ_EP1) & 0xFFu);
 }
 
+/* Bytes that fit in the transmit ring right now.  The console write() path
+ * paces on this: with no room it reports a short count, write_all() yields,
+ * and the IN_EMPTY interrupt drains a packet.  Before this the only pacing
+ * was the 115200 UART FIFO, which is also why the UART wait could not be
+ * removed on its own. */
+int usj_tx_room(void)
+{
+    return (int)(USJ_TXQ - 1u - ((tx_head - tx_tail) & USJ_TXQ_MASK));
+}
+
 /* ---- interrupts ------------------------------------------------------- */
 
 /* Enable the receive interrupt.  Called from plat_timer_init(), after the

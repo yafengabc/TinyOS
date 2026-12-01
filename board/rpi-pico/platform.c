@@ -11,6 +11,7 @@
 #include "usb_cdc.h"
 #include "uart_dbg.h"
 #include "console.h"
+#include "console_sink.h"
 #include "string.h"
 #include "cpu.h"
 #include "process.h"
@@ -579,38 +580,10 @@ static void usb_dump(const char *tag)
  * bytes out - so it keeps the whole dump. */
 static volatile int g_cdc_muted;
 
-/* Which console the user is actually on.  Output is mirrored to UART0 and to
- * USB CDC, but the PL011 leg runs at 115200 and plat_console_putc() waits
- * for its FIFO: that is fine when the UART is the console, and it was
- * silently capping every CDC session at the UART rate - `xfer get` on CDC
- * moved at ~11.5 KB/s no matter what the USB link could do.  The console
- * that has delivered input is the one somebody is looking at, so it gets
- * priority and the other sink becomes best effort (a byte that does not fit
- * is dropped).  UART input wins immediately, boot starts on UART, and
- * plat_console_init() clears the state so a warm reset does not inherit the
- * previous session. */
-static volatile int g_in_from_usb;
-static volatile uint32_t g_usb_in_ms;   /* tick of the last USB byte */
-
-/* How long a USB session keeps the UART leg non-blocking without any input:
- * an xfer get ACKs every chunk (tens of ms), so a live transfer never lapses;
- * an idle editor does, and a later UART-only script gets its prompt back
- * byte for byte. */
-#define CONSOLE_USB_FRESH_MS 10000u
-
-static int console_sink_usb(void)
-{
-    if (!g_in_from_usb || g_cdc_muted || !usb_cdc_configured())
-        return 0;
-    return (uint32_t)((uint32_t)plat_ticks() - g_usb_in_ms) <
-           CONSOLE_USB_FRESH_MS;
-}
-
 void plat_console_init(void)
 {
-    g_in_from_usb = 0;
-    g_usb_in_ms = 0;
     g_cdc_muted = 0;
+    console_sink_reset();
     dbg_uart_puts("[console] uart0 primary\n");
     /* This argument scales the bounded enumeration wait; it is the CPU
      * clock, not the USB PHY's 48 MHz. */
@@ -623,9 +596,12 @@ void plat_console_init(void)
         led_set(0);
 }
 
+/* The HardFault rule above is board-specific: mute the CDC leg entirely and
+ * let the shared policy put the report on the blocking UART path. */
 void plat_console_mirror(int on)
 {
     g_cdc_muted = on ? 0 : 1;
+    console_sink_mirror(on);
 }
 
 void plat_console_putc(char c)
@@ -634,14 +610,13 @@ void plat_console_putc(char c)
     /* Harvest input on every console write too: during early boot the tick
      * is still masked, so this is the only place Ctrl-D can be seen. */
     bootsel_poll_uart();
-    if (console_sink_usb()) {
-        /* The host is on USB; do not wait for the 115200 UART.  The serial
-         * log is a tap in this session, not the console. */
-        usb_cdc_putc(c);
-        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
-            mmio_write32(RP_UART_DR, (uint8_t)c);
-        return;
-    }
+    console_sink_putc(c);
+}
+
+/* Two consoles: UART0 (115200, blocking) and USB CDC.  The policy - which
+ * one paces output - is console_sink.c; this is only the hardware. */
+void plat_console_primary_putc(char c)
+{
     /* Bounded wait: a gated clk_peri can leave FR stuck at "FIFO full", and
      * dropping every byte would turn the boot log into a black box.  Write
      * even if the bound expires. */
@@ -649,8 +624,31 @@ void plat_console_putc(char c)
         if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
             break;
     mmio_write32(RP_UART_DR, (uint8_t)c);
-    if (!g_cdc_muted)
-        usb_cdc_putc(c);             /* no-op until the host enumerates */
+}
+
+/* Best effort, used while the host is on USB: one character that does not
+ * fit the transmitter is dropped, never waited for. */
+void plat_console_primary_tryc(char c)
+{
+    if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF))
+        mmio_write32(RP_UART_DR, (uint8_t)c);
+}
+
+void plat_console_secondary_putc(char c)
+{
+    usb_cdc_putc(c);                 /* no-op until the host enumerates */
+}
+
+int plat_console_secondary_ready(void)
+{
+    /* usb_cdc_configured() already means "hardware ready and the host has
+     * mounted us" (g_hw_ready && tud_mounted in the driver). */
+    return !g_cdc_muted && usb_cdc_configured();
+}
+
+int plat_console_secondary_room(void)
+{
+    return usb_cdc_tx_room();
 }
 
 void plat_console_flush(void)
@@ -672,24 +670,6 @@ int plat_console_tx_room(void)
     return (mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF) ? 0 : 16;
 }
 
-/* Same contract as board/rp2350-generic: the CDC mirror drops whatever does
- * not fit its ring, so the console write() path has to come back short while
- * it is full and let write_all() yield - which is what gives the 1 kHz tick a
- * chance to pump the ring.  Sizing the ring to fit "one file" instead is not a
- * design: the next file is larger.  Only once the host has configured the
- * port: before that putc() drops anyway and the ring is not a sink whose room
- * means anything.  console_write_some() bounds how long a caller may keep
- * waiting on a host that never drains, so this stays a pure "is there room
- * right now" answer. */
-int plat_console_can_take(int need)
-{
-    /* usb_cdc_configured() already means "hardware ready and the host has
-     * mounted us" (g_hw_ready && tud_mounted in the driver). */
-    if (usb_cdc_configured() && usb_cdc_tx_room() < need)
-        return 0;
-    return 1;
-}
-
 int plat_console_getchar(void)
 {
     int c;
@@ -701,7 +681,7 @@ int plat_console_getchar(void)
      * bootsel_enter_rom(). */
     c = uart0_getchar();
     if (c >= 0) {
-        g_in_from_usb = 0;           /* somebody is typing on the UART */
+        console_sink_note(0);        /* somebody is typing on the UART */
         return c;
     }
 
@@ -712,8 +692,7 @@ int plat_console_getchar(void)
      * is what deadlocked the other ARM port under SMP. */
     c = usb_cdc_getchar();
     if (c >= 0) {
-        g_in_from_usb = 1;           /* the host on USB is the reader */
-        g_usb_in_ms = (uint32_t)plat_ticks();
+        console_sink_note(1);        /* the host on USB is the reader */
     }
     /* Ctrl-D over the USB CDC console is the usual way in.  The ROM call is
      * not made here (see above): flag it and let core 0's next tick do the

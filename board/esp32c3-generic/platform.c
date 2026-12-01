@@ -2,6 +2,7 @@
 #include "board.h"
 #include "board_internal.h"
 #include "console.h"
+#include "console_sink.h"
 
 /* Board: ESP32-C3.
  *
@@ -53,17 +54,22 @@ static int uart_rx_count(void)
 void usj_init(void);
 void usj_putc(char c);
 int  usj_getchar(void);
+int  usj_tx_room(void);
 void usj_irq_init(void);
 void usj_irq_service(void);
 void usj_flush(void);
 
 void plat_console_init(void)
 {
+    console_sink_reset();
     /* The ROM already left UART0 up; just bring up the USB CDC pads. */
     usj_init();
 }
 
-void plat_console_putc(char c)
+/* Two consoles: UART0 (115200, 128-byte FIFO) and the native USB-Serial/JTAG
+ * CDC.  The policy - which one paces output - is console_sink.c; this is only
+ * the hardware. */
+void plat_console_primary_putc(char c)
 {
     uint32_t spins;
 
@@ -80,7 +86,34 @@ void plat_console_putc(char c)
             break;
     }
     mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
+}
+
+/* Best effort, used while the host is on USB: one character that does not
+ * fit the transmitter is dropped, never waited for. */
+void plat_console_primary_tryc(char c)
+{
+    if (uart_tx_count() < 100)
+        mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
+}
+
+void plat_console_secondary_putc(char c)
+{
     usj_putc(c);
+}
+
+int plat_console_secondary_ready(void)
+{
+    return 1;       /* the USJ is always there; no host means the ring drops */
+}
+
+int plat_console_secondary_room(void)
+{
+    return usj_tx_room();
+}
+
+void plat_console_putc(char c)
+{
+    console_sink_putc(c);
 }
 
 void plat_console_flush(void)
@@ -107,9 +140,16 @@ int plat_console_tx_room(void)
 
 int plat_console_getchar(void)
 {
-    if (uart_rx_count() > 0)
+    if (uart_rx_count() > 0) {
+        console_sink_note(0);        /* somebody is typing on the UART */
         return mmio_read32(UART0_BASE + UART_FIFO_REG) & 0xFF;
-    return usj_getchar();
+    }
+    int c = usj_getchar();
+
+    if (c >= 0) {
+        console_sink_note(1);        /* the host on USB is the reader */
+    }
+    return c;
 }
 
 

@@ -407,10 +407,9 @@ static void out_lock_give(void)
     spin_unlock(&out_lock);
 }
 
-__attribute__((weak)) void plat_console_mirror(int on)
-{
-    (void)on;
-}
+/* plat_console_mirror() and plat_console_can_take() live in console_sink.c:
+ * the mirror switch and the second-sink pacing are the same policy on every
+ * board that has two consoles. */
 
 void console_putc(char c)
 {
@@ -430,15 +429,6 @@ void console_write(const char *s, size_t n)
     for (size_t i = 0; i < n; i++)
         out_char_as(s[i], who);
     out_lock_give();
-}
-
-/* Boards with a second sink that drops instead of blocking (the USB CDC
- * mirror) override this to say whether one more character fits.  The default
- * keeps every other platform on the old "putc always takes it" contract. */
-__attribute__((weak)) int plat_console_can_take(int need)
-{
-    (void)need;
-    return 1;
 }
 
 size_t console_write_some(const char *s, size_t n)
