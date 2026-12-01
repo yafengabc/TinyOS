@@ -110,25 +110,34 @@ no READY from xfer: board's xfer speaks 512-byte chunks, this tool 1024
 
 ## 两个控制台：谁在打字，谁就是控制台
 
-RP2040 / RP2350 的板子同时有 UART0（115200）和 USB CDC，控制台输出默认
-两边都写。问题在于 UART 那一路是**同步等 FIFO** 的：每个字符先写 PL011，
-满了就自旋。于是 CDC 会话也被钉在 115200 ≈ 11.5 KB/s——`xfer get` 看起来
-“和 UART 一样快”，64 KiB 要六秒，跟 USB 全速的能力没有关系。
+三块板子都有两个控制台：UART0（115200）加 USB——RP2040 / RP2350 是 TinyUSB
+CDC，ESP32-C3 是片内 USB-Serial/JTAG。输出默认两边都写。问题在于 UART 那
+一路是**同步等 FIFO** 的：每个字符先写 UART，满了就自旋。于是 USB 会话也被
+钉在 115200 ≈ 11.5 KB/s——`xfer get` 看起来“和 UART 一样快”，64 KiB 要六秒，
+跟 USB 全速的能力没有关系。
 
-现在板级 `plat_console_putc()` 按**最近是谁在输入**选主控制台：
+规则只有一份：`kernel/console_sink.c`（`kernel/console_sink.h`）。板子只实现
+硬件原语（`plat_console_primary_putc` 正常路径、`plat_console_primary_tryc`
+满就丢、`plat_console_secondary_putc/ready/room`），策略——时间戳、10 s 回落、
+fault/panic 规则、`can_take` 的背压——全部共享，不再每个平台抄一份。
 
-- 最近一个输入字节来自 CDC（`plat_console_getchar()` 里打时间戳），CDC 就是
-  主控制台：UART 降级为 best-effort，FIFO 满就丢，**不再等**；
+- 最近一个输入字节来自 USB（`plat_console_getchar()` 调
+  `console_sink_note()`），USB 就是主控制台：UART 降级为 best-effort，满了
+  就丢，**不再等**；
 - 收到 UART 输入立即切回 UART 优先，行为与以前逐字节一致；
-- 开机默认 UART；`plat_console_init()` 清状态，热复位不继承上一次会话；
-- 10 s 没有 CDC 输入就自动回落（`CONSOLE_USB_FRESH_MS`）。`xfer get` 每块都
-  回 ACK，几十毫秒一次，所以真正的传输期间不会掉档；而一个之后才跑的
-  UART 脚本能拿到完整的提示符。
+- 开机默认 UART；`plat_console_init()` 调 `console_sink_reset()`，热复位不
+  继承上一次会话；
+- 10 s 没有 USB 输入就自动回落。`xfer get` 每块都回 ACK，几十毫秒一次，所以
+  真正的传输期间不会掉档；而一个之后才跑的 UART 脚本能拿到完整的提示符；
+- 背压也跟着主控制台走：`console_sink_can_take()` 只在 USB 是主控制台、且其
+  发送环不够时让 `write()` 返回短计数，`write_all()` 让出 CPU 给泵去排空。
+  USB 不是主控制台时，另一个方向的镜像只是 best-effort。
 
-fault / panic 报告固定走 UART（`plat_console_mirror(0)`）：报告是在关中断的
-上下文里打印的，CDC 环根本排不出去，写到环里只会把 dump 截掉。
+fault / panic 报告（`plat_console_mirror(0)`）强制走 UART 的**阻塞**路径：报告
+是在关中断的上下文里打印的，USB 环排不出去；板子仍会把能装下的字节放进 USB
+环，只有原生线缆的板子也看得到 dump（`console_shutdown()` 会把它推出去）。
 
-预期（待 ATK 实测）：CDC `get` 从 ~11 KB/s 提到 40 KB/s 左右 = USB 全速
+预期（待上板实测）：USB `get` 从 ~11 KB/s 提到 40 KB/s 左右 = USB 全速
 64 KB/s ÷ base64 4/3，再减去每块一次 ACK 往返。UART0 的 7.7 KiB/s 不变。
 
 ## 宿主侧：按块读，不按字节读
@@ -197,8 +206,10 @@ CRLF、超时四类用例）。
 
 **未验证**：本机没有插原生 USB 口（只插了 CH343），所以 USJ 的两条中断路径
 （RX 中断、TX 环 + IN_EMPTY 中断）只做了代码级的对称实现，没在真机上跑到
-主机侧。插上原生 USB 后应当：`tosput` 用新出现的 COM 口传一遍，并确认
-控制台输出完整（`cat` 一个大文件不该缺字）。已记在 `OPEN-ITEMS`。
+主机侧；C3 的“USB 主控制台 + USJ 环背压”因此也没有真机数字。插上原生 USB
+后应当：`tosput`/`tosstudio` 用新出现的 COM 口传一遍，确认控制台输出完整
+（`cat` 一个大文件不该缺字），并记下 `xfer get` 的秒表。已记在 `OPEN-ITEMS`
+§34。
 
 ## 调过的坑（都是实测出来的）
 

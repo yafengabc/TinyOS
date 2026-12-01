@@ -1541,33 +1541,46 @@ python scripts/rp2350/accept33.py --image atk-dnr2350am-smp \
 `screen mirror off` + `fb` 行为不变。结果写一张
 `docs/acceptance/2026-12-0X-lcd-dirty-rows-atk-<sha>.md` 并在本节链接。
 
-## 34. CDC 的 `xfer get` 计时：控制台 sink 选择 + 宿主块读（2026-12-01）
+## 34. USB 的 `xfer get` 计时：控制台 sink 选择 + 宿主块读（2026-12-01）
 
-CDC 上的 `xfer get` 以前只有 ~11.5 KB/s，原因不是协议（块是 1024 B、CRC 只在
+USB 上的 `xfer get` 以前只有 ~11.5 KB/s，原因不是协议（块是 1024 B、CRC 只在
 末尾算一次），而是每个控制台字节还要同步写进 115200 的 UART0 并等它的 FIFO。
-`5fcc846` 改成“谁在输入，谁就是控制台”：CDC 在用时 UART 降级为 best-effort，
-UART 一有输入立刻切回，10 s 无 CDC 输入自动回落，fault/panic 报告固定走
-UART。`ee80c64` 把 `tosput` 的控制台读从 1 字节一次改成 4 KiB 块读
-（`tosstudio` 同样改动，带单测）。
+现在“谁在输入，谁就是控制台”：USB 在用时 UART 降级为 best-effort，UART 一
+有输入立刻切回，10 s 无 USB 输入自动回落，fault/panic 报告强制走 UART 的
+阻塞路径（但仍把能装下的字节放进 USB 环）。策略只有一份
+（`kernel/console_sink.c`），RP2040 / RP2350 的 CDC 和 ESP32-C3 的 USJ 共用；
+`ee80c64` 把 `tosput` 的控制台读从 1 字节一次改成 4 KiB 块读（`tosstudio`
+同样改动，带单测）。
 
-QEMU 和 C3 都碰不到 RP2 的 CDC，所以这条要上板量：
+本机三条 USB 路径都碰不到：只有 C3 的 CH343（UART），没有 ATK/Pico 的 CDC，
+也没有 C3 的原生 USB。所以要上板量，**两块板**：
 
 ```sh
-# ATK（ARM 或 RV32 都行），默认 build all 镜像
+# 1) ATK（ARM 或 RV32），默认 build all 镜像；CDC 口按设备管理器
 tosstudio -cli COM26 put big.bin /big.bin
 time tosstudio -cli COM26 get /big.bin big.bin      # 64 KiB
 tosstudio -cli COM26 get /big.bin big.bin            # 再跑一次，排除缓存
-# 对照：UART0 同一命令应保持 ~7 KiB/s，且两路字节一致
+
+# 2) CDC-only 的 ESP32-C3：只用原生 USB（303a:1001 那个 COM），不插 CH343
+tosstudio -cli COMx put big.bin /big.bin
+time tosstudio -cli COMx get /big.bin big.bin
+
+# 对照：同一命令走 UART0 应保持 ~7 KiB/s，且两路字节一致
 ```
 
 看三件事：
 
 1. **时钟**：64 KiB 的 `get` 从 ~6 s 降到 1.5 s 左右（预测 40 KB/s；USB 全速
    64 KB/s ÷ base64 4/3，再减每块一次 ACK）。实测值写进卡片，别用预测。
-2. **UART 仍完整**：CDC 传输期间同时抓 UART0 会看到 best-effort 的丢字，
+2. **UART 仍完整**：USB 传输期间同时抓 UART0 会看到 best-effort 的丢字，
    这是设计；但传输结束 10 s 后（或一敲 UART 键）UART 必须恢复逐字节完整——
-   用 `accept33.py` 在 UART0 上跑一遍确认。
-3. **fault/panic 仍完整**：CDC 会话里 `crash`，UART0 上要看到完整 dump。
+   ATK 用 `accept33.py` 在 UART0 上跑一遍确认。
+3. **fault/panic 仍完整**：USB 会话里 `crash`，UART0 上要看到完整 dump；
+   CDC-only 的 C3 则确认 dump 至少完整出现在 USB 上（`console_shutdown()`
+   的 `usj_flush()`/`usb_cdc_flush()` 负责推最后一屏）。
+
+C3 原生 USB 这一路还有一项之前就没验过的：USJ 的 RX 中断、TX 环 + IN_EMPTY
+中断（见 §5b/§10）。这次一起量。
 
 如果 1.5 s 还不够，下一步才是协议层：ACK 改成每 N 块一次（USB 有 CRC 和重传，
 停等本来是为无流控的 UART 设计的），能再省掉每块 1–3 ms 的往返。本轮不动协议，
