@@ -248,7 +248,25 @@ void screen_mirror_putc(char c)
 {
     if (!ready || !mirror_on)
         return;
-    screen_putc(c);
+
+    /* Try, never wait - the mirror is the *second* sink and is best effort.
+     * con_putc() calls this for every character, including from kprintf() in
+     * the fault/panic handlers.  Those run with interrupts masked and may
+     * land on this very core while it is inside screen_putc()/screen_puts()
+     * holding `lock` (a HardFault is not masked by PRIMASK).  Taking a plain
+     * spin_lock() here would then spin on a lock this core already owns:
+     * interrupts off, nobody can release it, both cores eventually park on
+     * it and the watchdog resets the board.  Measured on atk-dnr2350am-smp
+     * under `piperace 4 32`: both cores in TOS_MASKSITE_SPIN_GATE with
+     * g_spin_lock_addr = &lock (0x2001715c) and sc0 = screen_putc.
+     *
+     * Dropping a mirrored character is invisible on the primary sink (UART
+     * and USB still get it), and matches screen_flush() and kprintf(), which
+     * already refuse to spin here for the same reason. */
+    if (!spin_trylock(&lock))
+        return;
+    putc_locked(c);
+    spin_unlock(&lock);
 }
 
 /* Paint every row that changed since the last pass.  Called from the tick

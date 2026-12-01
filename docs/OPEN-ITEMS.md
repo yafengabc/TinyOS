@@ -1685,4 +1685,17 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 坏的从来不是任务槽，是陷阱帧的 MSP——指向 `.bss` 锁地址后，异常把寄存器帧写进
 变量区，转储里的 `pc/hw` 全是代码字和锁地址。
 
-详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.5。
+**字段订正 + 根治尝试（2026-12-02）**：`[PREV] sp0/sp1=` 实为 `g_spin_lock_addr`
+（等待的锁地址），真 SP 看 fault dump 的 `sp=`/`[H]` 行；6.5 的方向不变。
+修复了 `screen_mirror_putc()` 的同核自锁：它在 fault/panic 的 `kprintf` 路径上
+`spin_lock(&screen.lock)`，而 HardFault 不受 PRIMASK 屏蔽、可打断本核持锁的
+`screen_puts()` → 自锁 → 另一核跟着卡死。改成 `spin_trylock()`（次 sink，
+丢字符可接受）。验证：默认 SMP 镜像崩溃现场从 `screen.lock` gate 变为
+`proc_lock` gate（screen 自锁已消失），但第 56/163 轮仍崩，且首次拿到完整
+dump：`sp=exc=lr=0x2001058c`（`proc_lock` 地址）、`cfsr=0x8200` MSTKERR、
+`pc=0`、`pc1=0x20030c26` 落在 SRAM——**cpu1 的 SP 被写成 proc_lock 地址**，
+异常压栈失败后跳到 0。这条 SP 破坏路径（持 `proc_lock` 时嵌套异常 + 镜像
+try-gate，**第三条**）**仍未修复，保持 OPEN**。screen try-lock 修复本身有效
+且保留（消除一条独立死锁、恢复 fault dump 可取证）。
+
+详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6.6。
