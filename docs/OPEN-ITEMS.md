@@ -1572,11 +1572,12 @@ time tosstudio -cli COMx get /big.bin big.bin
 
 1. **时钟**：64 KiB 的 `get` 从 ~6 s 降到 1.5 s 左右（预测 40 KB/s；USB 全速
    64 KB/s ÷ base64 4/3，再减每块一次 ACK）。实测值写进卡片，别用预测。
-   **2026-12-01 首测 ATK CDC 27 KB/s**（`5fcc846` + `tosstudio v0.1.2`）。查下来
-   宿主侧每次 4 KiB 读要等满 50 ms 驱动超时（Windows 只在缓冲满或超时到才
-   返回，见 `FILE-TRANSFER.md` 宿主侧一节），停等协议把它放进了每块的
-   ACK 往返。`tosstudio v0.1.3` / `tosput` `5278461` 把读超时改成 4 ms，
-   这条数字需要复测后再更新。
+   **2026-12-01 首测 ATK CDC 27 KB/s**——但那是用 `transtest.py` 量的，而它的
+   `read_line()` 当时还是 `read(1)`（一条 D 行 1377 次驱动往返），所以这个
+   数字是宿主按字节读的上限，不是板子的。`tosstudio v0.1.3` / `tosput`
+   `5278461` 改了驱动超时，`transtest.py` 本轮也改成块读（`read(4096)` +
+   2 ms 超时 + 跨行缓冲，C3 UART 实测 7.4 KiB/s，线速）。这条数字要用这三者
+   之一复测后再更新。
 2. **UART 仍完整**：USB 传输期间同时抓 UART0 会看到 best-effort 的丢字，
    这是设计；但传输结束 10 s 后（或一敲 UART 键）UART 必须恢复逐字节完整——
    ATK 用 `accept33.py` 在 UART0 上跑一遍确认。

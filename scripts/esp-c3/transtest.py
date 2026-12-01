@@ -88,12 +88,19 @@ class Board:
     def __init__(self, port, baud=115200, dtr=False):
         # pyserial's URL form also accepts a QEMU chardev:
         #   socket://127.0.0.1:5599
+        # 2 ms, not 100: pyserial's read(n) returns when n bytes arrived *or*
+        # the timeout expires, so the timeout is the latency floor of every
+        # block read.  The buffer below makes partial reads free.
         if "://" in port:
-            self.s = serial.serial_for_url(port, baudrate=baud, timeout=0.1)
+            self.s = serial.serial_for_url(port, baudrate=baud, timeout=0.002)
             self.socket = True
         else:
-            self.s = serial.Serial(port, baud, timeout=0.1)
+            self.s = serial.Serial(port, baud, timeout=0.002)
             self.socket = False
+        # Bytes the port delivered beyond what the last line needed.  Read in
+        # blocks: read(1) is a driver round trip per character, and a 1377-
+        # byte xfer line paid 1377 of them on top of the USB transfer itself.
+        self.rx = bytearray()
         try:
             # DTR low means "no host" to the native USB CDC console, which
             # then drops output.  The C3 devkit's CH343 needs it low (it is
@@ -113,33 +120,51 @@ class Board:
             return
         time.sleep(0.15)
         self.s.reset_input_buffer()
+        self.rx.clear()
         self.s.rts = False
         time.sleep(settle)
 
     def close(self):
         self.s.close()
 
+    def _read_more(self):
+        """Move whatever the port has into self.rx."""
+        chunk = self.s.read(4096)
+        if chunk:
+            self.rx += chunk
+            return True
+        return False
+
+    def _take_line(self):
+        """Pop one line from self.rx, or None when it holds no newline."""
+        i = self.rx.find(b"\n")
+        if i < 0:
+            return None
+        line = bytes(self.rx[:i])
+        del self.rx[:i + 1]
+        return line.decode("utf-8", "replace").rstrip("\r")
+
     def read_line(self, timeout):
         """Return one \\n-terminated line (newline stripped), or None on
         timeout.  CRLF is normalised to LF by the line discipline."""
-        buf = bytearray()
         end = time.time() + timeout
         while time.time() < end:
-            c = self.s.read(1)
-            if c:
-                buf += c
-                if c[0] == 0x0A:
-                    return buf.decode("utf-8", "replace").rstrip("\r\n")
+            line = self._take_line()
+            if line is not None:
+                return line
+            self._read_more()
         return None
 
     def read_until_prompt(self, timeout=20.0):
         buf = bytearray()
         end = time.time() + timeout
         while time.time() < end:
-            chunk = self.s.read(512)
-            if chunk and buf.rstrip().endswith(PROMPT):
+            if self.rx:
+                buf += self.rx
+                self.rx.clear()
+            if buf.rstrip().endswith(PROMPT):
                 break
-            buf += chunk
+            self._read_more()
         return buf.decode("utf-8", "replace")
 
     def write_paced(self, data, piece=None, gap=None):
