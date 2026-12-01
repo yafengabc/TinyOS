@@ -127,18 +127,20 @@ func cmdEmutest(args []string) int {
 		// exec + ST_WAIT_SLEEP and keeps ^C able to find a foreground job.
 		{"sleep", "sleep 500", []string{"tos>"}},
 		// The kernel refuses instead of clamping: both paths say the limit.
-		{"sleep too long", "sleep 99999999", []string{"max 3600000"}},
+		{"sleep too long", "sleep 99999999", []string{"longer than 3600000"}},
 		// The C3 window is 16 KiB (4 image + 4 stack + 4 guard -> 16 after the
 		// grain); the rv32 QEMU board gives the shell 32.  stk/sz is the stack
 		// high-water mark over the stack the task holds right now.
 		{"ps", "ps", []string{"cpums wink stk/sz", "  16 "}},
 		// Four frames of 2 KiB in a 16 KiB TOS_STACK: the denominator is 16
-		// and the numerator lands in the eights.  The window is 24 KiB.
+		// and the numerator lands in the eights.  The stack is its own block
+		// in the stack area, so `wink` is the image page the task's window
+		// holds, not image + stack.
 		{"stk 4", "stk 4 3000 &", []string{"tos>"}},
-		{"ps (stk)", "ps", []string{"24    8.", "/16  stk"}},
+		{"ps (stk)", "ps", []string{"    4    8.", "/16  stk"}},
 		// The machine view of the same rows: one line per thread, keyed by
 		// (tgid, tid).  A kernel thread has no process and is not here.
-		{"threads", "cat /proc/threads", []string{"tgid  tid", "msh"}},
+		{"threads", "cat /proc/threads", []string{"tgid  tid", " sh"}},
 		// Let the parked task exit before the window tests below.
 		{"wait out stk", "hold 3", []string{"tos>"}},
 		{"crash", "crash", []string{"illegal instruction", "tos>"}},
@@ -161,28 +163,24 @@ func cmdEmutest(args []string) int {
 		// The record is taken when a task dies, not sampled: stk burned 8.3
 		// KiB and exited during the wait above, and this still reports it.
 		{"proc stack", "cat /proc/stack", []string{"high-water", "8.", "stk"}},
-		// The C3's default stack is 4 KiB and the window keeps one growth
-		// step, so `deep 3` (6 KiB) is the run that survives: it doubles to
-		// 8 KiB, and the journal below the break is intact, which is what
-		// says the growth stopped where it should have.  `deep 6` is the
-		// other side of the same rule and is checked further down.
-		{"deep grows", "deep 3 100", []string{"stack grown to 8 KiB", "journal intact"}},
-		{"deep (parked)", "deep 3 3000 &", []string{"tos>"}},
-		{"ps (grown)", "ps", []string{"24    6.", "deep"}},
-		{"wait out deep", "hold 3", []string{"tos>"}},
-		// The heap gets there first: 8 KiB of malloc moves the break to the
-		// ceiling, so the same overflow is a real fault again and the task
-		// dies as it used to - the software guard catches it before the store.
-		{"deep, heap in the way", "deep 6 0 8",
-			[]string{"malloc stopped", "stack overflow", "killing"}},
+		// The C3's default stack is 4 KiB and there is no growth step: `deep 3`
+		// is 6 KiB, so the guard kills it and the message names the knob.  The
+		// declared-stack half of the same story is `stk` above.
+		{"deep overflows", "deep 3 100",
+			[]string{"stack overflow", "declare TOS_STACK()", "killing"}},
+		// Twelve KiB changes nothing: the stack is the size the program
+		// declared (the default here), not something the fault can extend.
+		{"deep 6 overflows", "deep 6 0",
+			[]string{"stack overflow", "killing"}},
 		// A declared heap is a floor on the window: wheap's image is one page,
-		// but its TOS_HEAP(12 KiB) note makes the window 32 KiB (4 image +
-		// 12 heap + 8 stack + 4 guard).  The read-back is what says the region
-		// is real - malloc alone only moves the break.
+		// but its TOS_HEAP(12 KiB) note makes the window 20 KiB (4 image +
+		// 12 heap -> 16, rounded up by the grain).  The stack is a separate
+		// block in the stack area, not part of `wink`.  The read-back is what
+		// says the region is real - malloc alone only moves the break.
 		{"wheap takes its declared heap", "wheap",
 			[]string{"12 KiB declared, 12 KiB taken, pattern intact"}},
 		{"wheap (parked)", "wheap 3000 &", []string{"tos>"}},
-		{"ps (declared heap)", "ps", []string{"wheap", "  32 "}},
+		{"ps (declared heap)", "ps", []string{"wheap", "   20 "}},
 		{"wait out wheap", "hold 3", []string{"tos>"}},
 		// The prompt no longer carries the cwd ("/dev tos>" was from when it
 		// did); the next check, run from this directory, is what proves the
