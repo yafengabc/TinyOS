@@ -1591,3 +1591,26 @@ C3 原生 USB 这一路还有一项之前就没验过的：USJ 的 RX 中断、T
 如果 1.5 s 还不够，下一步才是协议层：ACK 改成每 N 块一次（USB 有 CRC 和重传，
 停等本来是为无流控的 UART 设计的），能再省掉每块 1–3 ms 的往返。本轮不动协议，
 因为旧镜像/旧宿主混用时 `READY <chunk>` 会直接拒绝对接。
+
+## 35. RP2350 RV32 的 `uptime` 曾经走 tick（2026-12-01，`e6d2782` 已改，待复测）
+
+`board/rp2350rv-generic` 是唯一用 `g_ticks` 算 `uptime()` 的端口。tick 在 ISR 里
+`mtime_set_cmp(mtime_read() + g_interval)` 重排、且只在 cpu 0 累加，于是：空闲
+1000 tick = 1020 ms，满载 2 MiB 拷贝 tick 报 25 ms、硬件 43 ms（ATK RV32 SMP，
+`mbench clock`，issue #95）。后果是所有 `uptime` 派生的 RV32 基准数字偏快，
+`docs/PERF-REPORT-2026-12-01.md` 已加更正说明。
+
+修复：`plat_uptime_ms()` 改读 mtime（和 C3/QEMU/ARM 一致）；tick 的 compare 改
+累积 `g_next_cmp += g_interval`，两核用 spinlock 只推进一次，整拍落后时跳
+`now + g_interval`（不补发）。
+
+板上复测（未跑）：
+
+```text
+tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
+```
+
+- `sleep 1000` 的 hardware 列应 ≈1000；`2 MiB copy` 两列都应 ≈43 ms。
+- 若 hardware 仍 >1000，说明 tick handler 本身超过一拍（`sleep` 会变长），
+  是另一个问题：需要在 `plat_timer_tick()` 里量 handler 时间，或把
+  `g_ticks` 改成由 mtime 推算。
