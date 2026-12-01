@@ -117,6 +117,11 @@ int main(int argc, char *argv[])
     if (kib < 1)
         kib = 1;
 
+    /* Timed from before the first spawn to after the last wait, so the
+     * number covers exec + the transfer + teardown: the pipe path as the
+     * shell actually pays for it.  uptime() is milliseconds since boot. */
+    int t0 = uptime();
+
     for (int i = 0; i < pairs; i++) {
         char kb[8], *wargs[3];
         int fds[2];
@@ -159,7 +164,8 @@ int main(int argc, char *argv[])
 
     /* One line, from the parent: the console drops lines when several tasks
      * finish together, so per-pair reporting would lose exactly the pair
-     * that went wrong. */
+     * that went wrong.  The elapsed time and the rate are informational -
+     * they must never change the exit code, which is the KiB moved. */
     int bad = 0;
     printf("piperace: %d pair(s), %d KiB each\n", pairs, kib);
     for (int i = 0; i < pairs; i++) {
@@ -178,6 +184,12 @@ int main(int argc, char *argv[])
         if (bad_pair)
             bad = 1;
     }
+    int ms = uptime() - t0;
+
+    printf("piperace: %d ms", ms);
+    if (ms > 0)
+        printf("  %d KiB/s", pairs * kib * 1000 / ms);
+    printf("\n");
     puts(bad ? "piperace: FAIL\n" : "piperace: ok\n");
     return bad;
 }

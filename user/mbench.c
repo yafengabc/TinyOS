@@ -1,0 +1,119 @@
+#include "lib.h"
+
+/* mbench - what the user-space libc copy loops cost on this board.
+ *
+ * Every filesystem block, pipe chunk and keystroke in the image goes through
+ * memcpy()/memset() in user/lib.c, and those are byte-at-a-time while the
+ * kernel's own copies (kernel/string.c) are word-at-a-time.  This makes the
+ * difference measurable on hardware instead of an argument about instruction
+ * counts:
+ *
+ *   mbench         memcpy / memset / memmove, 2 MiB each, 4 KiB blocks
+ *   mbench pipe    1 MiB through a pipe in one task, 2 KiB blocks (one full
+ *                  ring), so the number is the ring itself and not the
+ *                  scheduler: no other task is runnable while it runs
+ *
+ * Times come from uptime() (ms since boot, from the hardware counter, not
+ * the 10 ms scheduler tick).  Each phase prints a checksum so the compiler
+ * cannot decide the copies have no effect.
+ */
+
+#define BUF   4096
+#define REPS  512                       /* 2 MiB per phase, 4 KiB blocks */
+
+TOS_HEAP(2 * BUF + 128);                /* two buffers + allocator headers */
+
+static unsigned char a[BUF];
+static unsigned char b[BUF];
+static int sink;
+
+static void report(const char *tag, int ms, int kib)
+{
+    printf("%s: %d KiB in %d ms", tag, kib, ms);
+    if (ms > 0)
+        printf("  %d KiB/s", (int)((long)kib * 1000 / ms));
+    printf("\n");
+}
+
+static int mem_bench(void)
+{
+    int t0, ms;
+
+    memset(a, 0xa5, BUF);
+    memset(b, 0x5a, BUF);
+
+    t0 = uptime();
+    for (int i = 0; i < REPS; i++)
+        memcpy(b, a, BUF);
+    ms = uptime() - t0;
+    report("memcpy", ms, BUF * REPS / 1024);
+
+    t0 = uptime();
+    for (int i = 0; i < REPS; i++)
+        memset(b, i, BUF);
+    ms = uptime() - t0;
+    report("memset", ms, BUF * REPS / 1024);
+
+    /* The editor's normal case: destination above the source, so memmove
+     * takes its backwards branch. */
+    t0 = uptime();
+    for (int i = 0; i < REPS; i++)
+        memmove(b + 8, b, BUF - 8);
+    ms = uptime() - t0;
+    report("memmove", ms, (BUF - 8) * REPS / 1024);
+
+    sink = a[1] + b[2];
+    return 0;
+}
+
+#define PBLK   2048                     /* one full pipe ring */
+#define PTOTAL (1024 * 1024)
+
+static int pipe_bench(void)
+{
+    static unsigned char pbuf[PBLK];
+    int fds[2], t0, ms, done = 0;
+
+    if (pipe(fds) < 0) {
+        puts("mbench: no pipe\n");
+        return 1;
+    }
+    for (int i = 0; i < PBLK; i++)
+        pbuf[i] = (unsigned char)(i * 7);
+
+    t0 = uptime();
+    while (done < PTOTAL) {
+        int n = write(fds[1], pbuf, PBLK);
+        int got = 0;
+
+        if (n <= 0) {
+            printf("mbench: write %d at %d\n", n, done);
+            break;
+        }
+        while (got < n) {
+            int r = read(fds[0], pbuf + got, n - got);
+
+            if (r <= 0) {
+                printf("mbench: read %d at %d\n", r, done);
+                got = n;
+                break;
+            }
+            got += r;
+        }
+        done += n;
+    }
+    ms = uptime() - t0;
+    report("pipe", ms, done / 1024);
+
+    close(fds[0]);
+    close(fds[1]);
+    sink = pbuf[0];
+    return done == PTOTAL ? 0 : 1;
+}
+
+int main(int argc, char *argv[])
+{
+    if (argc >= 2 && !strcmp(argv[1], "pipe"))
+        return pipe_bench();
+    return mem_bench();
+}
