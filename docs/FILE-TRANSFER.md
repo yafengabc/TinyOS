@@ -148,6 +148,12 @@ fault / panic 报告（`plat_console_mirror(0)`）强制走 UART 的**阻塞**�
 保留跨行的余量（`tosstudio` 的 `serial_test.go` 有跨块断行、pattern 跨块、
 CRLF、超时四类用例）。
 
+读的**超时**也要短：Windows 驱动只在“缓冲填满”或“本次调用的超时到”时结束
+`Read()`（go.bug.st 把 `ReadIntervalTimeout` 设成 `MAXDWORD`，“有数据了”不会
+提前返回）。原来每次读等 50 ms，而停等协议里这 50 ms 正好夹在板子的 D 行和
+宿主的 ACK 之间，每个 1 KiB 块都要付一次。现在读超时 4 ms，半行数据留在
+缓冲里跨调用拼（实测 C3 UART 64 KiB `get` 8.94 s，仍是线速上限）。
+
 ## 尺寸的来历：曾经的瓶颈在内核的**输出**路径
 
 第一版把吞吐钉在 1.0 KiB/s，归因是"内核 100 Hz tick 轮询收 FIFO"。这个判断
