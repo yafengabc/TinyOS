@@ -308,7 +308,12 @@ regs_t *arm_handle_fault(regs_t *f)
         }
 #endif
         plat_console_mirror(1);
-        return process_exit(f, 139);
+        {
+            regs_t *nx = process_exit(f, 139);
+
+            sched_audit_return(nx);
+            return nx;
+        }
     }
 
     plat_console_mirror(0);             /* dying: primary sink only */
@@ -482,7 +487,12 @@ regs_t *arm_handle_tick(regs_t *f)
     if (plat_cpu_id() == 0 && board_poll_installed())
         arm_pend_deferred();
 
-    return process_resched(f);
+    {
+        regs_t *nx = process_resched(f);
+
+        sched_audit_return(nx);
+        return nx;
+    }
 }
 
 /* ---- boot ------------------------------------------------------------ */

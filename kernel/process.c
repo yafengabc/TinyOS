@@ -1195,18 +1195,26 @@ static volatile uint32_t sched_prot;      /* protection units programmed */
 #define SA_FRAME   3
 #define SA_STORE   4
 #define SA_RESUME  5                    /* frame handed to arm_resume      */
+#define SA_RET     6                    /* what a trap handler returned    */
 
 /* SA_FRAME/SA_STORE/SA_RESUME sub-codes: what was wrong. */
 #define SA_SP_USER 1                    /* user sp left the task's stack   */
 #define SA_SP_KERN 2                    /* kernel sp left the stack pool   */
 #define SA_SP_PTR  3                    /* the frame pointer is not a frame */
 
+/* Two kinds of event, because the question "when did it go bad" needs both:
+ * a PICK says who started running here, a STORE says what frame was written
+ * into whose slot.  Between a good STORE and a bad resume there is a window
+ * in which the slot belonged to nobody - and if the last STORE already shows
+ * the bad word, the corruption came from the kernel stack under the trap. */
+#define SA_EV_PICK  0
+#define SA_EV_STORE 1
+
 struct sa_ring {
+    uint8_t  kind;
     uint8_t  cpu;
-    uint8_t  state;
     int16_t  tid;
-    int16_t  prev_tid;
-    uint8_t  pad[2];
+    uint32_t hw;                /* STORE: the frame's hw, as stored */
 };
 
 struct sa_rec {
@@ -1240,15 +1248,21 @@ void sched_audit_stub(int n)
 
 /* Push one claim into the ring.  Called from sched_switch() with the table
  * lock held, so it runs on one core at a time. */
-static void sa_ring_push(const thread_t *t, const thread_t *prev)
+static void sa_ring_add(int kind, const thread_t *t, uint32_t hw)
 {
     struct sa_ring *e = &g_sa.ring[g_sa.ring_at % SA_RING];
 
+    e->kind = (uint8_t)kind;
     e->cpu = (uint8_t)cpu_id();
-    e->state = (uint8_t)(t ? t->state : 0);
     e->tid = (int16_t)(t ? thread_pid(t) : -1);
-    e->prev_tid = (int16_t)(prev ? thread_pid(prev) : -1);
+    e->hw = hw;
     g_sa.ring_at = (g_sa.ring_at + 1u) % SA_RING;
+}
+
+static void sa_ring_push(const thread_t *t, const thread_t *prev)
+{
+    (void)prev;
+    sa_ring_add(SA_EV_PICK, t, 0);
 }
 
 /* Is this one of the table's slots?  The recorder has to survive the very
@@ -1323,17 +1337,20 @@ static int sa_frame_bad(const thread_t *t, const regs_t *f, int32_t *sp_out,
                         int32_t *top_out, int32_t *size_out)
 {
     thread_t *g;
-    uint32_t top, size, sp;
+    uint32_t top, size, sp, win_end;
+    int own;
 
     if (!t->proc)
         return 0;                   /* kernel thread: frame on its own stack */
     g = PROC_GROUP(t);
-    top = t->stack_top;
-    size = t->stack_size;
-    if (!top || !size) {            /* stack belongs to the process */
-        top = g->stack_top;
-        size = g->stack_size;
-    }
+    /* The same rule apply_protection() uses: a thread has a stack of its own
+     * only when it sits above the process window (a stack-area block),
+     * otherwise the stack is the group's.  Comparing against the wrong one
+     * is how a false positive would look, so the two must not drift. */
+    win_end = g->proc->win_base + g->proc->win_size;
+    own = t->stack_size && t->stack_top > win_end;
+    top = own ? t->stack_top : g->stack_top;
+    size = own ? t->stack_size : g->stack_size;
     if (!top || !size)
         return 0;
     sp = plat_frame_get_user_sp(f);
@@ -1474,11 +1491,36 @@ static void sa_check_store(const thread_t *t, const regs_t *f)
 {
     int32_t sp, top, size;
 
+    sa_ring_add(SA_EV_STORE, t, plat_frame_get_user_sp(f));
     if (sa_frame_bad(t, f, &sp, &top, &size) && sa_record(SA_STORE, t, NULL)) {
         g_sa.sub = SA_SP_USER;
         g_sa.sp = sp;
         g_sa.stop = top;
         g_sa.ssize = size;
+    }
+}
+
+/* A trap handler's return value, checked where it is produced - so a bad
+ * frame is attributed to the path that returned it instead of only being seen
+ * one jump later.  The 23:32 hit had arm_resume receive 0x02625a00 (again
+ * 40 000 000, the spin limit) from the fault path, and the slot stores just
+ * before it were all fine: this separates "process_exit returned it" from
+ * "the jump to arm_resume lost it". */
+void sched_audit_return(regs_t *f)
+{
+    uint32_t p = (uint32_t)(uintptr_t)f;
+    uint32_t lo = (uint32_t)(uintptr_t)&threads[0];
+    uint32_t hi = (uint32_t)(uintptr_t)&threads[MAX_THREADS];
+    uint32_t ks = (uint32_t)(uintptr_t)__kernel_stack;
+    uint32_t kt = (uint32_t)(uintptr_t)__kernel_stack_top;
+
+    if ((p >= lo && p < hi) || (p >= ks && p < kt))
+        return;
+    if (sa_record(SA_RET, current, NULL)) {
+        g_sa.sub = SA_SP_PTR;
+        g_sa.sp = (int32_t)p;
+        g_sa.stop = (int32_t)ks;
+        g_sa.ssize = (int32_t)(kt - ks);
     }
 }
 
@@ -1502,7 +1544,7 @@ void sched_audit_report(void)
             (unsigned)g_sa.raw_prev, (int)g_sa.from, (int)g_sa.to,
             (int)g_sa.ocpu, (int)g_sa.otid, (int)g_sa.ostate);
     if (g_sa.site == SA_FRAME || g_sa.site == SA_STORE ||
-        g_sa.site == SA_RESUME)
+        g_sa.site == SA_RESUME || g_sa.site == SA_RET)
         kprintf("[AUDIT] frame %s=0x%08x range=0x%08x..0x%08x\n",
                 g_sa.sub == SA_SP_PTR ? "pointer"
                 : g_sa.sub == SA_SP_KERN ? "kern_sp" : "user_sp",
@@ -1510,9 +1552,14 @@ void sched_audit_report(void)
                 (unsigned)g_sa.stop);
     for (unsigned i = 0; i < SA_RING; i++) {
         unsigned k = (g_sa.ring_at + i) % SA_RING;
-        kprintf("[AUDIT] ring%u cpu%d tid=%d state=%d prev=%d\n", i,
-                (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
-                (int)g_sa.ring[k].state, (int)g_sa.ring[k].prev_tid);
+
+        if (g_sa.ring[k].kind == SA_EV_STORE)
+            kprintf("[AUDIT] ring%u cpu%d store tid=%d usp=0x%08x\n", i,
+                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid,
+                    (unsigned)g_sa.ring[k].hw);
+        else
+            kprintf("[AUDIT] ring%u cpu%d pick  tid=%d\n", i,
+                    (int)g_sa.ring[k].cpu, (int)g_sa.ring[k].tid);
     }
     g_sa.site = 0;
     g_sa.magic = 0;
