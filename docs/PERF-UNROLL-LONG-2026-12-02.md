@@ -152,3 +152,64 @@ git checkout -- kernel/string.c user/lib.c
 ```
 
 原始日志：`build/lb-head-*`（HEAD）、`build/lb-m33-*` / `build/lb-rv32-*`（rebase 前）。
+
+## 9. 附：`4c5bc5d` 为什么让 RV32 的 pipe 慢 49%
+
+§6 记录的那个反向移动查清了。结论是**代码落点（XIP 取指）效应，不是行为变化**，
+那次删死代码本身没有做错。
+
+**先证明它不干活。** 回退 `4c5bc5d` 重建，产出的 uf2 与 rebase 前的镜像**逐字节相同**
+（md5 `45eb25a0…`），pipe 回到 404 ms；HEAD 是 601 ms。两边都复现到 1 ms。而被删的
+三条路径在这块板上都不可达：
+
+- `plat_window_grow_reserve()` 自 `60cee31` 起对所有板返回 0，窗口算式里 +0 是恒等；
+- `process_stack_grow()` 只在"溢出"分支里被调用，栈区板子上它先打印再返回 0；
+- rv32 的 SVC 走 `cause == RV_ECAUSE_ECALL_U` 分支，在 `from_user(f)` 那段**之前**就返回了。
+
+**再证明工作量相同。** 在 `pipe_write/pipe_read` 里加计数器（临时改，未提交）：
+4 MiB 正好 **2048 次 write + 2048 次 read**，没有一次部分返回；探针还打印了
+`ring=0x20000b10 user=0x200261b0 xor=0`，两指针模 4 同余，`memcpy` 走的是字循环，
+不是字节回退。所以不是系统调用变多，也不是对齐变了。
+
+**差在哪。** 两版带符号 ELF 对比，热函数的地址：
+
+| 符号 | 回退版 | HEAD |
+|---|---|---|
+| `pipe_read` / `pipe_write` / `sched_switch` | `0x100040b4` / `0x10004146` / `0x10004672` | **相同** |
+| `memcpy` | `0x1000ab48`（mod 16 = 8） | `0x1000a98e`（mod 16 = 14） |
+| `memset` | `0x1000aca8` | `0x1000aaee` |
+| `syscall_dispatch` | `0x1000ae5e` | `0x1000aca4` |
+| `trap_handler` | `0x1000ca48` | `0x1000c848` |
+
+调用方（`pipe_write`）逐字节相同、地址也相同，变的只是取指路径上那几个函数落在
+flash 的哪个位置——内核 `.text` 在 `0x1000_0000` 的 XIP 区，靠 XIP cache 取指，
+442 字节的位移改变了 cache 组冲突。
+
+**对落点的敏感性实测**（每次只改几个字节，工作量不变）：
+
+| 变体 | pipe 16 MiB | 相对 HEAD |
+|---|---|---|
+| HEAD | 601 ms | — |
+| 拷贝循环前插 8 B `nop` | **562 ms** | −6.5% |
+| `memcpy/memset/memmove` 强制 16 字节对齐 | 580 ms | −3.5% |
+| `pipe_write` 内加约 100 B 计数/探针 | 131–136 ms / 4 MiB（折算 525–545） | −10~13% |
+| `process.c` 加 2 KiB `nop` 填充 | 601 ms | 0 |
+| `syscall.c` 加 64 B `nop` 填充 | 601 ms | 0 |
+
+**结论**：同一份工作量，落点不同能差出 6–13%；49% 的量级与"整段 442 字节位移把
+`trap_handler`/`syscall_dispatch`/`memcpy` 的取指挤到更差的 cache 组上"一致。内核
+`.text` 在 `0x1000_0000` 的 XIP 区，取指经 XIP cache，这是唯一随代码位置变化、而
+不随工作量变化的成本。本板没有 cache 计数器（`mcycle` 读出为 0），所以"组冲突"
+是按证据推的，不是计出来的。这与
+[`2026-12-01-atk-kernel-o2-vs-os.md`](2026-12-01-atk-kernel-o2-vs-os.md) 里"RV32 内核
+text 107→127 KB 让 `mbench pipe` 慢 42%、用户态代码未变"是同一个现象，那份当时留了
+"机理待 objdump 与 padding A/B 定位"，这里补上了。
+
+**由此得到的规则**：
+
+1. `pipe` / `piperace` / `fsbench` 的绝对值**只能在同一张镜像内比较**，跨内核构建
+   出现 40–50% 的摆动属于落点噪声，不能当回归。
+2. 拷贝类（`mbench mem`）不受影响——它测的是用户态 `user/lib.c`，代码地址没动。
+3. 想让它稳定，得把系统调用+拷贝这条热路径钉住（固定地址跳板或 SRAM 常驻），
+   而不是逐字节调对齐；本板的链接脚本只有 `*(.text*)` 一个代码段，
+   `.time_critical.tinyusb` 也落在同一段里，没有现成的 SRAM 代码区可用。
