@@ -2534,14 +2534,7 @@ uint32_t plat_cpu_hz(void)
  * rounds wx and brk to 32 bytes and emits code / data / stack as three
  * separate areas, so .rodata stays RX and the guard hole between brk and
  * the stack stays uncovered.
- *
- * No reserve: a deeper stack is declared with TOS_STACK, and an overflow
- * is killed at the guard. */
-uint32_t plat_window_grow_reserve(void)
-{
-    return 0;
-}
-
+ */
 int plat_window_needs_stack_alignment(void)
 {
     return 0;
@@ -2551,8 +2544,7 @@ int plat_window_needs_stack_alignment(void)
  * pushes its frame onto PSP, and a push that lands below stack_low fails
  * (MSTKERR) with no frame left to return to.  arch/arm/platform.c leaves a
  * writable landing strip just under the stack so that push succeeds; the
- * canary checked on every syscall is what notices the overrun and calls
- * process_stack_grow() before the next push has to go any deeper.  This is
+ * canary checked on every syscall is what notices the overrun.  This is
  * the same mechanism the MPU-less ports use, not a second fault path. */
 int plat_user_stack_guard(void)
 {

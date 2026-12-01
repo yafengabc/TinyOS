@@ -1703,14 +1703,7 @@ uint32_t plat_cpu_hz(void)
  * not a fault.  plat_user_stack_guard() is the substitute: a canary word
  * under the stack plus the sp in the syscall frame, checked on every
  * syscall, so an overflow is detected and the task killed with a message.
- *
- * No reserve: a deeper stack is declared with TOS_STACK, and there is no
- * implicit growth to spend one on. */
-uint32_t plat_window_grow_reserve(void)
-{
-    return 0;
-}
-
+ */
 int plat_user_stack_guard(void)
 {
     return 1;

@@ -45,12 +45,11 @@ static char *arena_end;
  * only when it runs out, so the break stays below the heap ceiling while
  * the script is small.
  *
- * This matters beyond memory thrift: on rv32 the kernel grows a task's
- * stack into the heap's unused tail when a store runs off the bottom
- * (process_stack_grow).  A program that pins the break at the ceiling
- * on startup makes that impossible, and the next deep expression dies
- * instead of being given another 8 KiB.  The heap and the stack are
- * meant to share this region - see the comment above process_sbrk(). */
+ * This matters beyond memory thrift: the heap and the stack share this
+ * region, and the stack has no growth step (a program declares TOS_STACK).
+ * Growing the break only when the script needs it keeps the ceiling clear
+ * for the stack instead of pinning it on startup.  See the comment above
+ * process_sbrk(). */
 #define PY_ARENA_CHUNK 4096u
 
 extern void *sbrk(int bytes);

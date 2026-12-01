@@ -249,13 +249,9 @@ int process_stack_area_info(struct stackarea *out);
  * right number?" - see the stk column of ps for the live value. */
 uint32_t process_stack_peak(char *name, uint32_t cap);
 
-/* Called by a port's user-fault path when a load or store ran off the bottom
- * of the stack (`addr` is the address it wanted, `sp` the user stack pointer
- * at the time).  If the task's window still has heap slack, the stack is
- * doubled into it and the protection is reprogrammed; the caller then retries
- * the instruction, which faulted before writing anything.  Returns 1 when the
- * fault was handled, 0 when it is a real fault and the task must die. */
-int process_stack_grow(uint32_t addr, uint32_t sp);
+/* True when a user-fault port's `sp` is outside the task's stack: a load or
+ * store there is an overflow, not a wild pointer inside the stack.  No port
+ * grows a stack; the task is killed with "declare TOS_STACK()". */
 int process_stack_overflow_at(uint32_t sp);
 
 /* Current working directory of the calling task.  chdir()/getcwd() and the

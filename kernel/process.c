@@ -257,9 +257,7 @@ typedef struct thread {
                              * thread is the proc == NULL case           */
     uint32_t stack_top;
     uint32_t stack_size;    /* this task's stack right now: the board's
-                             * default, its own TOS_STACK() request, or what
-                             * a stack fault grew it to (see
-                             * process_stack_grow) */
+                             * default or its own TOS_STACK() request      */
 
     /* A process is a main thread plus its workers; a worker reaches the
      * main one through proc->main.  Kernel threads are marked by
@@ -3288,21 +3286,6 @@ __attribute__((weak)) int plat_user_stack_guard(void)
     return 0;
 }
 
-/* Slack reserved under the stack of a task that did not declare one.
- *
- * Zero everywhere since 2026-11-28: a program that needs a deeper stack
- * declares it with TOS_STACK, and the build refuses a frame that does not
- * fit.  An overflow is killed at the guard with "declare TOS_STACK() for
- * the depth you need" - the same model FreeRTOS and Zephyr use - instead
- * of being grown into a step the program never asked for.
- *
- * The hook stays because a port that ever wants a step can answer non-zero
- * here without touching the exec path; today no board does. */
-__attribute__((weak)) uint32_t plat_window_grow_reserve(void)
-{
-    return 0;
-}
-
 static int stack_request_ok(uint32_t v)
 {
     if ((v & (v - 1u)) != 0 || v < PLAT_PAGE_SIZE)
@@ -3630,7 +3613,6 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
     uint32_t img = hint.span > raw_size ? hint.span : raw_size;
     uint32_t win_need = img;
     uint32_t app_total = dom->size;
-    uint32_t grow = hint.stack_ask ? 0 : plat_window_grow_reserve();
     if (PLAT_STACK_AREA != 0) {
         /* The stack is its own region at the top of the user area, so the
          * window only holds the image and the heap.  The hole between the
@@ -3641,7 +3623,6 @@ static thread_t *proc_create_claim(const char *path, char *const argv[], int arg
             return NULL;
         }
     } else if (add_u32_ok(win_need, stk, &win_need) < 0 ||
-               add_u32_ok(win_need, grow, &win_need) < 0 ||
                add_u32_ok(win_need, hint.heap_ask, &win_need) < 0 ||
                add_u32_ok(win_need, HEAP_GUARD, &win_need) < 0) {
         kprintf("exec: '%s' window size overflows\n", path);
@@ -5137,34 +5118,17 @@ uint32_t process_sbrk(uint32_t bytes)
     return old;
 }
 
-/* The stack is a soft limit.  Called from a port's user-fault path when a
- * load or store left the stack: if the address it wanted is still inside the
- * task's own window, the stack is doubled into the heap's unused tail and
- * the instruction is retried.  Nothing is reserved for this ahead of time -
- * a window is sized for the stack the program asked for, and the slack
- * between the break and the guard belongs to the heap until the stack needs
- * it, which is the whole point: the two share one region.
+/* The stack is a declared size, not a soft limit.  A task gets the board
+ * default or what its TOS_STACK() note asks for, the build refuses a frame
+ * that does not fit that size, and running past the bottom is killed with
+ * "declare TOS_STACK() for the depth you need" - the same model FreeRTOS and
+ * Zephyr use.  There is no growth step: handing an undeclared task more
+ * memory would hide the bug and shrink the heap of a program that never asked
+ * for it.
  *
- * Two conditions are not negotiable:
- *
- *   - the new low has to be encodable.  PMP NAPOT (rv32) and MPU regions
- *     describe a power of two aligned to itself, so the sizes reachable from
- *     here are 2x, and only while stack_top is a multiple of it.  That is
- *     what keeps the rule count at four and lets an 8 KiB task and a 16 KiB
- *     task share the machine.  A TOR PMP (the C3) has no alignment rule, so
- *     a board that says so can double any window's stack, however its top
- *     happens to be aligned - which is why the C3 can also keep 4 KiB
- *     windows without losing this.
- *   - the heap must not be in the way: brk + guard has to stay below the new
- *     low, so the hole that turns the *next* overflow into a fault instead of
- *     a silent overwrite keeps its board size.
- *
- * Returning 1 means the faulting instruction can be re-executed unchanged:
- * it was refused before it wrote anything.  0 leaves the decision to the
- * caller, which kills the task exactly as it always did. */
-/* Called on every syscall from user mode when the board has no faulting
- * protection unit.  1 = the stack is intact (or was grown); 0 = the task has
- * run out and could not be grown, and the caller must kill it. */
+ * Called on every syscall from user mode when the board has no faulting
+ * protection unit.  1 = the stack is intact; 0 = the task has run out and the
+ * caller must kill it. */
 int process_stack_guard(const regs_t *r)
 {
     thread_t *p = current;
@@ -5206,19 +5170,17 @@ int process_stack_guard(const regs_t *r)
     kprintf("\n[pid %d] %s overflow (sp 0x%08x, stack 0x%08x..0x%08x)\n",
             thread_pid(p), thread_is_main(p) ? "stack" : "thread stack",
             sp, low, p->stack_top);
-    *gw = USER_STACK_GUARD;          /* re-arm before the growth decision */
-    if (!process_stack_grow(sp < low ? sp : low - 4u, sp)) {
-        kprintf("[pid %d] %s; killing\n", thread_pid(p),
-                thread_is_main(p) ? "no room to grow it"
-                                  : "a thread stack cannot grow in place");
-        return 0;
-    }
-    return 1;
+    /* No growth step: the build refuses a frame that does not fit the stack
+     * the program declared, so an overflow is the program's answer, not the
+     * kernel's cue to hand it more.  Same model as FreeRTOS and Zephyr. */
+    kprintf("[pid %d] %u KiB stack; declare TOS_STACK() for the depth you "
+            "need; killing\n", thread_pid(p), p->stack_size / 1024u);
+    return 0;
 }
 
 /* True when sp is outside the task's current stack, i.e. a load/store fault
  * is a stack-overflow candidate rather than a wild pointer inside the stack.
- * Used by fault-driven ports after process_stack_grow() refuses. */
+ * Used by fault-driven ports to report it as the same overflow. */
 int process_stack_overflow_at(uint32_t sp)
 {
     thread_t *p = current;
@@ -5226,92 +5188,6 @@ int process_stack_overflow_at(uint32_t sp)
     if (!p || !p->proc || p->proc->win_size == 0 || p->stack_size == 0)
         return 0;
     return sp < stack_low_usable(p);
-}
-
-int process_stack_grow(uint32_t addr, uint32_t sp)
-{
-    thread_t *p = current;
-    uint32_t old, want, low, poison_end;
-
-    if (!p || !p->proc || p->proc->win_size == 0 || p->stack_size == 0)
-        return 0;
-    /* A stack-area block is fixed: the bytes below it are another block, a
-     * free unit or the 4 KiB hole, never this task's heap.  Only a call
-     * whose sp actually left the block is an overflow; every other user
-     * fault (prot heap, prot null, a wild pointer with sp still inside)
-     * falls through quietly so the generic fault report stays the one
-     * message. */
-    if (p->stack_top >= p->stack_size &&
-        stack_in_area(p->stack_top - p->stack_size, p->stack_size)) {
-        if (sp < stack_low_usable(p))
-            kprintf("\n[pid %d] %u KiB stack and no room to grow it; "
-                    "declare TOS_STACK() for the depth you need\n",
-                    thread_pid(p), p->stack_size / 1024u);
-        return 0;
-    }
-#ifdef TOS_KTHREADS
-    /* A worker's stack is a block inside the process heap: the bytes below
-     * it are another allocation, not a hole the stack may take.  Overflow is
-     * therefore fatal for that thread, and stack_guard() says so. */
-    if (p->proc && !thread_is_main(p))
-        return 0;
-#endif
-
-    old = p->stack_size;
-    want = old << 1;
-    if (want < old)
-        return 0;
-
-    /* The stack pointer itself has to have left the region.  A stray pointer
-     * into the hole while sp is still inside the stack is a bug in the
-     * program, not a stack that ran out, and handing it 8 KiB more would
-     * simply hide the bug - and shrink the heap of a program that did not
-     * ask for it. */
-    if (sp >= p->stack_top - old)
-        return 0;
-
-    if (plat_window_needs_stack_alignment() && (p->stack_top % want) != 0)
-        return 0;                            /* the port cannot describe it */
-
-    low = p->stack_top - want;
-    if (addr < low || PROC_RES(p)->brk + HEAP_GUARD > low) {
-        /* Refused for want of room, not because the program is buggy: say
-         * which knob turns, since the fault message alone only says "access
-         * fault".  addr < low means the write jumped further than one step;
-         * brk in the way means the heap got the slack first. */
-        kprintf("\n[pid %d] %u KiB stack and no room to double it; "
-                "declare TOS_STACK() for the depth you need\n",
-                thread_pid(p), old / 1024u);
-        return 0;
-    }
-
-    /* Poison the new strip before it becomes writable: stack_used() scans up
-     * from the bottom and would otherwise report the heap's leftovers as
-     * stack the program had used.
-     *
-     * A board with a software stack guard reaches here with sp ALREADY below
-     * the old stack_low: the live frames between sp and old_stack_low were
-     * written before the growth and must survive.  Poisoning all of them
-     * turns the next function return into a jump to 0xcccccccc (measured on
-     * the RP2350 M33: deep 3 printed "stack grown to 8 KiB" and immediately
-     * HardFaulted).  Fault-driven growth never has this problem: the refused
-     * store left nothing in that strip, and sp is still inside the old stack,
-     * so poison_end stays at old_stack_low and the behaviour is unchanged. */
-    poison_end = p->stack_top - old;
-    if (sp >= low && sp < poison_end)
-        poison_end = sp;
-    memset((void *)low, STACK_POISON, poison_end - low);
-
-    p->stack_size = want;
-    PROC_RES(p)->heap_end = low - HEAP_GUARD;
-    if (plat_user_stack_guard())
-        *((uint32_t *)low - 1) = USER_STACK_GUARD;
-    apply_protection(p);
-
-    kprintf("\n[pid %d] stack grown to %u KiB, heap ceiling %u KiB\n",
-            thread_pid(p), want / 1024u,
-            (PROC_RES(p)->heap_end - PROC_RES(p)->heap_base) / 1024u);
-    return 1;
 }
 
 /* Fixed width: the kernel formatter has no %-5s, and adding one would cost
@@ -5391,11 +5267,9 @@ static uint32_t stack_used(const thread_t *p)
  * running it right now ("-" when it is not on one): on a two-hart build it is
  * what makes two tasks both saying "run" readable, and it is how a program
  * checks that it migrated.  `stk/sz` is the stack high-water mark in KiB with
- * one decimal over the stack the task has *now*: the board default, a
- * TOS_STACK() request, or the 2x a fault handed it when its window had heap
- * slack to spare (process_stack_grow).  The numerator is the number that says
- * whether the size is right; the denominator says which size is being
- * judged. */
+ * one decimal over the stack the task has: the board default or its own
+ * TOS_STACK() request.  The numerator is the number that says whether the size
+ * is right; the denominator says which size is being judged. */
 uint32_t process_ps_text(char *buf, uint32_t cap)
 {
     uint32_t off;

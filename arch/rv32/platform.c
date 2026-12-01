@@ -146,31 +146,16 @@ regs_t *trap_handler(regs_t *f)
     }
 
     if (from_user(f)) {
-        /* A load or store that ran off the bottom of the stack may be the
-         * stack running out rather than a bug: the guard hole under it is
-         * exactly where the first byte past the end lands.  If the task's
-         * window still has heap slack, the stack is doubled into it and the
-         * instruction is retried - it faulted before writing, so there is
-         * nothing to undo.  Everything else (and a growth that the port
-         * cannot encode, or that the heap is in the way of) dies as before. */
         /* Hazard3 hardwires mtval to zero (measured on the RP2350: every
-         * store fault reports 0), so the faulting address is unavailable.
-         * sp is the next best witness and is what the growth decision turns
-         * on: if sp left the stack the write is a candidate, and
-         * process_stack_grow() refuses it anyway when it did not. */
-        uint32_t fault_addr = f->mtval ? f->mtval : f->sp;
-        if ((cause == RV_MCAUSE_LOAD_FAULT || cause == RV_MCAUSE_STORE_FAULT) &&
-            process_stack_grow(fault_addr, f->sp))
-            return f;
+         * store fault reports 0), so the faulting address is unavailable;
+         * sp is the witness.  A load/store fault with sp outside the task's
+         * stack is an overflow, and no port grows a stack any more, so it is
+         * reported the same way the software-guard ports report it. */
         if ((cause == RV_MCAUSE_LOAD_FAULT ||
              cause == RV_MCAUSE_STORE_FAULT) &&
             process_stack_overflow_at(f->sp)) {
-            /* The fault was outside the current stack and the growth above
-             * either had no room or could not describe the larger range.
-             * This is deep 6's shape on RV32: report the same refusal the
-             * software-guard ports print instead of a bare store fault. */
             kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
-                    "no room to grow it; killing\n",
+                    "declare TOS_STACK() for the depth you need; killing\n",
                     process_current_pid(), (unsigned)f->sp);
             return process_exit(f, 139);
         }

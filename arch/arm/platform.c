@@ -151,8 +151,7 @@ regs_t *arm_handle_fault(regs_t *f)
             uint32_t cfsr = mmio_read32(ARM_CFSR);
             if (cfsr & (ARM_CFSR_MSTKERR | ARM_CFSR_MUNSTKERR)) {
                 kprintf("\n[pid %d] stack overflow (exception frame could not be stacked); "
-                        "no room to grow it; declare TOS_STACK() for the depth "
-                        "you need; killing\n",
+                        "declare TOS_STACK() for the depth you need; killing\n",
                         process_current_pid());
                 mmio_write32(ARM_CFSR, cfsr);
                 return process_exit(f, 139);
@@ -167,8 +166,7 @@ regs_t *arm_handle_fault(regs_t *f)
 
             if (process_stack_overflow_at(sp)) {
                 kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
-                        "no room to grow it; declare TOS_STACK() for the depth "
-                        "you need; killing\n",
+                        "declare TOS_STACK() for the depth you need; killing\n",
                         process_current_pid(), (unsigned)sp);
                 return process_exit(f, 139);
             }
@@ -212,11 +210,10 @@ regs_t *arm_handle_fault(regs_t *f)
             /* A stack that runs past its bottom takes the exception frame
                with it: the push is the first access to fail, so pc/lr in the
                dump are meaningless - say so instead of letting the reader
-               chase a fault at address 0.  (The ARM ports have no stack
-               growth; rv32's process_stack_grow() does.)  Printed here, not
-               at the end, because the console drops whatever does not fit
-               in the CDC ring: the tail of a long dump is the first thing
-               to go missing. */
+               chase a fault at address 0.  (No port grows a stack.)
+               Printed here, not at the end, because the console drops
+               whatever does not fit in the CDC ring: the tail of a long
+               dump is the first thing to go missing. */
             if (cfsr & (ARM_CFSR_MSTKERR | ARM_CFSR_MUNSTKERR)) {
                 uint32_t psp;
 

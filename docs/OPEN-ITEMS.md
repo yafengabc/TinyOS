@@ -893,7 +893,7 @@ TestPinnedToolchainSources ./...` 全绿，所以影响面仅限这一对一致�
 | 16.3 | ~~目录项名字 32 字节 + 点文件被吞~~ **已修（2026-11-23）** | `kernel/ramdisk.c`（`DENT_NAME 64`、只跳过 `.`/`..`） | 修前：`ls` 只显示 31 字符，点文件建得出来但列不出来。修后 C3 上 42 字符名字完整显示，`.hidden` 可建、可列、可读 | — |
 | 16.4 | ~~全局打开文件数 8，但每进程 FD 12~~ **已修（2026-11-23）** | `kernel/ramdisk.c`（`MAX_OPEN 12`） | 修前系统级第 9 个 open 失败；修后与 `MAX_FDS` 一致。代价：`.bss` +1088 B（含 16.3 的 640 B），`.text` +80 B | — |
 | 16.5 | **内核堆不可压缩** | `kernel/heap.c:6-12,104-140`（first-fit + 相邻合并） | 长期混合大小的分配（pipe 2 KiB、`argbuf = argc×256`、文件缓存）碎片化后，`kmalloc` 可能失败；只合并、不搬迁 | 当前规模可接受；压力测试里关注 `free` 的 peak/used |
-| 16.6 | **栈只能翻倍增长，且与堆争窗口** | `kernel/process.c:3231`（`process_stack_grow`） | 堆先涨到 guard 附近后，深递归无法再扩栈；只能靠 `TOS_STACK()` 预留。会打印明确提示 | 保持；文档已说明 |
+| 16.6 | ~~栈只能翻倍增长，且与堆争窗口~~ **已删（2026-12-02）** | `kernel/process.c`（`process_stack_grow()`/`plat_window_grow_reserve()` 已删除） | 2026-11-28（`60cee31`）起 reserve 全为 0，增长在栈区端口上已只会拒绝；这次把死代码清掉，x86/QEMU 上“窗口有富余就翻倍”的路径也不再有。栈大小 = 默认值或 `TOS_STACK()` 声明，溢出打印“declare TOS_STACK() for the depth you need”并杀任务 | 保持；`/proc/stack` 的说明同步改为“default N KiB, or what the image asks” |
 | 16.7 | **用户堆峰值不归还** | `user/heap.c:10-16` | `free` 合并后复用，但 brk 只增；一次性大分配永久抬高水位（空间仍可复用） | 设计如此；若需要可加“顶部整块回缩”，收益有限 |
 | 16.8 | **控制台输出会丢字节** | `kernel/console.c:102`（trylock 失败整块丢）、`drivers/usb/rp2350/usb_cdc.c:603`（环满丢） | 长输出在 SMP 竞争或 USB 单核下不完整；#46 是后者 | #46 用 USB kthread 修；UART 路径的丢弃是刻意的 |
 | 16.9 | 行输入 255 字符、raw 队列 512 B | `kernel/tty.h:23`、`kernel/tty.c:145` | 超长粘贴/命令行截断；`xfer` 有流控所以不受影响 | 记录即可 |

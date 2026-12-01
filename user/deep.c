@@ -6,11 +6,11 @@
  *
  * `stk` is the other half of the stack story: it declares TOS_STACK(16 * 1024)
  * and stays inside it.  This one declares nothing, so the task gets the board
- * default (4 KiB on the 4 KiB-grain boards) and runs off the bottom.  Since
- * 2026-11-28 there is no implicit growth: the guard fault (or the software
- * guard's sp check, on the ports that have one) reaches process_stack_grow(),
- * which finds no reserve, prints "declare TOS_STACK() for the depth you need"
- * and the task is killed.
+ * default (4 KiB on the 4 KiB-grain boards) and runs off the bottom.  There is
+ * no implicit growth: the guard fault (or the software guard's sp check, on
+ * the ports that have one) prints "declare TOS_STACK() for the depth you need"
+ * and the task is killed.  A port with no guard inside the window (QEMU) cannot
+ * see it and the recursion just walks into the heap.
  *
  * The run therefore ends with the kernel's kill message, not with a print from
  * this program: a killed task cannot report its journal.  `deep 6` (12 KiB)

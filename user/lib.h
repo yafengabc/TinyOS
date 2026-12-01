@@ -61,8 +61,8 @@
  * break is a plain address and the PMP entry that covers it is TOR - so any
  * byte value is legal, and the only check is that the whole window still
  * fits the user area.  The request is a floor, not a ceiling: if the window
- * rounds up past it, the extra belongs to the heap (or to a stack that
- * faults into it - see process_stack_grow). */
+ * rounds up past it, the extra belongs to the heap.  There is no implicit
+ * stack growth: a program that needs more declares it here. */
 #define TOS_HEAP(bytes)                                                      \
     __attribute__((section(".note.tos"), used, aligned(4)))                  \
     static const struct {                                                    \

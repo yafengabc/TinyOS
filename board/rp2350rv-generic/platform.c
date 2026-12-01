@@ -1823,14 +1823,7 @@ static void pmp_program(const uint32_t *addr, const uint32_t *cfg)
  * would start with its own stack denied.  Asking the kernel to keep
  * stack_top aligned is cheaper than silently rounding the region out into
  * the guard hole, which is the one thing the guard exists to catch.
- *
- * No reserve: a deeper stack is declared with TOS_STACK, and an overflow
- * is killed at the guard. */
-uint32_t plat_window_grow_reserve(void)
-{
-    return 0;
-}
-
+ */
 int plat_window_needs_stack_alignment(void)
 {
     /* board.conf [window] stack_align.  The PMP port needs it; the number is
