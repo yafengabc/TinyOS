@@ -1663,6 +1663,12 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 
 同时修掉审计自身两个缺陷：Handler 模式帧不能拿 `hw` 当 PSP（一次启动误报 6207 次）；
 `sa_record()` 必须先验指针再解引用（第 7 轮死在 `prev->proc`，`prev` 是 40 000 000，
-正好是自旋上限常量）。**未定案**：`user_sp` 判据还没和 `process_stack_grow()` 对齐，
-长过栈的任务可能误判；下一轮按 `apply_protection()` 的 `own_stack` 口径重写。
-详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5。
+正好是自旋上限常量）。**第三轮（第 12–14 轮）**：判据已按 `apply_protection()` 的 `own_stack` 口径重写
+（`process_stack_grow()` 只翻倍 `stack_size`、不动 `stack_top`，所以“长过栈”不是
+那个 16 KiB 的解释）；环形记录加了 `store` 事件。第 12 轮再命中：`ptr=0x02625a00`
+（**又是 40 000 000 = 自旋上限**，来源 `stub=3` 故障路径），而命中前 7 条 `store`
+的 usp 全在各自栈块内——**线程槽没被背着调度器写坏，坏的是“处理器返回 →
+跳到 `arm_resume`”这一段**。第 13/14 轮同镜像 600 cycles 全过：审计足以改变时序，
+**绿跑不能当作修好的证据**。
+
+详见 [`acceptance/2026-12-01-sched-audit-m33-fd51864.md`](acceptance/2026-12-01-sched-audit-m33-fd51864.md) §5–§6。
