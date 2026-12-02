@@ -8,6 +8,7 @@
 #include <stdio.h>
 
 #include "cdc_tx_ring.h"
+#include "cdc_rx_ring.h"
 
 static int failures;
 
@@ -143,6 +144,39 @@ int main(void)
                 break;
             }
         }
+    }
+
+    /* ---- RX queue: full leaves the byte in TinyUSB, order across wrap ---- */
+    {
+        struct cdc_rx_ring rx;
+        uint8_t rbuf[CDC_RX_RING_USABLE];
+        unsigned rh = 0, rt = 0;
+
+        cdc_rx_ring_init(&rx);
+        want("rx init room", (long)cdc_rx_ring_room(&rx),
+             (long)CDC_RX_RING_USABLE);
+        want_byte("rx pop empty", cdc_rx_ring_pop(&rx, &c), 0);
+
+        for (i = 0; i < CDC_RX_RING_USABLE; i++) {
+            want_byte("rx put fills", cdc_rx_ring_put(&rx, (uint8_t)(i * 3u)), 1);
+            rbuf[rh++ % CDC_RX_RING_USABLE] = (uint8_t)(i * 3u);
+        }
+        want("rx full room", (long)cdc_rx_ring_room(&rx), 0);
+        want_byte("rx put full refuses", cdc_rx_ring_put(&rx, 0xff), 0);
+
+        for (i = 0; i < 100; i++) {
+            want_byte("rx pop full", cdc_rx_ring_pop(&rx, &c), 1);
+            want_byte("rx pop order", c, rbuf[rt++ % CDC_RX_RING_USABLE]);
+        }
+        for (i = 0; i < 100; i++) {
+            want_byte("rx put wrap", cdc_rx_ring_put(&rx, (uint8_t)(i ^ 0x3c)), 1);
+            rbuf[rh++ % CDC_RX_RING_USABLE] = (uint8_t)(i ^ 0x3c);
+        }
+        while (rh != rt) {
+            want_byte("rx pop wrap", cdc_rx_ring_pop(&rx, &c), 1);
+            want_byte("rx pop wrap order", c, rbuf[rt++ % CDC_RX_RING_USABLE]);
+        }
+        want_byte("rx empty after wrap", cdc_rx_ring_pop(&rx, &c), 0);
     }
 
     if (failures)

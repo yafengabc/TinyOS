@@ -30,6 +30,7 @@
 #include "scs.h"
 #include "usb_cdc.h"
 #include "cdc_tx_ring.h"
+#include "cdc_rx_ring.h"
 #include "cpu.h"
 
 #include "tusb.h"
@@ -646,27 +647,23 @@ void usb_cdc_unlock(uint32_t tok)
  * masked, so the interrupt cannot preempt it.  That makes this a single-core
  * producer/consumer pair with no atomics needed.
  */
-#define USB_RX_Q 256
-static volatile uint8_t  usb_rxq[USB_RX_Q];
-static volatile uint16_t usb_rxq_head, usb_rxq_tail;   /* head = next write */
+static struct cdc_rx_ring usb_rxq;
 
 static void usb_rxq_fill(void)
 {
     int32_t c;
 
     /* Look before reading: tud_cdc_read_char() consumes, so checking for a
-     * full ring after it has returned a byte would drop that byte.  A full
-     * ring leaves the rest in TinyUSB, where the next pass picks it up. */
+     * full queue after it has returned a byte would drop that byte.  A full
+     * queue leaves the rest in TinyUSB, where the next pass picks it up:
+     * the depth and wrap live in drivers/usb/cdc_rx_ring.h. */
     while (tud_cdc_available() > 0) {
-        uint16_t n = (uint16_t)((usb_rxq_head + 1u) % USB_RX_Q);
-
-        if (n == usb_rxq_tail)
+        if (cdc_rx_ring_room(&usb_rxq) == 0)
             return;                 /* full: the rest stays in TinyUSB */
         c = tud_cdc_read_char();
         if (c < 0)
             return;
-        usb_rxq[usb_rxq_head] = (uint8_t)c;
-        usb_rxq_head = n;
+        (void)cdc_rx_ring_put(&usb_rxq, (uint8_t)c);
     }
 }
 
@@ -896,17 +893,15 @@ void usb_cdc_flush(void)
 
 int usb_cdc_getchar(void)
 {
-    int c;
+    uint8_t c;
 
     if (!g_hw_ready)
         return -1;
 
-    /* Only the completed-byte ring: this runs with interrupts masked, on
+    /* Only the completed-byte queue: this runs with interrupts masked, on
      * core 0, and must never wait for the USB lock or enter TinyUSB. */
-    if (usb_rxq_tail == usb_rxq_head)
+    if (!cdc_rx_ring_pop(&usb_rxq, &c))
         return -1;
-    c = usb_rxq[usb_rxq_tail];
-    usb_rxq_tail = (uint16_t)((usb_rxq_tail + 1u) % USB_RX_Q);
     return c;
 }
 

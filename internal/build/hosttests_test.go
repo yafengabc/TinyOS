@@ -41,7 +41,7 @@ var hostHarnesses = []hostHarness{
 	{
 		// Header-only: the one TX ring the three RP2 CDC console ports share.
 		name: "cdc_ring_harness.c",
-		hdrs: []string{"drivers/usb/cdc_tx_ring.h"},
+		hdrs: []string{"drivers/usb/cdc_tx_ring.h", "drivers/usb/cdc_rx_ring.h"},
 	},
 	{
 		// The panel text layer: tab expansion, wrapping, scrolling and the
