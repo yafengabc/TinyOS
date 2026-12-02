@@ -41,8 +41,14 @@ import (
 )
 
 const (
-	chunkSize  = 1024 // one flash write per chunk on the board
-	readyWait  = 8 * time.Second
+	// The board advertises the chunk it will actually use in READY.  Ask
+	// for 4 KiB (one ACK per 4 KiB instead of per 1 KiB - the round trip,
+	// not the wire, is the transfer's bottleneck); an older image ignores
+	// the requested size and answers READY 1024, which this tool accepts
+	// and then uses.
+	defaultChunk = 4096
+	minChunk     = 64
+	readyWait    = 8 * time.Second
 	ackWait    = 4 * time.Second
 	ackRetries = 3
 	promptWait = 5 * time.Second
@@ -62,6 +68,8 @@ type Sender struct {
 	// a ReadFile), which dominated a 1377-byte xfer line; read in blocks and
 	// keep the remainder.
 	rx       []byte
+	chunk    int // the size the board advertised in READY
+	maxLine  int // this chunk's largest protocol line, base64 included
 	logf     func(format string, args ...interface{})
 	progress func(done, total int64)
 	cancel   func() bool // returns true when the user asked to abort
@@ -85,10 +93,14 @@ func isRP2CDC(name string) bool {
 	return false
 }
 
-func OpenSender(name string, baud int,
+func OpenSender(name string, baud, chunk int,
 	logf func(string, ...interface{}),
 	progress func(int64, int64),
 	cancel func() bool) (*Sender, error) {
+
+	if chunk < minChunk {
+		chunk = defaultChunk
+	}
 
 	mode := &serial.Mode{
 		BaudRate: baud,
@@ -115,7 +127,8 @@ func OpenSender(name string, baud int,
 	// give the boot a moment before the first protocol byte goes out.
 	time.Sleep(1 * time.Second)
 	_ = p.ResetInputBuffer()
-	return &Sender{port: p, logf: logf, progress: progress, cancel: cancel}, nil
+	return &Sender{port: p, chunk: chunk, maxLine: chunk*4/3 + 64,
+		logf: logf, progress: progress, cancel: cancel}, nil
 }
 
 // writePaced sends a protocol line in pieces with small gaps.  When the
@@ -210,12 +223,12 @@ func (s *Sender) line(timeout time.Duration) (string, error) {
 		if i := strings.IndexByte(string(s.rx), '\n'); i >= 0 {
 			ln := strings.TrimRight(string(s.rx[:i]), "\r")
 			s.rx = s.rx[i+1:]
-			if len(ln) > 4096 {
+			if len(ln) > s.maxLine {
 				return "", fmt.Errorf("line too long: %q", ln)
 			}
 			return ln, nil
 		}
-		if len(s.rx) > 4096 {
+		if len(s.rx) > s.maxLine {
 			return "", fmt.Errorf("line too long: %q", s.rx)
 		}
 		if err := s.fill(deadline); err != nil {
@@ -280,8 +293,13 @@ func (s *Sender) drainPrompt() error {
 // that still has only the receiver.
 var errNoSuchCommand = errors.New("no such program")
 
-func (s *Sender) startTransfer(command, remotePath string, wait time.Duration) (int, error) {
-	if _, err := s.port.Write([]byte(fmt.Sprintf("%s %s\n", command, remotePath))); err != nil {
+func (s *Sender) startTransfer(command, remotePath string, wait time.Duration,
+	requestChunk bool) (int, error) {
+	line := fmt.Sprintf("%s %s", command, remotePath)
+	if requestChunk {
+		line += fmt.Sprintf(" %d", s.chunk)
+	}
+	if _, err := s.port.Write([]byte(line + "\n")); err != nil {
 		return 0, err
 	}
 	deadline := time.Now().Add(wait)
@@ -301,11 +319,15 @@ func (s *Sender) startTransfer(command, remotePath string, wait time.Duration) (
 					"(stale filesystem image): flash without --keep-fs")
 			}
 			v, err := strconv.Atoi(f[1])
-			if err != nil || v != chunkSize {
-				return 0, fmt.Errorf("board's xfer speaks %s-byte chunks, this tool %d "+
-					"(stale filesystem image): flash without --keep-fs",
-					f[1], chunkSize)
+			if err != nil || v < minChunk || v > s.chunk {
+				return 0, fmt.Errorf("board's xfer speaks %s-byte chunks, this tool asked "+
+					"for at most %d (stale filesystem image): flash without --keep-fs",
+					f[1], s.chunk)
 			}
+			// The board may serve less than asked (an older image, or a
+			// board that caps lower); use what it advertised.
+			s.chunk = v
+			s.maxLine = v*4/3 + 64
 			return v, nil
 		case strings.Contains(line, "not found") || strings.Contains(line, "unknown applet"):
 			return 0, errNoSuchCommand
@@ -338,12 +360,13 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 	if err := s.drainPrompt(); err != nil {
 		return err
 	}
-	chunk, err := s.startTransfer("xfer put", remotePath, readyWait)
+	chunk, err := s.startTransfer("xfer put", remotePath, readyWait, true)
 	if err == errNoSuchCommand {
 		// An image from before the rename: it has user/rx.c and no xfer.
-		// The protocol is the same, only the program name differs.
+		// The protocol is the same, only the program name differs - and it
+		// predates the chunk argument, so do not send one.
 		s.logf("board has no xfer; falling back to the legacy rx receiver")
-		chunk, err = s.startTransfer("rx", remotePath, readyWait)
+		chunk, err = s.startTransfer("rx", remotePath, readyWait, false)
 	}
 	if err != nil {
 		return err

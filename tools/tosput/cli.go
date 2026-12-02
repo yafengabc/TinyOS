@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,8 +27,20 @@ func runCli() int {
 	if len(os.Args) > 1 && os.Args[1] == "-cli" {
 		off = 2
 	}
+	chunk := defaultChunk
+	baud := 115200
+	for len(os.Args) > off+2 && (os.Args[off] == "-chunk" || os.Args[off] == "-baud") {
+		if os.Args[off] == "-chunk" {
+			if n, err := strconv.Atoi(os.Args[off+1]); err == nil && n >= minChunk {
+				chunk = n
+			}
+		} else if n, err := strconv.Atoi(os.Args[off+1]); err == nil && n > 0 {
+			baud = n
+		}
+		off += 2
+	}
 	if len(os.Args) < off+2 {
-		fmt.Fprintln(os.Stderr, "usage: tosput <port> <local-file> [remote-path]")
+		fmt.Fprintln(os.Stderr, "usage: tosput [-baud N] [-chunk N] <port> <local-file> [remote-path]")
 		return 2
 	}
 	port, local := os.Args[off], os.Args[off+1]
@@ -51,7 +64,7 @@ func runCli() int {
 		}
 	}
 
-	s, err := OpenSender(port, 115200, logf, progress, nil)
+	s, err := OpenSender(port, baud, chunk, logf, progress, nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open:", err)
 		return 1

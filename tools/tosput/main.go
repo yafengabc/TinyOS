@@ -122,7 +122,7 @@ func main() {
 				defer st.mu.Unlock()
 				return st.cancel
 			}
-			s, err := OpenSender(port, baud, logf, progress, cancel)
+			s, err := OpenSender(port, baud, defaultChunk, logf, progress, cancel)
 			if err != nil {
 				logf("open %s: %v", port, err)
 				return

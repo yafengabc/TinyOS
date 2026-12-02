@@ -41,7 +41,12 @@
  *      "OK <crc32 hex> <total>\n" -> verified
  *      <--------------------------- "DONE <crc32 hex> <total>\n"
  *
- * <len> is the decoded byte count (max CHUNK), <seq> counts chunks from 0.
+ * <len> is the decoded byte count (max the chunk advertised in READY),
+ * <seq> counts chunks from 0.  A host may request a chunk size with a third
+ * argument (`xfer put /fw.bin 4096`); the board clamps it to CHUNK_MAX and
+ * advertises what it will use, so an old host that sends no argument keeps
+ * the 1024 it expects, and a new host against an old image sees 1024 in
+ * READY and falls back.
  * A duplicate seq means the sender missed our ACK: answer ACK again without
  * writing.  A wrong length, a bad base64 character, or a line longer than
  * the buffer all answer NAK, and the sender retransmits.  The final CRC32
@@ -57,9 +62,19 @@
  * name instead of replacing the real file.
  */
 
-#define CHUNK 1024
-#define LINE_MAX 1536             /* "D nnnn 1368 b64" fits with room   */
-#define B64_MAX ((CHUNK + 2) / 3 * 4)
+#define CHUNK_DEFAULT 1024        /* what a host that asks for nothing gets */
+#define CHUNK_MAX     4096        /* largest frame this image can carry     */
+#define CHUNK_MIN     64          /* below this the framing dominates       */
+#define LINE_MAX      (CHUNK_MAX * 4 / 3 + 64)
+#define B64_MAX       ((CHUNK_MAX + 2) / 3 * 4)
+
+/* One set of buffers, shared by put and get (only one runs).  The line and
+ * b64 buffers are sized for CHUNK_MAX so a 4 KiB frame fits; the actual
+ * chunk is chosen at run time and advertised in READY. */
+static int g_chunk = CHUNK_DEFAULT;
+static char line_buf[LINE_MAX];
+static unsigned char data_buf[CHUNK_MAX];
+static char b64_buf[B64_MAX + 1];
 
 static const char b64t[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -126,7 +141,7 @@ static int b64_decode(const char *in, int n, unsigned char *out)
             max += 2;
         else if (n % 4 == 2)
             max += 1;
-        if (max > CHUNK)
+        if (max > g_chunk)
             return -1;
     }
     for (int i = 0; i < n; i++) {
@@ -233,7 +248,7 @@ static int check_line(const char *line, int len, int *seq, int *blen, int *at)
         return -1;
     for (i++; line[i] >= '0' && line[i] <= '9'; i++)
         b = b * 10 + (line[i] - '0');
-    if (line[i] != ' ' || b < 0 || b > CHUNK)
+    if (line[i] != ' ' || b < 0 || b > g_chunk)
         return -1;
     *seq = s;
     *blen = b;
@@ -243,8 +258,8 @@ static int check_line(const char *line, int len, int *seq, int *blen, int *at)
 
 static int do_put(const char *path)
 {
-    static char line[LINE_MAX];
-    static unsigned char buf[CHUNK];
+    char *line = line_buf;
+    unsigned char *buf = data_buf;
     uint32_t crc = 0xFFFFFFFFu;
     uint32_t total = 0;
     int expected_seq = 0;
@@ -256,7 +271,7 @@ static int do_put(const char *path)
         printf("ERR cannot create %s\n", path);
         return 1;
     }
-    printf("READY %d\n", CHUNK);
+    printf("READY %d\n", g_chunk);
 
     for (;;) {
         int len = read_line(line);
@@ -330,9 +345,9 @@ static int wait_frame_ack(const char *line, int len)
 
 static int do_get(const char *path)
 {
-    static char line[LINE_MAX];
-    static unsigned char buf[CHUNK];
-    static char b64[B64_MAX + 1];
+    char *line = line_buf;
+    unsigned char *buf = data_buf;
+    char *b64 = b64_buf;
     uint32_t crc = 0xFFFFFFFFu;
     uint32_t total = 0;
     int seq = 0;
@@ -353,10 +368,10 @@ static int do_get(const char *path)
         return 1;
     }
     size = st.size;
-    printf("READY %d %u\n", CHUNK, size);
+    printf("READY %d %u\n", g_chunk, size);
 
     for (;;) {
-        int n = read(fd, buf, CHUNK);
+        int n = read(fd, buf, g_chunk);
         if (n < 0) {
             ttyraw(old_raw);
             printf("ERR read failed at %u\n", total);
@@ -368,8 +383,8 @@ static int do_get(const char *path)
         crc = crc32_feed(crc, buf, n);
         int o = b64_encode(buf, n, b64);
 
-        int sent = snprintf(line, sizeof(line), "D %d %d ", seq, n);
-        if (sent < 0 || sent + o + 1 > (int)sizeof(line)) {
+        int sent = snprintf(line, LINE_MAX, "D %d %d ", seq, n);
+        if (sent < 0 || sent + o + 1 > LINE_MAX) {
             ttyraw(old_raw);
             printf("ERR frame too long at %u\n", total);
             close(fd);
@@ -429,6 +444,16 @@ int main(int argc, char **argv)
 {
     const char *cmd;
     const char *path;
+    int want = 0;
+
+    /* Optional: xfer put|get <path> [chunk].  A host that knows the frame
+     * limit asks for what it can take; the board clamps and then publishes
+     * the result in READY, so both ends agree without a version handshake. */
+    if (argc >= 4) {
+        want = atoi(argv[3]);
+        if (want >= CHUNK_MIN)
+            g_chunk = want > CHUNK_MAX ? CHUNK_MAX : want;
+    }
 
     if (argc >= 3 && (strcmp(argv[1], "put") == 0 || strcmp(argv[1], "get") == 0)) {
         cmd = argv[1];
@@ -437,7 +462,7 @@ int main(int argc, char **argv)
         cmd = "put";             /* xfer /path: the original single-verb form */
         path = argv[1];
     } else {
-        printf("usage: xfer put|get /path/file\n");
+        printf("usage: xfer put|get /path/file [chunk]\n");
         return 1;
     }
 

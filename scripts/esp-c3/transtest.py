@@ -55,7 +55,7 @@ get:
     board "D <seq> <len> <b64>\\n" -> host "ACK <seq>\\n"
     board "E <crc32hex> <total>\\n" -> host "OK <crc32hex> <total>\\n"
                                     -> board "DONE <crc32hex> <total>\\n"
-Chunks are 1024 bytes, base64 raw (unpadded).  Stop-and-wait: the next chunk is
+Chunks default to 4096 bytes (--chunk), base64 raw (unpadded).  Stop-and-wait: the next chunk is
 not sent until the previous ACK lands, because the board is inside write()
 programming flash and cannot read while that happens.
 """
@@ -71,7 +71,8 @@ import zlib
 import serial
 
 PROMPT = b"tos> "
-CHUNK = 1024
+DEFAULT_CHUNK = 4096
+MIN_CHUNK = 64
 LINE_TIMEOUT = 6.0       # per-line read budget
 ACK_WAIT = 6.0           # time to wait for an ACK after a chunk
 READY_WAIT = 12.0        # xfer may create + the fs self-test on first use
@@ -85,7 +86,8 @@ def b64_raw(b):
 
 
 class Board:
-    def __init__(self, port, baud=115200, dtr=False):
+    def __init__(self, port, baud=115200, dtr=False, chunk=DEFAULT_CHUNK):
+        self.chunk = chunk
         # pyserial's URL form also accepts a QEMU chardev:
         #   socket://127.0.0.1:5599
         # 2 ms, not 100: pyserial's read(n) returns when n bytes arrived *or*
@@ -214,7 +216,7 @@ class Board:
         crc = zlib.crc32(data) & 0xFFFFFFFF
         total = len(data)
 
-        self.s.write(("xfer put %s\n" % remote).encode())
+        self.s.write(("xfer put %s %d\n" % (remote, self.chunk)).encode())
         line = self.expect(lambda l: l.startswith("READY") or l.startswith("ERR")
                            or "not found" in l,
                            READY_WAIT)
@@ -233,13 +235,18 @@ class Board:
         if len(fields) < 2:
             return False, "board's xfer does not report its chunk size: " \
                           "stale filesystem image, flash without --keep-fs"
-        if fields[1] != str(CHUNK):
-            return False, "board's xfer speaks %s-byte chunks, host %d: " \
-                          "stale filesystem image, flash without --keep-fs" \
-                          % (fields[1], CHUNK)
+        try:
+            chunk = int(fields[1])
+        except ValueError:
+            return False, "bad chunk size in READY: %r" % line
+        if chunk < MIN_CHUNK or chunk > self.chunk:
+            return False, "board's xfer speaks %d-byte chunks, host asked for " \
+                          "at most %d: stale filesystem image, flash without " \
+                          "--keep-fs" % (chunk, self.chunk)
+        self.chunk = chunk
 
-        for seq in range(0, (total + CHUNK - 1) // CHUNK):
-            block = data[seq * CHUNK:(seq + 1) * CHUNK]
+        for seq in range(0, (total + chunk - 1) // chunk):
+            block = data[seq * chunk:(seq + 1) * chunk]
             payload = ("D %d %d %s\n" % (seq, len(block), b64_raw(block))).encode()
             ok = False
             last = ""
@@ -281,7 +288,7 @@ class Board:
         """Run xfer get and return (ok, bytes, detail).  The caller compares
         the bytes; this only enforces the protocol and the CRC the board
         reports, which is the same number the put side wrote."""
-        self.s.write(("xfer get %s\n" % remote).encode())
+        self.s.write(("xfer get %s %d\n" % (remote, self.chunk)).encode())
         line = self.expect(lambda l: l.startswith("READY") or l.startswith("ERR")
                            or "not found" in l, READY_WAIT)
         if line is None:
@@ -293,9 +300,14 @@ class Board:
         fields = line.split()
         if len(fields) < 3:
             return False, None, "get READY does not carry a size: %r" % line
-        if fields[1] != str(CHUNK):
-            return False, None, "board's xfer get speaks %s-byte chunks, host %d" \
-                                % (fields[1], CHUNK)
+        try:
+            chunk = int(fields[1])
+        except ValueError:
+            return False, None, "bad chunk size in READY: %r" % line
+        if chunk < MIN_CHUNK or chunk > self.chunk:
+            return False, None, "board's xfer get speaks %d-byte chunks, host " \
+                                "asked for at most %d" % (chunk, self.chunk)
+        self.chunk = chunk
         board_size = int(fields[2])
 
         data = bytearray()
@@ -370,6 +382,9 @@ def main():
                          "where DTR low makes the board drop console output")
     ap.add_argument("--baud", type=int, default=115200,
                     help="console baud rate (default 115200)")
+    ap.add_argument("--chunk", type=int, default=DEFAULT_CHUNK,
+                    help="requested xfer chunk size (default %d; the board "
+                         "advertises the actual one)" % DEFAULT_CHUNK)
     args = ap.parse_args()
 
     try:
@@ -380,7 +395,7 @@ def main():
     if not sizes:
         sizes = [1024]
 
-    b = Board(args.port, dtr=args.dtr, baud=args.baud)
+    b = Board(args.port, dtr=args.dtr, baud=args.baud, chunk=args.chunk)
     if not args.no_reset:
         b.reset()
         boot = b.read_until_prompt(25.0)
