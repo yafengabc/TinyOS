@@ -97,9 +97,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--port", default="COM4")
     ap.add_argument("--no-reset", action="store_true")
+    ap.add_argument("--baud", type=int, default=115200,
+                    help="console baud rate (default 115200)")
     args = ap.parse_args()
 
-    b = Board(args.port)
+    b = Board(args.port, baud=args.baud)
     results = []
 
     boot = b.boot() if not args.no_reset else b.read_until_prompt(3.0)

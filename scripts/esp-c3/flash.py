@@ -57,6 +57,8 @@ def main():
                          " write, the way MicroPython ships); the split pair stays"
                          " the default")
     ap.add_argument("--wait", type=float, default=20.0, help="seconds to wait for the prompt")
+    ap.add_argument("--baud", type=int, default=115200,
+                    help="console baud rate for the post-flash wait (default 115200)")
     args = ap.parse_args()
 
     if args.build:
@@ -95,7 +97,7 @@ def main():
         if not args.keep_fs:
             esptool(args.port, "--after", "no-reset", "write-flash", hex(FS_OFFSET), str(FS))
 
-    port = serial.Serial(args.port, 115200, timeout=0.05)
+    port = serial.Serial(args.port, args.baud, timeout=0.05)
     port.dtr = False          # IO9 high: boot from flash, not download mode
     port.rts = True           # EN low: hold in reset
     time.sleep(0.15)

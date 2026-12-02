@@ -368,6 +368,8 @@ def main():
     ap.add_argument("--dtr", action="store_true",
                     help="assert DTR: required on the native USB CDC console, "
                          "where DTR low makes the board drop console output")
+    ap.add_argument("--baud", type=int, default=115200,
+                    help="console baud rate (default 115200)")
     args = ap.parse_args()
 
     try:
@@ -378,7 +380,7 @@ def main():
     if not sizes:
         sizes = [1024]
 
-    b = Board(args.port, dtr=args.dtr)
+    b = Board(args.port, dtr=args.dtr, baud=args.baud)
     if not args.no_reset:
         b.reset()
         boot = b.read_until_prompt(25.0)
