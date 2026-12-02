@@ -95,12 +95,16 @@ USB 证据。证据与镜像 sha：`docs/acceptance/2026-11-25-rp2040-open-items
 RP2040 上补上了证据，M0+ 的四字展开也一并按 A/B 判定开门（§36）。
 证据：`docs/acceptance/2026-12-02-rp2040-new-board-issue98-ef874d0.md`。
 
-**踩坑记录：CH343（USB-TTL）插着时板子会"假死"**（2026-12-02）。走 UART0 发 Ctrl-D 后
-板载 CDC 消失、Windows 留下 `VID_0000&PID_0002`（描述符请求失败）、UART0 也静默，各种
-`pnputil` 复位与 DTR/RTS 脉冲都救不回来——看着像固件把芯片挂死。把 CH343 从 USB 拔掉，
-板子立刻恢复正常（Ctrl-D 0.4 s 进 `RPI-RP2`）。**规则：刷机/进 BOOTSEL 前拔掉 UART-TTL
-适配器；不要用它发 Ctrl-D；"板子像死了"先拔适配器再怀疑固件。** 本条上面 2026-11-29 那次
-「Ctrl-D 失效、根因未定位」很可能就是同一个变量。
+**踩坑记录：用过 UART0 之后 Ctrl-D 会把板子挂住**（2026-12-02，issue #98）。现象是
+Ctrl-D 之后 CDC 消失、`RPI-RP2` 不出现、UART0 也静默，Windows 上留一个
+`VID_0000&PID_0002`（描述符请求失败）的设备，`pnputil` 各种复位都救不回来。
+一开始归因成"CH343 插着就会挂"，把 `267790d`..HEAD 之间 8 个提交逐个刷板后**全部
+0.4 s 成功**，才定位到真正的触发条件：**这次上电以来 COM19 有没有被打开过**——
+用 `accept.py` 的姿势（`dtr=True`）读过一行之后再发 Ctrl-D 必挂；没碰过就必成功
+（8 个版本 + HEAD）。也就是说拔适配器只是顺带断电重上电。根因未定（候选：刚用过
+UART0 时 `bootsel_enter_rom()` 走 UART0 阻塞输出分支，而同一段里又
+`usb_cdc_disconnect()` + 复位 USBCTRL，ROM 需要重新枚举），保持 OPEN。
+**规则：刷机前先确保这次上电没用过 UART0；用过就断电重上电或按 BOOTSEL 上电。**
 
 **Ctrl-D 进 BOOTSEL（2026-11-25，板测 PASS）**：以前一直不通，根因是 ROM 的
 `reset_usb_boot()` 走 `watchdog_reboot(wrapper, SRAM_END, 10)`，而本板故意停了
