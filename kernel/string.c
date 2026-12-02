@@ -44,9 +44,12 @@ void *memcpy(void *dst, const void *src, size_t n)
          * core ran on its neighbour's 16 KiB block, and the two cores
          * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
          * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM: M0+ stays byte/word-at-a-time because it was never measured
-         * with it, and i386 has its own reason to keep the simple loop. */
-#if !defined(TOS_ARM_M0P) && !defined(__i386__)
+         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
+         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
+         * memmove flat (1211->1221 ms - it takes the backwards path, which
+         * this block does not cover), and piperace 4 32 x300 clean on both
+         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+#if !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw[0] = sw[0];
             dw[1] = sw[1];
@@ -107,9 +110,12 @@ void *memmove(void *dst, const void *src, size_t n)
          * core ran on its neighbour's 16 KiB block, and the two cores
          * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
          * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM: M0+ stays byte/word-at-a-time because it was never measured
-         * with it, and i386 has its own reason to keep the simple loop. */
-#if !defined(TOS_ARM_M0P) && !defined(__i386__)
+         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
+         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
+         * memmove flat (1211->1221 ms - it takes the backwards path, which
+         * this block does not cover), and piperace 4 32 x300 clean on both
+         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+#if !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw -= 4;
             sw -= 4;
@@ -171,9 +177,12 @@ void *memset(void *dst, int c, size_t n)
          * core ran on its neighbour's 16 KiB block, and the two cores
          * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
          * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM: M0+ stays byte/word-at-a-time because it was never measured
-         * with it, and i386 has its own reason to keep the simple loop. */
-#if !defined(TOS_ARM_M0P) && !defined(__i386__)
+         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
+         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
+         * memmove flat (1211->1221 ms - it takes the backwards path, which
+         * this block does not cover), and piperace 4 32 x300 clean on both
+         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+#if !defined(__i386__)
     while (n >= 4 * sizeof(uintptr_t)) {
         dw[0] = w;
         dw[1] = w;

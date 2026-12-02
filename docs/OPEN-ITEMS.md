@@ -88,6 +88,19 @@ python scripts/rp2040/accept.py --uf2 build/tinyos-rpi-pico.uf2
 USB 证据。证据与镜像 sha：`docs/acceptance/2026-11-25-rp2040-open-items-5260d28.md`。
 原 2026-11-23 的 `NOT RUN` 见 `docs/acceptance/2026-11-23-rp2040-back-in-matrix-1cc53c4.md`。
 
+**2026-12-02 新板复验**（issue #98，Pico `E6609CB2D34AB733`，与本条上面那块不是同一块）：
+`rpi-pico-smp` CDC **30/30**、UART0 **30/30**；`rpi-pico` 单核 CDC **30/30**（UART0 待补）；
+三组 300 轮 `piperace 4 32` soak 全过。`4c5bc5d`/`6ccb223`/`cd3186e`/`3e37e08` 四处在
+RP2040 上补上了证据，M0+ 的四字展开也一并按 A/B 判定开门（§36）。
+证据：`docs/acceptance/2026-12-02-rp2040-new-board-issue98-ef874d0.md`。
+
+**踩坑记录：CH343（USB-TTL）插着时板子会"假死"**（2026-12-02）。走 UART0 发 Ctrl-D 后
+板载 CDC 消失、Windows 留下 `VID_0000&PID_0002`（描述符请求失败）、UART0 也静默，各种
+`pnputil` 复位与 DTR/RTS 脉冲都救不回来——看着像固件把芯片挂死。把 CH343 从 USB 拔掉，
+板子立刻恢复正常（Ctrl-D 0.4 s 进 `RPI-RP2`）。**规则：刷机/进 BOOTSEL 前拔掉 UART-TTL
+适配器；不要用它发 Ctrl-D；"板子像死了"先拔适配器再怀疑固件。** 本条上面 2026-11-29 那次
+「Ctrl-D 失效、根因未定位」很可能就是同一个变量。
+
 **Ctrl-D 进 BOOTSEL（2026-11-25，板测 PASS）**：以前一直不通，根因是 ROM 的
 `reset_usb_boot()` 走 `watchdog_reboot(wrapper, SRAM_END, 10)`，而本板故意停了
 watchdog tick（RP2350 用 REBOOT2，所以那边一直好用）。现在 `clocks_init()` 启动
@@ -1642,6 +1655,20 @@ tosstudio -cli COM26 run "mbench clock"     # atk-dnr2350am-rv32-smp
 i386 保持单字循环。默认 SMP 镜像 `piperace 4 32` 跑到 400 + 300 cycles 全过、
 零 panic 零复位（此前展开版 2–10 轮必崩）。所以展开块本身无问题，§36 的
 2–10 轮复位是每核内核栈顶那个 SMP 缺陷的表现。
+
+**M0+ 也开门了（2026-12-02，issue #98）**：RP2040 板上做了 A/B，`mbench` 每项 64 MiB、
+各 3 次，门关闭那组两个启动会话逐毫秒一致（可重复）：
+
+| 项目 | 门关闭 | 门打开 | 变化 |
+|---|---|---|---|
+| `memcpy` | 836 ms / 78.3 MiB/s | 670 ms / 97.8 MiB/s | **−20% 时间 / +25% 吞吐** |
+| `memset` | 519 ms / 126 MiB/s | 361 ms / 181 MiB/s | **−30% / +44%** |
+| `memmove` | 1211 ms / 54.0 MiB/s | 1221 ms / 53.6 MiB/s | +0.8%（向后路径不吃四字块） |
+| `pipe` 4 MiB | 291 ms / 14.1 MiB/s | 260 ms / 15.8 MiB/s | **−11% / +12%** |
+
+三个 300 轮 soak（SMP 门关闭/门打开、单核门打开）全过，两枚镜像 T3 各 30/30。
+所以 gate 现在是 `#if !defined(__i386__)`：M33 与 M0+ 都吃四字块，只有 i386 保留
+简单循环。证据：`docs/acceptance/2026-12-02-rp2040-new-board-issue98-ef874d0.md` §4。
 
 ### 36.1 第一轮插桩（2026-12-01 晚，`fd51864`）
 
