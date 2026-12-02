@@ -577,7 +577,7 @@ kthreads/mailbox/net 构建后，`goc32` 编出的 `gmail`（mailtest）在 QEMU
 - **MTD / PSRAM**：`plat_block_*` 够用，接第二种存储时再引入；PSRAM 到板后
   先按 §9 的"数据池"形态做，不要直接做成任务窗口；
 - **`connected/disconnected`（`-ENOTCONN`）**：按原话不成立——控制台是 UART+CDC
-  复合体，UART 永远"连着"；状态已经能从 `/proc/cdcfix` 看到。
+  复合体，UART 永远“连着”；状态已经能从 `/proc/cdcstat` 看到。
 
 ## 8. 文档与博客
 
@@ -1646,8 +1646,17 @@ C3 原生 USB 这一路还有一项之前就没验过的：USJ 的 RX 中断、T
 
 复查追加 `29270d9`：共享的 `usj_tx_drain()` 在任务上下文和 IN_EMPTY 中断里都可能
 推进 tail，中断若落在 FIFO 写与 tail 更新之间会重复/跳过字节；现在这段有界循环在
-`plat_irq_save()` 下执行。该提交之后的 B2/B3 需要再跑一次确认（板侧）。
-协议层的 ACK/N 优化仍未动，161 KiB/s 已经够用。
+`plat_irq_save()` 下执行。
+**守卫删除（2026-12-02，`559847b`）**：#100 的板级 A/B 在同一枚 ATK RV32 上
+（`piperace 4 32` ×300，命令走 UART0）给出——守卫开 202 ms / 633 KiB/s，
+默认 175 ms / **729 KiB/s（快 13.4%）**；两组 0 panic / 0 复位，`smpbench` 的
+dual wall 相同，当初要压的 0.15x 双 hart 不对称没有复现。于是
+`cdc_has_reader()`、`g_cdc_fix`、probe 窗口和 `/proc/cdcfix` 全部删除，RV32 的
+ring 与 ARM/RP2040 变成同一个“满丢新”策略。`/proc/cdcstat` 改为
+`pending %u dropped %u`，并且 RV32 的 `usb_cdc_putc` 现在会统计 ring 满导致的
+真实丢弃（此前忽略 `cdc_tx_ring_put` 的返回值，"dropped 0" 不代表没丢）。
+`tud_cdc_tx_complete_cb` 保留一个空的真实定义：Hazard3 上未定义的弱符号会跳成
+自环。RV32 板级复测并入 #102 的最终一轮。
 
 ## 35. RP2350 RV32 的 `uptime` 曾经走 tick（2026-12-01，`e6d2782` 已改，待复测）
 

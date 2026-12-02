@@ -234,6 +234,6 @@ CRLF、超时四类用例）。
    含擦块要 2–5 s——open 后先 settle 1 s，提示符等待给足 8 s。
 5. 停等 + `ACK <seq>` 去重：ACK 丢失时宿主重发，xfer 按重复 seq 重答不重写。
 6. **RP2350 RV32 的 CDC 曾经依赖 DTR**（DTR 低 = 主机不在，生产者直接丢输出）。
-   0.7 起这条守卫默认关闭：DTR 低也能收发，和 ARM 端口一致。旧镜像仍需要
-   DTR，`tosput`/`tosstudio` 对 `2e8a` 会自动拉高，所以工具侧不用改；
-   想对比旧行为可用 `cat /proc/cdcfix`（读一次翻转，默认 0）。
+   0.7 起这条守卫默认关闭，随后已删除（issue #100）：DTR 低也能收发，和 ARM
+   端口一致。旧镜像仍需要 DTR，`tosput`/`tosstudio` 对 `2e8a` 会自动拉高，
+   所以工具侧不用改；`/proc/cdcstat` 现在只剩 `pending`/`dropped`。
