@@ -72,6 +72,26 @@ void usj_init(void)
     mmio_write32(USJ_BASE + USJ_CONF0, conf0);
 }
 
+/* Move up to one packet from the ring into the TX FIFO.  Both the interrupt
+ * handler and usj_putc() use this, so a byte queued from task context (or
+ * from the RX trap, where the trap handler drains and acks *before* echo is
+ * produced) reaches the FIFO even if the IN_EMPTY latch was cleared in the
+ * meantime.  Returns the number of bytes committed. */
+static unsigned usj_tx_drain(void)
+{
+    unsigned n = 0;
+
+    while (tx_tail != tx_head && n < USJ_PACKET &&
+           (mmio_read32(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
+        mmio_write32(USJ_BASE + USJ_EP1, (uint32_t)(uint8_t)txq[tx_tail]);
+        tx_tail = (tx_tail + 1) & USJ_TXQ_MASK;
+        n++;
+    }
+    if (n > 0)
+        mmio_write32(USJ_BASE + USJ_EP1_CONF, USJ_WR_DONE);
+    return n;
+}
+
 /* Queue one byte.  Never blocks: when the host is absent (or slower than
  * the program) the ring fills and the byte is dropped, the same trade the
  * UART transmitter makes when it is full.  Called from task context and
@@ -88,11 +108,18 @@ void usj_putc(char c)
     __sync_synchronize();             /* byte visible before the index */
     tx_head = next;
 
-    /* Ask for a transmit interrupt.  IN_EMPTY is a level ("the FIFO is
-     * free"), so enabling it while the FIFO is empty fires at once; the
-     * handler fills a packet and switches it off again when the ring runs
-     * dry.  With no host the FIFO never frees, no interrupt arrives, and
-     * nothing spins. */
+    /* Do not rely solely on IN_EMPTY to wake up.  SERIAL_IN_EMPTY is
+     * latched when the host takes a packet; on the RX path the trap handler
+     * drains and acks the source *before* console_echo_tick() produces the
+     * echo byte, so a clear in that window loses the only wake-up and the
+     * byte waits in the ring until an unrelated command interrupts again -
+     * measured as every second console command returning zero bytes.  Push
+     * the first packet synchronously here (bounded, never waits for the
+     * host); IN_EMPTY still drives any packets beyond the first. */
+    usj_tx_drain();
+
+    /* Ask for a transmit interrupt for the rest.  With no host the FIFO
+     * never frees, no interrupt arrives, and nothing spins. */
     mmio_write32(USJ_BASE + USJ_INT_ENA, USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY);
 }
 
@@ -132,16 +159,7 @@ void usj_irq_init(void)
  * drain and this write re-latches the bit and fires again. */
 void usj_irq_service(void)
 {
-    unsigned n = 0;
-
-    while (tx_tail != tx_head && n < USJ_PACKET &&
-           (mmio_read32(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
-        mmio_write32(USJ_BASE + USJ_EP1, (uint32_t)(uint8_t)txq[tx_tail]);
-        tx_tail = (tx_tail + 1) & USJ_TXQ_MASK;
-        n++;
-    }
-    if (n > 0)
-        mmio_write32(USJ_BASE + USJ_EP1_CONF, USJ_WR_DONE);
+    usj_tx_drain();
 
     /* Ring empty: stop asking for transmit interrupts.  Leaving the bit
      * on would re-enter this handler for every idle USB frame. */
