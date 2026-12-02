@@ -63,5 +63,10 @@ int  plat_console_can_take(int need);
  * Bounded for the same reason as putc(). */
 void plat_console_flush(void);
 int  plat_console_getchar(void);      /* -1 when no input is pending */
+/* Change the UART console rate (ioctl CONSOLE_OP_BAUD).  The caller writes
+ * its acknowledgement before this runs; the board waits for the
+ * transmitter to empty and re-divides.  -1 means this port cannot (the
+ * weak default), so a console on QEMU/x86 answers the ioctl cleanly. */
+int  plat_console_set_baud(uint32_t baud);
 
 #endif /* TINYOS_PLAT_CONSOLE_H */

@@ -310,6 +310,8 @@ int process_ioctl(int fd, int cmd, int arg)
     if (!current)
         return -1;
     f = fd_slot(current, fd);
+    if (f && f->type == FD_CONSOLE && cmd == CONSOLE_OP_BAUD)
+        return plat_console_set_baud((uint32_t)arg);
     if (!f || f->type != FD_CHRDEV || !f->u.chr.dev->ops->ioctl)
         return -1;
     return f->u.chr.dev->ops->ioctl(f->u.chr.devpriv, cmd, arg);

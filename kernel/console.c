@@ -124,6 +124,15 @@ void console_shutdown(void)
     plat_irq_disable();
 }
 
+/* A port that can reprogram its UART overrides this; every other one (QEMU's
+ * 16550, x86, a board whose console is USB only) answers -1 and the caller
+ * reports it. */
+__attribute__((weak)) int plat_console_set_baud(uint32_t baud)
+{
+    (void)baud;
+    return -1;
+}
+
 /* Show a keystroke, on its own line if a program has one open.
  *
  * Echo is queued, not written through.  tty_poll() runs inside an interrupt

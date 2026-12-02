@@ -935,6 +935,25 @@ static void uart_init(void)
                              RP_UART_CR_TXE | RP_UART_CR_RXE);
 }
 
+/* ioctl(CONSOLE_OP_BAUD): re-divide the PL011 after the ack is out.  RX is
+ * still tick-polled (32-byte FIFO), so above ~230400 input can overrun; the
+ * caller is expected to know that. */
+int plat_console_set_baud(uint32_t baud)
+{
+    uint32_t div;
+
+    if (baud < 1200u || baud > 3000000u)
+        return -1;
+    for (uint32_t i = 0; i < 1000000u; i++) {
+        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_BUSY))
+            break;
+    }
+    div = (8u * g_clk_hz / baud) + 1u;
+    mmio_write32(RP_UART_IBRD, div >> 7);
+    mmio_write32(RP_UART_FBRD, (div & 0x7fu) >> 1);
+    return (int)baud;
+}
+
 /* The console UART's live programming, for /proc/uart0.  Twelve words:
  * CR, FR, IBRD, FBRD, LCR_H, GPIO0_CTRL, PAD0, GPIO1_CTRL, PAD1,
  * CLK_PERI_CTRL, CLK_PERI_DIV, RESETS RESET_DONE.

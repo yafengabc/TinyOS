@@ -792,6 +792,23 @@ static int run_command(char *s)
                 cannot_open(name);
             last_status = r < 0 ? 1 : r;
         }
+    } else if (!strcmp(args[0], "baud")) {
+        if (ac != 2) {
+            puts("usage: baud <rate>\n");
+            last_status = 1;
+        } else {
+            int rate = atoi(args[1]);
+
+            /* The ack goes out at the current rate.  The host switches after
+             * this line; a reset returns to the build-time default. */
+            printf("BAUD %d\n", rate);
+            if (ioctl(1, CONSOLE_OP_BAUD, rate) < 0) {
+                puts("baud: this console cannot change rate\n");
+                last_status = 1;
+            } else {
+                last_status = 0;
+            }
+        }
     } else if (!strcmp(args[0], "run")) {
         if (ac < 2)
             puts("usage: run <program> [args...]\n");

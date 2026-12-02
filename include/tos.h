@@ -34,6 +34,12 @@
 #define SYS_PIPE     28  /* pipe(int fds[2]) -> 0 or -1          */
 #define SYS_DUP2     29  /* dup2(old, new) -> new or -1          */
 #define SYS_IOCTL    30  /* ioctl(fd, cmd, arg) -> depends on cmd */
+
+/* ioctl on a console fd (0/1/2): change the UART console rate.  Print an
+ * ack at the old rate first (the `baud` builtin does), switch the host
+ * after that line; a reset returns to the build-time default (uart_baud).
+ * Returns the applied rate, -1 when the port cannot change it. */
+#define CONSOLE_OP_BAUD 1
 #define SYS_UNLINK   31  /* unlink(path) -> 0 or -1             */
 #define SYS_HIST     32  /* hist(op, idx, buf, cap) -> depends   */
 #define SYS_LSEEK    33  /* lseek(fd, off, whence) -> new pos    */

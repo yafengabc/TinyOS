@@ -891,6 +891,27 @@ static void uart_set_baud(uint32_t apb, uint32_t baud)
     mmio_write32(UART0_BASE + UART_CLKDIV_REG, reg);
 }
 
+/* ioctl(CONSOLE_OP_BAUD): the shell prints its ack at the old rate, then
+ * this drains the transmitter and re-divides.  APB is fixed at 80 MHz after
+ * plat_clock_init() and UART0 was moved onto it there. */
+int plat_console_set_baud(uint32_t baud)
+{
+    if (baud < 1200u || baud > 6000000u)
+        return -1;
+    plat_console_flush();
+    {
+        /* The FIFO count does not include the shift register: one character
+         * at 115200 is 87 us, so wait two milliseconds before re-dividing,
+         * or the ack's last byte is cut in half. */
+        uint32_t t = plat_uptime_ms();
+
+        while ((uint32_t)(plat_uptime_ms() - t) < 2u)
+            ;
+    }
+    uart_set_baud(apb_hz, baud);
+    return (int)baud;
+}
+
 /* UART_SCLK_SEL values (soc_periph_uart_clk_src_legacy_t): 1 = APB,
  * 2 = RC_FAST (~17.5 MHz), 3 = XTAL (40 MHz).  The ROM console runs on
  * XTAL, so its divisor survives an APB change; only an APB-clocked console
