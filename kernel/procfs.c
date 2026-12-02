@@ -36,12 +36,14 @@ struct pfile {
 
 extern char __bss_end[];
 
-/* Run-time A/B switch for the CDC no-reader backlog fix.  Defined here (a
+/* Run-time A/B switch for the CDC no-reader backlog guard.  Defined here (a
  * file every target links) rather than in the board driver so the RV32-only
- * USB code can reference it without weak symbols.  /proc/cdcfix flips it on
- * each read; g_cdc_diag is filled in by the CDC driver on boards that have
- * one and stays all-zero elsewhere. */
-volatile uint32_t g_cdc_fix = 1;
+ * USB code can reference it without weak symbols.  Off by default: the
+ * console must not depend on DTR (the ARM port never did).  /proc/cdcfix
+ * flips it on each read, which is the A/B: 0 = plain bounded ring (default),
+ * 1 = drop at the producer when no host is reading.  g_cdc_diag is filled in
+ * by the CDC driver on boards that have one and stays all-zero elsewhere. */
+volatile uint32_t g_cdc_fix = 0;
 volatile uint32_t g_cdc_diag[6];
 
 /* Filled in by the CDC driver's usb_cdc_init(); see /proc/usbboot. */

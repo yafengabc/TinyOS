@@ -192,33 +192,30 @@ static volatile uint8_t  g_tx_ring[USB_TX_RING];
 static volatile uint32_t g_tx_head;
 static volatile uint32_t g_tx_tail;
 
-/* ---- no-host-reader backlog guard ---------------------------------------
+/* ---- optional no-host-reader backlog guard ------------------------------
  *
- * A configured CDC device whose bulk IN transfer is never completed means
- * nobody on the host is draining the endpoint.  TinyUSB copes with that on
- * its own: SET_CONTROL_LINE_STATE clears DTR and makes tx_ff overwritable
- * (cdc_device.c:418), i.e. old bytes are discarded when the FIFO fills.
- * Our 1024-byte ring defeated that: usb_tx_drain() used to stop as soon as
- * write_available() hit zero, so a full FIFO parked *all* newer output in
- * the ring, and every 1 ms poll re-attempted the same drain + flush against
- * a permanently pending xfer.  On this port that work is CPU0-only and has
- * no USB IRQ to share it, which is what made the two harts asymmetric.
+ * OFF by default, on purpose: the console must never depend on DTR.  The
+ * ARM port never did, and a CDC port that goes silent because a tool opened
+ * it with DTR low is exactly the ISA-dependent surprise this project tries
+ * not to ship.  The ring below is therefore a bounded drop buffer, like the
+ * one in drivers/usb/rp2350: usb_cdc_putc appends while there is room and
+ * drops when full, so the host sees the same behaviour on both RP2350 ports.
  *
- * Rule: there is a reader if DTR is asserted or a bulk IN completed recently
- * (the latter covers usbser.sys reading with DTR held low).  With no reader,
- * output is dropped at the producer, except for one probe byte every
- * CDC_PROBE_MS.  The probe is what lets a terminal that appears later bring
- * the path back - without it the FIFO would stay empty forever and no
- * completion could ever clear the state.  No ring is accumulated, so the
- * endpoint never ends up with a permanently pending full xfer.
+ * Why the guard exists at all: a configured CDC device whose bulk IN transfer
+ * is never completed means nobody on the host is draining the endpoint.
+ * TinyUSB discards old bytes when its FIFO fills (tx_ff is overwritable), but
+ * our 1024-byte ring used to park everything newer behind a full FIFO, and
+ * the 1 ms poll re-attempted the same drain + flush against a permanently
+ * pending xfer.  On this port that work is CPU0-only, which is what made the
+ * two harts asymmetric (smpbench swung 0.15x in both directions).
  *
- * Everything here lives on the producer side (usb_cdc_putc).  The 1 ms
- * usb_cdc_poll()/usb_tx_drain() path is left alone: adding even a handful
- * of instructions there changed smpbench by 0.15x in both directions
- * during the A/B runs, which would fake any performance result.
- *
- * g_cdc_fix (kernel/procfs.c, flipped by /proc/cdcfix) is a run-time A/B
- * switch so fix=0 and fix=1 can be compared within one firmware image. */
+ * `/proc/cdcfix` (g_cdc_fix, flipped on each read) re-enables the guard for
+ * an A/B on hardware: with it on, there is a reader only if DTR is asserted
+ * or a bulk IN completed within CDC_AGE_MS, and output is dropped at the
+ * producer with one probe byte every CDC_PROBE_MS so a terminal that appears
+ * later can re-arm the path.  Keep the default off unless a board run shows
+ * the guard is needed for throughput; even then the fix belongs in the ring
+ * policy, not in a DTR requirement. */
 #define CDC_AGE_MS      200u
 #define CDC_PROBE_MS    100u
 
@@ -744,10 +741,12 @@ void usb_cdc_putc(char c)
         g_cdc_diag[4] = cdc_idle_ms();     /* ms since last IN completion   */
         g_cdc_diag[5] = tud_cdc_get_line_state();
 
-        /* Drop console output while no host is reading; the UART mirror has
-         * already been written by plat_console_putc().  Admit one byte per
-         * probe interval so a terminal that appears can complete an IN
-         * transfer and re-arm the path. */
+        /* Opt-in guard (`/proc/cdcfix`): drop console output while no host
+         * is reading; the UART mirror has already been written by
+         * plat_console_putc().  Admit one byte per probe interval so a
+         * terminal that appears can complete an IN transfer and re-arm the
+         * path.  Default off - see the block comment above: the console
+         * must not depend on DTR. */
         if (now - g_putc_probe_ms < CDC_PROBE_MS)
             drop = 1;
         else {

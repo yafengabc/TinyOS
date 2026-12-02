@@ -95,6 +95,10 @@ Hazard3 镜像的启动标记和 ARM 不同：`[A]` 打印的是时钟快照（F
 ## 控制台与外设
 
 - USB CDC（`2e8a:000a`）+ UART0（GP0/GP1，115200 8N1），两路都是控制台。
+- CDC **不依赖 DTR**（0.7 起）：DTR 低也照常输出，和 ARM 端口一致；`tosput`/
+  `tosstudio` 对 `2e8a` 仍会主动拉高 DTR（兼容旧镜像）。`cat /proc/cdcfix`
+  可以临时打开旧的“无 reader 就丢”逻辑做 A/B（默认 0，见
+  `drivers/usb/rp2350rv/usb_cdc.c` 的注释）。
 - 基线没有 LED/按键（设备表为空）；`/dev/led0`、`/dev/key0` 不存在。内核心跳仍写死
   **GP3**，没接 LED 的板子上看不到。
 - `gpio`/`spi`/`i2c`/`pwm`/`dma`/`pio` 用户命令随镜像编译；`cat /proc/dev` 看设备表，
