@@ -1170,6 +1170,11 @@ func (b *Builder) buildKernel() error {
 		}
 	}
 
+	// The RP2 CDC console ports share the TX ring in drivers/usb/, so that
+	// directory is on the include path for every target (the header is only
+	// included by the RP2 boards).
+	incs = append(incs, filepath.Join(b.Root, "drivers", "usb"))
+
 	// The RP2350 console is a TinyUSB CDC-ACM device (drivers/usb/rp2350/tusb_shim.c).
 	// third_party/tinyusb holds a trimmed upstream tree - device stack, CDC
 	// class, RP2040 controller port - and port_rp2/ is the pico-sdk facade

@@ -39,6 +39,11 @@ var hostHarnesses = []hostHarness{
 		shim: map[string]string{"types.h": "#include <stdint.h>\n#include <stddef.h>\n"},
 	},
 	{
+		// Header-only: the one TX ring the three RP2 CDC console ports share.
+		name: "cdc_ring_harness.c",
+		hdrs: []string{"drivers/usb/cdc_tx_ring.h"},
+	},
+	{
 		// The panel text layer: tab expansion, wrapping, scrolling and the
 		// last-column TAB that lived forever on the ATK board (5260d28).
 		// Painting is deferred now (putc marks dirty rows, screen_flush
