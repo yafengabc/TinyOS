@@ -873,13 +873,18 @@ uint32_t plat_apb_hz(void)
 /* CLKDIV = int<<0 | frac<<20; the fraction is 1/16ths, so the exact divisor
  * is (apb*16)/baud with the low four bits becoming the fraction.  Only the
  * two fields are written - the rest of the register is reserved. */
-#define UART_CLKDIV_M         0x00F00FFFu
 
 static void uart_set_baud(uint32_t apb, uint32_t baud)
 {
+    /* CLKDIV packs the integer divisor in [11:0] and the 1/16 fraction in
+     * [19:16]; the usual formula gives them packed as int<<4 | frac, so the
+     * two halves must be split.  Writing the packed value (what this did
+     * before) put the fraction bits into the integer field - harmless only
+     * because the ROM's XTAL clock meant this function was never called. */
     uint32_t div = (apb << 4) / baud;
+    uint32_t reg = ((div >> 4) & 0x0FFFu) | ((div & 0xFu) << 16);
 
-    mmio_write32(UART0_BASE + UART_CLKDIV_REG, div & UART_CLKDIV_M);
+    mmio_write32(UART0_BASE + UART_CLKDIV_REG, reg);
 }
 
 /* UART_SCLK_SEL values (soc_periph_uart_clk_src_legacy_t): 1 = APB,
@@ -955,9 +960,17 @@ static void plat_clock_init(void)
      * which one the core actually got. */
     cpu_hz = 80000000u;
 
-    /* 7. The console: only an APB-clocked UART needs a new divisor. */
-    if (((clkconf >> UART_SCLK_SEL_S) & 3u) == UART_SCLK_APB)
-        uart_set_baud(apb_hz, UART_BAUD);
+    /* 7. The console: move UART0 onto APB before programming the divisor.
+     * The ROM leaves it on XTAL (or RC_FAST), so a divisor written for APB
+     * would mean a different rate - and the old code only re-divided when
+     * the source already was APB, which silently kept the ROM's 115200.  APB
+     * is the clock this driver owns (80 MHz at either CPU divider), so the
+     * rate is deterministic from here on.  At the default 115200 this
+     * reproduces the ROM's rate; a 2 M experiment needs the explicit mux. */
+    mmio_write32(UART0_BASE + UART_CLK_CONF_REG,
+                 (clkconf & ~(3u << UART_SCLK_SEL_S)) |
+                 (UART_SCLK_APB << UART_SCLK_SEL_S));
+    uart_set_baud(apb_hz, UART_BAUD);
 
     /* The divider write is only trustworthy after a readback: a wrong
      * register offset once left it at PLL/6 (80 MHz) while this line
