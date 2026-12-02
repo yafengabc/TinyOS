@@ -31,6 +31,7 @@
 #include "arm_memmap.h"
 #include "scs.h"
 #include "usb_cdc.h"
+#include "cdc_tx_ring.h"
 #include "cpu.h"
 
 #include "tusb.h"
@@ -654,31 +655,20 @@ static void usb_rxq_fill(void)
  * 1 KiB covers a burst like `help` while the pump is between passes.  A full
  * ring drops the byte (the console contract), and a caller that must not lose
  * output gets a short write() from usb_cdc_tx_room() and retries. */
-#define USB_TX_Q 1024
-static volatile int      tx_lock;
-static volatile uint8_t  usb_txq[USB_TX_Q];
-static volatile uint16_t usb_txq_head, usb_txq_tail;
+static volatile int       tx_lock;
+static struct cdc_tx_ring tx_ring;
 
-/* 1 = stored, 0 = the ring is full.  Caller holds tx_lock. */
+/* The ring lives in drivers/usb/cdc_tx_ring.h so the RP2 ports cannot grow
+ * different occupancy rules again; the depth is one reserved slot less than
+ * CDC_TX_RING_BYTES, and the byte store is fenced before the head publish. */
 static int usb_txq_put(uint8_t c)
 {
-    uint16_t h = usb_txq_head;
-    uint16_t n = (uint16_t)((h + 1u) % USB_TX_Q);
-
-    if (n == usb_txq_tail)
-        return 0;
-    usb_txq[h] = c;
-    __asm__ volatile("dmb" ::: "memory");   /* the byte before the head */
-    usb_txq_head = n;
-    return 1;
+    return cdc_tx_ring_put(&tx_ring, c);
 }
 
 static int usb_txq_room(void)
 {
-    uint16_t h = usb_txq_head, t = usb_txq_tail;
-
-    return (int)((USB_TX_Q - 1u) -
-                 (uint16_t)((h + USB_TX_Q - t) % USB_TX_Q));
+    return (int)cdc_tx_ring_room(&tx_ring);
 }
 
 /* Move queued bytes into TinyUSB.  The USB lock is held (core 0); tx_lock is
@@ -690,14 +680,16 @@ static void usb_txq_drain(void)
     uint32_t irq = plat_irq_save();
 
     plat_spin_acquire(&tx_lock);
-    while (usb_txq_tail != usb_txq_head) {
+    while (cdc_tx_ring_count(&tx_ring) != 0) {
+        uint8_t c;
+
         if (!tud_cdc_write_available()) {
             tud_cdc_write_flush();
             if (!tud_cdc_write_available())
                 break;                      /* host behind: keep the rest */
         }
-        tud_cdc_write_char((char)usb_txq[usb_txq_tail]);
-        usb_txq_tail = (uint16_t)((usb_txq_tail + 1u) % USB_TX_Q);
+        cdc_tx_ring_pop(&tx_ring, &c);
+        tud_cdc_write_char((char)c);
         moved++;
     }
     plat_spin_release(&tx_lock);
