@@ -89,7 +89,8 @@ USB 证据。证据与镜像 sha：`docs/acceptance/2026-11-25-rp2040-open-items
 原 2026-11-23 的 `NOT RUN` 见 `docs/acceptance/2026-11-23-rp2040-back-in-matrix-1cc53c4.md`。
 
 **2026-12-02 新板复验**（issue #98，Pico `E6609CB2D34AB733`，与本条上面那块不是同一块）：
-`rpi-pico-smp` CDC **30/30**、UART0 **30/30**；`rpi-pico` 单核 CDC **30/30**（UART0 待补）；
+`rpi-pico-smp` CDC **30/30**、UART0 **30/30**；`rpi-pico` 单核 CDC **30/30**、UART0
+**30/30**（`fault isolation` PASS）；
 三组 300 轮 `piperace 4 32` soak 全过。`4c5bc5d`/`6ccb223`/`cd3186e`/`3e37e08` 四处在
 RP2040 上补上了证据，M0+ 的四字展开也一并按 A/B 判定开门（§36）。
 证据：`docs/acceptance/2026-12-02-rp2040-new-board-issue98-ef874d0.md`。
