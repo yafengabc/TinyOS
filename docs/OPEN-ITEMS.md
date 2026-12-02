@@ -104,6 +104,9 @@ Ctrl-D 之后 CDC 消失、`RPI-RP2` 不出现、UART0 也静默，Windows 上�
 （8 个版本 + HEAD）。也就是说拔适配器只是顺带断电重上电。根因未定（候选：刚用过
 UART0 时 `bootsel_enter_rom()` 走 UART0 阻塞输出分支，而同一段里又
 `usb_cdc_disconnect()` + 复位 USBCTRL，ROM 需要重新枚举），保持 OPEN。
+`267790d`（11-29 那次修复，Ctrl-D 第一次确认可用）单独构建刷入后**同样复现**：
+没碰 COM19 就 0.4 s 进 BOOTSEL，碰过一次再发 Ctrl-D 就挂。所以这不是 `267790d..HEAD`
+的回归，也不是 2026-12-02 那轮改动的回归——它是 Ctrl-D 实现自 11-29 起就有的行为。
 **规则：刷机前先确保这次上电没用过 UART0；用过就断电重上电或按 BOOTSEL 上电。**
 
 **Ctrl-D 进 BOOTSEL（2026-11-25，板测 PASS）**：以前一直不通，根因是 ROM 的
