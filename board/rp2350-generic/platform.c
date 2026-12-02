@@ -554,7 +554,11 @@ static void panic_poll_uart(void)
 
 /* ---- console: UART0 ----------------------------------------------------- */
 
+#ifndef TOS_UART_BAUD
 #define UART_BAUD 115200u
+#else
+#define UART_BAUD ((uint32_t)TOS_UART_BAUD)
+#endif
 /* ATK-DNRP2350AM (the board on the bench): the user LED is on GPIO3 and
  * is wired for sink current, i.e. LOW turns it ON.  GPIO25 - the Pico 2
  * convention - has no LED on this board at all. */

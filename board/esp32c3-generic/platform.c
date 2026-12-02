@@ -863,7 +863,11 @@ uint32_t plat_block_count(void)
 #define UART_CLKDIV_REG       0x14u
 #define UART_CLK_CONF_REG     0x78u
 #define UART_SCLK_SEL_S       20
+#ifndef TOS_UART_BAUD
 #define UART_BAUD             115200u
+#else
+#define UART_BAUD ((uint32_t)TOS_UART_BAUD)
+#endif
 
 uint32_t plat_apb_hz(void)
 {

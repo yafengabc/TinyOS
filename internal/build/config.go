@@ -69,6 +69,11 @@ type Config struct {
 	// USB stage lines, the CDC configuration notices).  On by default: it is
 	// how a board that dies before the shell is diagnosed from a capture.
 	BootTrace bool // boot-progress traces on the console
+	// UARTBaud is the console UART0 rate (uart_baud).  115200 is the ROM's
+	// rate and every tool's default; the board must be built with the same
+	// value the host opens.  RP2350/RP2040 poll RX from the tick, so above
+	// ~230400 input can overrun there; the C3 has an RX interrupt.
+	UARTBaud int
 	// Mailbox is the global 4 x 256 B message pool (SYS_MSG_SEND/RECV).
 	// Off by default: the code and the 1 KiB pool are only in the image when
 	// a config asks for them.
@@ -112,6 +117,7 @@ func LoadConfig(path string) (*Config, error) {
 		DevNodes:      true,
 		Panel:         true,
 		BootTrace:     true,
+		UARTBaud:      115200,
 	}
 	if s := sections["build"]; s != nil {
 		bad := func(key string, err error) error {
@@ -169,6 +175,13 @@ func LoadConfig(path string) (*Config, error) {
 			if c.BootTrace, err = parseOnOff(raw); err != nil {
 				return nil, bad("boot_trace", err)
 			}
+		}
+		if raw, ok := s["uart_baud"]; ok {
+			n, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || n < 1200 || n > 6000000 {
+				return nil, bad("uart_baud", fmt.Errorf("must be 1200..6000000 (got %q)", raw))
+			}
+			c.UARTBaud = n
 		}
 		if raw, ok := s["panel"]; ok {
 			if c.Panel, err = parseOnOff(raw); err != nil {
@@ -454,6 +467,10 @@ func (b *Builder) ApplyConfig(c *Config) error {
 	b.Panel = c.Panel
 	b.FSReadOnly = c.FSReadOnly
 	b.BootTrace = c.BootTrace
+	b.UARTBaud = c.UARTBaud
+	if b.UARTBaud == 0 {
+		b.UARTBaud = 115200
+	}
 	b.Mailbox = c.Mailbox
 	b.ensureDriverDirs()
 	for _, d := range c.Drivers {

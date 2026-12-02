@@ -46,6 +46,7 @@ type State struct {
 	Panel         bool
 	FSReadOnly    bool
 	BootTrace     bool
+	UARTBaud      int
 	Mailbox       bool
 	WiFiLibDir    string
 	WiFiLDScript  string
@@ -69,6 +70,7 @@ func Load(c *build.Config, path string) *State {
 		DevNodes:      true,
 		Panel:         true,
 		BootTrace:     true,
+		UARTBaud:      115200,
 	}
 	if c == nil {
 		return s
@@ -93,6 +95,10 @@ func Load(c *build.Config, path string) *State {
 	s.Panel = c.Panel
 	s.FSReadOnly = c.FSReadOnly
 	s.BootTrace = c.BootTrace
+	s.UARTBaud = c.UARTBaud
+	if s.UARTBaud == 0 {
+		s.UARTBaud = 115200
+	}
 	s.Mailbox = c.Mailbox
 	s.WiFiLibDir = c.WiFiLibDir
 	s.WiFiLDScript = c.WiFiLDScript
@@ -330,6 +336,9 @@ func (s *State) Render() string {
 	}
 	if !s.BootTrace {
 		b.WriteString("boot_trace = 0\n")
+	}
+	if s.UARTBaud != 115200 && s.UARTBaud > 0 {
+		b.WriteString(fmt.Sprintf("uart_baud = %d\n", s.UARTBaud))
 	}
 	if s.Mailbox {
 		b.WriteString("mailbox = 1\n")

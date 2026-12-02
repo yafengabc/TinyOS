@@ -439,7 +439,11 @@ static void rom_reboot_normal(void)
 
 /* ---- console: UART0 ---------------------------------------------------- */
 
+#ifndef TOS_UART_BAUD
 #define UART_BAUD 115200u
+#else
+#define UART_BAUD ((uint32_t)TOS_UART_BAUD)
+#endif
 
 /* clk_sys as measured after the PLL switch.  The UART divisor and the
  * machine-timer interval both come from here, never from a constant, so a

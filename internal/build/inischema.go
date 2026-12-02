@@ -63,6 +63,7 @@ var configSchema = iniSchema{
 			"xip_code_offset": true, "xip_map_base": true,
 			"hist": true, "proc_lite": true, "devnodes": true,
 			"boot_trace": true, "panel": true, "fs_ro": true, "mailbox": true,
+			"uart_baud": true,
 			"features": true,
 		},
 		// Keyed by driver group ("wifi = drivers/wifi/esp32c3"); the value,

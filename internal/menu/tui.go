@@ -229,6 +229,7 @@ func (a *app) kernelPage() page {
 		48 << 10, 64 << 10, 80 << 10, 96 << 10, 128 << 10, 192 << 10, 256 << 10}
 	stacks := []int{0, 8 << 10, 16 << 10, 32 << 10}
 	procs := []int{0, 4, 6, 8, 12, 16}
+	bauds := []int{115200, 230400, 460800, 921600, 1000000, 2000000}
 	opts := []string{"", "-O2", "-Oz", "-Os", "-Og"}
 	hists := []int{0, 256, 512, 1024}
 
@@ -270,6 +271,19 @@ func (a *app) kernelPage() page {
 				act:  cycleInt(procs, func() int { return a.st.MaxProcs }, func(v int) { a.st.MaxProcs = v; a.dirty = true }),
 				live: func() bool { return true },
 				help: "Process table slots (TOS_MAX_PROCS).  sizeof(proc_t) is 856 B on the C3 (measured: fds[12] 432, saved trap frame 144, cwd 64), so 8 slots cost 6.8 KiB of .bss and 4 cost 3.4 KiB; 4 is the floor for a shell plus one child, 8 leaves room for a few background tasks.",
+			},
+			{
+				label: "Console baud", kind: kChoice,
+				text: func() string {
+					if a.st.UARTBaud == 0 || a.st.UARTBaud == 115200 {
+						return "115200 (default)"
+					}
+					return fmt.Sprintf("%d", a.st.UARTBaud)
+				},
+				act: cycleInt(bauds, func() int { return a.st.UARTBaud },
+					func(v int) { a.st.UARTBaud = v; a.dirty = true }),
+				live: func() bool { return true },
+				help: "Console UART0 rate (uart_baud).  115200 is the ROM and tool default; the host tools and test scripts must open the same rate.  RP2350/RP2040 poll RX from the tick (32-byte FIFO), so above ~230400 input can overrun; the C3 has an RX interrupt and was tested at 2 Mbaud.",
 			},
 			{
 				label: "Optimisation", kind: kChoice,

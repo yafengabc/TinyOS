@@ -328,6 +328,7 @@ type Builder struct {
 	Panel      bool
 	FSReadOnly bool
 	BootTrace  bool
+	UARTBaud   int
 	Mailbox    bool
 
 	mu sync.Mutex
@@ -366,6 +367,7 @@ func New(root string) *Builder {
 		// ApplyConfig() - the markers were silently compiled out of every
 		// default build until the ATK acceptance table noticed.
 		BootTrace: true,
+		UARTBaud:  115200,
 	}
 }
 
@@ -1276,6 +1278,7 @@ func (b *Builder) buildKernel() error {
 		fmt.Sprintf("-DTOS_PERIPH=%d", boolInt(b.DevNodes)),
 		fmt.Sprintf("-DTOS_PANEL=%d", boolInt(b.Panel)),
 		fmt.Sprintf("-DTOS_BOOT_TRACE=%d", boolInt(b.BootTrace)),
+		fmt.Sprintf("-DTOS_UART_BAUD=%d", b.UARTBaud),
 		// One switch for "make this image explain itself": the boot-progress
 		// lines above and the TOS_DIAG wedge reporting are the same decision
 		// (bring-up/debug build vs quiet production build), so they share
