@@ -36,14 +36,9 @@ struct pfile {
 
 extern char __bss_end[];
 
-/* Run-time A/B switch for the CDC no-reader backlog guard.  Defined here (a
- * file every target links) rather than in the board driver so the RV32-only
- * USB code can reference it without weak symbols.  Off by default: the
- * console must not depend on DTR (the ARM port never did).  /proc/cdcfix
- * flips it on each read, which is the A/B: 0 = plain bounded ring (default),
- * 1 = drop at the producer when no host is reading.  g_cdc_diag is filled in
- * by the CDC driver on boards that have one and stays all-zero elsewhere. */
-volatile uint32_t g_cdc_fix = 0;
+/* CDC console counters: [1] = bytes queued in the TX ring right now, [2] =
+ * bytes a full ring dropped.  Filled in by the USB CDC driver on boards that
+ * have one and left zero elsewhere; /proc/cdcstat prints them. */
 volatile uint32_t g_cdc_diag[6];
 
 /* Filled in by the CDC driver's usb_cdc_init(); see /proc/usbboot. */
@@ -164,27 +159,12 @@ static uint32_t fmt_ktask(char *b, uint32_t cap)
 
 static uint32_t fmt_cdc_state(char *b, uint32_t cap)
 {
-    return put(b, cap, 0,
-               "cdcfix %u no_reader %u pending %u dropped %u probes %u idle_ms %u line %u\n",
-               g_cdc_fix, g_cdc_diag[0], g_cdc_diag[1], g_cdc_diag[2],
-               g_cdc_diag[3], g_cdc_diag[4], g_cdc_diag[5]);
+    return put(b, cap, 0, "pending %u dropped %u\n",
+               g_cdc_diag[1], g_cdc_diag[2]);
 }
 
 static uint32_t fmt_cdcstat(char *b, uint32_t cap)
 {
-    return fmt_cdc_state(b, cap);
-}
-
-/* Reading this node flips the CDC fix and reports the state *after* the
- * flip, so one firmware image can compare fix=0 and fix=1 back to back
- * without a rebuild (rebuilding this path perturbs the 1 ms USB phase). */
-static uint32_t fmt_cdcfix(char *b, uint32_t cap)
-{
-    uint32_t irq = plat_irq_save();
-
-    g_cdc_fix = !g_cdc_fix;
-    plat_irq_restore(irq);
-
     return fmt_cdc_state(b, cap);
 }
 
@@ -466,8 +446,6 @@ static int proc_open(const dev_t *d, void **priv)
 
     if (!strcmp(d->name, "proc/uptime"))
         n = fmt_uptime(b, PROC_CAP);
-    else if (!strcmp(d->name, "proc/cdcfix"))
-        n = fmt_cdcfix(b, PROC_CAP);
     else if (!strcmp(d->name, "proc/cdcstat"))
         n = fmt_cdcstat(b, PROC_CAP);
 #ifdef PROC_KTASK_NODE
@@ -560,7 +538,6 @@ static const struct dev_ops proc_ops = {
 void procfs_init(void)
 {
     devfs_register("proc/uptime", &proc_ops, NULL);
-    devfs_register("proc/cdcfix", &proc_ops, NULL);
     devfs_register("proc/cdcstat", &proc_ops, NULL);
     devfs_register("proc/ps",     &proc_ops, NULL);
     devfs_register("proc/threads", &proc_ops, NULL);

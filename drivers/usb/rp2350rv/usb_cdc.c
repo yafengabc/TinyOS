@@ -189,58 +189,19 @@ static uint32_t g_ss_retrig;    /* ... and after the pull-up retrigger    */
 static volatile int       g_tx_lock;
 static struct cdc_tx_ring g_tx_ring;
 
-/* ---- optional no-host-reader backlog guard ------------------------------
- *
- * OFF by default, on purpose: the console must never depend on DTR.  The
- * ARM port never did, and a CDC port that goes silent because a tool opened
- * it with DTR low is exactly the ISA-dependent surprise this project tries
- * not to ship.  The ring below is therefore a bounded drop buffer, like the
- * one in drivers/usb/rp2350: usb_cdc_putc appends while there is room and
- * drops when full, so the host sees the same behaviour on both RP2350 ports.
- *
- * Why the guard exists at all: a configured CDC device whose bulk IN transfer
- * is never completed means nobody on the host is draining the endpoint.
- * TinyUSB discards old bytes when its FIFO fills (tx_ff is overwritable), but
- * our 1024-byte ring used to park everything newer behind a full FIFO, and
- * the 1 ms poll re-attempted the same drain + flush against a permanently
- * pending xfer.  On this port that work is CPU0-only, which is what made the
- * two harts asymmetric (smpbench swung 0.15x in both directions).
- *
- * `/proc/cdcfix` (g_cdc_fix, flipped on each read) re-enables the guard for
- * an A/B on hardware: with it on, there is a reader only if DTR is asserted
- * or a bulk IN completed within CDC_AGE_MS, and output is dropped at the
- * producer with one probe byte every CDC_PROBE_MS so a terminal that appears
- * later can re-arm the path.  Keep the default off unless a board run shows
- * the guard is needed for throughput; even then the fix belongs in the ring
- * policy, not in a DTR requirement. */
-#define CDC_AGE_MS      200u
-#define CDC_PROBE_MS    100u
+/* The ring is a bounded drop buffer, exactly like drivers/usb/rp2350: append
+ * while there is room, drop the newest byte when full.  There is no reader /
+ * DTR gate any more - the A/B in issue #100 (piperace x300, /proc/cdcstat)
+ * measured the old producer-side guard at 633 KiB/s against 729 KiB/s for
+ * the plain ring, and the 0.15x hart asymmetry it was added for did not
+ * reproduce, so the guard was pure cost.  /proc/cdcstat still reports the
+ * ring depth and the bytes a full ring dropped. */
 
-extern volatile uint32_t g_cdc_fix;
 extern volatile uint32_t g_cdc_diag[6];
 
-static volatile uint32_t g_tx_done_ms;    /* last bulk IN completion       */
-static volatile uint32_t g_putc_probe_ms; /* last probe byte admitted      */
-
-static uint32_t cdc_idle_ms(void)
-{
-    return (uint32_t)plat_uptime_ms() - g_tx_done_ms;
-}
-
-static int cdc_has_reader(void)
-{
-    return tud_cdc_connected() || (cdc_idle_ms() < CDC_AGE_MS);
-}
-
-/* TinyUSB weak callback: a completed IN transfer is the only reliable proof
- * that the host is taking data (it works even when DTR is held low). */
-void tud_cdc_tx_complete_cb(uint8_t itf)
-{
-    (void)itf;
-    g_tx_done_ms = (uint32_t)plat_uptime_ms();
-}
-
-/* Real definitions for TinyUSB callbacks this port never overrides.
+/* Real definitions for TinyUSB callbacks this port never overrides.  The TX
+ * complete hook is here for the same linker reason even though nothing reads
+ * its timestamp any more - an undefined weak call jumps to itself on Hazard3.
  *
  * On Cortex-M an undefined weak symbol links to 0 and the stack's own
  * `if (cb)` guards skip the call.  Hazard3 has no relocations the ARM tool
@@ -254,6 +215,11 @@ void tud_cdc_tx_complete_cb(uint8_t itf)
  * shell then stopped responding to every keystroke.  Same root cause as
  * usbd_app_driver_get_cb before it; every callback the stack can reach must
  * therefore have a real definition. */
+void tud_cdc_tx_complete_cb(uint8_t itf)
+{
+    (void)itf;
+}
+
 void tud_cdc_rx_cb(uint8_t itf)
 {
     (void)itf;
@@ -724,7 +690,6 @@ void usb_cdc_poll(void)
 void usb_cdc_putc(char c)
 {
     uint32_t irq;
-    int drop = 0;
 
     if (!g_hw_ready || !tud_mounted())
         return;
@@ -733,29 +698,6 @@ void usb_cdc_putc(char c)
      * recent ring snapshot.  This is the producer side, never the 1 ms tick. */
     g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
 
-    if (g_cdc_fix && !cdc_has_reader()) {
-        uint32_t now = (uint32_t)plat_uptime_ms();
-
-        g_cdc_diag[0] = 1u;               /* no_reader                     */
-        g_cdc_diag[4] = cdc_idle_ms();     /* ms since last IN completion   */
-        g_cdc_diag[5] = tud_cdc_get_line_state();
-
-        /* Opt-in guard (`/proc/cdcfix`): drop console output while no host
-         * is reading; the UART mirror has already been written by
-         * plat_console_putc().  Admit one byte per probe interval so a
-         * terminal that appears can complete an IN transfer and re-arm the
-         * path.  Default off - see the block comment above: the console
-         * must not depend on DTR. */
-        if (now - g_putc_probe_ms < CDC_PROBE_MS)
-            drop = 1;
-        else {
-            g_putc_probe_ms = now;
-            g_cdc_diag[3]++;               /* probe bytes admitted          */
-        }
-    } else {
-        g_cdc_diag[0] = 0u;
-    }
-
     /* Enqueue only: the producer may be CPU 1, while TinyUSB's FIFO and
      * task loop belong to CPU 0.  The spin lock is held for a handful of
      * instructions, and interrupts are off locally so the tick cannot
@@ -763,22 +705,12 @@ void usb_cdc_putc(char c)
     irq = plat_irq_save();
     plat_spin_acquire(&g_tx_lock);
 
-    if (drop) {
-        /* No reader: discard this byte AND any backlog left over from the
-         * reader that just went away.  Without this, 200+ bytes survive in
-         * the ring behind a FIFO that never drains.  TinyUSB's own tx_ff is
-         * left alone - it is overwritable when DTR is clear, and touching it
-         * from an arbitrary hart/context is not safe. */
-        g_cdc_diag[2] += (uint32_t)cdc_tx_ring_count(&g_tx_ring) + 1u;
-        cdc_tx_ring_clear(&g_tx_ring);
-        plat_spin_release(&g_tx_lock);
-        plat_irq_restore(irq);
-        return;
-    }
-
     /* Full means the newest byte is dropped, never an older one: the host
-     * may still drain what is queued.  Same rule as the ARM/RP2040 ports. */
-    (void)cdc_tx_ring_put(&g_tx_ring, (uint8_t)c);
+     * may still drain what is queued.  Same rule as the ARM/RP2040 ports;
+     * count it so /proc/cdcstat reports what the ring actually lost. */
+    if (!cdc_tx_ring_put(&g_tx_ring, (uint8_t)c))
+        g_cdc_diag[2]++;
+
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
 }
