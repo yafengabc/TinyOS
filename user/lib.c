@@ -184,9 +184,9 @@ void *memcpy(void *dst, const void *src, size_t n)
          * arm_frame_priv()).  With that fixed the unrolled block is back on
          * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
          * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms - it takes the backwards path, which
-         * this block does not cover), and piperace 4 32 x300 clean on both
-         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
+         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
+         * i386 keeps its own simple loop. */
 #if !defined(__i386__)
         while (n >= 4 * sizeof(size_t)) {
             dw[0] = sw[0];
@@ -253,9 +253,9 @@ void *memmove(void *dst, const void *src, size_t n)
          * arm_frame_priv()).  With that fixed the unrolled block is back on
          * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
          * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms - it takes the backwards path, which
-         * this block does not cover), and piperace 4 32 x300 clean on both
-         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
+         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
+         * i386 keeps its own simple loop. */
 #if !defined(__i386__)
         while (n >= 4 * sizeof(size_t)) {
             dw -= 4;
@@ -321,9 +321,9 @@ void *memset(void *dst, int c, size_t n)
          * arm_frame_priv()).  With that fixed the unrolled block is back on
          * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
          * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms - it takes the backwards path, which
-         * this block does not cover), and piperace 4 32 x300 clean on both
-         * builds, so M0+ uses it too.  i386 keeps its own simple loop. */
+         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
+         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
+         * i386 keeps its own simple loop. */
 #if !defined(__i386__)
     while (n >= 4 * sizeof(size_t)) {
         dw[0] = w;
