@@ -43,6 +43,7 @@
 #include "board.h"
 #include "rp2350rv_memmap.h"
 #include "usb_cdc.h"
+#include "cdc_tx_ring.h"
 
 #include "tusb.h"
 #include "device/usbd_pvt.h"
@@ -182,15 +183,11 @@ static uint32_t g_ss_retrig;    /* ... and after the pull-up retrigger    */
 /* TinyUSB is not reentrant and its task loop runs on CPU 0 only, but either
  * hart can print (the shell migrates).  Producers append to this ring under
  * a short spin lock; CPU 0 drains it inside usb_cdc_poll(), where it also
- * owns the controller state machine.  1 KiB covers a burst like `help`
- * while CPU 0 is between polls; when it fills, bytes are dropped, which is
- * the same policy the 128-byte CDC FIFO already has. */
-#define USB_TX_RING 1024u
-
-static volatile int      g_tx_lock;
-static volatile uint8_t  g_tx_ring[USB_TX_RING];
-static volatile uint32_t g_tx_head;
-static volatile uint32_t g_tx_tail;
+ * owns the controller state machine.  The ring itself - depth, drop-newest,
+ * wrap - lives in drivers/usb/cdc_tx_ring.h and is shared with the ARM and
+ * RP2040 ports, so the policy cannot drift between ISAs again. */
+static volatile int       g_tx_lock;
+static struct cdc_tx_ring g_tx_ring;
 
 /* ---- optional no-host-reader backlog guard ------------------------------
  *
@@ -658,9 +655,12 @@ static void usb_tx_drain(void)
      * and called in here, which is the cycle.  See the lock-order note above
      * usb_critical_enter(). */
     usbpm = usb_critical_enter();
-    while (g_tx_tail != g_tx_head && tud_cdc_write_available() != 0) {
-        tud_cdc_write_char(g_tx_ring[g_tx_tail % USB_TX_RING]);
-        g_tx_tail++;
+    while (cdc_tx_ring_count(&g_tx_ring) != 0 &&
+           tud_cdc_write_available() != 0) {
+        uint8_t c;
+
+        cdc_tx_ring_pop(&g_tx_ring, &c);
+        tud_cdc_write_char((char)c);
     }
     usb_critical_exit(usbpm);
     plat_spin_release(&g_tx_lock);
@@ -724,7 +724,6 @@ void usb_cdc_poll(void)
 void usb_cdc_putc(char c)
 {
     uint32_t irq;
-    uint32_t next;
     int drop = 0;
 
     if (!g_hw_ready || !tud_mounted())
@@ -732,7 +731,7 @@ void usb_cdc_putc(char c)
 
     /* Refreshed on every output character so /proc/cdcstat always sees a
      * recent ring snapshot.  This is the producer side, never the 1 ms tick. */
-    g_cdc_diag[1] = g_tx_head - g_tx_tail;
+    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
 
     if (g_cdc_fix && !cdc_has_reader()) {
         uint32_t now = (uint32_t)plat_uptime_ms();
@@ -770,18 +769,16 @@ void usb_cdc_putc(char c)
          * the ring behind a FIFO that never drains.  TinyUSB's own tx_ff is
          * left alone - it is overwritable when DTR is clear, and touching it
          * from an arbitrary hart/context is not safe. */
-        g_cdc_diag[2] += (g_tx_head - g_tx_tail) + 1u;
-        g_tx_tail = g_tx_head;
+        g_cdc_diag[2] += (uint32_t)cdc_tx_ring_count(&g_tx_ring) + 1u;
+        cdc_tx_ring_clear(&g_tx_ring);
         plat_spin_release(&g_tx_lock);
         plat_irq_restore(irq);
         return;
     }
 
-    next = g_tx_head + 1;
-    if (next - g_tx_tail <= USB_TX_RING) {
-        g_tx_ring[g_tx_head % USB_TX_RING] = (uint8_t)c;
-        g_tx_head = next;
-    }
+    /* Full means the newest byte is dropped, never an older one: the host
+     * may still drain what is queued.  Same rule as the ARM/RP2040 ports. */
+    (void)cdc_tx_ring_put(&g_tx_ring, (uint8_t)c);
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
 }
