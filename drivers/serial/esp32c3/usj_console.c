@@ -33,6 +33,7 @@
  */
 
 #include "board.h"              /* mmio_read32 / mmio_write32 */
+#include "platform.h"           /* plat_irq_save / restore     */
 
 #define USJ_BASE 0x60043000u
 
@@ -79,6 +80,13 @@ void usj_init(void)
  * meantime.  Returns the number of bytes committed. */
 static unsigned usj_tx_drain(void)
 {
+    /* Two callers can touch the tail: the IN_EMPTY handler, and usj_putc()
+     * from task context.  The interrupt can land between the FIFO write and
+     * the tail update above, and then both advance the same index - a
+     * duplicated or skipped byte on a console that a CRC-checked transfer
+     * would report.  Mask for the loop: it is bounded by one packet and
+     * never waits for the host, so this cannot stall anything. */
+    uint32_t irq = plat_irq_save();
     unsigned n = 0;
 
     while (tx_tail != tx_head && n < USJ_PACKET &&
@@ -89,6 +97,7 @@ static unsigned usj_tx_drain(void)
     }
     if (n > 0)
         mmio_write32(USJ_BASE + USJ_EP1_CONF, USJ_WR_DONE);
+    plat_irq_restore(irq);
     return n;
 }
 
