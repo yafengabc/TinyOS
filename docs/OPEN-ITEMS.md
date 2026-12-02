@@ -231,6 +231,13 @@ SysTick 每毫秒清 watchdog，而 MicroPython RP2 端口是 tickless。此项�
      省 200 ms；而判据若错，代价是 CDC 不枚举（本机 UART0 TX 又是坏的）。
      还剩③冷启动一组数据没取（要人工拔电，见第 5 条与 A4）；若冷启动也读
      `usbctrl_released=1`，这条优化直接关掉、不再讨论（这组数据单独跟踪 [#71](https://github.com/yafengabc/TinyOS/issues/71)）。
+   - **2026-12-02 补齐③（结论：不做，本条关闭）**：Pico 2 M33 SMP（`fb3023c`）三次
+     人工拔电冷启动，全部是 `resets_at_entry=097db93f usbctrl_released=1`、
+     `sie pre-tud_init=00000005`、`dplus drop ran (200 ms)`，与①②逐字节相同
+     （只差 `resets_at_entry` 的 bit 24）。判据对"刷机首启 / 暖重启 / 冷启动"三种场景
+     一致地没有区分度，拿它做条件不可能正确。**`usb_delay_ms(200)` + 5 保留原样，
+     不做这条优化；#71 关闭，不产生实现 issue。** 代价只是每次启动多 205 ms。
+     卡片：`docs/acceptance/2026-12-02-pico2-usbboot-coldboot-fb3023c.md`。
    - 风险：改错的后果是 CDC 不枚举，而本机 UART0 的 TX 现在又是坏的（第 5 条），
      等于板子要人工按 BOOTSEL 才能救。**动手前先修好 UART0**，或者确认
      `bootsel_poke` 那条 CDC Ctrl-D 通路在"枚举成功但 shell 不答"时仍然有效
