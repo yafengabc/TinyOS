@@ -1632,9 +1632,22 @@ time tosstudio -cli COMx get /big.bin big.bin
 C3 原生 USB 这一路还有一项之前就没验过的：USJ 的 RX 中断、TX 环 + IN_EMPTY
 中断（见 §5b/§10）。这次一起量。
 
-如果 1.5 s 还不够，下一步才是协议层：ACK 改成每 N 块一次（USB 有 CRC 和重传，
-停等本来是为无流控的 UART 设计的），能再省掉每块 1–3 ms 的往返。本轮不动协议，
-因为旧镜像/旧宿主混用时 `READY <chunk>` 会直接拒绝对接。
+
+**已上板（2026-12-02，issue #102）**：C3 原生 USB（`303A:1001`）首次真机验收，首测
+直接暴露了一个真缺陷——USJ TX 环确定性滞留（连续 20 条 `uptime` 只有 10 条当次返回、
+严格交替），根因是 RX trap 里 `usj_irq_service()` 在 echo 产生前清掉 IN_EMPTY 唤醒源。
+修复见 `7401a4d`（`usj_putc()` 同步推第一包，IN_EMPTY 只管后续包）。修复后：
+
+- 连续 `uptime` 20/20 → 100/100；`accept -p COM10 --no-reset` 41/42（唯一缺 banner，
+  `--no-reset` 的预期行为）；
+- `transtest` 1K/16K/64K 全部 crc32 通过，**GET 峰值 161 KiB/s**（UART0 对照 ~7 KiB/s）；
+- `rawstorm 4096×2` 0 lost；`/proc/cdcstat` 全 0（100 条压力后 dropped 仍 0）；
+- sink 切换、双口 crash report、拔插重枚举都按设计通过。
+
+复查追加 `29270d9`：共享的 `usj_tx_drain()` 在任务上下文和 IN_EMPTY 中断里都可能
+推进 tail，中断若落在 FIFO 写与 tail 更新之间会重复/跳过字节；现在这段有界循环在
+`plat_irq_save()` 下执行。该提交之后的 B2/B3 需要再跑一次确认（板侧）。
+协议层的 ACK/N 优化仍未动，161 KiB/s 已经够用。
 
 ## 35. RP2350 RV32 的 `uptime` 曾经走 tick（2026-12-01，`e6d2782` 已改，待复测）
 

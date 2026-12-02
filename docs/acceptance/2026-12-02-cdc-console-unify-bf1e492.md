@@ -69,3 +69,11 @@ python scripts/esp-c3/flash.py --full -p COM4 && python scripts/esp-c3/accept.py
 1. **#100**：`/proc/cdcfix` 开/关的板上 A/B。若默认（守卫关）不劣，直接删掉
    `cdc_has_reader()`、`g_cdc_fix` 和 `/proc/cdcfix`，收敛收尾；
 2. 若 A/B 显示 FIFO 停住时确有代价，按计划把丢弃下沉到 ring（仍然不依赖 DTR）。
+
+## 6. 追记：T3 已由 #102 批次补齐（2026-12-02）
+
+板侧按 §4 跑了 A 组（`docs/acceptance/2026-12-02-issue102-board-batch-cb11e57-7401a4d.md`）：
+ATK/Pico 2 的 CDC accept 都是 M33 18/20、RV32 18/21（只缺 `--no-flash` 抓不到的启动轨迹），
+UART0 `--uf2` 那份 21/21 与 22/22；RP2040 板载 CDC 30/30；`tosput` 8960 B 逐字节一致
+（15.7–19.9 KiB/s）；`piperace 4×32 KiB` 全过。RV32 在 `DTR=False` 下收发正常，
+共享环的收敛点成立。上面 §4 的 `NOT RUN` 以此条为准。
