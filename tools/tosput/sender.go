@@ -20,7 +20,8 @@ package main
 // line gets truncated and the protocol degenerates into NAKs that look like
 // lost bytes.  Refusing up front turns that into a one-line diagnosis.
 //
-// Chunks are 1024 bytes, sent as one ~1377-character base64 line.  Stop-
+// Chunks default to 4096 bytes (one ~5461-character base64 line; the board
+// advertises the actual size and an older image answers 1024).  Stop-
 // and-wait is the protocol: while xfer is inside write() programming a
 // flash block, the board is not reading, so the sender must be silent
 // until the ACK comes back.

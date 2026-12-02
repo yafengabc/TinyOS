@@ -44,9 +44,9 @@
  * <len> is the decoded byte count (max the chunk advertised in READY),
  * <seq> counts chunks from 0.  A host may request a chunk size with a third
  * argument (`xfer put /fw.bin 4096`); the board clamps it to CHUNK_MAX and
- * advertises what it will use, so an old host that sends no argument keeps
- * the 1024 it expects, and a new host against an old image sees 1024 in
- * READY and falls back.
+ * advertises what it will use.  With no argument the default is
+ * CHUNK_DEFAULT, now 4096: a host that hard-checks for 1024 must be updated,
+ * while a new host against an old image sees 1024 in READY and falls back.
  * A duplicate seq means the sender missed our ACK: answer ACK again without
  * writing.  A wrong length, a bad base64 character, or a line longer than
  * the buffer all answer NAK, and the sender retransmits.  The final CRC32
@@ -62,7 +62,7 @@
  * name instead of replacing the real file.
  */
 
-#define CHUNK_DEFAULT 1024        /* what a host that asks for nothing gets */
+#define CHUNK_DEFAULT 4096        /* what a host that asks for nothing gets */
 #define CHUNK_MAX     4096        /* largest frame this image can carry     */
 #define CHUNK_MIN     64          /* below this the framing dominates       */
 #define LINE_MAX      (CHUNK_MAX * 4 / 3 + 64)
