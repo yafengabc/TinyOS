@@ -46,6 +46,12 @@ ap.add_argument("-m", "--minutes", type=float, default=0.0, metavar="MIN",
                 help="run for MIN minutes instead of a cycle count (0 = use -n)")
 ap.add_argument("--no-filter", action="store_true",
                 help="send every command, even ones this image may not carry")
+ap.add_argument("--dtr", action="store_true",
+                help="hold DTR asserted on the CDC port.  The RV32 image "
+                     "drops console output while DTR is low (its "
+                     "cdc_has_reader() guard needs an IN completion to re-arm, "
+                     "and usbser.sys does not supply one in that state), so the "
+                     "default DTR-clearing path only works on the M33 image.")
 args = ap.parse_args()
 
 PORT = args.port_opt or args.port or "COM14"
@@ -97,9 +103,9 @@ def say(msg):
 
 
 s = serial.Serial(PORT, 115200, timeout=0.05)
-s.setDTR(False)
+s.setDTR(bool(args.dtr))
 s.setRTS(False)
-say("port %s open" % PORT)
+say("port %s open (dtr=%s)" % (PORT, bool(args.dtr)))
 
 
 def read_until(stop, sec):
