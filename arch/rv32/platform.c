@@ -283,6 +283,8 @@ static void pmp_open_trap_vector(void)
 
 void plat_irq_enable(void)
 {
+    if (plat_cpu_id() == 0)
+        plat_console_irq_enable();
     __asm__ volatile("csrsi mstatus, 8");   /* mstatus.MIE = bit 3 */
 }
 

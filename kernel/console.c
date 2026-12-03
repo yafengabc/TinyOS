@@ -133,6 +133,14 @@ __attribute__((weak)) int plat_console_set_baud(uint32_t baud)
     return -1;
 }
 
+__attribute__((weak)) void plat_console_rx_irq(void)
+{
+}
+
+__attribute__((weak)) void plat_console_irq_enable(void)
+{
+}
+
 /* Show a keystroke, on its own line if a program has one open.
  *
  * Echo is queued, not written through.  tty_poll() runs inside an interrupt

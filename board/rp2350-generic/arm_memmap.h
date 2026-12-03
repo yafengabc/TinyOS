@@ -167,6 +167,10 @@
 #define RP_UART_FBRD  (UART0_BASE + 0x28u)
 #define RP_UART_LCR_H (UART0_BASE + 0x2cu)
 #define RP_UART_CR    (UART0_BASE + 0x30u)
+#define RP_UART_IFLS  (UART0_BASE + 0x34u)
+#define RP_UART_IMSC  (UART0_BASE + 0x38u)
+#define RP_UART_RIS   (UART0_BASE + 0x3cu)
+#define RP_UART_MIS   (UART0_BASE + 0x40u)
 #define RP_UART_ICR   (UART0_BASE + 0x44u)
 
 #define RP_UART_FR_TXFF (1u << 5)
@@ -179,6 +183,9 @@
 #define RP_UART_CR_UARTEN (1u << 0)
 #define RP_UART_CR_TXE    (1u << 8)
 #define RP_UART_CR_RXE    (1u << 9)
+
+#define RP_UART_INT_RX    (1u << 4)
+#define RP_UART_INT_RT    (1u << 6)
 
 /* Console is UART0 on GPIO0 (TX) / GPIO1 (RX), the same pins the Pico SDK
  * uses for stdio_uart and the pins a USB-TTL adapter is normally wired to. */

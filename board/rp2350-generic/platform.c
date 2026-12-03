@@ -1,4 +1,6 @@
 #include "platform.h"
+#include "scs.h"
+#include "tty.h"
 #include "board_config.h"
 
 /* Park-skeleton hooks (issue #17).  Defined before rp_park.h so the shared
@@ -1508,6 +1510,31 @@ static DIAGFUNC void early_put_hex(uint32_t v)
 uint32_t plat_arm_systick_priority(void)
 {
     return 0x20u;
+}
+
+/* UART0 RX (NVIC IRQ 33 on RP2350; the RP2040 uses 20 and does not enable
+ * this hook).  The FIFO is 32 bytes, which is 1 ms of wire at 115200 but only
+ * 128 us at 2 Mbaud, so the tick is too slow once the rate goes up. */
+void plat_console_rx_irq(void)
+{
+    uint32_t mis = mmio_read32(RP_UART_MIS);
+
+    if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
+        tty_poll();
+        mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
+    }
+}
+
+void plat_console_irq_enable(void)
+{
+    mmio_write32(RP_UART_ICR, 0x7ffu);
+    /* RX trigger at 1/4 (8 bytes): enough to amortise the IRQ, well under
+     * the 32-byte FIFO.  TX trigger stays at its reset value. */
+    mmio_write32(RP_UART_IFLS,
+                 (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
+    mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
+    *(volatile uint8_t *)ARM_NVIC_IPR(33) = 0x80u;
+    mmio_write32(ARM_NVIC_ISER(1), 1u << 1u);     /* IRQ 33 = bit 1 of ISER1 */
 }
 
 void plat_console_init(void)

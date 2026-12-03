@@ -628,6 +628,14 @@ void plat_init(void)
 
 /* ---- interrupts ------------------------------------------------------ */
 
+/* UART0 RX, from the vector table.  The board hook drains the PL011 into the
+ * tty and clears the source; a port without the interrupt leaves the weak
+ * default empty. */
+void arm_uart_irq(void)
+{
+    plat_console_rx_irq();
+}
+
 /* Per CPU: "have this core's tick source been unmasked" is a per-core fact
  * (PRIMASK and SysTick's TICKINT are per-core registers).  A plain static
  * here meant a secondary core saw core 0's "already done" and never enabled
@@ -646,6 +654,11 @@ void plat_irq_enable(void)
     if (!irq_ready[id]) {
         irq_ready[id] = 1;
         plat_timer_irq_unmask();
+        /* The board's UART RX FIFO is smaller than one tick of wire time.
+         * Open its interrupt only now: the tty (queues, echo) exists and the
+         * scheduler is about to run.  CPU 0 owns the shared UART. */
+        if (id == 0)
+            plat_console_irq_enable();
     }
     __asm__ volatile("cpsie i" ::: "memory");
 #if TOS_DIAG

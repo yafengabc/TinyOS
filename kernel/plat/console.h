@@ -69,4 +69,11 @@ int  plat_console_getchar(void);      /* -1 when no input is pending */
  * weak default), so a console on QEMU/x86 answers the ioctl cleanly. */
 int  plat_console_set_baud(uint32_t baud);
 
+/* UART RX interrupt plumbing.  A port with a FIFO smaller than one tick
+ * of wire time (the RP2350/RP2040 PL011 has 32 bytes; 2 Mbaud fills it in
+ * 128 us) enables the RX interrupt after the scheduler is up and drains
+ * the FIFO from there.  Both are no-ops on a polled port. */
+void plat_console_rx_irq(void);
+void plat_console_irq_enable(void);
+
 #endif /* TINYOS_PLAT_CONSOLE_H */

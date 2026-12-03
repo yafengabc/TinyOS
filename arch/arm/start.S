@@ -99,7 +99,11 @@ __vector_table:
     .word   arm_default_handler     /* 33  IRQ 17                       */
     .word   arm_default_handler     /* 34  IRQ 18                       */
     .word   arm_default_handler     /* 35  IRQ 19                       */
+#ifdef TOS_ARM_M0P
+    .word   arm_uart_irq            /* 36  IRQ 20  UART0 (RP2040)       */
+#else
     .word   arm_default_handler     /* 36  IRQ 20                       */
+#endif
     .word   arm_default_handler     /* 37  IRQ 21                       */
     .word   arm_default_handler     /* 38  IRQ 22                       */
     .word   arm_default_handler     /* 39  IRQ 23                       */
@@ -111,6 +115,12 @@ __vector_table:
     .word   arm_default_handler     /* 45  IRQ 29                       */
     .word   arm_default_handler     /* 46  IRQ 30                       */
     .word   arm_default_handler     /* 47  IRQ 31                       */
+    .word   arm_default_handler     /* 48  IRQ 32                       */
+#ifdef TOS_ARM_M0P
+    .word   arm_default_handler     /* 49  IRQ 33                       */
+#else
+    .word   arm_uart_irq            /* 49  IRQ 33  UART0 (RP2350)       */
+#endif
 
 /* Offsets must match regs_t in arch/arm/regs.h. */
     .equ FR_R4,    0

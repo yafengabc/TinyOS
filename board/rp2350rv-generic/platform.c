@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "tty.h"
 #include "board_config.h"
 #include "pmp_map.h"
 
@@ -685,6 +686,31 @@ int plat_gpio_drive_probe(uint32_t *out)
     return 1;
 }
 
+/* UART0 RX on XH3IRQ line 33 (bank 1, bit 1).  The PL011 FIFO is 32 bytes;
+ * at 2 Mbaud that is 128 us, far below the 1 ms tick, so the receiver needs
+ * an interrupt once the rate goes up. */
+void plat_console_rx_irq(void)
+{
+    uint32_t mis = mmio_read32(RP_UART_MIS);
+
+    if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
+        tty_poll();
+        mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
+    }
+}
+
+void plat_console_irq_enable(void)
+{
+    mmio_write32(RP_UART_ICR, 0x7ffu);
+    mmio_write32(RP_UART_IFLS,
+                 (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
+    mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
+    /* XH3IRQ arrays: element 0 is 0xbe0/0xbe1 (lines 0..31); line 33 lives
+     * in element 1 (enable 0xbe2, pending 0xbe3), bit 1. */
+    __asm__ volatile("csrs 0xbe2, %0" :: "r"(1u << 1u));
+    __asm__ volatile("csrs mie, %0"   :: "r"(1u << 11u));
+}
+
 void plat_console_init(void)
 {
     console_sink_reset();
@@ -1301,15 +1327,21 @@ int plat_irq_is_tick(uint32_t line)
  * line was ours; anything else falls through to its panic. */
 int plat_irq_foreign(uint32_t line)
 {
-    uint32_t pend;
+    uint32_t pend0, pend1;
 
     if (line != 11u)
         return 0;
-    __asm__ volatile("csrr %0, 0xbe1" : "=r"(pend));
-    if (!(pend & (1u << 14u)))
-        return 0;
-    usb_cdc_irq_task();
-    return 1;
+    __asm__ volatile("csrr %0, 0xbe1" : "=r"(pend0));
+    __asm__ volatile("csrr %0, 0xbe3" : "=r"(pend1));
+    if (pend0 & (1u << 14u)) {
+        usb_cdc_irq_task();
+        return 1;
+    }
+    if (pend1 & (1u << 1u)) {          /* line 33 = UART0 */
+        plat_console_rx_irq();
+        return 1;
+    }
+    return 0;
 }
 #else
 /* With TOS_RV_USB_IRQ off, arch/rv32's `extern ... __attribute__((weak))`
