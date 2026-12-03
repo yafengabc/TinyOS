@@ -768,7 +768,16 @@ static void usb_task_run(int from_isr)
     }
 
     usb_rxq_fill();
-    usb_txq_drain();
+    /* TX is drained by the pump thread only.  Draining here made every IN
+     * completion arm the next transfer with whatever the producer had
+     * appended meanwhile - a handful of bytes under SMP - so the endpoint
+     * sent ~5-byte packets, each raising BUFF_STATUS: 10.7k interrupts/s for
+     * 40 KiB/s, traced as i=0x10/b=0x10 on every entry.  The CDC class also
+     * re-flushes from its completion callback, so batching the flush here
+     * cannot stop it; the only place to break the chain is to stop feeding
+     * the FIFO from the completion path. */
+    if (!from_isr)
+        usb_txq_drain();
 
     g_in_task = 0;
     usb_cdc_unlock(primask);
