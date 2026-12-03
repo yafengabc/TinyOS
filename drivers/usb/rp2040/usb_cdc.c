@@ -547,6 +547,9 @@ volatile uint32_t        g_usb_lock_fail;
 
 /* Live counters for /proc/usbboot; see kernel/procfs.c for the index. */
 extern volatile uint32_t g_usb_stat[6];
+/* [1] TX ring occupancy, [2] TX bytes dropped by a full ring: /proc/cdcstat
+ * reads these on every port, so every port must update them. */
+extern volatile uint32_t g_cdc_diag[6];
 
 /* Any non-zero answer means "acquired".  RP2040 answers 1, and RP2350
  * answers one-hot (bit 30 for lock 30) - testing bit 31 here made the lock
@@ -719,6 +722,11 @@ static int usb_txq_room(void)
     return (int)cdc_tx_ring_room(&tx_ring);
 }
 
+static int usb_txq_count(void)
+{
+    return (int)cdc_tx_ring_count(&tx_ring);
+}
+
 /* Move queued bytes into TinyUSB.  The USB lock is held (core 0); tx_lock is
  * nested inside it.  tud_cdc_write_flush() hands what is queued to the
  * endpoint and never waits for the host, so this stays bounded. */
@@ -745,6 +753,7 @@ static void usb_txq_drain(void)
     if (moved || tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE)
         tud_cdc_write_flush();
     g_usb_stat[3] += moved;
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
 }
 
 static void usb_task_run(int from_isr)
@@ -867,8 +876,11 @@ void usb_cdc_putc(char c)
      * not lose output gets a short write() and retries. */
     uint32_t irq = plat_irq_save();
     plat_spin_acquire(&tx_lock);
-    if (!usb_txq_put((uint8_t)c))
+    if (!usb_txq_put((uint8_t)c)) {
         g_usb_stat[2]++;
+        g_cdc_diag[2]++;
+    }
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
     plat_spin_release(&tx_lock);
     plat_irq_restore(irq);
 }
@@ -888,6 +900,7 @@ int usb_cdc_write(const char *s, unsigned n)
     plat_spin_acquire(&tx_lock);
     while (put < n && usb_txq_put((uint8_t)s[put]))
         put++;
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
     plat_spin_release(&tx_lock);
     plat_irq_restore(irq);
     return (int)put;

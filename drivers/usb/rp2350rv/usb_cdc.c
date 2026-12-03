@@ -34,6 +34,7 @@
 #include "rp2350rv_memmap.h"
 #include "usb_cdc.h"
 #include "cdc_tx_ring.h"
+#include "cdc_rx_ring.h"
 
 #include "tusb.h"
 #include "device/usbd_pvt.h"
@@ -632,6 +633,26 @@ void usb_cdc_console_init(uint32_t clk_hz)
  * when the interrupt lands inside the tick's own tud_task() call. */
 static volatile int g_in_task;
 
+/* Completed-byte queue: the task (under the USB lock, on CPU 0) moves bytes
+ * out of TinyUSB, and the masked reader only pops an array.  The ARM ports
+ * have used this split since issue #46; RV32 read TinyUSB directly from the
+ * reader, which is the one place the three ports differed. */
+static struct cdc_rx_ring g_rxq;
+
+static void usb_rxq_fill(void)
+{
+    int32_t c;
+
+    while (tud_cdc_available() > 0) {
+        if (cdc_rx_ring_room(&g_rxq) == 0)
+            return;                 /* full: the rest stays in TinyUSB */
+        c = tud_cdc_read_char();
+        if (c < 0)
+            return;
+        (void)cdc_rx_ring_put(&g_rxq, (uint8_t)c);
+    }
+}
+
 static void usb_task_run(int from_isr)
 {
     uint32_t lk = usb_cdc_lock();
@@ -647,6 +668,7 @@ static void usb_task_run(int from_isr)
         tud_task_ext(0, true);
     else
         tud_task();
+    usb_rxq_fill();
 
     g_in_task = 0;
     usb_cdc_unlock(lk);
@@ -686,6 +708,7 @@ static void usb_tx_drain(void)
 {
     uint32_t irq = plat_irq_save();
     uint32_t usbtok;
+    uint32_t moved = 0;
 
     plat_spin_acquire(&g_tx_lock);
     /* The ring bookkeeping is g_tx_lock's business; the CDC FIFO the loop
@@ -710,8 +733,11 @@ static void usb_tx_drain(void)
 
             cdc_tx_ring_pop(&g_tx_ring, &c);
             tud_cdc_write_char((char)c);
+            moved++;
         }
     }
+    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
+    g_usb_stat[3] += moved;
     usb_cdc_unlock(usbtok);
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
@@ -780,10 +806,6 @@ void usb_cdc_putc(char c)
     if (!g_hw_ready || !tud_mounted())
         return;
 
-    /* Refreshed on every output character so /proc/cdcstat always sees a
-     * recent ring snapshot.  This is the producer side, never the 1 ms tick. */
-    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
-
     /* Enqueue only: the producer may be CPU 1, while TinyUSB's FIFO and
      * task loop belong to CPU 0.  The spin lock is held for a handful of
      * instructions, and interrupts are off locally so the tick cannot
@@ -793,9 +815,12 @@ void usb_cdc_putc(char c)
 
     /* Full means the newest byte is dropped, never an older one: the host
      * may still drain what is queued.  Same rule as the ARM/RP2040 ports;
-     * count it so /proc/cdcstat reports what the ring actually lost. */
-    if (!cdc_tx_ring_put(&g_tx_ring, (uint8_t)c))
+     * count it in both places /proc/cdcstat and /proc/usbboot read. */
+    if (!cdc_tx_ring_put(&g_tx_ring, (uint8_t)c)) {
         g_cdc_diag[2]++;
+        g_usb_stat[2]++;
+    }
+    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
 
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
@@ -809,8 +834,6 @@ int usb_cdc_write(const char *s, unsigned n)
     if (!g_hw_ready || !tud_mounted())
         return 0;
 
-    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
-
     /* One critical section for the whole block: the console write path used
      * to take this lock per byte, which capped a CDC transfer at ~47 KiB/s
      * on this port while the host could pull far more. */
@@ -818,6 +841,7 @@ int usb_cdc_write(const char *s, unsigned n)
     plat_spin_acquire(&g_tx_lock);
     while (put < n && cdc_tx_ring_put(&g_tx_ring, (uint8_t)s[put]))
         put++;
+    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
     return (int)put;
@@ -871,22 +895,16 @@ void usb_cdc_flush(void)
 
 int usb_cdc_getchar(void)
 {
-    uint32_t tok;
-    int32_t c;
+    uint8_t c;
 
     if (!g_hw_ready)
         return -1;
-    /* This runs with interrupts masked on the read path, so it must never
-     * wait for the USB lock: a miss leaves the byte in TinyUSB's FIFO and the
-     * next poll returns it. */
-    tok = usb_cdc_trylock();
-    if (!USB_LK_OK(tok)) {
-        usb_cdc_unlock(tok);
+
+    /* Only the completed-byte queue: this runs with interrupts masked and
+     * must never wait for the USB lock or enter TinyUSB. */
+    if (!cdc_rx_ring_pop(&g_rxq, &c))
         return -1;
-    }
-    c = tud_cdc_read_char();
-    usb_cdc_unlock(tok);
-    return (c < 0) ? -1 : (int)c;
+    return c;
 }
 
 int usb_cdc_configured(void)

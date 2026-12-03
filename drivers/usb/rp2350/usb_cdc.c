@@ -430,6 +430,9 @@ volatile uint32_t         g_usb_lock_fail;
  * ring was full, [3] TX bytes handed to TinyUSB, [4] task passes from the
  * poll/pump, [5] task passes from the USB interrupt. */
 extern volatile uint32_t  g_usb_stat[6];
+/* [1] TX ring occupancy, [2] TX bytes dropped by a full ring: /proc/cdcstat
+ * reads these on every port, so every port must update them. */
+extern volatile uint32_t  g_cdc_diag[6];
 
 /* A read of a SIO spinlock register *is* an acquire attempt.  Measured on an
  * RP2350: the answer is not "1 = mine" as the RP2040 datasheet's wording
@@ -669,6 +672,11 @@ static int usb_txq_room(void)
     return (int)cdc_tx_ring_room(&tx_ring);
 }
 
+static int usb_txq_count(void)
+{
+    return (int)cdc_tx_ring_count(&tx_ring);
+}
+
 /* Move queued bytes into TinyUSB.  The USB lock is held (core 0); tx_lock is
  * nested inside it.  tud_cdc_write_flush() only hands queued bytes to the
  * endpoint and never waits for the host, so this stays bounded. */
@@ -698,6 +706,7 @@ static void usb_txq_drain(void)
     if (moved || tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE)
         tud_cdc_write_flush();
     g_usb_stat[3] += moved;
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
 }
 
 static void usb_task_run(int from_isr)
@@ -719,7 +728,13 @@ static void usb_task_run(int from_isr)
     US(6);
 
     usb_rxq_fill();
-    usb_txq_drain();
+    /* TX is drained by the pump thread only, not from the IN completion
+     * callback: draining there fed the endpoint with only the bytes the
+     * producer had appended since the previous packet, which under SMP made
+     * ~5-byte bulk transfers and thousands of interrupts per second.  The
+     * RP2040 port measured the same and fixed it in d9e19b0. */
+    if (!from_isr)
+        usb_txq_drain();
 
     g_in_task = 0;
     usb_cdc_unlock(primask);
@@ -795,8 +810,11 @@ void usb_cdc_putc(char c)
      * not lose output gets a short write() and retries. */
     uint32_t irq = plat_irq_save();
     plat_spin_acquire(&tx_lock);
-    if (!usb_txq_put((uint8_t)c))
+    if (!usb_txq_put((uint8_t)c)) {
         g_usb_stat[2]++;
+        g_cdc_diag[2]++;
+    }
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
     plat_spin_release(&tx_lock);
     plat_irq_restore(irq);
 }
@@ -815,6 +833,7 @@ int usb_cdc_write(const char *s, unsigned n)
     plat_spin_acquire(&tx_lock);
     while (put < n && usb_txq_put((uint8_t)s[put]))
         put++;
+    g_cdc_diag[1] = (uint32_t)usb_txq_count();
     plat_spin_release(&tx_lock);
     plat_irq_restore(irq);
     return (int)put;
