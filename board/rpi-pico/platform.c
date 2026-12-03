@@ -544,7 +544,11 @@ void plat_console_irq_enable(void)
     mmio_write32(RP_UART_IFLS,
                  (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
     mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
-    *(volatile uint8_t *)ARM_NVIC_IPR(20) = 0x80u;
+    /* Same priority as SysTick (0x40 on M0+, see ARM_PRIO_SYSTICK): both
+     * handlers call the non-reentrant tty_poll(), so neither may preempt the
+     * other.  At 0x80 the tick used to land inside this ISR's tty_poll() and
+     * occasionally swallow a byte.  USBCTRL stays at 0x00. */
+    *(volatile uint8_t *)ARM_NVIC_IPR(20) = 0x40u;
     mmio_write32(ARM_NVIC_ISER(0), 1u << 20u);     /* IRQ 20 = UART0 */
 }
 

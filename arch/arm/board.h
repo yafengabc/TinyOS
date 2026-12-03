@@ -26,7 +26,8 @@ void plat_board_init(void);
 void plat_timer_tick(void);
 
 /* Optional board override, read by arm_exceptions_init() on every core.
- * The weak default in arch/arm/platform.c is ARM_PRIO_SYSTICK (0x00). */
+ * The weak default in arch/arm/platform.c is ARM_PRIO_SYSTICK (0x40 on
+ * M0+, 0x00 elsewhere). */
 uint32_t plat_arm_systick_priority(void);
 
 /* Called from plat_irq_enable() so a board can unmask a timer interrupt

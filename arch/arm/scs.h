@@ -40,9 +40,20 @@
  * MemManage in [7:0].  ARMv8-M (Cortex-M33) puts SecureFault in [31:24];
  * on ARMv7-M that byte is reserved and must be written zero (the M3 and
  * the M33 build share this file, so platform.c decides by macro). */
+#ifdef TOS_ARM_M0P
+/* Cortex-M0+ implements two priority bits, so only 0x00/0x40/0x80/0xC0
+ * exist (the low nibble of a written byte is ignored).  USBCTRL keeps 0x00
+ * so a control-transfer stage still wins; the tick and the console UART
+ * share 0x40, because both call the non-reentrant tty_poll() and must not
+ * preempt each other.  SVCall moves down to 0x80 - the tick still outranks
+ * it, which is what lets the idle WFI leave when console input arrives. */
+#define ARM_PRIO_SYSTICK 0x40u   /* shared with the UART RX IRQ          */
+#define ARM_PRIO_SVC     0x80u
+#else
 #define ARM_PRIO_SYSTICK 0x00u   /* above SVCall (0x40): a long console
                                   * write must not swallow ticks */
 #define ARM_PRIO_SVC     0x40u
+#endif
 #define ARM_PRIO_PENDSV  0xE0u
 #define ARM_PRIO_FAULT   0x40u
 
