@@ -24,6 +24,9 @@ void usb_cdc_irq_task(void);
 void usb_cdc_irq_enable(void);
 
 void usb_cdc_putc(char c);
+/* Queue a block and answer how many bytes the ring took.  One lock
+ * acquisition, unlike usb_cdc_putc() per byte. */
+int  usb_cdc_write(const char *s, unsigned n);
 /* Free space in the transmit FIFO: putc never blocks, it drops when full,
  * but knowing the room lets echo pace itself instead of losing characters. */
 int  usb_cdc_tx_room(void);

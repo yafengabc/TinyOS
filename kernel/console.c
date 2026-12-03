@@ -6,6 +6,7 @@
 #include "string.h"
 #include "tty.h"
 #include "plat/irq.h"
+#include "console_sink.h"
 
 /* Architecture independent console: formatting + routing to the platform's
  * character output.  The VGA text buffer, UART or any other device lives
@@ -458,6 +459,51 @@ size_t console_write_some(const char *s, size_t n)
         return 0;
     echo_drain_locked(-1);
     int who = process_current_pid();
+    int bulk = console_sink_room();
+
+    /* Buffered secondary (USB CDC): stage one block under the same line
+     * policy out_char_as() applies - adopt the line, expand '\n' - and hand
+     * it to the sink in one call.  The byte loop below pays an interrupt
+     * mask and a cross-core lock per character, which held CDC transfers at
+     * ~80 KiB/s while the host could pull 191 KiB/s.  The stage is capped at
+     * the ring room, and only the pump can grow that room, so the bulk write
+     * cannot come back short. */
+    if (bulk > 0 && n > 0) {
+        char stage[256];
+        unsigned have = 0;
+        unsigned cap = (unsigned)bulk < sizeof stage ?
+                       (unsigned)bulk : (unsigned)sizeof stage;
+        int save_owner = out_owner;
+        int save_mid = out_mid;
+
+        for (; i < n; i++) {
+            unsigned need = (s[i] == '\n') ? 2u : 1u;
+
+            if (who != out_owner && out_mid)
+                need += 2u;
+            if (have + need > cap)
+                break;
+            if (who != out_owner && out_mid) {
+                stage[have++] = '\r';
+                stage[have++] = '\n';
+            }
+            out_owner = who;
+            out_mid = (s[i] != '\n');
+            if (s[i] == '\n') {
+                stage[have++] = '\r';
+                stage[have++] = '\n';
+            } else {
+                stage[have++] = s[i];
+            }
+        }
+        if (have && console_sink_write(stage, have) < 0) {
+            /* Board has no bulk hook: undo the staged state and let the byte
+             * path write the block. */
+            out_owner = save_owner;
+            out_mid = save_mid;
+            i = 0;
+        }
+    }
     if (stall_drop && plat_console_can_take(1))
         stall_drop = 0;         /* the sink drained: wait again */
     for (; i < n; i++) {

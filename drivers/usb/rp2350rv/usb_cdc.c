@@ -731,6 +731,28 @@ void usb_cdc_putc(char c)
     plat_irq_restore(irq);
 }
 
+int usb_cdc_write(const char *s, unsigned n)
+{
+    unsigned put = 0;
+    uint32_t irq;
+
+    if (!g_hw_ready || !tud_mounted())
+        return 0;
+
+    g_cdc_diag[1] = (uint32_t)cdc_tx_ring_count(&g_tx_ring);
+
+    /* One critical section for the whole block: the console write path used
+     * to take this lock per byte, which capped a CDC transfer at ~47 KiB/s
+     * on this port while the host could pull far more. */
+    irq = plat_irq_save();
+    plat_spin_acquire(&g_tx_lock);
+    while (put < n && cdc_tx_ring_put(&g_tx_ring, (uint8_t)s[put]))
+        put++;
+    plat_spin_release(&g_tx_lock);
+    plat_irq_restore(irq);
+    return (int)put;
+}
+
 int usb_cdc_tx_room(void)
 {
     if (!g_hw_ready)

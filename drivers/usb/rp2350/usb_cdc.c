@@ -801,6 +801,25 @@ void usb_cdc_putc(char c)
     plat_irq_restore(irq);
 }
 
+int usb_cdc_write(const char *s, unsigned n)
+{
+    unsigned put = 0;
+    uint32_t irq;
+
+    if (!g_hw_ready || !tud_mounted())
+        return 0;
+
+    /* One critical section for the whole block: the console write path used
+     * to take this lock per byte, which capped a CDC transfer at ~80 KiB/s. */
+    irq = plat_irq_save();
+    plat_spin_acquire(&tx_lock);
+    while (put < n && usb_txq_put((uint8_t)s[put]))
+        put++;
+    plat_spin_release(&tx_lock);
+    plat_irq_restore(irq);
+    return (int)put;
+}
+
 int usb_cdc_tx_room(void)
 {
     if (!g_hw_ready)

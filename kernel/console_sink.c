@@ -72,6 +72,36 @@ __attribute__((weak)) void plat_console_primary_tryc(char c) { (void)c; }
 __attribute__((weak)) void plat_console_secondary_putc(char c) { (void)c; }
 __attribute__((weak)) int  plat_console_secondary_ready(void) { return 0; }
 __attribute__((weak)) int  plat_console_secondary_room(void) { return 0x7fffffff; }
+/* -1 means "no bulk hook": console_write_some() then keeps its byte loop. */
+__attribute__((weak)) int  plat_console_secondary_write(const char *s, unsigned n)
+{
+    (void)s;
+    (void)n;
+    return -1;
+}
+
+int console_sink_room(void)
+{
+    if (!secondary_active())
+        return -1;
+    return plat_console_secondary_room();
+}
+
+int console_sink_write(const char *s, unsigned n)
+{
+    int w;
+
+    if (!secondary_active())
+        return -1;
+    w = plat_console_secondary_write(s, n);
+    if (w <= 0)
+        return w;
+    /* The primary is only a tap in a secondary session: no waiting, and a
+     * full UART FIFO drops the byte exactly as console_sink_putc() would. */
+    for (int i = 0; i < w; i++)
+        plat_console_primary_tryc(s[i]);
+    return w;
+}
 
 /* The platform contract, implemented once and weak so a board with a
  * different mirror rule (RP2040 mutes its CDC inside a HardFault) overrides

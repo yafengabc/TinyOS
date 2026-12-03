@@ -41,6 +41,15 @@ void console_sink_putc(char c);
  * back short", which makes write_all() yield so the pump can drain. */
 int console_sink_can_take(int need);
 
+/* Bulk path for a buffered secondary sink.  console_sink_room() answers the
+ * room the secondary ring has right now, or -1 when the byte path owns the
+ * output (primary session, or a board whose secondary has no bulk hook).
+ * console_sink_write() appends as much of s[0..n) as the ring takes, mirrors
+ * the accepted bytes to the primary tap, and answers the count, or -1 when
+ * the board has no bulk hook and the caller must fall back to putc(). */
+int console_sink_room(void);
+int console_sink_write(const char *s, unsigned n);
+
 /* Hardware, implemented by a board whose plat_console_putc() calls
  * console_sink_putc().  The secondary ones are weak defaults so a board
  * without a second sink still links. */
@@ -49,5 +58,11 @@ void plat_console_primary_tryc(char c);    /* write only if it fits now   */
 void plat_console_secondary_putc(char c);  /* queue a byte on USB         */
 int  plat_console_secondary_ready(void);   /* a host is attached          */
 int  plat_console_secondary_room(void);    /* bytes that fit right now    */
+/* Queue a block on the secondary sink and answer how many bytes it took,
+ * or -1 when the board has no bulk hook (weak default).  One lock
+ * acquisition instead of one per byte: the byte-at-a-time path costs about
+ * 12 us per character on the RP2 boards and held a CDC transfer at ~80 KiB/s
+ * while the host could pull 191 KiB/s. */
+int  plat_console_secondary_write(const char *s, unsigned n);
 
 #endif

@@ -711,6 +711,11 @@ int plat_console_secondary_room(void)
     return usb_cdc_tx_room();
 }
 
+int plat_console_secondary_write(const char *s, unsigned n)
+{
+    return usb_cdc_write(s, n);
+}
+
 void plat_console_flush(void)
 {
     /* Wait for TXFE (bit 7), not BUSY (bit 3): the FIFO can be empty while

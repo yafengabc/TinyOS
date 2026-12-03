@@ -764,6 +764,11 @@ int plat_console_secondary_room(void)
     return usb_cdc_tx_room();
 }
 
+int plat_console_secondary_write(const char *s, unsigned n)
+{
+    return usb_cdc_write(s, n);
+}
+
 void plat_console_putc(char c)
 {
     console_sink_putc(c);
