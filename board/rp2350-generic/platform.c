@@ -938,8 +938,8 @@ static void uart_init(void)
 }
 
 /* ioctl(CONSOLE_OP_BAUD): re-divide the PL011 after the ack is out.  RX is
- * still tick-polled (32-byte FIFO), so above ~230400 input can overrun; the
- * caller is expected to know that. */
+ * interrupt-driven into a 256-byte ring, which covers one tick of wire time
+ * at 2 Mbaud; the ring and FIFO sizes set the ceiling, not this call. */
 int plat_console_set_baud(uint32_t baud)
 {
     uint32_t div;
@@ -1534,15 +1534,63 @@ uint32_t plat_arm_systick_priority(void)
     return 0x20u;
 }
 
-/* UART0 RX (NVIC IRQ 33 on RP2350; the RP2040 uses 20 and does not enable
- * this hook).  The FIFO is 32 bytes, which is 1 ms of wire at 115200 but only
- * 128 us at 2 Mbaud, so the tick is too slow once the rate goes up. */
+/* UART0 RX ring.  The interrupt's only job is DR -> ring; line editing,
+ * echo and the reader wake-up stay in tty_poll(), which runs from core 0's
+ * tick and PendSV with interrupts masked.  The FIFO is 32 bytes - 128 us of
+ * wire at 2 Mbaud, against one byte every 5 us - so an ISR that cooked each
+ * byte in tty_char() could not keep up.  A power-of-two ring covers more
+ * than one tick of wire time, and the tick empties it in one tty_poll(). */
+#define UART_RXQ_SIZE 256u
+static volatile uint8_t  uart_rxq[UART_RXQ_SIZE];
+static volatile uint32_t uart_rxq_head, uart_rxq_tail;
+static volatile uint32_t uart_rxq_drops;
+
+/* Masked because getchar() is normally called with interrupts already off
+ * (tick, idle, PendSV), but the console read path is not the only possible
+ * caller and a torn head update would lose a byte silently.  Dropping on a
+ * full ring keeps the ISR bounded; the count is there for a future probe. */
+static void uart_rxq_drain(void)
+{
+    uint32_t head = uart_rxq_head;
+    uint32_t irq = plat_irq_save();
+
+    while (!(mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)) {
+        uint8_t c = (uint8_t)(mmio_read32(RP_UART_DR) & 0xffu);
+
+        if (head - uart_rxq_tail >= UART_RXQ_SIZE) {
+            uart_rxq_drops++;
+            continue;
+        }
+        uart_rxq[head & (UART_RXQ_SIZE - 1u)] = c;
+        head++;
+    }
+    __sync_synchronize();
+    uart_rxq_head = head;
+    plat_irq_restore(irq);
+}
+
+static int uart_rxq_pop(void)
+{
+    uint32_t tail = uart_rxq_tail;
+    int c;
+
+    if (tail == uart_rxq_head)
+        return -1;
+    c = (int)uart_rxq[tail & (UART_RXQ_SIZE - 1u)];
+    __sync_synchronize();
+    uart_rxq_tail = tail + 1u;
+    return c;
+}
+
+/* UART0 RX (NVIC IRQ 33 on RP2350; the RP2040 uses 20).  Only the move from
+ * the 32-byte FIFO to the ring happens here, so the handler is a few
+ * microseconds regardless of what the line editor is doing. */
 void plat_console_rx_irq(void)
 {
     uint32_t mis = mmio_read32(RP_UART_MIS);
 
     if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
-        tty_poll();
+        uart_rxq_drain();
         mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
     }
 }
@@ -1556,9 +1604,8 @@ void plat_console_irq_enable(void)
                  (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
     mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
     /* Same priority as SysTick (0x20, set by plat_arm_systick_priority()):
-     * both handlers call the non-reentrant tty_poll(), so neither may
-     * preempt the other.  At 0x80 the tick used to land inside this ISR's
-     * tty_poll() and occasionally swallow a byte.  USBCTRL stays at 0x00. */
+     * the RX handler is ring-only, but an equal level keeps an RX burst from
+     * delaying the scheduler and vice versa.  USBCTRL stays at 0x00. */
     *(volatile uint8_t *)ARM_NVIC_IPR(33) = 0x20u;
     mmio_write32(ARM_NVIC_ISER(1), 1u << 1u);     /* IRQ 33 = bit 1 of ISER1 */
 }
@@ -1750,9 +1797,13 @@ int plat_console_getchar(void)
             return c;
         }
     }
-    if (mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)
+    /* The interrupt normally moved the bytes already; drain first so early
+     * boot (before plat_console_irq_enable()) and a missed interrupt still
+     * make progress, then take one byte from the ring. */
+    uart_rxq_drain();
+    c = uart_rxq_pop();
+    if (c < 0)
         return -1;
-    c = (int)(mmio_read32(RP_UART_DR) & 0xffu);
     console_sink_note(0);           /* somebody is typing on the UART */
     /* Handles the whole bring-up loop from a script: one byte on COM14 and
        the board is back in BOOTSEL, no button press.  This is polled from
