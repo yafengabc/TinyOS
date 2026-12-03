@@ -528,14 +528,18 @@ static void bootsel_poll_uart(void)
  * the same path the tick uses; tty_poll() then moves the queued bytes into the
  * tty and wakes a reader.  At 2 Mbaud the 32-byte FIFO is 128 us of wire, so
  * the tick cannot be the only consumer. */
+/* UART0 RX interrupt (NVIC IRQ 20 on RP2040).  The handler only refills the
+ * software ring from the 32-byte FIFO; line editing, echo and the reader
+ * wake-up stay in tty_poll(), which runs from core 0's tick.  Cooking a byte
+ * here would race the tick (the same tty_poll()) and, at 2 Mbaud, could not
+ * keep up with one byte every 5 us. */
 void plat_console_rx_irq(void)
 {
     uint32_t mis = mmio_read32(RP_UART_MIS);
 
     if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
-        for (int i = 0; i < 32; i++)
+        for (int i = 0; i < 64; i++)
             bootsel_poll_uart();       /* one byte per call, stops at RXFE */
-        tty_poll();
         mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
     }
 }
@@ -546,10 +550,9 @@ void plat_console_irq_enable(void)
     mmio_write32(RP_UART_IFLS,
                  (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
     mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
-    /* Same priority as SysTick (0x40 on M0+, see ARM_PRIO_SYSTICK): both
-     * handlers call the non-reentrant tty_poll(), so neither may preempt the
-     * other.  At 0x80 the tick used to land inside this ISR's tty_poll() and
-     * occasionally swallow a byte.  USBCTRL stays at 0x00. */
+    /* Same priority as SysTick (0x40 on M0+, see ARM_PRIO_SYSTICK): the RX
+     * handler is ring-only, but an equal level keeps an RX burst from
+     * delaying the scheduler and vice versa.  USBCTRL stays at 0x00. */
     *(volatile uint8_t *)ARM_NVIC_IPR(20) = 0x40u;
     mmio_write32(ARM_NVIC_ISER(0), 1u << 20u);     /* IRQ 20 = UART0 */
 }

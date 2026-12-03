@@ -44,9 +44,10 @@
 /* Cortex-M0+ implements two priority bits, so only 0x00/0x40/0x80/0xC0
  * exist (the low nibble of a written byte is ignored).  USBCTRL keeps 0x00
  * so a control-transfer stage still wins; the tick and the console UART
- * share 0x40, because both call the non-reentrant tty_poll() and must not
- * preempt each other.  SVCall moves down to 0x80 - the tick still outranks
- * it, which is what lets the idle WFI leave when console input arrives. */
+ * share 0x40 - the RX handler is ring-only now, but an equal level bounds
+ * how long either can delay the other.  SVCall moves down to 0x80 - the
+ * tick still outranks it, which is what lets the idle WFI leave when
+ * console input arrives. */
 #define ARM_PRIO_SYSTICK 0x40u   /* shared with the UART RX IRQ          */
 #define ARM_PRIO_SVC     0x80u
 #else
