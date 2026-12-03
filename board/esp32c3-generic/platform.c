@@ -3,6 +3,7 @@
 #include "board_internal.h"
 #include "console.h"
 #include "console_sink.h"
+#include "uart_rx_ring.h"
 
 /* Board: ESP32-C3.
  *
@@ -43,6 +44,23 @@ static int uart_rx_count(void)
 {
     return (mmio_read32(UART0_BASE + UART_STATUS_REG) >> UART_RXFIFO_CNT_S)
            & UART_RXFIFO_CNT_V;
+}
+
+/* UART0 RX ring (the same kernel/uart_rx_ring.h the RP ports use).  The
+ * interrupt and the polled console read both move the 128-byte FIFO into
+ * this ring; tty_poll() on the tick pops and cooks.  At 2 Mbaud the FIFO
+ * holds 512 us of wire, while tty_char() costs more than the 5 us between
+ * bytes, so cooking must not happen in the trap. */
+static struct uart_rx_ring uart_rxq;    /* BSS zero is the empty state */
+
+static void uart0_rx_drain(void)
+{
+    uint32_t irq = plat_irq_save();
+
+    while (uart_rx_count() > 0)
+        uart_rx_ring_push(&uart_rxq,
+                          (uint8_t)mmio_read32(UART0_BASE + UART_FIFO_REG));
+    plat_irq_restore(irq);
 }
 
 /* Dual console: UART0 (CH343 on GPIO20/21) and the hardware USB-Serial/JTAG
@@ -140,12 +158,15 @@ int plat_console_tx_room(void)
 
 int plat_console_getchar(void)
 {
-    if (uart_rx_count() > 0) {
-        console_sink_note(0);        /* somebody is typing on the UART */
-        return mmio_read32(UART0_BASE + UART_FIFO_REG) & 0xFF;
-    }
-    int c = usj_getchar();
+    int c;
 
+    uart0_rx_drain();
+    c = uart_rx_ring_pop(&uart_rxq);
+    if (c >= 0) {
+        console_sink_note(0);        /* somebody is typing on the UART */
+        return c;
+    }
+    c = usj_getchar();
     if (c >= 0) {
         console_sink_note(1);        /* the host on USB is the reader */
     }
@@ -482,12 +503,25 @@ int plat_irq_is_tick(uint32_t line)
 }
 
 /* Lines this board owns for console input; everything else that is routed
- * belongs to a driver (the WiFi MAC registered through the OSI table). */
+ * belongs to a driver (the WiFi MAC registered through the OSI table).
+ *
+ * UART is claimed here: drain the 128-byte FIFO into the ring and ack, so
+ * arch/rv32's generic path does not run tty_poll() (the line editor) inside
+ * the trap.  The USJ stays on the generic path - its FIFO is one 64-byte USB
+ * packet with the host's flow control, and usj_irq_service() owns the ack
+ * after that drain. */
 extern int wifi_irq_dispatch(uint32_t line) __attribute__((weak));
 
 int plat_irq_foreign(uint32_t line)
 {
-    if (line == CPU_LINE_UART || line == CPU_LINE_USJ)
+    if (line == CPU_LINE_UART) {
+        uart0_rx_drain();
+        mmio_write32(UART_INT_CLR_REG,
+                     UART_INT_RXFIFO_FULL | UART_INT_RXFIFO_TOUT);
+        uart_rx_ovf_check();
+        return 1;
+    }
+    if (line == CPU_LINE_USJ)
         return 0;
     return wifi_irq_dispatch ? wifi_irq_dispatch(line) : 0;
 }
@@ -496,15 +530,11 @@ int plat_irq_foreign(uint32_t line)
  * written back, so the interrupt would re-fire immediately on return and
  * starve every task (symptom: keystrokes echo but nothing executes).  The
  * USJ packet bit behaves the same from the software side - the trap
- * handler drains first (tty_poll), then acks here, so a packet arriving
- * in between re-latches and fires again. */
+ * handler's generic tty_poll drains it, then acks here, so a packet arriving
+ * in between re-latches and fires again.  UART is drained and acked in
+ * plat_irq_foreign() instead. */
 void plat_irq_service(uint32_t line)
 {
-    if (line == CPU_LINE_UART) {
-        mmio_write32(UART_INT_CLR_REG,
-                     UART_INT_RXFIFO_FULL | UART_INT_RXFIFO_TOUT);
-        uart_rx_ovf_check();
-    }
     if (line == CPU_LINE_USJ)
         usj_irq_service();
 }

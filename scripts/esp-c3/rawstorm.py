@@ -19,6 +19,7 @@ wakes up, or the reader keeps up and nothing is ever lost:
 
     python3 scripts/esp-c3/rawstorm.py COM4
     python3 scripts/esp-c3/rawstorm.py COM4 --stalls 500 --burst 8192 --repeat 3
+    python3 scripts/esp-c3/rawstorm.py COM4 --baud 2000000 --stalls 100 --burst 8192
 """
 import argparse
 import re
@@ -29,9 +30,6 @@ try:
     import serial
 except ImportError:
     sys.exit("pyserial is required: pip install pyserial")
-
-BAUD = 115200
-BYTES_PER_MS = BAUD / 10.0 / 1000.0     # 8N1: 11.52 B/ms
 
 SEQ_LO, SEQ_HI = 0x20, 0x7E
 
@@ -139,10 +137,13 @@ def main():
                     help="reader nap times, ms (must exceed burst wire time)")
     ap.add_argument("--burst", type=int, default=4096)
     ap.add_argument("--repeat", type=int, default=2)
+    ap.add_argument("--baud", type=int, default=115200,
+                    help="console baud rate (default 115200)")
     ap.add_argument("--no-reset", action="store_true")
     args = ap.parse_args()
 
-    wire_ms = args.burst / BYTES_PER_MS
+    bytes_per_ms = args.baud / 10.0 / 1000.0     # 8N1
+    wire_ms = args.burst / bytes_per_ms
     stalls = [int(s) for s in args.stalls.split(",") if s.strip()]
     short = [s for s in stalls if s < wire_ms]
     if short:
@@ -150,7 +151,7 @@ def main():
               "to reach the wire - the reader will keep up and show no loss"
               % (short, wire_ms))
 
-    ser = serial.Serial(args.port, BAUD, timeout=0.05, write_timeout=20)
+    ser = serial.Serial(args.port, args.baud, timeout=0.05, write_timeout=20)
     if not args.no_reset:
         reset_board(ser)
 
@@ -176,7 +177,7 @@ def main():
     for st in sorted(results):
         print("stall %4d ms -> survived %5d bytes  (%d bytes of wire, %.1f ms)"
               % (st, results[st], results[st],
-                 results[st] / BYTES_PER_MS))
+                 results[st] / bytes_per_ms))
     if results:
         print("\nbuffer behind the reader = %d bytes  (raw ring; the hardware "
               "FIFO does not add to it)" % max(results.values()))
