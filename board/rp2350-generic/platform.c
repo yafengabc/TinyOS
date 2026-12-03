@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "scs.h"
 #include "tty.h"
+#include "uart_rx_ring.h"
 #include "board_config.h"
 
 /* Park-skeleton hooks (issue #17).  Defined before rp_park.h so the shared
@@ -1538,48 +1539,22 @@ uint32_t plat_arm_systick_priority(void)
  * echo and the reader wake-up stay in tty_poll(), which runs from core 0's
  * tick and PendSV with interrupts masked.  The FIFO is 32 bytes - 128 us of
  * wire at 2 Mbaud, against one byte every 5 us - so an ISR that cooked each
- * byte in tty_char() could not keep up.  A power-of-two ring covers more
- * than one tick of wire time, and the tick empties it in one tty_poll(). */
-#define UART_RXQ_SIZE 256u
-static volatile uint8_t  uart_rxq[UART_RXQ_SIZE];
-static volatile uint32_t uart_rxq_head, uart_rxq_tail;
-static volatile uint32_t uart_rxq_drops;
+ * byte in tty_char() could not keep up.  The shared ring covers more than one
+ * tick of wire time, and the tick empties it in one tty_poll(). */
+static struct uart_rx_ring uart_rxq;    /* BSS zero is the empty state */
 
 /* Masked because getchar() is normally called with interrupts already off
  * (tick, idle, PendSV), but the console read path is not the only possible
- * caller and a torn head update would lose a byte silently.  Dropping on a
- * full ring keeps the ISR bounded; the count is there for a future probe. */
+ * caller.  A full ring drops the newest byte and counts it, keeping the ISR
+ * bounded. */
 static void uart_rxq_drain(void)
 {
     uint32_t irq = plat_irq_save();
-    uint32_t head = uart_rxq_head;
 
-    while (!(mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)) {
-        uint8_t c = (uint8_t)(mmio_read32(RP_UART_DR) & 0xffu);
-
-        if (head - uart_rxq_tail >= UART_RXQ_SIZE) {
-            uart_rxq_drops++;
-            continue;
-        }
-        uart_rxq[head & (UART_RXQ_SIZE - 1u)] = c;
-        head++;
-    }
-    __sync_synchronize();
-    uart_rxq_head = head;
+    while (!(mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE))
+        uart_rx_ring_push(&uart_rxq,
+                          (uint8_t)(mmio_read32(RP_UART_DR) & 0xffu));
     plat_irq_restore(irq);
-}
-
-static int uart_rxq_pop(void)
-{
-    uint32_t tail = uart_rxq_tail;
-    int c;
-
-    if (tail == uart_rxq_head)
-        return -1;
-    c = (int)uart_rxq[tail & (UART_RXQ_SIZE - 1u)];
-    __sync_synchronize();
-    uart_rxq_tail = tail + 1u;
-    return c;
 }
 
 /* UART0 RX (NVIC IRQ 33 on RP2350; the RP2040 uses 20).  Only the move from
@@ -1806,7 +1781,7 @@ int plat_console_getchar(void)
      * boot (before plat_console_irq_enable()) and a missed interrupt still
      * make progress, then take one byte from the ring. */
     uart_rxq_drain();
-    c = uart_rxq_pop();
+    c = uart_rx_ring_pop(&uart_rxq);
     if (c < 0)
         return -1;
     console_sink_note(0);           /* somebody is typing on the UART */

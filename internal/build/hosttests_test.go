@@ -44,6 +44,11 @@ var hostHarnesses = []hostHarness{
 		hdrs: []string{"drivers/usb/cdc_tx_ring.h", "drivers/usb/cdc_rx_ring.h"},
 	},
 	{
+		// Header-only: the UART RX ring the RP2 console ports share.
+		name: "uart_rx_ring_harness.c",
+		hdrs: []string{"kernel/uart_rx_ring.h"},
+	},
+	{
 		// The panel text layer: tab expansion, wrapping, scrolling and the
 		// last-column TAB that lived forever on the ATK board (5260d28).
 		// Painting is deferred now (putc marks dirty rows, screen_flush

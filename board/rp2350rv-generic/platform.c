@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "tty.h"
+#include "uart_rx_ring.h"
 #include "board_config.h"
 #include "pmp_map.h"
 
@@ -691,15 +692,30 @@ int plat_gpio_drive_probe(uint32_t *out)
     return 1;
 }
 
-/* UART0 RX on XH3IRQ line 33 (bank 1, bit 1).  The PL011 FIFO is 32 bytes;
- * at 2 Mbaud that is 128 us, far below the 1 ms tick, so the receiver needs
- * an interrupt once the rate goes up. */
+/* UART0 RX ring.  The interrupt only moves DR into the ring; line editing,
+ * echo and the reader wake-up stay in tty_poll(), which runs from hart 0's
+ * tick.  The FIFO is 32 bytes - 128 us of wire at 2 Mbaud - so cooking each
+ * byte in the trap could not keep up with one byte every 5 us. */
+static struct uart_rx_ring uart_rxq;    /* BSS zero is the empty state */
+
+static void uart_rxq_drain(void)
+{
+    uint32_t irq = plat_irq_save();
+
+    while (!(mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE))
+        uart_rx_ring_push(&uart_rxq,
+                          (uint8_t)(mmio_read32(RP_UART_DR) & 0xffu));
+    plat_irq_restore(irq);
+}
+
+/* UART0 RX on XH3IRQ line 33 (entry 2, bit 1).  Ring-only: the 32-byte FIFO
+ * is drained in a few microseconds and tty_poll() does the cooking later. */
 void plat_console_rx_irq(void)
 {
     uint32_t mis = mmio_read32(RP_UART_MIS);
 
     if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
-        tty_poll();
+        uart_rxq_drain();
         mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
     }
 }
@@ -871,9 +887,12 @@ int plat_console_getchar(void)
         }
     }
 
-    if (mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)
+    /* The trap normally moved the bytes already; drain first so early boot
+     * and a missed interrupt still make progress, then take one byte. */
+    uart_rxq_drain();
+    c = uart_rx_ring_pop(&uart_rxq);
+    if (c < 0)
         return -1;
-    c = (int)(mmio_read32(RP_UART_DR) & 0xffu);
     console_sink_note(0);           /* somebody is typing on the UART */
     if (c == BOOTSEL_MAGIC_CHAR)
         rom_enter_bootsel();
@@ -1354,14 +1373,13 @@ int plat_irq_is_tick(uint32_t line)
     return line == 7u;
 }
 
-#if TOS_RV_USB_IRQ
-/* mcause 11 = machine external.  Only compiled when the USB interrupt is
- * enabled; a TOS_RV_USB_IRQ=0 build falls back to arch/rv32's weak default
- * and its generic tty_poll() drain for the UART line.  When enabled, ask each
- * peripheral instead of an XH3IRQ pending array: meipa is indexed like meiea
- * (index in [4:0], data in [31:16]), so a 0xbe1/0xbe3 bit test can never
- * match.  UART first - it is the high-rate source and returns without
- * running the USB pump. */
+/* mcause 11 = machine external.  Claim the UART line first: the ring drain is
+ * short, and returning 1 keeps arch/rv32's generic path from running
+ * tty_poll() (the line editor) inside the trap.  The USB line is compiled in
+ * when TOS_RV_USB_IRQ (default 1, ARM-aligned lock with a timeout); the UART
+ * claim does not depend on it, and a 0 build still needs this definition -
+ * under RV32 medany an undefined weak symbol links to a jump-to-self thunk,
+ * so arch/rv32's "if (plat_irq_foreign)" would call into nothing. */
 int plat_irq_foreign(uint32_t line)
 {
     if (line != 11u)
@@ -1371,13 +1389,14 @@ int plat_irq_foreign(uint32_t line)
         plat_console_rx_irq();
         return 1;
     }
+#if TOS_RV_USB_IRQ
     if (usb_cdc_irq_pending()) {
         usb_cdc_irq_task();
         return 1;
     }
+#endif
     return 0;
 }
-#endif
 
 void plat_irq_service(uint32_t line)
 {

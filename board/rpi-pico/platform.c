@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "scs.h"
 #include "tty.h"
+#include "uart_rx_ring.h"
 
 /* Park-skeleton hook (issue #17).  rp2040 has no watchdog feed inside the
  * loop and no "core 1 must not return" case, so the only override is the
@@ -418,12 +419,10 @@ static void bootsel_enter_rom(void)
  * loop, so Ctrl-D reaches the ROM even when the shell is stuck.  Reading DR
  * consumes the byte, so harvested characters are queued for the shell rather
  * than discarded - a bare 1 kHz poll would otherwise eat every keystroke.
- * Single producer / single consumer for typed input, but the RX interrupt
- * also fills it: at 2 Mbaud one tick of wire is ~200 bytes, so 64 bytes of
- * slack (measured: 12 drops in one 64 KiB transfer) is not enough. */
-#define RXQ_SIZE 256u
-static volatile char rxq[RXQ_SIZE];
-static volatile unsigned rxq_head, rxq_tail;
+ * The RX interrupt fills the same ring: at 2 Mbaud one tick of wire is
+ * ~200 bytes, and 256 bytes of slack keeps the FIFO serviced even when the
+ * tick is late.  The ring itself is the shared kernel/uart_rx_ring.h. */
+static struct uart_rx_ring rxq;         /* BSS zero is the empty state */
 
 static int uart0_hw_getchar(void)
 {
@@ -435,17 +434,13 @@ static int uart0_hw_getchar(void)
 static void uart0_rx_push(char c)
 {
     uint32_t primask;
-    unsigned n;
 
-    /* bootsel_poll_uart() is called from SysTick, SVC and the panic loop, so
-     * this is a multi-producer ring.  The head update is a read-modify-write
-     * and must not interleave with an interrupt doing the same. */
+    /* bootsel_poll_uart() is called from SysTick, SVC, the panic loop and
+     * the RX interrupt, so this is a multi-producer path.  The ring's head
+     * update is a read-modify-write and must not interleave with another
+     * producer. */
     __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(primask) :: "memory");
-    n = (rxq_head + 1u) % RXQ_SIZE;
-    if (n != rxq_tail) {
-        rxq[rxq_head] = c;
-        rxq_head = n;
-    }
+    uart_rx_ring_push(&rxq, (uint8_t)c);
     __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");
 }
 
@@ -457,13 +452,7 @@ static int uart0_getchar(void)
      * place that consumes the bring-up control characters, so a byte that
      * arrives between two ticks can never slip straight into the shell. */
     bootsel_poll_uart();
-    if (rxq_tail != rxq_head) {
-        int c = rxq[rxq_tail];
-
-        rxq_tail = (rxq_tail + 1u) % RXQ_SIZE;
-        return c;
-    }
-    return -1;
+    return uart_rx_ring_pop(&rxq);
 }
 
 /* Also installed as g_panic_poll so it keeps working after the kernel dies. */
