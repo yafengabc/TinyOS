@@ -102,11 +102,14 @@ void irq_set_enabled(uint num, bool enabled)
          * HardFault on Cortex-M.  Priority 0 keeps USB above SysTick (0x20),
          * because a SET_ADDRESS status stage has microseconds of budget. */
         *(volatile uint8_t *)ARM_NVIC_IPR(num) = 0x00u;
-        mmio_write32(ARM_NVIC_ISER(0),
-                     mmio_read32(ARM_NVIC_ISER(0)) | (1u << num));
+        /* ISER bits are write-1-to-set; write only ours. */
+        mmio_write32(ARM_NVIC_ISER(0), 1u << num);
     } else {
-        mmio_write32(ARM_NVIC_ICER(0),
-                     mmio_read32(ARM_NVIC_ICER(0)) | (1u << num));
+        /* ICER is write-1-to-clear and its read-back is not the enable
+         * state (ARMv6-M: write-only).  A read-modify-write here used to
+         * write a garbage word that cleared every enabled IRQ in the
+         * group - on the RP2040 that included UART0 RX (IRQ 20). */
+        mmio_write32(ARM_NVIC_ICER(0), 1u << num);
     }
 }
 

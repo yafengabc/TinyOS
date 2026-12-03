@@ -418,8 +418,10 @@ static void bootsel_enter_rom(void)
  * loop, so Ctrl-D reaches the ROM even when the shell is stuck.  Reading DR
  * consumes the byte, so harvested characters are queued for the shell rather
  * than discarded - a bare 1 kHz poll would otherwise eat every keystroke.
- * Single producer / single consumer, 64 bytes is plenty for typed input. */
-#define RXQ_SIZE 64u
+ * Single producer / single consumer for typed input, but the RX interrupt
+ * also fills it: at 2 Mbaud one tick of wire is ~200 bytes, so 64 bytes of
+ * slack (measured: 12 drops in one 64 KiB transfer) is not enough. */
+#define RXQ_SIZE 256u
 static volatile char rxq[RXQ_SIZE];
 static volatile unsigned rxq_head, rxq_tail;
 
