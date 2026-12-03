@@ -425,10 +425,11 @@ static uint32_t           usb_lk_bit;      /* its bit in the status word */
 static volatile uint32_t  usb_depth[2];
 volatile uint32_t         g_usb_lock_fail;
 
-/* Live counters for /proc/usbboot: [0] lock timeouts, [1] "booted with no
- * spinlock" (1 = yes), [2] TX bytes dropped because a ring was full,
- * [3] TX bytes handed to TinyUSB. */
-extern volatile uint32_t  g_usb_stat[4];
+/* Live counters for /proc/usbboot and /proc/cdcstat: [0] lock timeouts,
+ * [1] "booted with no spinlock" (1 = yes), [2] TX bytes dropped because a
+ * ring was full, [3] TX bytes handed to TinyUSB, [4] task passes from the
+ * poll/pump, [5] task passes from the USB interrupt. */
+extern volatile uint32_t  g_usb_stat[6];
 
 /* A read of a SIO spinlock register *is* an acquire attempt.  Measured on an
  * RP2350: the answer is not "1 = mine" as the RP2040 datasheet's wording
@@ -709,6 +710,7 @@ static void usb_task_run(int from_isr)
     }
     g_in_task = 1;
 
+    g_usb_stat[from_isr ? 5 : 4]++;
     US(5);
     if (from_isr)
         tud_task_ext(0, true);

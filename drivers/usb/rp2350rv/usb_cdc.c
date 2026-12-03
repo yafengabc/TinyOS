@@ -200,6 +200,9 @@ static struct cdc_tx_ring g_tx_ring;
  * ring depth and the bytes a full ring dropped. */
 
 extern volatile uint32_t g_cdc_diag[6];
+/* [0] lock timeouts, [2] TX drops, [3] TX bytes handed to TinyUSB,
+ * [4] task passes from the poll, [5] task passes from the interrupt. */
+extern volatile uint32_t g_usb_stat[6];
 
 /* Real definitions for TinyUSB callbacks this port never overrides.  The TX
  * complete hook is here for the same linker reason even though nothing reads
@@ -575,6 +578,7 @@ static void usb_task_run(int from_isr)
     }
     g_in_task = 1;
 
+    g_usb_stat[from_isr ? 5 : 4]++;
     if (from_isr)
         tud_task_ext(0, true);
     else

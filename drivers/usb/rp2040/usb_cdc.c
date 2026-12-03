@@ -546,7 +546,7 @@ static volatile uint32_t usb_depth[2];
 volatile uint32_t        g_usb_lock_fail;
 
 /* Live counters for /proc/usbboot; see kernel/procfs.c for the index. */
-extern volatile uint32_t g_usb_stat[4];
+extern volatile uint32_t g_usb_stat[6];
 
 /* Any non-zero answer means "acquired".  RP2040 answers 1, and RP2350
  * answers one-hot (bit 30 for lock 30) - testing bit 31 here made the lock
@@ -759,9 +759,11 @@ static void usb_task_run(int from_isr)
 
     if (from_isr) {
         g_task_isr_calls++;
+        g_usb_stat[5]++;
         tud_task_ext(0, true);
     } else {
         g_task_calls++;
+        g_usb_stat[4]++;
         tud_task();
     }
 

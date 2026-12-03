@@ -49,10 +49,14 @@ volatile uint32_t g_usb_boot[8];
  *   [1] 1 when boot found no hardware spinlock and runs the driver ungated
  *   [2] TX bytes dropped because a console ring was full
  *   [3] TX bytes handed to TinyUSB
+ *   [4] task passes started from the poll/pump (usb_cdc_poll)
+ *   [5] task passes started from the USB interrupt
  * They exist because both failure modes used to be silent: [0] used to switch
  * the driver to "no lock at all" for the rest of the boot, and a console that
- * drops bytes looks exactly like one that is simply slow. */
-volatile uint32_t g_usb_stat[4];
+ * drops bytes looks exactly like one that is simply slow.  [4]/[5] are what
+ * tells a pump-cadence cap from a USB bandwidth cap: throughput divided by
+ * [4]+[5] is the bytes moved per pass. */
+volatile uint32_t g_usb_stat[6];
 
 /* Append formatted text, returning the new offset.  kvsnprintf is what the
  * kernel already prints with, so /proc output and the boot log cannot drift
@@ -104,7 +108,7 @@ static uint32_t fmt_usbboot(char *b, uint32_t cap)
 
     for (int i = 0; i < 8; i++)
         any |= g_usb_boot[i];
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 6; i++)
         any |= g_usb_stat[i];
     if (!any)
         return put(b, cap, 0, "usbboot: no USB controller on this board\n");
@@ -157,15 +161,12 @@ static uint32_t fmt_ktask(char *b, uint32_t cap)
 }
 #endif /* TOS_KTHREADS || TOS_WIFI */
 
-static uint32_t fmt_cdc_state(char *b, uint32_t cap)
-{
-    return put(b, cap, 0, "pending %u dropped %u\n",
-               g_cdc_diag[1], g_cdc_diag[2]);
-}
-
 static uint32_t fmt_cdcstat(char *b, uint32_t cap)
 {
-    return fmt_cdc_state(b, cap);
+    return put(b, cap, 0,
+               "pending %u dropped %u tx %u pump %u isr %u lockfail %u\n",
+               g_cdc_diag[1], g_cdc_diag[2],
+               g_usb_stat[3], g_usb_stat[4], g_usb_stat[5], g_usb_stat[0]);
 }
 
 /* printf has no %-10s, so labels are padded by hand (same reason user/free.c

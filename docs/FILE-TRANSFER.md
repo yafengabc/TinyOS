@@ -241,4 +241,4 @@ CRLF、超时四类用例）。
 6. **RP2350 RV32 的 CDC 曾经依赖 DTR**（DTR 低 = 主机不在，生产者直接丢输出）。
    0.7 起这条守卫默认关闭，随后已删除（issue #100）：DTR 低也能收发，和 ARM
    端口一致。旧镜像仍需要 DTR，`tosput`/`tosstudio` 对 `2e8a` 会自动拉高，
-   所以工具侧不用改；`/proc/cdcstat` 现在只剩 `pending`/`dropped`。
+   所以工具侧不用改；`/proc/cdcstat` 现在输出 `pending`/`dropped`，以及 `tx`/`pump`/`isr`/`lockfail` 四个计数（`tx` = 交给 TinyUSB 的字节，`pump`/`isr` = 任务从轮询/中断进入的次数）。

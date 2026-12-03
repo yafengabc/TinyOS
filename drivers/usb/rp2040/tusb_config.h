@@ -35,12 +35,18 @@
  * endpoint.  That is 3 of the controller's 16 endpoints. */
 #define CFG_TUD_CDC_EP_BUFSIZE      64
 
-/* Two full-speed packets is enough: xfer's host side paces a base64 line at
- * 128 bytes per 2 ms and xfer now reads 128 bytes per syscall, so the tty's
- * 512-byte raw queue absorbs the gap between USB packets.  Measured 6/6
- * with these sizes on RP2040 and Pico 2 CDC, UP and SMP. */
+/* RX: two full-speed packets.  xfer's host side paces a base64 line at 128
+ * bytes per 2 ms and xfer reads 128 bytes per syscall, so the tty's 512-byte
+ * raw queue absorbs the gap between USB packets.
+ *
+ * TX: 512, the same as the RP2350 port, because this is the pump's budget per
+ * pass.  The old 128 made one pump pass move at most 128 bytes; at the 1 ms
+ * pump cadence that is a ~96 KiB/s payload ceiling, and a pass lost to
+ * cross-core contention on SMP showed up as half throughput (measured
+ * 73 KiB/s UP vs 40 KiB/s SMP on a 64 KiB get, 4096 and 1024 chunks equal).
+ * 512 makes a pass large enough that a lost tick no longer sets the rate. */
 #define CFG_TUD_CDC_RX_BUFSIZE      128
-#define CFG_TUD_CDC_TX_BUFSIZE      128
+#define CFG_TUD_CDC_TX_BUFSIZE      512
 
 /* No audio/HID/MSC/MIDI/vendor class is compiled in. */
 #define CFG_TUD_DFU                 0
