@@ -953,6 +953,11 @@ int plat_console_set_baud(uint32_t baud)
     div = (8u * g_clk_hz / baud) + 1u;
     mmio_write32(RP_UART_IBRD, div >> 7);
     mmio_write32(RP_UART_FBRD, (div & 0x7fu) >> 1);
+    /* PL011 latches IBRD/FBRD only on an LCR_H write (pico-sdk's
+     * uart_set_baudrate ends with the same dummy write, and the RP2040 port
+     * below already did it).  Without it the divisor registers read back the
+     * new value while the wire stays at the old rate. */
+    mmio_write32(RP_UART_LCR_H, mmio_read32(RP_UART_LCR_H));
     return (int)baud;
 }
 
@@ -1499,6 +1504,23 @@ static DIAGFUNC void early_put_hex(uint32_t v)
     static const char hex[] = "0123456789abcdef";
     for (int i = 28; i >= 0; i -= 4)
         plat_console_putc(hex[(v >> i) & 0xfu]);
+}
+
+static DIAGFUNC void early_put_dec(uint32_t v)
+{
+    char b[10];
+    int i = 0;
+
+    if (v == 0) {
+        plat_console_putc('0');
+        return;
+    }
+    while (v && i < (int)sizeof(b)) {
+        b[i++] = (char)('0' + v % 10u);
+        v /= 10u;
+    }
+    while (i)
+        plat_console_putc(b[--i]);
 }
 
 /* USBCTRL runs at priority 0x00 in drivers/usb/rp2350/tusb_shim.c.  A tick at
@@ -2407,7 +2429,9 @@ void plat_board_early(void)
 
     early_puts("TinyOS/RP2350  clk=0x");
     early_put_hex(g_clk_hz);
-    early_puts(" Hz  uart0=115200\r\n");
+    early_puts(" Hz  uart0=");
+    early_put_dec(UART_BAUD);
+    early_puts("\r\n");
 #endif
     /* Bring up the full console (UART re-divide + native USB CDC) the same
      * way every other ARM board does from plat_board_early().  Without this

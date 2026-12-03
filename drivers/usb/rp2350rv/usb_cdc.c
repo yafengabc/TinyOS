@@ -29,14 +29,16 @@
 /* Take the USB controller's interrupt on Hazard3 instead of polling it.
  *
  * Hazard3 has no NVIC: external lines arrive as mcause 11 (machine external)
- * and the per-line enable/pending bits live in the XH3IRQ CSR arrays
- * meiea/meipa (0xbe0/0xbe1; element 0 covers lines 0..31).  USBCTRL_IRQ is
- * line 14 on the RP2350.  Off by default because the polled path is the one
- * that has run on hardware; flip to 1 (or -DTOS_RV_USB_IRQ=1) to A/B it.
- * The idle poll stays in place either way, so a missed interrupt degrades to
- * the old behaviour instead of a dead console. */
+ * and are enabled through the XH3IRQ CSR array meiea (0xbe0).  That register
+ * is indexed: bits [4:0] select the 16-line entry and bits [31:16] carry the
+ * enable mask for it.  USBCTRL_IRQ is line 14 on the RP2350 (entry 0, bit
+ * 14).  Off by default: with the gate actually open (the old 1<<14 write was
+ * a no-op, so this path had never run) the Pico 2 RV32 image deadlocked
+ * before the shell on 2026-12-03 - the ISR takes the cross-core USB lock
+ * while the other hart still holds it.  The idle poll stays in place, so
+ * leaving this at 0 costs nothing; flip to 1 only with that fixed. */
 #ifndef TOS_RV_USB_IRQ
-#define TOS_RV_USB_IRQ 1
+#define TOS_RV_USB_IRQ 0
 #endif
 
 #include "platform.h"
@@ -474,19 +476,29 @@ void usb_cdc_init(void)
     u_mark("[u4] pullup\r\n");
 }
 
-/* Open the interrupt gate.  The RISC-V port polls the controller instead:
- * Hazard3 delivers external lines through its own CSR window, and
- * usb_cdc_poll() (from the console read path and the tight enumeration
- * wait) is what drains usb_hw->ints.  Kept as a function so the bring-up
- * sequence reads the same as the ARM board. */
+/* Open the interrupt gate.  The idle poll stays in place as a fallback, so a
+ * missed interrupt degrades to the old behaviour instead of a dead console.
+ * Kept as a function so the bring-up sequence reads the same as the ARM
+ * board. */
 void usb_cdc_irq_enable(void)
 {
 #if TOS_RV_USB_IRQ
     /* meiea: enable line 14; mie.MEIE: let the core take cause 11 at all.
-     * mstatus.MIE is opened later by the scheduler. */
-    __asm__ volatile("csrs 0xbe0, %0" :: "r"(1u << 14u));
+     * mstatus.MIE is opened later by the scheduler.  Entry 14/16 = 0, mask
+     * bit 14/16 = 14 in [31:16] - a plain (1<<14) writes index 0 with an
+     * empty mask and enables nothing. */
+    __asm__ volatile("csrs 0xbe0, %0" :: "r"(
+        (14u / 16u) | ((1u << (14u % 16u)) << 16u)));
     __asm__ volatile("csrs mie, %0"   :: "r"(1u << 11u));
 #endif
+}
+
+/* Does the controller have an interrupt asserted?  The Hazard3 dispatcher
+ * asks this instead of reading meipa, whose indexed encoding made the old
+ * bit test meaningless. */
+int usb_cdc_irq_pending(void)
+{
+    return g_hw_ready && usb_hw->ints != 0;
 }
 
 /* Boot-time enumeration wait, bounded by *time* rather than a cycle count.
@@ -719,7 +731,18 @@ int usb_cdc_tx_room(void)
 {
     if (!g_hw_ready)
         return 0;
-    return (int)tud_cdc_write_available();
+    /* The ring, not TinyUSB's FIFO, because usb_cdc_putc() appends to the
+     * ring; the FIFO only fills when the tick's usb_cdc_tx_kick() (or a poll
+     * on this hart) drains it, so a FIFO query does not shrink as a writer
+     * produces.  Reporting it overstated the usable space by the whole ring
+     * depth: one GET frame of a 4 KiB chunk is a 5462-byte base64 line, so
+     * console_write_some() never saw the sink as full, filled the ring and
+     * cdc_tx_ring_put() dropped the tail - measured as ~2 KiB missing from a
+     * frame on atk-dnr2350am-rv32-smp while the ARM port, which has always
+     * reported the ring, was clean.  A ring answer is also what
+     * console_sink_can_take() needs: write() then returns 0 and write_all()
+     * yields, letting the 1 ms pump free room. */
+    return (int)cdc_tx_ring_room(&g_tx_ring);
 }
 
 void usb_cdc_flush(void)

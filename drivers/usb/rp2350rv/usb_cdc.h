@@ -18,6 +18,9 @@ void usb_cdc_poll(void);
  * controller handler.  The shim's IRQ trampoline calls this; deferring the
  * task to the 1 ms tick is too slow for the host's control-transfer timing. */
 void usb_cdc_irq_task(void);
+/* Nonzero when usb_hw->ints has a bit set.  The Hazard3 external-interrupt
+ * dispatcher uses this to tell our line from the console UART's. */
+int usb_cdc_irq_pending(void);
 
 /* Open the NVIC gate for IRQ 14.  dcd_init() has already registered the
  * controller handler; this is the second half of the handshake, called once

@@ -559,6 +559,11 @@ int plat_console_set_baud(uint32_t baud)
     div = (8u * g_clk_hz / baud) + 1u;
     mmio_write32(RP_UART_IBRD, div >> 7);
     mmio_write32(RP_UART_FBRD, (div & 0x7fu) >> 1);
+    /* PL011 latches IBRD/FBRD only on an LCR_H write (pico-sdk's
+     * uart_set_baudrate ends with the same dummy write, and the RP2040 port
+     * already did it).  Without it the divisor registers read back the new
+     * value while the wire stays at the old rate. */
+    mmio_write32(RP_UART_LCR_H, mmio_read32(RP_UART_LCR_H));
     return (int)baud;
 }
 
@@ -705,9 +710,13 @@ void plat_console_irq_enable(void)
     mmio_write32(RP_UART_IFLS,
                  (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
     mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
-    /* XH3IRQ arrays: element 0 is 0xbe0/0xbe1 (lines 0..31); line 33 lives
-     * in element 1 (enable 0xbe2, pending 0xbe3), bit 1. */
-    __asm__ volatile("csrs 0xbe2, %0" :: "r"(1u << 1u));
+    /* meiea is an indexed array, not a per-bank bitmask: bits [4:0] select
+     * the 16-line entry and bits [31:16] carry that entry's enable mask
+     * (Hazard3 h3.meiea).  Line 33 is entry 2, bit 1.  Writing 1<<33, or a
+     * "bank 1" mask to 0xbe2, is a silent no-op - 0xbe2 is meifa (force),
+     * which is why the tick poller was the only consumer on hardware. */
+    __asm__ volatile("csrrs zero, 0xbe0, %0" :: "r"(
+        (33u / 16u) | ((1u << (33u % 16u)) << 16u)));
     __asm__ volatile("csrs mie, %0"   :: "r"(1u << 11u));
 }
 
@@ -818,10 +827,13 @@ int plat_console_tx_room(void)
     return (mmio_read32(RP_UART_FR) & RP_UART_FR_TXFF) ? 0 : 16;
 }
 
-/* The CDC room query on this port reports the TinyUSB FIFO - the ring is
- * refilled from it by the tick's usb_cdc_tx_kick() - and that is the tighter
- * of the two, so a writer paced on it never reaches the ring's drop-on-full
- * threshold.  Pacing itself is console_sink_can_take(). */
+/* The CDC room query is the tx ring's free space.  usb_cdc_putc() appends to
+ * that ring and the tick's usb_cdc_tx_kick() moves it into TinyUSB, so pacing
+ * on the ring makes a full sink report 0 and lets write_all() yield to the
+ * pump.  Reporting the TinyUSB FIFO instead - which this port did until
+ * 2026-12-03 - overstates the usable space by the whole ring depth because the
+ * FIFO does not shrink when putc() runs; a 4 KiB xfer frame filled the 1 KiB
+ * ring and lost its tail.  Pacing itself is console_sink_can_take(). */
 extern void (*g_idle_poll)(void);       /* kernel/process.c: idle hook */
 
 /* Runs the polled USB controller's state machine from the scheduler's idle
@@ -876,6 +888,23 @@ static DIAGFUNC void early_puts(const char *s)
 {
     while (*s)
         plat_console_putc(*s++);
+}
+
+static DIAGFUNC void early_put_dec(uint32_t v)
+{
+    char b[10];
+    int i = 0;
+
+    if (v == 0) {
+        plat_console_putc('0');
+        return;
+    }
+    while (v && i < (int)sizeof(b)) {
+        b[i++] = (char)('0' + v % 10u);
+        v /= 10u;
+    }
+    while (i)
+        plat_console_putc(b[--i]);
 }
 
 static DIAGFUNC void early_put_hex(uint32_t v)
@@ -1321,24 +1350,24 @@ int plat_irq_is_tick(uint32_t line)
 }
 
 #if TOS_RV_USB_IRQ
-/* mcause 11 = machine external.  Read the XH3IRQ pending array and hand the
- * USB line to the same task the polled path runs, but immediately: the
- * control-transfer timing needs it.  Returning 1 tells the trap handler the
- * line was ours; anything else falls through to its panic. */
+/* mcause 11 = machine external.  Only compiled when the USB interrupt is
+ * enabled; the default build uses the stub below and arch/rv32's generic
+ * tty_poll() drain for the UART line.  When enabled, ask each peripheral
+ * instead of an XH3IRQ pending array: meipa is indexed like meiea (index in
+ * [4:0], data in [31:16]), so a 0xbe1/0xbe3 bit test can never match.
+ * UART first - it is the high-rate source and returns without running the
+ * USB pump. */
 int plat_irq_foreign(uint32_t line)
 {
-    uint32_t pend0, pend1;
-
     if (line != 11u)
         return 0;
-    __asm__ volatile("csrr %0, 0xbe1" : "=r"(pend0));
-    __asm__ volatile("csrr %0, 0xbe3" : "=r"(pend1));
-    if (pend0 & (1u << 14u)) {
-        usb_cdc_irq_task();
+
+    if (mmio_read32(RP_UART_MIS) & (RP_UART_INT_RX | RP_UART_INT_RT)) {
+        plat_console_rx_irq();
         return 1;
     }
-    if (pend1 & (1u << 1u)) {          /* line 33 = UART0 */
-        plat_console_rx_irq();
+    if (usb_cdc_irq_pending()) {
+        usb_cdc_irq_task();
         return 1;
     }
     return 0;
@@ -2280,7 +2309,9 @@ void plat_board_early(void)
     plat_console_putc((char)('0' + usb_cdc_init_stage()));
     early_puts("\r\n");
 
-    early_puts("TinyOS/RP2350  rv32  uart0=115200  usb-cdc=");
+    early_puts("TinyOS/RP2350  rv32  uart0=");
+    early_put_dec(UART_BAUD);
+    early_puts("  usb-cdc=");
     early_puts(g_usb_ready ? "up" : "down");
     early_puts("\r\n");
     BOOT_PHASE(16u);
