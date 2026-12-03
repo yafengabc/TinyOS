@@ -29,8 +29,11 @@ int main(int argc, char **argv)
     int expect = -1;
     int total = 0, reads = 0, gaps = 0, lost = 0, worst = 0;
 
-    printf("READY %d %d\n", stall, want);
+    /* Raw mode before READY: the host starts the burst the moment it sees
+     * READY, so announcing first lets the first bytes land in the cooked
+     * line discipline, where they never reach the raw ring. */
     ttyraw(1);
+    printf("READY %d %d\n", stall, want);
 
     /* Go away before reading anything: the ring starts empty (the console
      * reader is only just attached), so everything that arrives from here on
