@@ -1551,8 +1551,8 @@ static volatile uint32_t uart_rxq_drops;
  * full ring keeps the ISR bounded; the count is there for a future probe. */
 static void uart_rxq_drain(void)
 {
-    uint32_t head = uart_rxq_head;
     uint32_t irq = plat_irq_save();
+    uint32_t head = uart_rxq_head;
 
     while (!(mmio_read32(RP_UART_FR) & RP_UART_FR_RXFE)) {
         uint8_t c = (uint8_t)(mmio_read32(RP_UART_DR) & 0xffu);
