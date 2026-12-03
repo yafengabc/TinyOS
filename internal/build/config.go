@@ -71,8 +71,9 @@ type Config struct {
 	BootTrace bool // boot-progress traces on the console
 	// UARTBaud is the console UART0 rate (uart_baud).  115200 is the ROM's
 	// rate and every tool's default; the board must be built with the same
-	// value the host opens.  RP2350/RP2040 poll RX from the tick, so above
-	// ~230400 input can overrun there; the C3 has an RX interrupt.
+	// value the host opens.  A port without an RX interrupt falls back to the
+	// 1 ms tick, where the 32-byte RP FIFO can overrun above ~230400; the C3,
+	// RP2350 and RP2040 drain RX from an interrupt.
 	UARTBaud int
 	// Mailbox is the global 4 x 256 B message pool (SYS_MSG_SEND/RECV).
 	// Off by default: the code and the 1 KiB pool are only in the image when

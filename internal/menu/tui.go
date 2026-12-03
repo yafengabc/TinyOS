@@ -283,7 +283,7 @@ func (a *app) kernelPage() page {
 				act: cycleInt(bauds, func() int { return a.st.UARTBaud },
 					func(v int) { a.st.UARTBaud = v; a.dirty = true }),
 				live: func() bool { return true },
-				help: "Console UART0 rate (uart_baud).  115200 is the ROM and tool default; the host tools and test scripts must open the same rate.  RP2350/RP2040 poll RX from the tick (32-byte FIFO), so above ~230400 input can overrun; the C3 has an RX interrupt and was tested at 2 Mbaud.",
+				help: "Console UART0 rate (uart_baud).  115200 is the ROM and tool default; the host tools and test scripts must open the same rate.  RP2350, RP2040 and the C3 drain RX from an interrupt and were tested at 2 Mbaud; a port without one falls back to the 1 ms tick, where the 32-byte RP FIFO can overrun above ~230400.",
 			},
 			{
 				label: "Optimisation", kind: kChoice,
