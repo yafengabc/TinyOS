@@ -1,4 +1,6 @@
 #include "platform.h"
+#include "scs.h"
+#include "tty.h"
 
 /* Park-skeleton hook (issue #17).  rp2040 has no watchdog feed inside the
  * loop and no "core 1 must not return" case, so the only override is the
@@ -517,6 +519,58 @@ static void bootsel_poll_uart(void)
     default: break;
     }
     uart0_rx_push((char)c);
+}
+
+/* UART0 RX interrupt (NVIC IRQ 20 on RP2040).  The poller in front of it also
+ * consumes the bring-up control characters, so the FIFO is drained through
+ * the same path the tick uses; tty_poll() then moves the queued bytes into the
+ * tty and wakes a reader.  At 2 Mbaud the 32-byte FIFO is 128 us of wire, so
+ * the tick cannot be the only consumer. */
+void plat_console_rx_irq(void)
+{
+    uint32_t mis = mmio_read32(RP_UART_MIS);
+
+    if (mis & (RP_UART_INT_RX | RP_UART_INT_RT)) {
+        for (int i = 0; i < 32; i++)
+            bootsel_poll_uart();       /* one byte per call, stops at RXFE */
+        tty_poll();
+        mmio_write32(RP_UART_ICR, RP_UART_INT_RX | RP_UART_INT_RT);
+    }
+}
+
+void plat_console_irq_enable(void)
+{
+    mmio_write32(RP_UART_ICR, 0x7ffu);
+    mmio_write32(RP_UART_IFLS,
+                 (mmio_read32(RP_UART_IFLS) & 0x7u) | (1u << 3));
+    mmio_write32(RP_UART_IMSC, RP_UART_INT_RX | RP_UART_INT_RT);
+    *(volatile uint8_t *)ARM_NVIC_IPR(20) = 0x80u;
+    mmio_write32(ARM_NVIC_ISER(0), 1u << 20u);     /* IRQ 20 = UART0 */
+}
+
+/* ioctl(CONSOLE_OP_BAUD): the UART is fed by clk_peri (clk_sys, 125 MHz).
+ * Wait for the transmitter to empty, then re-divide; LCR_H is re-written to
+ * latch the divisor pair, as dbg_uart_set_peri_hz() does. */
+int plat_console_set_baud(uint32_t baud)
+{
+    uint32_t div16, ibrd, rem, fbrd;
+
+    if (baud < 1200u || baud > 3000000u)
+        return -1;
+    for (uint32_t i = 0; i < 1000000u; i++) {
+        if (!(mmio_read32(RP_UART_FR) & RP_UART_FR_BUSY))
+            break;
+    }
+    div16 = 16u * baud;
+    ibrd = g_cpu_hz / div16;
+    rem = g_cpu_hz - ibrd * div16;
+    fbrd = (rem * 64u + div16 / 2u) / div16;
+    if (ibrd == 0)
+        ibrd = 1;
+    mmio_write32(RP_UART_IBRD, ibrd);
+    mmio_write32(RP_UART_FBRD, fbrd & 63u);
+    mmio_write32(RP_UART_LCR_H, (1u << 4) | (3u << 5));
+    return (int)baud;
 }
 
 /* ---- console: USB CDC-ACM ------------------------------------------------ */

@@ -16,6 +16,12 @@
 #define UART_CR      (*(volatile uint32_t *)(UART0_BASE + 0x30u))
 #define UART_ICR     (*(volatile uint32_t *)(UART0_BASE + 0x44u))
 
+#ifndef TOS_UART_BAUD
+#define UART_BAUD 115200u
+#else
+#define UART_BAUD ((uint32_t)TOS_UART_BAUD)
+#endif
+
 #define UART_FR_TXFF 0x00000020u
 
 #define RESETS_BASE     0x4000c000u
@@ -87,7 +93,7 @@ void dbg_uart_set_peri_hz(uint32_t clk_hz)
      * switched between clk_sys (12 MHz) and PLL_USB (48 MHz) at runtime to
      * A/B whether the USB register interface needs a faster clock; the
      * divisor has to follow or the console turns into garbage. */
-    uint32_t div16 = 16u * 115200u;
+    uint32_t div16 = 16u * UART_BAUD;
     uint32_t ibrd = clk_hz / div16;
     uint32_t rem  = clk_hz - ibrd * div16;
     uint32_t fbrd = (rem * 64u + div16 / 2u) / div16;
