@@ -6,6 +6,27 @@
 
 #include "types.h"
 
+/* Take the USB controller's interrupt on Hazard3 instead of polling it.
+ *
+ * Hazard3 has no NVIC: external lines arrive as mcause 11 (machine external)
+ * and are enabled through the XH3IRQ CSR array meiea (0xbe0).  That register
+ * is indexed: bits [4:0] select the 16-line entry and bits [31:16] carry the
+ * enable mask for it.  USBCTRL_IRQ is line 14 on the RP2350 (entry 0, bit
+ * 14).  Defined here, not in usb_cdc.c, because board/rp2350rv-generic/
+ * platform.c installs the line dispatcher under the same switch - when the
+ * two halves disagreed the gate was opened with no handler to clear it.
+ *
+ * On by default now that the cross-core lock matches the ARM port: bounded,
+ * and on timeout it fails and the caller skips that pass instead of spinning
+ * forever.  Before that, opening the gate (the old 1<<14 write was a no-op,
+ * so this path had never run) deadlocked the Pico 2 RV32 image before the
+ * shell on 2026-12-03: the ISR took the USB lock while the other hart still
+ * held it.  The idle poll stays in place as a fallback, so a lost interrupt
+ * degrades to the old behaviour rather than a dead console. */
+#ifndef TOS_RV_USB_IRQ
+#define TOS_RV_USB_IRQ 1
+#endif
+
 /* clk_hz is the measured clk_sys, kept in the signature shared by the three
  * RP2 CDC ports; this port no longer uses it to bound a boot wait (#29). */
 void usb_cdc_console_init(uint32_t clk_hz);
@@ -39,6 +60,21 @@ void usb_cdc_flush(void);
  * from the ring without running TinyUSB's state machine. */
 void usb_cdc_tx_kick(void);
 int  usb_cdc_getchar(void);
+
+/* Cross-core USB critical section (SIO hardware spinlock 30 + mstatus.MIE).
+ * Everything that touches TinyUSB state must hold it.  The returned word is
+ * the saved interrupt state and must be given back to usb_cdc_unlock().
+ *
+ * The acquire is bounded.  When it gives up it returns a token that fails
+ * USB_LK_OK(), and the caller MUST skip the operation: carrying on unlocked
+ * corrupts TinyUSB's queues on the other hart, which is worse than dropping
+ * one update.  usb_cdc_trylock() is the same thing with a single attempt, for
+ * callers that are masked and must never wait. */
+uint32_t usb_cdc_lock(void);
+uint32_t usb_cdc_trylock(void);
+void usb_cdc_unlock(uint32_t tok);
+#define USB_LK_FAILED 0x20000000u
+#define USB_LK_OK(tok) (((tok) & USB_LK_FAILED) == 0u)
 
 int  usb_cdc_configured(void);   /* 1 once the host has SET_CONFIGURATION */
 int  usb_cdc_hw_ready(void);     /* 1 when reset + PLL handshake succeeded */

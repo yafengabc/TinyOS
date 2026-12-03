@@ -26,20 +26,8 @@
  * upstream port needs is in third_party/tinyusb/port_rp2 and tusb_shim.c.
  */
 
-/* Take the USB controller's interrupt on Hazard3 instead of polling it.
- *
- * Hazard3 has no NVIC: external lines arrive as mcause 11 (machine external)
- * and are enabled through the XH3IRQ CSR array meiea (0xbe0).  That register
- * is indexed: bits [4:0] select the 16-line entry and bits [31:16] carry the
- * enable mask for it.  USBCTRL_IRQ is line 14 on the RP2350 (entry 0, bit
- * 14).  Off by default: with the gate actually open (the old 1<<14 write was
- * a no-op, so this path had never run) the Pico 2 RV32 image deadlocked
- * before the shell on 2026-12-03 - the ISR takes the cross-core USB lock
- * while the other hart still holds it.  The idle poll stays in place, so
- * leaving this at 0 costs nothing; flip to 1 only with that fixed. */
-#ifndef TOS_RV_USB_IRQ
-#define TOS_RV_USB_IRQ 0
-#endif
+/* TOS_RV_USB_IRQ (USBCTRL as mcause 11 rather than a poll) lives in
+ * usb_cdc.h: board/rp2350rv-generic/platform.c has to see the same switch. */
 
 #include "platform.h"
 #include "board.h"
@@ -79,7 +67,7 @@ static void serial_from_chip_id(void);
  * LOCK ORDER, and it is not advisory.  Four entry points, three of them take
  * one lock each, and only usb_tx_drain() takes two:
  *
- *   usb_critical_enter()      the USB lock alone   (SIO spinlock 30)
+ *   usb_cdc_lock()/trylock()  the USB lock alone   (SIO spinlock 30)
  *   usb_cdc_putc()            g_tx_lock alone
  *   usb_tx_drain()            g_tx_lock, then the USB lock, in that order
  *
@@ -92,33 +80,112 @@ static void serial_from_chip_id(void);
  *
  * Both locks also mask interrupts locally first, so a hart holding either one
  * cannot be pre-empted out of it by its own tick. */
-static uint32_t usb_critical_enter(void)
-{
-    uint32_t irq = plat_irq_save();
 
-    /* Non-zero = acquired.  RP2350 answers one-hot (bit 30 for lock 30); a
-     * bit-31 test reads that as "still held" and hangs the console path.
-     *
-     * The first read is also the contention probe: it either takes the lock
-     * or says somebody else has it.  Recording only the contended case keeps
-     * the boot ring from filling with normal acquisitions, and leaves a
-     * "ph=3c" as the last entry whenever a machine ever hangs here again -
-     * which is exactly the shape the 2026-11-20 deadlock took, only without
-     * the 33 s of silence to explain it afterwards. */
-    if (USB_SIO_SPINLOCK == 0u) {
-        plat_boot_stage(0x3cu);
-        while (USB_SIO_SPINLOCK == 0u)
-            ;
-    }
+/* Token bits, the same shape as the ARM and RP2040 ports (USB_LK_FAILED is
+ * public in usb_cdc.h because callers test USB_LK_OK):
+ *   bit31 - this call only bumped a depth counter, the outer section locks
+ *   bit29 - the bounded acquire gave up: the caller must skip its work
+ * The saved interrupt state travels in bit 3 (mstatus.MIE), not bit 0 like
+ * ARM's PRIMASK, so unlock restores USB_IRQ_MIE rather than a raw 1. */
+#define USB_LK_NESTED 0x80000000u
+#define USB_IRQ_MIE   0x00000008u
+/* ~20 ms at 150 MHz: long enough that a normal cross-core hold never trips it,
+ * short enough that a real deadlock does not look like a dead board. */
+#define USB_LK_SPINS  300000u
+
+static volatile uint32_t usb_depth[2];
+static volatile uint32_t g_usb_lock_fail;
+/* /proc/usbboot and /proc/cdcstat: [0] lock timeouts, [2] TX drops,
+ * [3] TX bytes handed to TinyUSB, [4] task passes from the poll,
+ * [5] task passes from the interrupt. */
+extern volatile uint32_t g_usb_stat[6];
+
+/* A read of the SIO spinlock register *is* the acquire attempt: non-zero
+ * means this hart now owns it.  RP2350 answers one-hot (bit 30 for lock 30),
+ * so a bit-31 test would read that as "still held" and hang the console. */
+static inline int usb_lk_claim(void)
+{
+    if (USB_SIO_SPINLOCK == 0u)
+        return 0;
     __asm__ volatile("fence iorw, iorw" ::: "memory");
-    return irq;
+    return 1;
 }
 
-static void usb_critical_exit(uint32_t irq)
+uint32_t usb_cdc_lock(void)
 {
+    uint32_t id = (uint32_t)plat_cpu_id() & 1u;
+    uint32_t pm, n;
+
+    /* Nested section on the SAME hart: the hardware lock is not recursive and
+     * the outer section already masked interrupts, so just bump a counter.
+     * Without this, any path that reaches the console from inside
+     * tud_task()/dcd_int_handler() spins on a lock this very hart is holding
+     * - a permanent hang with interrupts masked, indistinguishable from a
+     * dead board. */
+    if (usb_depth[id]) {
+        usb_depth[id]++;
+        return USB_LK_NESTED;
+    }
+
+    pm = plat_irq_save();
+
+    /* Bounded.  A hart that cannot get the lock within USB_LK_SPINS gives up
+     * and the caller skips one pass; earlier this was an unbounded spin,
+     * which is why opening the USB interrupt deadlocked the boot: the ISR
+     * ran on the hart (or while the other hart held) the lock and never
+     * returned. */
+    for (n = 0; ; n++) {
+        if (usb_lk_claim()) {
+            usb_depth[id] = 1;
+            return pm;
+        }
+        if (n == 0u)
+            plat_boot_stage(0x3cu);     /* contended: ph=3c if we never leave */
+        if (n >= USB_LK_SPINS) {
+            g_usb_stat[0] = ++g_usb_lock_fail;
+            plat_boot_stage(0x3du);     /* gave up rather than hang */
+            return pm | USB_LK_FAILED;
+        }
+    }
+}
+
+/* Single attempt, for callers that are masked (panic, the read path) and must
+ * never wait.  On failure the caller skips its work and the pump retries. */
+uint32_t usb_cdc_trylock(void)
+{
+    uint32_t id = (uint32_t)plat_cpu_id() & 1u;
+    uint32_t pm;
+
+    if (usb_depth[id]) {
+        usb_depth[id]++;
+        return USB_LK_NESTED;
+    }
+
+    pm = plat_irq_save();
+
+    if (!usb_lk_claim())
+        return pm | USB_LK_FAILED;
+    usb_depth[id] = 1;
+    return pm;
+}
+
+void usb_cdc_unlock(uint32_t tok)
+{
+    uint32_t id = (uint32_t)plat_cpu_id() & 1u;
+
+    if (tok & USB_LK_NESTED) {
+        if (usb_depth[id])
+            usb_depth[id]--;
+        return;                         /* outer section still owns it */
+    }
+    if (tok & USB_LK_FAILED) {
+        plat_irq_restore(tok & USB_IRQ_MIE);
+        return;
+    }
+    usb_depth[id] = 0;
     __asm__ volatile("fence iorw, iorw" ::: "memory");
     USB_SIO_SPINLOCK = 0;
-    plat_irq_restore(irq);
+    plat_irq_restore(tok & USB_IRQ_MIE);
 }
 
 /* TinyUSB declares this weak and only calls it when the symbol is non-NULL.
@@ -200,9 +267,6 @@ static struct cdc_tx_ring g_tx_ring;
  * ring depth and the bytes a full ring dropped. */
 
 extern volatile uint32_t g_cdc_diag[6];
-/* [0] lock timeouts, [2] TX drops, [3] TX bytes handed to TinyUSB,
- * [4] task passes from the poll, [5] task passes from the interrupt. */
-extern volatile uint32_t g_usb_stat[6];
 
 /* Real definitions for TinyUSB callbacks this port never overrides.  The TX
  * complete hook is here for the same linker reason even though nothing reads
@@ -570,11 +634,11 @@ static volatile int g_in_task;
 
 static void usb_task_run(int from_isr)
 {
-    uint32_t irq = usb_critical_enter();
+    uint32_t lk = usb_cdc_lock();
 
-    if (g_in_task) {
-        usb_critical_exit(irq);
-        return;                     /* the outer call will drain the queue */
+    if (g_in_task || !USB_LK_OK(lk)) {
+        usb_cdc_unlock(lk);
+        return;                     /* outer call, or no lock this pass */
     }
     g_in_task = 1;
 
@@ -585,33 +649,31 @@ static void usb_task_run(int from_isr)
         tud_task();
 
     g_in_task = 0;
-    usb_critical_exit(irq);
+    usb_cdc_unlock(lk);
 }
 
-/* IRQ 14, called from the shared vector table through g_usb_irq_handler.
- * dcd_int_handler is TinyUSB's own; it has already been registered by
- * dcd_init() and is invoked by the trampoline in tusb_shim.c, which then
- * calls this to run the task immediately. */
+/* IRQ 14, the controller event handler.  board/rp2350rv-generic/platform.c
+ * calls this from plat_irq_foreign(); dcd_int_handler() is TinyUSB's own,
+ * already registered by dcd_init(). */
 void usb_cdc_irq_task(void)
 {
+    uint32_t lk;
+
     if (!g_hw_ready)
         return;
 
-    /* Service the controller itself in the interrupt, not only its event
-     * queue: dcd_rp2040_irq() clears INTR/SIE_STATUS and queues the event.
-     * Running only the task here would leave SETUP_REQ|BUFF_STATUS asserted
-     * (a physical RESET with VBUS up keeps the host re-enumerating), the
-     * external line latched, and the trap re-entering forever.  This mirrors
-     * exactly what the ARM port's IRQ trampoline does before its own task
-     * run. */
-    if (usb_hw->ints) {
-        uint32_t irq = usb_critical_enter();
-
+    /* Controller events only - tud_task() must NOT run here.  dcd_rp2040_irq()
+     * clears INTR/SIE_STATUS and queues the event; running only the task would
+     * leave SETUP_REQ|BUFF_STATUS asserted and the trap re-entering forever.
+     * The reverse mistake is just as bad: the ARM port's trampoline learned
+     * that running the task from the interrupt deadlocked its boot on the
+     * first one (the state machine wants the caller's stack), so the task
+     * stays in thread context in the usb_pump_task() thread that calls
+     * usb_cdc_poll().  This is the same split the ARM port uses. */
+    lk = usb_cdc_lock();
+    if (USB_LK_OK(lk) && usb_hw->ints)
         dcd_int_handler(0);
-        usb_critical_exit(irq);
-    }
-
-    usb_task_run(1);
+    usb_cdc_unlock(lk);
 }
 
 /* Called from the 1 ms tick as well as from the console API, so events that
@@ -623,7 +685,7 @@ static volatile int g_in_poll;
 static void usb_tx_drain(void)
 {
     uint32_t irq = plat_irq_save();
-    uint32_t usbpm;
+    uint32_t usbtok;
 
     plat_spin_acquire(&g_tx_lock);
     /* The ring bookkeeping is g_tx_lock's business; the CDC FIFO the loop
@@ -635,16 +697,22 @@ static void usb_tx_drain(void)
      * g_tx_lock holder ever waits for the USB lock except this drain, so the
      * two cannot cycle" - was simply false: usb_cdc_flush() held the USB lock
      * and called in here, which is the cycle.  See the lock-order note above
-     * usb_critical_enter(). */
-    usbpm = usb_critical_enter();
-    while (cdc_tx_ring_count(&g_tx_ring) != 0 &&
-           tud_cdc_write_available() != 0) {
-        uint8_t c;
+     * usb_cdc_lock().
+     *
+     * Single attempt: this runs from the tick and from the panic flush, both
+     * of which must never wait.  A miss leaves the bytes in the ring for the
+     * next pass instead of stalling. */
+    usbtok = usb_cdc_trylock();
+    if (USB_LK_OK(usbtok)) {
+        while (cdc_tx_ring_count(&g_tx_ring) != 0 &&
+               tud_cdc_write_available() != 0) {
+            uint8_t c;
 
-        cdc_tx_ring_pop(&g_tx_ring, &c);
-        tud_cdc_write_char((char)c);
+            cdc_tx_ring_pop(&g_tx_ring, &c);
+            tud_cdc_write_char((char)c);
+        }
     }
-    usb_critical_exit(usbpm);
+    usb_cdc_unlock(usbtok);
     plat_spin_release(&g_tx_lock);
     plat_irq_restore(irq);
 }
@@ -682,20 +750,22 @@ void usb_cdc_poll(void)
     /* Polled controller: any pending SIE event is serviced here instead of
      * in an IRQ 14 handler (Hazard3 external lines need its CSR window). */
     if (usb_hw->ints) {
-        uint32_t usbpm = usb_critical_enter();
+        uint32_t lk = usb_cdc_lock();
 
-        dcd_int_handler(0);
-        usb_critical_exit(usbpm);
+        if (USB_LK_OK(lk))
+            dcd_int_handler(0);
+        usb_cdc_unlock(lk);
     }
 
     usb_task_run(0);
     usb_tx_drain();
     {
-        uint32_t usbpm = usb_critical_enter();
+        uint32_t lk = usb_cdc_lock();
 
-        if (tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE)
+        if (USB_LK_OK(lk) &&
+            tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE)
             tud_cdc_write_flush();
-        usb_critical_exit(usbpm);
+        usb_cdc_unlock(lk);
     }
 
     g_in_poll = 0;
@@ -773,7 +843,7 @@ int usb_cdc_tx_room(void)
 
 void usb_cdc_flush(void)
 {
-    uint32_t usbpm;
+    uint32_t tok;
 
     if (!g_hw_ready)
         return;
@@ -792,21 +862,30 @@ void usb_cdc_flush(void)
      * take the lock for the FIFO flush alone.  The ARM ports never hit this
      * because their flush does not drain. */
     usb_tx_drain();
-    usbpm = usb_critical_enter();
-    tud_cdc_write_flush();
-    usb_critical_exit(usbpm);
+    /* Callers include the panic path, which runs masked: never wait here. */
+    tok = usb_cdc_trylock();
+    if (USB_LK_OK(tok))
+        tud_cdc_write_flush();
+    usb_cdc_unlock(tok);
 }
 
 int usb_cdc_getchar(void)
 {
-    uint32_t usbpm;
+    uint32_t tok;
     int32_t c;
 
     if (!g_hw_ready)
         return -1;
-    usbpm = usb_critical_enter();
+    /* This runs with interrupts masked on the read path, so it must never
+     * wait for the USB lock: a miss leaves the byte in TinyUSB's FIFO and the
+     * next poll returns it. */
+    tok = usb_cdc_trylock();
+    if (!USB_LK_OK(tok)) {
+        usb_cdc_unlock(tok);
+        return -1;
+    }
     c = tud_cdc_read_char();
-    usb_critical_exit(usbpm);
+    usb_cdc_unlock(tok);
     return (c < 0) ? -1 : (int)c;
 }
 

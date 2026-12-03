@@ -39,6 +39,19 @@ static const char *cause_name(uint32_t cause)
     }
 }
 
+/* Board hook for a non-clock interrupt source (the C3 WiFi MAC, the RP2350
+ * USB controller).  A weak definition here rather than a weak *reference*:
+ * with -mcmodel=medany an undefined weak symbol does not read as 0, it links
+ * to a jump-to-self thunk, so `if (plat_irq_foreign && ...)` cannot see it
+ * through - and consulting a lost USB interrupt through that thunk is an
+ * unkillable trap loop.  A real default keeps the null check unnecessary and
+ * lets every board override it with a plain strong definition. */
+__attribute__((weak)) int plat_irq_foreign(uint32_t line)
+{
+    (void)line;
+    return 0;
+}
+
 regs_t *trap_handler(regs_t *f)
 {
     uint32_t cause = f->mcause;
@@ -61,11 +74,7 @@ regs_t *trap_handler(regs_t *f)
         uint32_t line = cause & ~RV_MCAUSE_IRQ_BIT;
 
         if (!plat_irq_is_tick(line)) {
-            /* Give a board's non-console source (the C3 WiFi MAC) first
-             * refusal.  Weak so boards without one link to zero. */
-            extern int plat_irq_foreign(uint32_t line) __attribute__((weak));
-
-            if (plat_irq_foreign && plat_irq_foreign(line))
+            if (plat_irq_foreign(line))
                 return process_resched(f);
 
             /* A board interrupt that is not the clock - on the C3 that is

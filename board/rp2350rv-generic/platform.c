@@ -1356,12 +1356,12 @@ int plat_irq_is_tick(uint32_t line)
 
 #if TOS_RV_USB_IRQ
 /* mcause 11 = machine external.  Only compiled when the USB interrupt is
- * enabled; the default build uses the stub below and arch/rv32's generic
- * tty_poll() drain for the UART line.  When enabled, ask each peripheral
- * instead of an XH3IRQ pending array: meipa is indexed like meiea (index in
- * [4:0], data in [31:16]), so a 0xbe1/0xbe3 bit test can never match.
- * UART first - it is the high-rate source and returns without running the
- * USB pump. */
+ * enabled; a TOS_RV_USB_IRQ=0 build falls back to arch/rv32's weak default
+ * and its generic tty_poll() drain for the UART line.  When enabled, ask each
+ * peripheral instead of an XH3IRQ pending array: meipa is indexed like meiea
+ * (index in [4:0], data in [31:16]), so a 0xbe1/0xbe3 bit test can never
+ * match.  UART first - it is the high-rate source and returns without
+ * running the USB pump. */
 int plat_irq_foreign(uint32_t line)
 {
     if (line != 11u)
@@ -1375,16 +1375,6 @@ int plat_irq_foreign(uint32_t line)
         usb_cdc_irq_task();
         return 1;
     }
-    return 0;
-}
-#else
-/* With TOS_RV_USB_IRQ off, arch/rv32's `extern ... __attribute__((weak))`
- * reference has no definition - and under RV32 medany that does not link
- * to 0 as on ARM, but to a jump-to-self thunk, defeating its own `if (cb)`
- * null check the first time a non-tick line shows up.  Define it for real. */
-int plat_irq_foreign(uint32_t line)
-{
-    (void)line;
     return 0;
 }
 #endif
