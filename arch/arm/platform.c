@@ -144,16 +144,42 @@ extern volatile int g_fault_exit[2];
  * core for good, because a HardFault cannot be preempted and the tick that
  * wakes the console pump would never run.  Thread mode on PSP keeps the
  * handler stack (MSP) separate, and the SVC yield re-enters Handler mode
- * where the stub resumes whatever the scheduler picks. */
-static uint8_t g_fault_idle_stack[2][4096] __attribute__((aligned(8)));
+ * where the stub resumes whatever the scheduler picks.
+ *
+ * Only the Thread side lives on this stack, which is why it is small.
+ * arm_frame_priv() re-bases a PSP frame's kernel stack to CPU_KSTACK_TOP()
+ * before arm_resume() installs MSP, so every handler taken from this loop
+ * (SVC, SysTick, the nested sched_switch) runs on the core's normal kernel
+ * stack - the same one a user task's traps use.  What is left here is the
+ * loop itself: process_fault_thread_idle() and process_ktask_yield() have
+ * 0-byte frames (-fstack-usage: mps2 -O2, M33 -Os, M0+ -O2) and the 32-byte
+ * hardware frame is popped by the exception return that enters them.  This
+ * used to be 4 KiB per core on the assumption that handlers ran here too;
+ * 512 B leaves 16x margin for a future local variable.
+ *
+ * The first word is a canary: there is no guard below the stack, so an
+ * overflow would silently walk into whatever .bss follows.  Zero means the
+ * stack has never been used; anything else that is not the magic means the
+ * previous run went past it, and says so instead of corrupting a neighbour. */
+#define FAULT_IDLE_STACK_BYTES 512u
+#define FAULT_IDLE_CANARY      0x1d1e57acu
+
+static uint8_t g_fault_idle_stack[2][FAULT_IDLE_STACK_BYTES]
+    __attribute__((aligned(8)));
 static regs_t  g_fault_idle_frame[2];
 
 regs_t *plat_fault_idle_frame(void)
 {
     uint32_t id  = plat_cpu_id() & 1u;
-    uint32_t top = (uint32_t)&g_fault_idle_stack[id][sizeof(g_fault_idle_stack[0])];
+    uint32_t top = (uint32_t)&g_fault_idle_stack[id][FAULT_IDLE_STACK_BYTES];
     uint32_t hw  = (top - ARM_HW_SIZE) & ~7u;
     regs_t  *f   = &g_fault_idle_frame[id];
+    volatile uint32_t *canary = (volatile uint32_t *)&g_fault_idle_stack[id][0];
+    uint32_t seen = *canary;
+
+    if (seen != 0 && seen != FAULT_IDLE_CANARY)
+        kprintf("[fault] idle stack overflow on cpu %u\n", (unsigned)id);
+    *canary = FAULT_IDLE_CANARY;
 
     memset(f, 0, sizeof(*f));
     memset((void *)(uintptr_t)hw, 0, ARM_HW_SIZE);
@@ -164,7 +190,11 @@ regs_t *plat_fault_idle_frame(void)
     f->pc         = ((uint32_t)process_fault_thread_idle) | 1u;
     f->xpsr       = ARM_XPSR_THUMB;
     f->exc_return = ARM_EXC_RET_THREAD;     /* Thread mode, PSP             */
-    f->kern_sp    = top;
+    /* Handlers run on the core's kernel stack, not on this scratch one: the
+     * frame returns to Thread mode on PSP, so arm_frame_priv() re-bases it
+     * exactly as it does for a user frame.  Naming it here keeps that true
+     * even if the re-base ever grows a condition. */
+    f->kern_sp    = CPU_KSTACK_TOP((uint32_t)plat_cpu_id());
     f->priv       = 1;                      /* kernel code stays privileged */
     return f;
 }
