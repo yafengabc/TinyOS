@@ -230,6 +230,7 @@ static uint32_t fmt_lfs(char *b, uint32_t cap)
     off = put(b, cap, off, "  progs     %8u (%u bytes)\n",
               s.progs, s.prog_bytes);
     off = put(b, cap, off, "  erases    %8u\n", s.erases);
+    off = put(b, cap, off, "  bounce    %8u\n", s.bounce_hits);
     return off;
 }
 
@@ -252,6 +253,13 @@ static uint32_t fmt_stack(char *b, uint32_t cap)
               d10 / 10u, d10 % 10u, used ? name : "-");
     off = put(b, cap, off, "  default %3u KiB, or what the image asks\n",
               PLAT_STACK_BYTES / 1024u);
+    for (int i = 0; i < (int)cpu_count && i < (int)TOS_MAX_CPUS; i++) {
+        uint32_t k = process_kstack_used(i);
+        uint32_t d = k * 10u / 1024u;
+
+        off = put(b, cap, off, "  kernel  cpu%d %3u.%u KiB of %u KiB\n",
+                  i, d / 10u, d % 10u, (unsigned)(KSTACK_BYTES / 1024u));
+    }
     return off;
 }
 

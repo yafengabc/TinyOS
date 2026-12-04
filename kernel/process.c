@@ -846,12 +846,53 @@ static volatile int sys_down;
  * gets its own guard word, written by cpu_init(). */
 #define KSTACK_GUARD 0x5354414Bu              /* "STAK" */
 
+/* The kernel stack used to be unmeasurable: kstack_check() only says whether
+ * the guard word at the bottom was overwritten.  Paint each block at boot and
+ * scan for the deepest byte that is no longer paint; that is the high-water
+ * the "is 16 KiB enough?" question needs.
+ *
+ * Secondary stacks are not in use yet when this runs (cpu_init() releases the
+ * secondaries later), so they are painted whole.  The boot CPU is running on
+ * its stack right now: paint only below the live frames, keeping 1 KiB of
+ * margin for the current call chain.  The boundary reads as used, so the boot
+ * CPU's figure is an upper bound by ~1 KiB - the safe direction. */
+#define KSTACK_PAINT   0xA5u
+#define KSTACK_MARGIN  1024u
+
+static uint8_t kstack_painted[TOS_MAX_CPUS];
+
 static void kstack_guard_init(void)
 {
-    for (int i = 0; i < (int)(MAX_CPUS); i++) {
-        if (i < (int)PLAT_MAX_CPUS)
-            *(volatile uint32_t *)CPU_KSTACK_LOW(i) = KSTACK_GUARD;
+    uint32_t sp = (uint32_t)&sp;
+    int me = (int)plat_cpu_id();
+
+    for (int i = 0; i < (int)PLAT_MAX_CPUS && i < (int)TOS_MAX_CPUS; i++) {
+        uint32_t low = CPU_KSTACK_LOW((uint32_t)i);
+        uint32_t end = CPU_KSTACK_TOP((uint32_t)i);
+
+        if (i == me)
+            end = sp > low + KSTACK_MARGIN ? sp - KSTACK_MARGIN : low;
+        memset((void *)(uintptr_t)low, KSTACK_PAINT, end - low);
+        *(volatile uint32_t *)(uintptr_t)low = KSTACK_GUARD;
+        kstack_painted[i] = 1;
     }
+}
+
+/* Bytes of kernel stack this CPU has ever used, or 0 when the block was not
+ * painted (a port that does not call kstack_guard_init).  The guard word at
+ * the bottom is not paint, so the scan starts above it. */
+uint32_t process_kstack_used(int cpu)
+{
+    uint32_t low, top, i;
+
+    if (cpu < 0 || cpu >= (int)TOS_MAX_CPUS || !kstack_painted[cpu])
+        return 0;
+    low = CPU_KSTACK_LOW((uint32_t)cpu);
+    top = CPU_KSTACK_TOP((uint32_t)cpu);
+    for (i = low + sizeof(uint32_t); i < top; i++)
+        if (*(const volatile uint8_t *)(uintptr_t)i != KSTACK_PAINT)
+            return top - i;
+    return 0;
 }
 
 static void kstack_check(regs_t *r)
@@ -1596,6 +1637,14 @@ static regs_t *done(regs_t *r, int32_t val)
 void process_console_kick(void)
 {
     thread_t *wake = NULL;
+
+    /* Cheap gate before the lock: the tick calls this 1000 times a second and
+     * almost always with nothing queued, and the scan plus state change want
+     * proc_lock with interrupts masked.  tty_*_ready() is one read.  A false
+     * negative only delays the handover to the next call (the interrupt drain
+     * also calls this right after enqueueing), so the gate cannot lose input. */
+    if (tty_is_raw() ? !tty_raw_ready() : !tty_line_ready())
+        return;
 
     /* The scan, the user-buffer write and the state change have to be one
      * critical section.  On SMP the other core can retire or reuse a slot

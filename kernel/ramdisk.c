@@ -180,6 +180,7 @@ static int bd_read(const struct lfs_config *c, lfs_block_t block,
         return 0;
     }
 
+    io_stats.bounce_hits++;
     if (plat_block_read(PLAT_LFS_LBA + first, count, bounce) != 0) {
         kprintf("[lfs] read FAIL block=%u off=%u size=%u abs_lba=%u count=%u\n",
                 (uint32_t)block, (uint32_t)off, (uint32_t)size,
@@ -215,6 +216,7 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t block,
                    ? 0 : LFS_ERR_IO;
 
     /* Unaligned: read the sectors in, patch, write them back. */
+    io_stats.bounce_hits++;
     if (plat_block_read(PLAT_LFS_LBA + first, count, bounce) != 0)
         return LFS_ERR_IO;
     memcpy(bounce + (byte & 0x1FF), buffer, size);

@@ -231,6 +231,11 @@ int process_stack_area_info(struct stackarea *out);
  * right number?" - see the stk column of ps for the live value. */
 uint32_t process_stack_peak(char *name, uint32_t cap);
 
+/* Kernel-stack high-water for one CPU, in bytes, from the paint the boot
+ * path lays down.  0 when that CPU's block was not painted.  The boot CPU's
+ * figure is an upper bound by the paint margin (~1 KiB). */
+uint32_t process_kstack_used(int cpu);
+
 /* True when a user-fault port's `sp` is outside the task's stack: a load or
  * store there is an overflow, not a wild pointer inside the stack.  No port
  * grows a stack; the task is killed with "declare TOS_STACK()". */

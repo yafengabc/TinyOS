@@ -41,6 +41,7 @@ struct lfs_io_stats {
     uint32_t progs;          /* bd_prog calls          */
     uint32_t prog_bytes;     /* bytes written through  */
     uint32_t erases;         /* block erases           */
+    uint32_t bounce_hits;    /* unaligned I/O through the 4 KiB bounce buffer */
 };
 void     ramdisk_io_stats(struct lfs_io_stats *s);
 
