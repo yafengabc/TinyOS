@@ -860,10 +860,18 @@ extern void (*g_idle_poll)(void);       /* kernel/process.c: idle hook */
 /* Runs the polled USB controller's state machine from the scheduler's idle
  * loop: thread context, interrupts on.  See plat_console_getchar() for why it
  * must not run from the tick. */
+extern void rv32_fault_report_service(void);
+
 static void usb_idle_poll(void)
 {
-    if (plat_cpu_id() == 0 && g_usb_ready)
-        usb_cdc_poll();
+    if (plat_cpu_id() != 0 || !g_usb_ready)
+        return;
+    usb_cdc_poll();
+    /* This hook is the fallback pump: the idle loop and the tick's return to
+     * user code both call it when there is no pump thread.  It is therefore
+     * also the report printer for that state, the way the pump thread is in
+     * the normal one (arch/rv32/platform.c). */
+    rv32_fault_report_service();
 }
 
 int plat_console_getchar(void)
@@ -2376,11 +2384,34 @@ void plat_board_init(void)
  * locks are core 0's (see the SIO spinlock comment in usb_cdc.c).  The pool
  * slot is 6 KiB whatever is requested; 4 KiB is the request so the S0
  * high-water in /proc/ktask says whether that is the right number. */
+
+/* Set once the pump thread is running.  It is the printer for a deferred
+ * user-fault report (arch/rv32/platform.c): only that context can keep the
+ * controller serviced between the report's lines.  Stays 0 when the
+ * controller is not ready or the thread could not be created, so the report
+ * is printed synchronously instead of queued for a thread that is not
+ * there.  The TOS_USB_PUMP_FALLBACK state is deferrable as well: the tick's
+ * trap-return hook pumps and services reports, the same split the ARM port
+ * has between its pump thread and PendSV. */
+static int g_pump_started;
+
+void plat_fault_pump(void)
+{
+    if (plat_cpu_id() == 0)
+        usb_cdc_poll();
+}
+
+int plat_fault_defer(void)
+{
+    return g_pump_started || board_poll_installed();
+}
+
 static void usb_pump_task(void *arg)
 {
     (void)arg;
 
     for (;;) {
+        rv32_fault_report_service();
         usb_cdc_poll();
         process_ktask_sleep(1);
     }
@@ -2416,6 +2447,7 @@ void plat_start_tasks(void)
 #endif
     }
     g_idle_poll = NULL;             /* one owner: the guard would bounce */
+    g_pump_started = 1;
     kprintf("[usb] pump thread pid %d on cpu 0\n", pid);
 }
 #endif

@@ -39,6 +39,73 @@ static const char *cause_name(uint32_t cause)
     }
 }
 
+/* ---- user-fault reports ---------------------------------------------- */
+
+/* A user fault is reported after the trap has left the exception, from the
+ * board's USB pump thread.  Printing it inside the trap holds the console
+ * lock and the CDC ring lock with interrupts masked: the ring cannot drain,
+ * and a board whose pump is mid-poll on the other hart can lose bytes to the
+ * lock timeout.  From the pump the controller is serviced between lines and
+ * the report reaches both consoles, the same rule the ARM port uses
+ * (arch/arm/platform.c).  A board with no such printer keeps the
+ * synchronous path: the weak default says so, so nothing is ever queued for
+ * a thread that does not exist. */
+__attribute__((weak)) int plat_fault_defer(void)
+{
+    return 0;
+}
+
+__attribute__((weak)) void plat_fault_pump(void)
+{
+}
+
+struct rv_fault_report {
+    uint32_t cause;
+    uint32_t epc;
+    uint32_t tval;
+    int      pid;
+    volatile int pending;
+};
+
+/* One slot per hart: both can trap in the same instant, and the printer must
+ * not rewrite a report it is copying out. */
+static struct rv_fault_report g_fault_report[2];
+
+static void fault_report_print(uint32_t cause, uint32_t epc, uint32_t tval,
+                               int pid)
+{
+    plat_fault_pump();
+    kprintf("\n[pid %d] %s at 0x%08x", pid, cause_name(cause), (unsigned)epc);
+    if ((cause == RV_MCAUSE_LOAD_FAULT || cause == RV_MCAUSE_STORE_FAULT) &&
+        tval)
+        kprintf(" (address 0x%08x)", (unsigned)tval);
+    kprintf("\n");
+    plat_fault_pump();
+}
+
+/* Called from the pump thread; hart 0 only, because that is the hart the
+ * board pumps the controller from.  Both slots are serviced: a fault on the
+ * other hart is printed there instead of waiting for that hart to run. */
+void rv32_fault_report_service(void)
+{
+    struct rv_fault_report r;
+
+    if (plat_cpu_id() != 0)
+        return;
+    for (int id = 0; id < 2; id++) {
+        uint32_t irq = plat_irq_save();
+        int got = g_fault_report[id].pending != 0;
+
+        if (got) {
+            r = g_fault_report[id];
+            g_fault_report[id].pending = 0;
+        }
+        plat_irq_restore(irq);
+        if (got)
+            fault_report_print(r.cause, r.epc, r.tval, r.pid);
+    }
+}
+
 /* Board hook for a non-clock interrupt source (the C3 WiFi MAC, the RP2350
  * USB controller).  A weak definition here rather than a weak *reference*:
  * with -mcmodel=medany an undefined weak symbol does not read as 0, it links
@@ -169,18 +236,24 @@ regs_t *trap_handler(regs_t *f)
             return process_exit(f, 139);
         }
 
-        /* A user program trapped: kill it and keep the system alive.  One
-         * report, one sink (see arm/platform.c): the CDC ring cannot drain
-         * while the reporter runs with interrupts masked, so the report goes
-         * to UART0 and the mirror is restored before the task is reaped. */
-        plat_console_mirror(0);
-        kprintf("\n[pid %d] %s at 0x%08x", process_current_pid(),
-                cause_name(cause), f->mepc);
-        if ((cause == RV_MCAUSE_LOAD_FAULT ||
-             cause == RV_MCAUSE_STORE_FAULT) && f->mtval)
-            kprintf(" (address 0x%08x)", f->mtval);
-        kprintf("\n");
-        plat_console_mirror(1);
+        /* A user program trapped: queue the report for the pump, or print it
+         * here on a board that has none.  The synchronous branch keeps the
+         * old rule: mute the mirror so the primary (UART) gets every byte,
+         * because its transmitter clocks itself out. */
+        if (plat_fault_defer()) {
+            struct rv_fault_report *q = &g_fault_report[plat_cpu_id() & 1u];
+
+            q->cause   = cause;
+            q->epc     = f->mepc;
+            q->tval    = f->mtval;
+            q->pid     = process_current_pid();
+            q->pending = 1;
+        } else {
+            plat_console_mirror(0);
+            fault_report_print(cause, f->mepc, f->mtval,
+                               process_current_pid());
+            plat_console_mirror(1);
+        }
         return process_exit(f, 139);
     }
 
