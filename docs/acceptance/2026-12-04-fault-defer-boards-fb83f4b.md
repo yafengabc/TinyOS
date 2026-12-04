@@ -16,6 +16,12 @@ T2: smoke (`ps, ls /bin | wc, cat /proc/execfmt, piperace, prot stack,
 T3: NOT RUN - no RP2040/RP2350/Pico 2/ATK board on this host.
 T4: NOT RUN - same.
 
+CI: push `eba50ca` (this card) -> run 47330757272, every job PASS.  The
+    `qemu smoke (arm)` log shows `prot stack` -> `[pid 8 cpu 0] MemManage` ->
+    SMOKE TEST OK, so the new assertion runs in CI, not only locally.  The
+    push before it had the rv32 `Script toolchain chain` leg fail after 17 min
+    and pass in 2m30s on the next, identical tree: runner-load flake.
+
 regression check (the point of the change, QEMU arm):
     `tostest smoke -target arm -commands "prot stack, echo after" -expect MemManage`
     - image built from 755fa55: transcript ends at `tos>`, missing "MemManage", exit 1
