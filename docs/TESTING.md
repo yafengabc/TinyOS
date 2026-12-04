@@ -102,9 +102,12 @@ for t in rv32 rv32smp arm; do
     -commands "ps, ls /bin | wc, cat /proc/execfmt, piperace, prot stack, deep 3, rselftest" \
     -commandwait-ms 4000 || exit 1
 done
+# arm 再断言转储本身（提示符两种结果都会回来，只查提示符抓不到丢报告）
+go run ./cmd/tostest smoke -target arm \
+  -commands "prot stack, echo after" -commandwait-ms 4000 -expect MemManage
 ```
 
-预期：每个目标最后输出 `SMOKE TEST OK`；`piperace` 有 `piperace: ok`；`prot stack` 打印保护错误但内核继续；`deep 3` 被 guard 杀掉（`declare TOS_STACK` 与 `killing`），shell 继续。
+预期：每个目标最后输出 `SMOKE TEST OK`；`piperace` 有 `piperace: ok`；`prot stack` 打印保护错误但内核继续；`deep 3` 在带窗口内 guard 的端口（板）被 guard 杀掉（`declare TOS_STACK` 与 `killing`），QEMU 的窗口里没有 guard，递归会走进堆且不打印（`user/deep.c` 的注释），shell 继续。
 
 ### 4.2 Soak（内核/内存/窗口/锁改动必跑）
 

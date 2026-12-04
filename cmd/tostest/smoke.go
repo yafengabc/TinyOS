@@ -196,6 +196,7 @@ func cmdSmoke(args []string) int {
 	cmdWait := fs.Int("commandwait-ms", 700, "per-command output window")
 	allowReboot := fs.Bool("allow-reboot", false, "keep QEMU alive across a guest reset")
 	commands := fs.String("commands", "", "comma-separated commands (defaults to the standard list)")
+	expect := fs.String("expect", "", "comma-separated substrings the transcript must contain")
 	_ = bootWait
 	_ = fs.Parse(args)
 
@@ -225,6 +226,20 @@ func cmdSmoke(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	/* The prompt is the only thing the per-command loop asserts, so a report
+	 * that is silently dropped still "passes": the shell carries on after a
+	 * killed task either way.  A caller that cares about a line the kernel
+	 * prints - a fault dump, a boot marker - names it here. */
+	for _, want := range strings.Split(*expect, ",") {
+		want = strings.TrimSpace(want)
+		if want == "" {
+			continue
+		}
+		if !strings.Contains(transcript, want) {
+			fmt.Fprintf(os.Stderr, "SMOKE TEST FAILED: transcript is missing %q\n", want)
+			return 1
+		}
 	}
 	fmt.Println("SMOKE TEST OK")
 	return 0

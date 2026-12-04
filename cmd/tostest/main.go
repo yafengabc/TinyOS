@@ -23,7 +23,7 @@ const usage = `tostest - TinyOS test harness
 usage:
   tostest smoke  [-target x86|rv32|arm] [-port 5566]
                  [-commands "ls,cat readme.txt,hello alpha"]
-                 [-commandwait-ms 700] [-allow-reboot]
+                 [-expect "MemManage"] [-commandwait-ms 700] [-allow-reboot]
                    boot a build in QEMU over a TCP serial port and drive it
   tostest compat [-targets x86,rv32] [-port 5570] [-no-build] [-verbose]
                    cross-target compatibility check (same commands, same output)
