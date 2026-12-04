@@ -93,7 +93,11 @@ static void *kmalloc_locked(size_t size)
             else
                 free_head = b->next;
         }
-        heap_used += b->size & ~ALLOC_BIT;
+        /* Account the block header too: the caller asked for `size`, but the
+         * arena paid 8 more bytes for the blk_t that owns it.  Counting only
+         * the payload made `free`'s used/peak systematically low, and the
+         * heap sizes in targets/*.conf were argued from that number. */
+        heap_used += (b->size & ~ALLOC_BIT) + BLK_HEADER;
         if (heap_used > heap_peak)
             heap_peak = heap_used;
         return (void *)((uint8_t *)b + BLK_HEADER);
@@ -150,7 +154,7 @@ static void kfree_locked(void *ptr)
         return;
     }
 
-    heap_used -= b->size & ~ALLOC_BIT;
+    heap_used -= (b->size & ~ALLOC_BIT) + BLK_HEADER;
     b->size &= ~ALLOC_BIT;
     free_insert(b);
 }
