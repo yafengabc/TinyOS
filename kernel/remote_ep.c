@@ -5,7 +5,13 @@
 
 /* Loopback mock lower: a tiny frame queue with no hardware behind it.  It is
  * the first (and only) lower until the P4 LP mailbox or a C6 transport
- * exists, and it is what SYS_REMOTE_TEST exercises in QEMU. */
+ * exists, and it is what SYS_REMOTE_TEST exercises in QEMU.
+ *
+ * Compiled only when a test image asks for it (features.remote_mock): the
+ * queue is a 288-byte .bss object plus the selftest chain, and shipping it
+ * in every production image was pure cost.  The endpoint logic below stays
+ * - a real lower will use it. */
+#ifdef TOS_REMOTE_MOCK
 
 #define MOCK_FRAMES 4
 #define MOCK_FRAME  64
@@ -78,6 +84,8 @@ static struct remote_ep_caps mock_caps(void)
 static const struct remote_ep_lower mock_lower = {
     "mock-loopback", mock_link_state, mock_send, mock_recv, mock_caps
 };
+
+#endif /* TOS_REMOTE_MOCK */
 
 int remote_ep_attach(struct remote_ep *ep, const struct remote_ep_lower *lo)
 {
@@ -166,6 +174,7 @@ struct remote_ep_caps remote_ep_get_caps(const struct remote_ep *ep)
 
 int remote_ep_selftest(void)
 {
+#ifdef TOS_REMOTE_MOCK
     struct remote_ep ep;
     char buf[MOCK_FRAME];
 
@@ -200,4 +209,9 @@ int remote_ep_selftest(void)
             return -1;
     }
     return 0;
+#else
+    /* No loopback lower in this image: the syscall answers -1 instead of
+     * pretending a shape check ran. */
+    return -1;
+#endif
 }
