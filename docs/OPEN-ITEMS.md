@@ -553,6 +553,12 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   用它钉住“报告必须真的打印”，不再只看提示符。板侧（Pico 2 / ATK /
   RP2040）复测仍为 `NOT RUN`，见 #105。
 
+  **2026-12-04 RV32 同路径（`82947a3`）**：RV32 的用户 fault 也是“trap 入槽、
+  泵线程在 hart 0 打印、行间泵 USB、双 console”，`plat_fault_defer()` 弱默认 0
+  让 QEMU / C3 保持同步打印。和 ARM 的差别只剩“hart 0 而不是 core 0”这层命名；
+  三个 RP 端口的用户 fault 路径现在是一套机制。RP2350 RV32 的板测同样
+  `NOT RUN`，已并入 #104 的复跑项。
+
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
 
