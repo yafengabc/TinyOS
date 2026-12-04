@@ -1857,3 +1857,18 @@ try-gate，**第三条**）**仍未修复，保持 OPEN**。screen try-lock 修�
 历史证据保留在 `acceptance/2026-12-01-sched-audit-m33-fd51864.md` 与
 `acceptance/2026-12-01-atk-unrolled-copy-crash.md`；若将来再遇到“故障转储指不到
 现场”的 SMP 竞态，按同样的 `.noinit` 思路重开即可。
+
+## 37. QEMU rv32 UP 的 smoke 偶发卡死（2026-12-05，`#107`）
+
+`piperace` / `ls /bin | wc` 这类 fork+wait 命令之后，shell 偶尔不再回提示符；tty 仍
+回显后续输入（串口和 line discipline 活着），shell 像是停在 `wait()`。CI 的 rv32
+job 当天约 9 次里 5 次中招，本机顺序 5 次全过（更早的日志里偶尔有 `piperace`
+warning），重跑 CI 有时过；板侧 RV32（Pico 2 / ATK）的 accept、`piperace 300`、
+11894 轮 crash soak 全绿。
+
+0.8.0 之前它以 smoke warning 的形式存在；`6692bc8` 给 rv32 加了
+`-expect "store access fault"` 之后，卡住时 `prot stack` 没跑、标记缺失，job 才变红。
+断言没有放松，是把既有 bug 暴露出来。
+
+下次动 rv32 的调度/管道/退出路径时优先看：`process_exit()` 唤醒父进程、pipe 读端
+EOF、UP 上的 `sched_switch`。跟踪在 `#107`；复现需要 CI 的负载（本机顺序跑不出来）。
