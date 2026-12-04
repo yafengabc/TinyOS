@@ -1,4 +1,4 @@
-#include "ramdisk.h"
+﻿#include "ramdisk.h"
 #include "string.h"
 #include "console.h"
 #include "cpu.h"
@@ -104,6 +104,20 @@ static int      ok;
 static spin_t fs_lock = SPIN_INIT;
 
 static ofile_t openfiles[MAX_OPEN];
+/* One line the first time the global handle table fills: a per-process fd
+ * table has 12 slots each, so several processes can have fd numbers free
+ * while littlefs cannot open another file.  Without it the failure is a bare
+ * -1 that looks like a bad path. */
+static int open_full_warned;
+
+static int handle_table_full(const char *path)
+{
+    if (!open_full_warned) {
+        open_full_warned = 1;
+        kprintf("[lfs] open %s: all %d handles busy\n", path, MAX_OPEN);
+    }
+    return -1;
+}
 
 static uint32_t block_lba(lfs_block_t block, lfs_off_t off)
 {
@@ -781,7 +795,7 @@ static int open_with(const char *path, int flags)
         }
     }
     if (h < 0)
-        return -1;
+        return handle_table_full(path);
 
     memset(&openfiles[h].fc, 0, sizeof(struct lfs_file_config));
     openfiles[h].cache = kmalloc(FS_CACHE_SIZE);
@@ -848,7 +862,7 @@ static int create_locked(const char *path)
         }
     }
     if (h < 0)
-        return -1;
+        return handle_table_full(path);
 
     /* The directory may gain an entry, or lose one via truncation of an
        existing name: either way the snapshot is stale. */
