@@ -363,17 +363,19 @@ jobs:
           # rv32 TCG can be very slow under runner load (and -Oz/-Os make it
           # far worse); 4 s was a flake, not a test failure.
           #
-          # The arm leg also pins the fault report.  `prot stack` kills a task
-          # and the prompt comes back either way, so a dump that is deferred to
-          # a printer which never runs is invisible to the prompt check alone
-          # (2026-12-04, B1).  The dump itself is the contract here.
-          expect=""
-          if [ "${{ matrix.target }}" = "arm" ]; then
-            expect="-expect MemManage"
-          fi
+          # Both faulting legs also pin the report itself.  `prot stack` kills
+          # a task and the prompt comes back either way, so a dump that is
+          # deferred to a printer which never runs is invisible to the prompt
+          # check alone (2026-12-04).  The marker differs with the port:
+          # MemManage on the M3, "store access fault" on Hazard3.
+          expect=()
+          case "${{ matrix.target }}" in
+            arm)         expect=(-expect MemManage) ;;
+            rv32|rv32smp) expect=(-expect "store access fault") ;;
+          esac
           go run ./cmd/tostest smoke -target "${{ matrix.target }}" \
             -commands "ps, ls /bin | wc, cat /proc/execfmt, piperace, prot stack, deep 3, rselftest" \
-            -commandwait-ms 10000 $expect
+            -commandwait-ms 10000 "${expect[@]}"
 
       # The on-board script toolchain, end to end: cover/state/ready through
       # csc -> rvm -> rcc -> native, both backends compared line by line.  One
