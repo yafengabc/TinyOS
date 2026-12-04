@@ -707,7 +707,11 @@ void process_ktask_trap_init(void) { }
 #elif defined(TOS_USB_PUMP)
 #define KTASK_ARENA_BYTES 4096u     /* the pump's request */
 #else
-#define KTASK_ARENA_BYTES 1024u
+/* No client in this image (no WiFi, no selftest, no USB pump): the create
+ * path can never succeed, so the pool is zero bytes instead of a 1 KiB
+ * static arena.  The yield/syscall path stays compiled - the fault-idle
+ * trampoline uses it on every ARM/RV32 image. */
+#define KTASK_ARENA_BYTES 0u
 #endif
 #endif
 #define KTASK_GRAIN       512u
