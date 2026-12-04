@@ -64,6 +64,12 @@ type Config struct {
 	ProcLite   bool // /proc keeps ps+uptime, drops mem/dev/lfs/stack/cpuinfo
 	DevNodes   bool // /dev device classes and the GPIO/ADC syscalls
 	Panel      bool // text mirror on a pixel panel (needs DevNodes to start)
+	// PanelSet records that the config file named `panel=`.  Without it the
+	// builder derives the default from the board's `peripherals` list: a
+	// board with no `lcd` peripheral must not compile the mirror in (it
+	// cannot register a display, and screen.c + the framebuffer buffer cost
+	// RAM and flash for nothing on the C3 / Pico boards).
+	PanelSet   bool
 	FSReadOnly bool // mount littlefs read-only; create/write/unlink fail
 	// BootTrace keeps the boot-progress lines on the console ([A]..[D], the
 	// USB stage lines, the CDC configuration notices).  On by default: it is
@@ -188,6 +194,7 @@ func LoadConfig(path string) (*Config, error) {
 			if c.Panel, err = parseOnOff(raw); err != nil {
 				return nil, bad("panel", err)
 			}
+			c.PanelSet = true
 		}
 		if c.FSReadOnly, err = parseOnOff(s["fs_ro"]); err != nil {
 			return nil, bad("fs_ro", err)
@@ -410,6 +417,13 @@ func (b *Builder) ApplyConfig(c *Config) error {
 		if err := b.validateConfig(c); err != nil {
 			return err
 		}
+		/* The board's peripherals list is the one source of truth for
+		 * "this board can show text": no `lcd` means TOS_PANEL must be 0,
+		 * and asking for it explicitly is a configuration error, not an
+		 * image that quietly carries a driver with nothing to drive. */
+		if err := b.applyPanelDefault(c); err != nil {
+			return err
+		}
 	}
 
 	/* Board defaults first: a target that cannot run WiFi programs must
@@ -465,7 +479,9 @@ func (b *Builder) ApplyConfig(c *Config) error {
 	b.HistBytes = c.HistBytes
 	b.ProcLite = c.ProcLite
 	b.DevNodes = c.DevNodes
-	b.Panel = c.Panel
+	if c.PanelSet {
+		b.Panel = c.Panel
+	}
 	b.FSReadOnly = c.FSReadOnly
 	b.BootTrace = c.BootTrace
 	b.UARTBaud = c.UARTBaud
@@ -533,6 +549,24 @@ func (b *Builder) ApplyConfig(c *Config) error {
 				b.Target.Name, b.Target.XipFlashBase)
 		}
 	}
+	return nil
+}
+
+/* The board's `peripherals` list decides whether the text mirror can exist:
+ * the panel needs a display driver to register, and a board without one
+ * would compile screen.c and the framebuffer buffer in for nothing.  A
+ * config may still turn it on/off explicitly; on a board without lcd, "on"
+ * is a mistake worth failing on rather than an image nobody can see. */
+func (b *Builder) applyPanelDefault(c *Config) error {
+	has := b.BoardConfig != nil && b.BoardConfig.Peripherals["lcd"]
+	if c != nil && c.PanelSet {
+		if c.Panel && !has {
+			return fmt.Errorf("config %s: panel = on but board %s lists no lcd peripheral",
+				c.Path, b.Target.Board)
+		}
+		return nil
+	}
+	b.Panel = has
 	return nil
 }
 

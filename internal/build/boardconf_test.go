@@ -67,6 +67,48 @@ func TestApplyConfigAcceptsBoardFeature(t *testing.T) {
 	}
 }
 
+/* TOS_PANEL must follow the board, not a global default: the C3 and the
+ * Pico boards have no lcd peripheral, and the mirror used to be compiled in
+ * anyway (screen.c + the 512-byte framebuffer line for nothing).  The ATK
+ * carries the ST7789 and keeps it.  An explicit panel=on on a board without
+ * the peripheral is a configuration error. */
+func TestPanelFollowsBoardLcd(t *testing.T) {
+	root, err := FindRoot()
+	if err != nil {
+		t.Skip("not in the source tree")
+	}
+
+	c3 := New(root)
+	c3.Target = Targets["esp32c3-generic"]
+	if err := c3.ApplyConfig(nil); err != nil {
+		t.Fatalf("esp32c3: %v", err)
+	}
+	if c3.Panel {
+		t.Fatalf("esp32c3: panel compiled in without an lcd peripheral")
+	}
+
+	atk := New(root)
+	atk.Target = Targets["atk-dnr2350am"]
+	if err := atk.ApplyConfig(nil); err != nil {
+		t.Fatalf("atk: %v", err)
+	}
+	if !atk.Panel {
+		t.Fatalf("atk: panel dropped although the board lists lcd")
+	}
+
+	on := &Config{Path: "fake.conf", Target: "esp32c3-generic", Panel: true, PanelSet: true}
+	if err := New(root).ApplyConfig(on); err == nil ||
+		!strings.Contains(err.Error(), "no lcd peripheral") {
+		t.Fatalf("panel = on for esp32c3: err = %v", err)
+	}
+
+	off := &Config{Path: "fake.conf", Target: "atk-dnr2350am", Panel: false, PanelSet: true}
+	b := New(root)
+	if err := b.ApplyConfig(off); err != nil || b.Panel {
+		t.Fatalf("panel = off for atk: err = %v panel = %v", err, b.Panel)
+	}
+}
+
 func TestBoardUserExcludes(t *testing.T) {
 	root, err := FindRoot()
 	if err != nil {
