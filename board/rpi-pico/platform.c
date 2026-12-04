@@ -1682,6 +1682,15 @@ void plat_fault_pump(void)
         usb_cdc_poll();
 }
 
+/* The pump thread is the only printer that can keep USB alive between report
+ * lines, so a user fault is queued for it instead of printed inside the
+ * exception.  g_pump_thread is 0 until that thread exists (and 0 again in the
+ * tick/PendSV fallback state), which is exactly when deferring would queue a
+ * report nobody prints. */
+int plat_fault_defer(void)
+{
+    return g_pump_thread;
+}
 
 static void usb_pump_task(void *arg)
 {

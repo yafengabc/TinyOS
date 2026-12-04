@@ -122,6 +122,20 @@ __attribute__((weak)) void plat_fault_pump(void)
 {
 }
 
+/* Whether this board has a printer that runs outside the faulting exception.
+ * The default is "no", so the report is printed right here, synchronously,
+ * with the CDC mirror muted - exactly the behaviour every UART-only ARM board
+ * had before the deferred path existed.  A board with a polled USB console
+ * overrides this: printing from the exception leaves the controller
+ * unserviced for the length of the dump, the host drops CONNECTED and the
+ * report is the last thing that gets through.  The override must only return
+ * 1 once a printer that actually runs (pump thread or tick/PendSV fallback)
+ * exists, or the report is queued and never printed. */
+__attribute__((weak)) int plat_fault_defer(void)
+{
+    return 0;
+}
+
 extern void process_fault_thread_idle(void);
 extern volatile int g_fault_exit[2];
 
@@ -155,20 +169,22 @@ regs_t *plat_fault_idle_frame(void)
     return f;
 }
 
-/* Called from every fault stub.  Returns the frame to resume with. */
-/* Print a deferred user-fault report.  Runs from PendSV (thread boundary):
- * the USB IRQ (priority 0) can preempt it, so the owner core keeps servicing
- * the controller while the ~40 ms dump is printed.  Printing it synchronously
- * in the HardFault was measured to make the host drop the CDC connection when
- * the fault landed on core 0 (SIE CONNECTED cleared; the prompt then stayed in
- * the class FIFO), while a fault on core 1 always passed. */
+/* Print a user-fault report.  Deferred: runs from the pump thread or PendSV
+ * (thread boundary), so the USB IRQ (priority 0) can preempt it and the owner
+ * core keeps servicing the controller while the ~40 ms dump is printed.
+ * Printing it synchronously in the HardFault was measured to make the host
+ * drop the CDC connection when the fault landed on core 0 (SIE CONNECTED
+ * cleared; the prompt then stayed in the class FIFO), while a fault on core 1
+ * always passed.  A board that cannot defer (plat_fault_defer() == 0) calls
+ * this from the handler instead, with the CDC mirror muted around it. */
 static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
 {
-        /* Deliberately not muted: this runs in the pump thread with USB
-         * serviced between lines, and a shell prompt may be committed to the
-         * mirror concurrently.  Muting here truncated that prompt on the CDC
-         * when the fault landed on its owner core (measured: 51 of 56 bytes,
-         * no prompt).  The dump therefore goes to both consoles. */
+        /* Not muted here: in the deferred case a shell prompt may be
+         * committed to the mirror concurrently, and muting truncated that
+         * prompt on the CDC when the fault landed on its owner core
+         * (measured: 51 of 56 bytes, no prompt).  The caller that prints
+         * synchronously (plat_fault_defer() == 0) mutes around the whole
+         * report instead, because no pump can drain the ring there. */
         /* Let a pending bus reset/E15 settle before the first byte: the
          * header was measured missing on some cycles while every later line
          * arrived, i.e. the reset discarded what was already queued. */
@@ -311,20 +327,53 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
 #endif
 }
 
-static regs_t      g_defer_frame;
-static uint32_t    g_defer_addr;
-static int         g_defer_pid;
-static int         g_defer_cpu;
-static volatile int g_defer_pending;
+/* One deferred report per core.  Two cores can fault in the same instant, and
+ * a single shared record lost one of them; a later fault must also never
+ * rewrite a dump that is being printed, so the printer claims a slot under a
+ * mask and copies it out. */
+struct fault_report {
+    regs_t        frame;
+    uint32_t      addr;
+    int           pid;
+    int           cpu;
+    volatile int  pending;
+};
 
-void arm_fault_report_service(void)
+static struct fault_report g_fault_report[2];
+
+static int fault_report_take(int id, struct fault_report *out)
 {
-    if (!g_defer_pending)
-        return;
-    g_defer_pending = 0;
-    fault_report_print(&g_defer_frame, g_defer_addr, g_defer_pid, g_defer_cpu);
+    uint32_t irq = plat_irq_save();
+    int got = g_fault_report[id].pending != 0;
+
+    if (got) {
+        *out = g_fault_report[id];
+        g_fault_report[id].pending = 0;
+    }
+    plat_irq_restore(irq);
+    return got;
 }
 
+/* Print queued reports.  Called from the pump thread (thread context, USB
+ * pumped between lines) and from PendSV; never from the fault itself.  Both
+ * slots are serviced, and only on core 0: that is where plat_fault_pump()
+ * services the controller on every board that defers, so a report printed
+ * from another core would run with no pump between lines - the exact failure
+ * the deferral exists to avoid.  A core-1 PendSV that reaches this returns
+ * and leaves the slot for core 0's pump. */
+void arm_fault_report_service(void)
+{
+    struct fault_report r;
+
+    if (plat_cpu_id() != 0)
+        return;
+    if (fault_report_take(0, &r))
+        fault_report_print(&r.frame, r.addr, r.pid, r.cpu);
+    if (fault_report_take(1, &r))
+        fault_report_print(&r.frame, r.addr, r.pid, r.cpu);
+}
+
+/* Called from every fault stub.  Returns the frame to resume with. */
 regs_t *arm_handle_fault(regs_t *f)
 {
 #if TOS_DIAG
@@ -384,11 +433,25 @@ regs_t *arm_handle_fault(regs_t *f)
             }
         }
 #endif
-        g_defer_frame = *f;
-        g_defer_addr = addr;
-        g_defer_pid = process_current_pid();
-        g_defer_cpu = (int)plat_cpu_id();
-        g_defer_pending = 1;
+        if (plat_fault_defer()) {
+            struct fault_report *q = &g_fault_report[plat_cpu_id() & 1u];
+
+            q->frame   = *f;
+            q->addr    = addr;
+            q->pid     = process_current_pid();
+            q->cpu     = (int)plat_cpu_id();
+            q->pending = 1;
+        } else {
+            /* No printer outside this exception: report it here, as every
+             * UART-only ARM board did before the deferred path existed.  The
+             * mirror is muted because no pump can drain the CDC ring while we
+             * hold the fault. */
+            int pid = process_current_pid();
+
+            plat_console_mirror(0);
+            fault_report_print(f, addr, pid, (int)plat_cpu_id());
+            plat_console_mirror(1);
+        }
         return process_exit(f, 139);
     }
 
@@ -1513,7 +1576,19 @@ void plat_prepare_user_frame(regs_t *frame, uint32_t entry, uint32_t sp)
  * to execute it. */
 regs_t *arm_frame_priv(regs_t *f)
 {
-    f->priv = process_current_is_kernel() ? 1u : 0u;
+    /* A task frame already carries the right mode: kernel frames are built
+     * with priv = 1, user frames with 0.  The one exception is the fault-idle
+     * trampoline: it runs kernel code on a kernel stack while no task is
+     * current, so process_current_is_kernel() answers "no" and the old
+     * unconditional write sent it to Thread mode with nPRIV = 1.  On the M33
+     * the MPU then denies the kernel text it is executing and the stack it is
+     * using - an immediate fault whose exception frame cannot even be stacked
+     * (PSP is outside the window), i.e. a lockup instead of the fix.  Name
+     * that frame explicitly instead of OR-ing every frame's priv, so a stale
+     * privileged bit can never leak into a user task. */
+    int idle = (f == &g_fault_idle_frame[plat_cpu_id() & 1u]);
+
+    f->priv = (process_current_is_kernel() || idle) ? 1u : 0u;
 
     /* The kernel stack is PER CORE (CPU_KSTACK_TOP(id)), and this is the last
      * moment before arm_resume moves f->kern_sp into MSP.  A user frame's

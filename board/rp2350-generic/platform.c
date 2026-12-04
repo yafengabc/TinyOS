@@ -2533,11 +2533,39 @@ void plat_board_init(void)
  * #46), and it is pinned to core 0 because the controller and its locks are
  * core 0's.  The pool slot is 6 KiB whatever is requested; 4 KiB is the
  * request so the high-water in /proc/ktask says whether that is right. */
+
+/* Set once the pump thread is running.  It is also the printer for a deferred
+ * user-fault report (arch/arm/platform.c): it is the only context that can
+ * keep USB serviced between the dump's lines.  Stays 0 when the controller is
+ * not ready or the thread could not be created, so the report is printed
+ * synchronously instead of queued for a thread that does not exist. */
+static int g_pump_started;
+
+/* Report lines take ~40 ms at 115200; without pumping between them the class
+ * state machine stops (the USB IRQ alone only runs dcd_int_handler) and the
+ * host can drop the connection.  Thread context here, so this is safe - the
+ * same call from the HardFault itself was not. */
+void plat_fault_pump(void)
+{
+    if (plat_cpu_id() == 0)
+        usb_cdc_poll();
+}
+
+int plat_fault_defer(void)
+{
+    /* The tick/PendSV fallback state also services reports, from
+     * arm_handle_pendsv(); deferring is right there too. */
+    return g_pump_started || board_poll_installed();
+}
+
+extern void arm_fault_report_service(void);
+
 static void usb_pump_task(void *arg)
 {
     (void)arg;
 
     for (;;) {
+        arm_fault_report_service();
         usb_cdc_poll();
         process_ktask_sleep(1);
     }
@@ -2574,6 +2602,7 @@ void plat_start_tasks(void)
 #endif
     }
     g_idle_poll = NULL;             /* one owner: the guard would bounce */
+    g_pump_started = 1;
     kprintf("[usb] pump thread pid %d on cpu 0\n", pid);
 }
 #endif
