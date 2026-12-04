@@ -680,6 +680,12 @@ static void flash_irq_restore(uint32_t mie)
         plat_irq_enable();
 }
 
+/* One word-aligned staging sector for the ROM's flash calls, shared by the
+ * read and write fallbacks: littlefs reaches the block device under fs_lock,
+ * so a read and a write can never be in flight at the same time.  Two 512 B
+ * buffers cost 1 KiB of .bss for a case that never happens. */
+static uint32_t g_flash_stage[512 / 4];
+
 int plat_block_read(uint32_t lba, uint32_t count, void *buf)
 {
     uint8_t *dst = buf;
@@ -695,12 +701,11 @@ int plat_block_read(uint32_t lba, uint32_t count, void *buf)
             if (rom_flash_read(addr, (uint32_t *)dst, 512) != 0)
                 return -1;
         } else {
-            static uint32_t stage[512 / 4];
             uint32_t i;
-            if (rom_flash_read(addr, stage, 512) != 0)
+            if (rom_flash_read(addr, g_flash_stage, 512) != 0)
                 return -1;
             for (i = 0; i < 512 / 4; i++)
-                ((uint32_t *)dst)[i] = stage[i];
+                ((uint32_t *)dst)[i] = g_flash_stage[i];
         }
     }
     return 0;
@@ -730,11 +735,10 @@ int plat_block_write(uint32_t lba, uint32_t count, const void *buf)
             }
         } else {
             /* The ROM wants word-aligned source data. */
-            static uint32_t stage[512 / 4];
             uint32_t i;
             for (i = 0; i < 512 / 4; i++)
-                stage[i] = ((const uint32_t *)src)[i];
-            if (rom_flash_write(addr, stage, 512) != 0) {
+                g_flash_stage[i] = ((const uint32_t *)src)[i];
+            if (rom_flash_write(addr, g_flash_stage, 512) != 0) {
                 rc = -1;
                 break;
             }
