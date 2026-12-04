@@ -998,7 +998,7 @@ static int other_cpu_busy(void)
 {
     int me = cpu_id();
 
-    for (int i = 0; i < (int)cpu_count && i < (int)(MAX_CPUS); i++) {
+    for (int i = 0; i < (int)cpu_count && i < (int)(TOS_MAX_CPUS); i++) {
         thread_t *p = cpus[i].cur;
 
         if (i == me || !p)
@@ -1504,7 +1504,7 @@ static regs_t *sched_switch(regs_t *r)
                     p0 = thread_pid(cpus[0].cur);
                     s0 = (int)cpus[0].cur->state;
                 }
-#if MAX_CPUS > 1
+#if TOS_MAX_CPUS > 1
                 if (cpus[1].cur) {
                     p1 = thread_pid(cpus[1].cur);
                     s1 = (int)cpus[1].cur->state;

@@ -1,4 +1,4 @@
-#include "cpu.h"
+﻿#include "cpu.h"
 #include "platform.h"
 #include "process.h"
 #include "console.h"
@@ -6,7 +6,7 @@
 /* Per-CPU state, secondary CPU bring-up, and the two lock primitives.  See
  * cpu.h for why there is so little of it. */
 
-cpu_t cpus[MAX_CPUS];
+cpu_t cpus[TOS_MAX_CPUS];
 volatile int cpu_count = 1;
 
 /* Magic the secondary CPUs spin on in start.S.  It lives in .bss, which the
@@ -84,8 +84,8 @@ void cpu_init(void)
 
     if (n < 1)
         n = 1;
-    if (n > (int)(MAX_CPUS))
-        n = (int)(MAX_CPUS);
+    if (n > (int)(TOS_MAX_CPUS))
+        n = (int)(TOS_MAX_CPUS);
 
     /* The linker reserved the stack pool; KSTACK_BYTES divides it.  A
      * mismatch does not fail to link - it puts the overflow guard word
@@ -158,7 +158,7 @@ void cpu_secondary_main(void)
     int id = plat_cpu_id();
     cpu_t *me;
 
-    if (id < 0 || id >= (int)(MAX_CPUS))
+    if (id < 0 || id >= (int)(TOS_MAX_CPUS))
         plat_panic_halt();          /* no such hart: nothing sane to do */
     me = &cpus[id];
 

@@ -1,4 +1,4 @@
-#ifndef TINYOS_CPU_H
+﻿#ifndef TINYOS_CPU_H
 #define TINYOS_CPU_H
 
 #include "types.h"
@@ -66,6 +66,15 @@ extern uint8_t __kernel_stack_top[];
  * eight costs 8 * ~24 bytes of .bss. */
 #define MAX_CPUS 8
 
+/* How many CPUs this image was built for.  start.S uses the same macro with
+ * the same default; the build passes -DTOS_MAX_CPUS only for a
+ * multiprocessor image.  plat/irq.h has the same fallback for the `#if`
+ * users; keep the two in step.  The CPU table is sized by this, not by
+ * MAX_CPUS: a uniprocessor used to carry seven unused 52-byte slots. */
+#ifndef TOS_MAX_CPUS
+#define TOS_MAX_CPUS 1
+#endif
+
 typedef struct cpu {
     int      id;
     int      online;
@@ -91,7 +100,7 @@ typedef struct cpu {
     int      prot_valid;       /* prot holds something this CPU programmed */
 } cpu_t;
 
-extern cpu_t cpus[MAX_CPUS];
+extern cpu_t cpus[TOS_MAX_CPUS];
 extern volatile int cpu_count;
 
 /* Which CPU is asking, and its state. */
