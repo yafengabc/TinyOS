@@ -363,7 +363,7 @@ def main():
         else:
             check("fault isolation",
                   PROMPT in crash and "KERNEL PANIC" not in crash,
-                  "crash returned to prompt with its dump")
+                  "crash returned to prompt; the deferred dump may trail it")
 
         # 4. the #46 regression: a >1 KB output must arrive whole.  Compare
         #    the listing with wc over the same directory - the pipe path
