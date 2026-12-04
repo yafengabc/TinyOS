@@ -351,18 +351,15 @@ def main():
               "hello from ring 3!" in bare, "cwd exec")
 
         crash = b.cmd("crash")
-        # The fault dump goes to UART0 only on this port: the M0+ runs
-        # HardFault above every interrupt, so while the handler prints neither
-        # the USB interrupt (IN completion) nor the tick (CDC ring pump) can
-        # run, and a CDC console would take the first packet and then need the
-        # port reopened.  board/rpi-pico implements plat_console_mirror() to
-        # mute the mirror for that report.  The UART0 row still checks this
-        # strictly; on a CDC console the item is reported as skipped, not
-        # failed, because the console under test is not the fault console.
+        # The deferred report is printed by the USB pump thread and may land
+        # after the shell prompt, so the transcript can end at the prompt
+        # before the dump.  The prompt (and no panic) is the acceptance
+        # criterion here; the dump on this same CDC console is measured by
+        # the crash soak (docs/acceptance/2026-12-04-fault-owner-core-*.md).
         if is_cdc:
-            check("fault isolation (skipped: dump is UART0-only)",
+            check("fault isolation (prompt; CDC dump not asserted)",
                   PROMPT in crash and "KERNEL PANIC" not in crash,
-                  "cdc console; no dump expected, prompt must return")
+                  "cdc console; prompt must return")
         else:
             check("fault isolation",
                   PROMPT in crash and "KERNEL PANIC" not in crash,

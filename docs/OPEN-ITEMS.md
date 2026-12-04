@@ -497,6 +497,10 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   定环不可持续。
   卡片：`docs/acceptance/2026-11-25-rp2040-fault-uart0.md`。
 
+  > **2026-12-04 更新**：用户态 fault 报告已不是 UART-only——延迟到泵线程后
+  > 双 console 都发（见下面的根因修复）。本条现在只描述 panic / 内核 fault
+  > 的同步转储。
+
   **2026-11-25 定位更新（两个候选补丁均已撤回，修复未落地）**：在 ATK-DNRP2350AM ARM SMP
   上同时打开 UART0（COM14）与板载 CDC（COM26，DTR=True）抓同一次 `crash`，UART0
   997 B 完整、CDC 267–311 B，首差在 262/306 B，正是 256 B per-core TX ring 写穿；
@@ -514,6 +518,27 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   同一时刻仍是完整 HardFault dump + prompt。说明按异常号判别会把正常线程态输出
   也一起挡掉，已撤回该补丁并重建基线镜像。当前 `fault isolation` 仍按失败记录，
   修复未落地。
+
+  **2026-12-04 根因与修复（`2636f7d`）**：`.noinit` 快照把失败钉在“fault 落在
+  USB 属主核（core 0）”上——失败轮 `cpu=0`、`sie=40040001`（CONNECTED 被清）、
+  `fifo=504–509`；通过轮 `cpu=1`、`sie=40050005`、`fifo=512`。真正停摆的不是
+  dump 本身，而是 `process_exit() -> sched_switch()` 在该核找不到可运行任务
+  （USB 泵在 1 ms 睡眠），于是**在 HardFault 里**进入 `sched_idle()`；M0+ 的
+  HardFault 优先级 -1，任何 IRQ 都不能抢占，唤醒泵的 SysTick 永远不来，core 0
+  直到复位都停在 WFI。把报告延迟到泵线程只把概率从 4/10 提到 8/10，因为要打印
+  报告的那个线程本身也醒不过来。
+  修复：`sched_switch()` 在 `g_fault_exit` 置位且无可运行任务时返回一个 Thread
+  模式续帧；`process_fault_thread_idle()` 在 PSP 上带中断运行，经 SVC 回到
+  Handler 完成调度（没有 current 的 SVC 走 `process_fault_yield()`）。报告仍由
+  泵线程打印、行间 pump USB，但**不再对 CDC 静音**——静音会和 shell 提示符竞争
+  并把它截断（实测 51/56 B）。CDC 会话现在能看到完整 dump；UART 在 CDC 会话里
+  是尽力而为的 tap。
+  板测（RP2040 Pico，COM29 CDC / COM19 UART）：SMP 15/15，随后 600 s
+  **11873 次 crash 循环**全部回提示符且报告完整；180 s 主树重建镜像 3562 次同结果；
+  SMP 与单核的 accept 在 CDC 和 UART 上各 30/30。T0 仅剩既有本地
+  `TestPinnedToolchainSources` 漂移（§15），T1 18/18，T2 smoke 3/3。
+  Pico 2 / ATK 未上板（`NOT RUN`）。卡片：
+  `docs/acceptance/2026-12-04-fault-owner-core-rp2040-2636f7d.md`。
 
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
