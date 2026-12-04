@@ -111,6 +111,34 @@ class Console:
         self.s.write(line.encode() + b"\r\n")
         return self.prompt(timeout)
 
+    def cmd_fault(self, line, mark, timeout=25.0, quiet=0.35):
+        """Run a command that kills its task, and collect the report that follows.
+
+        Since the fault-deferral change the report is printed by the USB pump
+        thread (or PendSV), not from inside the fault exception, so on a board
+        with a pump it lands *after* the shell prompt.  cmd() stops at the
+        prompt and would return before the dump; waiting only for the mark is
+        not enough either, because the rest of the dump would then bleed into
+        the next command's text.  Stop at whichever comes first (prompt or
+        mark), wait for the mark if it was the prompt, then drain until the
+        line has been quiet for `quiet` seconds.
+        """
+        deadline = time.time() + timeout
+        self.s.write(line.encode() + b"\r\n")
+        text = self.wait(
+            lambda t: mark in t or t.rstrip().endswith("tos>"),
+            max(0.1, deadline - time.time()))
+        if mark not in text:
+            text += self.wait(lambda t: mark in t,
+                              max(0.1, deadline - time.time()))
+        last = time.time()
+        while time.time() < deadline and time.time() - last <= quiet:
+            chunk = self.read()
+            if chunk:
+                text += chunk.decode("utf-8", "replace")
+                last = time.time()
+        return text
+
 
 def check(results, name, text, want=(), avoid=BAD, note=""):
     text = text if isinstance(text, str) else text.decode("utf-8", "replace")
@@ -238,11 +266,15 @@ def run_checks(con, image, results, opts, boot_text):
     rv_survives = {"prot rodata", "prot null"}
     for line in ("prot rodata", "prot heap", "prot stack", "prot null",
                  "prot dev 0x40070000"):
-        out = con.cmd(line)
         if spec["rv"] and line in rv_survives:
+            out = con.cmd(line)
             check(results, "D %s (RV32: survives)" % line, out,
                   want=("survived",))
         else:
+            # The dump is deferred to the pump thread, so it arrives after the
+            # prompt: cmd() alone would return before it and the check would
+            # fail with an empty report (issue #104, B1).
+            out = con.cmd_fault(line, fault_mark)
             check(results, "D " + line, out, want=(fault_mark,))
 
     out = con.cmd("deep 3", timeout=25.0)
