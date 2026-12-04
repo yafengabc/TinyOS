@@ -540,6 +540,19 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   Pico 2 / ATK 未上板（`NOT RUN`）。卡片：
   `docs/acceptance/2026-12-04-fault-owner-core-rp2040-2636f7d.md`。
 
+  **2026-12-04 跟进（`fb83f4b`）**：把“延迟到泵线程”补成板级选择。
+  `plat_fault_defer()` 弱默认 0，即同步打印（2636f7d 之前的路径）；
+  rpi-pico / rp2350-generic 只在真有打印机（泵线程，或 tick/PendSV 回退态）
+  时返回 1，rp2350-generic 还补上了缺失的 `plat_fault_pump()`。没有这一层，
+  QEMU 和其它无泵 ARM 板会排队一份没人打印的报告（755fa55 上 `crash` /
+  `prot stack` 只回提示符、没有 dump）。同时：fault-idle 续帧显式保留
+  `priv = 1`（否则 M33 的 MPU 拒绝内核自己的取指，异常帧都压不进去，B2）；
+  延迟槽改为每核一个，`plat_irq_save()` 下取出后再打印（B4）。有泵的板上
+  dump 落在提示符之后，`scripts/rp2350/accept33.py` 的 D 组因此改用
+  `cmd_fault()` 等标记；QEMU arm 冒烟新增 `-expect MemManage`，CI 的 arm 腿
+  用它钉住“报告必须真的打印”，不再只看提示符。板侧（Pico 2 / ATK /
+  RP2040）复测仍为 `NOT RUN`，见 #105。
+
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
 
