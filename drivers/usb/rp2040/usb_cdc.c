@@ -703,9 +703,10 @@ static void usb_rxq_fill(void)
  * write_all() yields, exactly like the RP2350.  A full ring drops the byte,
  * which is the console contract.
  *
- * Fault and panic reports do not come through here at all: the M0+ runs
- * HardFault above every interrupt, so nothing could drain them while the
- * handler printed; plat_console_mirror() sends those reports to UART0 only. */
+ * A user fault that kills the task is reported later, from the USB pump
+ * thread (arm_fault_report_service), with this ring drained between lines.
+ * The kernel-fault/panic dump below still mutes the mirror: that one runs
+ * synchronously with every interrupt masked and then halts. */
 static volatile int       tx_lock;
 static struct cdc_tx_ring tx_ring;
 

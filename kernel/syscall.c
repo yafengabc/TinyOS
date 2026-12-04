@@ -276,6 +276,12 @@ static regs_t *dispatch(regs_t *r);
 regs_t *syscall_dispatch(regs_t *r)
 {
 #if defined(__riscv) || defined(__arm__)
+    /* A fault left no runnable task on this core and the port resumed a
+     * Thread-mode trampoline; its SVC is a request to finish the switch, not
+     * a syscall and not a kernel-thread block (there is no `current`). */
+    if (!process_current_task())
+        return process_fault_yield(r);
+
     /* A kernel thread's SVC is the OSI block/yield/exit, not a user syscall.
      * On rv32 the kernel thread traps with cause ECALL_M and its port routes
      * here first; on arm every SVC lands in this one entry, so the decision

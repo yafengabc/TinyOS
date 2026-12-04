@@ -114,71 +114,71 @@ static void arm_drop_pending_svc(void)
     __asm__ volatile("isb" ::: "memory");
 }
 
-/* Called from every fault stub.  Returns the frame to resume with. */
-regs_t *arm_handle_fault(regs_t *f)
+/* Keep a polled console controller serviced between report lines.  Only ever
+ * called from fault_report_print(), i.e. deferred to a thread, never from the
+ * fault handler itself: from the handler this was measured to leave the board
+ * without a console on the first iteration. */
+__attribute__((weak)) void plat_fault_pump(void)
 {
-#if TOS_DIAG
-    /* Name this in the stall record.  Everything the handler prints goes
-     * through the console, whose lock the other core may be holding, so a
-     * core that dies here looks exactly like one wedged in the scheduler:
-     * same frozen mask site, same stale PC.  A distinct site (and a sequence
-     * bump, so "frozen" means frozen *inside* the handler) tells them apart. */
-    {
-        uint32_t id = (uint32_t)plat_cpu_id() & 1u;
+}
 
-        g_mask_site[id] = TOS_MASKSITE_FAULT;
-        g_mask_seq[id]++;
-    }
-#endif
-    if (frame_is_user(f)) {
-        uint32_t addr = fault_addr(f);
+extern void process_fault_thread_idle(void);
+extern volatile int g_fault_exit[2];
 
-        arm_drop_pending_svc();
-#ifdef TOS_SYSCALL_TRACE
-        sys_trace_note(0x4600u | (uint32_t)f->vec);
-#endif
-#ifndef TOS_ARM_M0P
-        /* A stack overflow whose exception-entry push itself failed
-         * (MSTKERR/MUNSTKERR) has no usable hardware frame: the pushed
-         * registers are not there.  Do not dump a garbage frame as if it
-         * were a wild pointer; the task has run out of stack and there is
-         * nowhere to grow on this port, so kill it with the same message the
-         * software guard uses.  The frame pointer is still passed to
-         * process_exit() (which reaps without reading it); it must not be
-         * printed or restored here. */
-        {
-            uint32_t cfsr = mmio_read32(ARM_CFSR);
-            if (cfsr & (ARM_CFSR_MSTKERR | ARM_CFSR_MUNSTKERR)) {
-                kprintf("\n[pid %d] stack overflow (exception frame could not be stacked); "
-                        "declare TOS_STACK() for the depth you need; killing\n",
-                        process_current_pid());
-                mmio_write32(ARM_CFSR, cfsr);
-                return process_exit(f, 139);
-            }
-        }
-        /* The same overflow with a usable frame: a store below stack_low
-         * hit the guard and the exception frame fitted in the landing
-         * slot.  Report it as a stack overflow with the fix, not as a
-         * register dump that looks like a wild pointer. */
-        {
-            uint32_t sp = plat_frame_get_user_sp(f);
+/* Scratch Thread-mode stack for the fault-idle continuation.  A fault that
+ * finds nothing runnable must leave the exception: idling here would park the
+ * core for good, because a HardFault cannot be preempted and the tick that
+ * wakes the console pump would never run.  Thread mode on PSP keeps the
+ * handler stack (MSP) separate, and the SVC yield re-enters Handler mode
+ * where the stub resumes whatever the scheduler picks. */
+static uint8_t g_fault_idle_stack[2][4096] __attribute__((aligned(8)));
+static regs_t  g_fault_idle_frame[2];
 
-            if (process_stack_overflow_at(sp)) {
-                kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
-                        "declare TOS_STACK() for the depth you need; killing\n",
-                        process_current_pid(), (unsigned)sp);
-                return process_exit(f, 139);
-            }
-        }
-#endif
-        /* One report, one sink: see plat_console_mirror().  Restored before
-         * the task is reaped so the prompt that follows still reaches both. */
-        plat_console_mirror(0);
-        kprintf("\n[pid %d] %s at 0x%08x", process_current_pid(),
+regs_t *plat_fault_idle_frame(void)
+{
+    uint32_t id  = plat_cpu_id() & 1u;
+    uint32_t top = (uint32_t)&g_fault_idle_stack[id][sizeof(g_fault_idle_stack[0])];
+    uint32_t hw  = (top - ARM_HW_SIZE) & ~7u;
+    regs_t  *f   = &g_fault_idle_frame[id];
+
+    memset(f, 0, sizeof(*f));
+    memset((void *)(uintptr_t)hw, 0, ARM_HW_SIZE);
+    ((uint32_t *)(uintptr_t)hw)[ARM_HW_PC / 4]   = ((uint32_t)process_fault_thread_idle) | 1u;
+    ((uint32_t *)(uintptr_t)hw)[ARM_HW_XPSR / 4] = ARM_XPSR_THUMB;
+
+    f->hw         = hw;
+    f->pc         = ((uint32_t)process_fault_thread_idle) | 1u;
+    f->xpsr       = ARM_XPSR_THUMB;
+    f->exc_return = ARM_EXC_RET_THREAD;     /* Thread mode, PSP             */
+    f->kern_sp    = top;
+    f->priv       = 1;                      /* kernel code stays privileged */
+    return f;
+}
+
+/* Called from every fault stub.  Returns the frame to resume with. */
+/* Print a deferred user-fault report.  Runs from PendSV (thread boundary):
+ * the USB IRQ (priority 0) can preempt it, so the owner core keeps servicing
+ * the controller while the ~40 ms dump is printed.  Printing it synchronously
+ * in the HardFault was measured to make the host drop the CDC connection when
+ * the fault landed on core 0 (SIE CONNECTED cleared; the prompt then stayed in
+ * the class FIFO), while a fault on core 1 always passed. */
+static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
+{
+        /* Deliberately not muted: this runs in the pump thread with USB
+         * serviced between lines, and a shell prompt may be committed to the
+         * mirror concurrently.  Muting here truncated that prompt on the CDC
+         * when the fault landed on its owner core (measured: 51 of 56 bytes,
+         * no prompt).  The dump therefore goes to both consoles. */
+        /* Let a pending bus reset/E15 settle before the first byte: the
+         * header was measured missing on some cycles while every later line
+         * arrived, i.e. the reset discarded what was already queued. */
+        plat_fault_pump();
+        kprintf("\n[pid %d cpu %d] %s at 0x%08x", pid, cpu,
                 vec_name(f->vec), f->pc);
         if (addr)
             kprintf(" (address 0x%08x)", addr);
         kprintf("\n");
+        plat_fault_pump();
 #ifndef TOS_ARM_M0P
         /* On a real board the exception name alone is not enough: CFSR says
          * whether this was a permission fault, a bad bus access or a bad
@@ -259,16 +259,21 @@ regs_t *arm_handle_fault(regs_t *f)
             kprintf("\n");
         }
 #endif
+        plat_fault_pump();
         kprintf("  lr=0x%08x xpsr=0x%08x hw=0x%08x exc=0x%08x\n",
                 f->lr, f->xpsr, f->hw, f->exc_return);
+        plat_fault_pump();
         kprintf("  r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x\n",
                 f->r0, f->r1, f->r2, f->r3);
         /* r4-r11 are not part of the hardware frame: arm_trap_enter copies
          * them out of the live registers, so they are as accurate as r0-r3. */
+        plat_fault_pump();
         kprintf("  r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x\n",
                 f->r4, f->r5, f->r6, f->r7);
+        plat_fault_pump();
         kprintf("  r8=0x%08x r9=0x%08x r10=0x%08x r11=0x%08x r12=0x%08x\n",
                 f->r8, f->r9, f->r10, f->r11, f->r12);
+        plat_fault_pump();
         {
             /* The exact bytes at the faulting PC settle "bad instruction"
              * vs "bad data access" without a debugger. */
@@ -278,6 +283,7 @@ regs_t *arm_handle_fault(regs_t *f)
                 kprintf(" %04x", (unsigned)insn[i]);
             kprintf("\n");
         }
+        plat_fault_pump();
         {
             uint32_t ctrl, psp, msp, primask;
             __asm__ volatile("mrs %0, control" : "=r"(ctrl));
@@ -303,7 +309,86 @@ regs_t *arm_handle_fault(regs_t *f)
             kprintf("\n");
         }
 #endif
-        plat_console_mirror(1);
+}
+
+static regs_t      g_defer_frame;
+static uint32_t    g_defer_addr;
+static int         g_defer_pid;
+static int         g_defer_cpu;
+static volatile int g_defer_pending;
+
+void arm_fault_report_service(void)
+{
+    if (!g_defer_pending)
+        return;
+    g_defer_pending = 0;
+    fault_report_print(&g_defer_frame, g_defer_addr, g_defer_pid, g_defer_cpu);
+}
+
+regs_t *arm_handle_fault(regs_t *f)
+{
+#if TOS_DIAG
+    /* Name this in the stall record.  Everything the handler prints goes
+     * through the console, whose lock the other core may be holding, so a
+     * core that dies here looks exactly like one wedged in the scheduler:
+     * same frozen mask site, same stale PC.  A distinct site (and a sequence
+     * bump, so "frozen" means frozen *inside* the handler) tells them apart. */
+    {
+        uint32_t id = (uint32_t)plat_cpu_id() & 1u;
+
+        g_mask_site[id] = TOS_MASKSITE_FAULT;
+        g_mask_seq[id]++;
+    }
+#endif
+    if (frame_is_user(f)) {
+        uint32_t addr = fault_addr(f);
+
+        arm_drop_pending_svc();
+        /* From here until a task is picked, sched_switch() must not idle
+         * inside this exception (see g_fault_exit in kernel/process.c). */
+        g_fault_exit[plat_cpu_id() & 1u] = 1;
+#ifdef TOS_SYSCALL_TRACE
+        sys_trace_note(0x4600u | (uint32_t)f->vec);
+#endif
+#ifndef TOS_ARM_M0P
+        /* A stack overflow whose exception-entry push itself failed
+         * (MSTKERR/MUNSTKERR) has no usable hardware frame: the pushed
+         * registers are not there.  Do not dump a garbage frame as if it
+         * were a wild pointer; the task has run out of stack and there is
+         * nowhere to grow on this port, so kill it with the same message the
+         * software guard uses.  The frame pointer is still passed to
+         * process_exit() (which reaps without reading it); it must not be
+         * printed or restored here. */
+        {
+            uint32_t cfsr = mmio_read32(ARM_CFSR);
+            if (cfsr & (ARM_CFSR_MSTKERR | ARM_CFSR_MUNSTKERR)) {
+                kprintf("\n[pid %d] stack overflow (exception frame could not be stacked); "
+                        "declare TOS_STACK() for the depth you need; killing\n",
+                        process_current_pid());
+                mmio_write32(ARM_CFSR, cfsr);
+                return process_exit(f, 139);
+            }
+        }
+        /* The same overflow with a usable frame: a store below stack_low
+         * hit the guard and the exception frame fitted in the landing
+         * slot.  Report it as a stack overflow with the fix, not as a
+         * register dump that looks like a wild pointer. */
+        {
+            uint32_t sp = plat_frame_get_user_sp(f);
+
+            if (process_stack_overflow_at(sp)) {
+                kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
+                        "declare TOS_STACK() for the depth you need; killing\n",
+                        process_current_pid(), (unsigned)sp);
+                return process_exit(f, 139);
+            }
+        }
+#endif
+        g_defer_frame = *f;
+        g_defer_addr = addr;
+        g_defer_pid = process_current_pid();
+        g_defer_cpu = (int)plat_cpu_id();
+        g_defer_pending = 1;
         return process_exit(f, 139);
     }
 
@@ -381,6 +466,7 @@ static void arm_pend_deferred(void)
 regs_t *arm_handle_pendsv(regs_t *f)
 {
     board_poll_deferred();
+    arm_fault_report_service();
     return f;
 }
 

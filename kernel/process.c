@@ -27,6 +27,19 @@
 #define TOS_EXEC_MOCK 0
 #endif
 
+/* Set by the fault path on the core that faulted: sched_switch() must not
+ * idle inside the fault exception.  A HardFault cannot be preempted, so the
+ * tick that would wake the USB pump can never run and the core is lost until
+ * reset.  Instead it returns a frame for process_fault_thread_idle(), which
+ * finishes the switch from Thread mode where interrupts work again. */
+volatile int g_fault_exit[2];
+
+/* The port builds the Thread-mode frame; the default has no such concept. */
+__attribute__((weak)) regs_t *plat_fault_idle_frame(void)
+{
+    return 0;
+}
+
 /* Table sizes, measured with -Xclang -fdump-record-layouts (2026-11-26, E1b):
  *   rv32  thread_t 256 B (264 B with TOS_KTHREADS)   proc_t 484 B
  *   arm   thread_t 192 B (200 B)                     proc_t 484 B
@@ -1418,6 +1431,7 @@ static regs_t *sched_switch(regs_t *r)
             else
                 sched_switches++;
 #endif
+            g_fault_exit[cpu_id() & 1u] = 0;
             proc_set_state(next, ST_RUNNING);
             next->cpu = cpu_id();
             current = next;
@@ -1444,6 +1458,19 @@ static regs_t *sched_switch(regs_t *r)
             return &next->saved;
         }
         spin_unlock(&proc_lock);
+
+        /* No runnable task on this core and we are inside a fault exit: do
+         * not idle here.  A HardFault has priority -1 on Cortex-M, so nothing
+         * can preempt it - not even the SysTick that would wake a sleeper.
+         * Return a frame for the Thread-mode trampoline instead, and let the
+         * switch finish there with interrupts live. */
+        if (g_fault_exit[cpu_id() & 1u]) {
+            regs_t *ff = plat_fault_idle_frame();
+
+            if (ff)
+                return ff;
+        }
+
         if (!waiting) {
             /* Shutting down is not a scheduling failure: the boot CPU is
              * already in plat_shutdown() and this one just waits for the
@@ -1477,6 +1504,31 @@ static regs_t *sched_switch(regs_t *r)
         sched_idle();       /* interrupts on; poll until the next tick */
     }
 }
+
+/* The SVC a fault-idle trampoline raises.  There is no current task to save,
+ * so this is not process_ktask_syscall(): just complete the switch. */
+regs_t *process_fault_yield(regs_t *r)
+{
+    return sched_switch(r);
+}
+
+/* Thread-mode continuation of a fault whose switch found nothing runnable
+ * (see the g_fault_exit check in sched_switch).  It runs privileged on the
+ * port's scratch stack with interrupts enabled, so the next tick can wake the
+ * console pump.  Yielding through SVC re-enters Handler mode, where the trap
+ * stub can resume whatever sched_switch picks. */
+#if defined(__arm__)
+void process_fault_thread_idle(void)
+{
+    g_fault_exit[cpu_id() & 1u] = 0;
+    plat_irq_enable();
+
+    for (;;) {
+        process_ktask_yield();
+        plat_cpu_idle();
+    }
+}
+#endif
 
 /* Put the caller to sleep with its frame already saved.  Called with
  * proc_lock held and interrupts off; the caller has already checked the

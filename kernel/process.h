@@ -91,6 +91,9 @@ int      process_mutex_unlock(uint32_t ptr);
 regs_t  *process_mutex_lock(regs_t *r, uint32_t ptr);
 void     process_ktask_yield(void);
 regs_t  *process_ktask_syscall(regs_t *r);
+/* Fault-idle trampoline support: an SVC with no current task completes the
+ * switch instead of dispatching a syscall. */
+regs_t  *process_fault_yield(regs_t *r);
 
 /* Syscalls that may give up the CPU. */
 regs_t  *process_wait(regs_t *r, int pid);

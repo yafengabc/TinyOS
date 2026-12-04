@@ -1664,11 +1664,31 @@ void plat_timer_irq_unmask(void)
  * fallback that looks like a pass.  TOS_USB_PUMP_FALLBACK adds a fallback
  * *state*: if the thread cannot be created, the tick keeps polling instead
  * of the board dying.  The tick never runs next to the thread. */
+/* A died task's report is printed here instead of inside the HardFault.
+ * On this port the fault can land on core 0, the USB owner: printing there
+ * leaves the controller unserviced for the length of the dump, the host drops
+ * CONNECTED and the shell prompt queued afterwards never leaves the class
+ * FIFO.  In this thread the USB interrupt can preempt the print, so core 0
+ * keeps answering the host while the report runs. */
+extern void arm_fault_report_service(void);
+
+/* Report lines take ~40 ms at 115200; without pumping between them the
+ * class state machine stops (the IRQ alone only runs dcd_int_handler) and the
+ * host can drop the connection.  Thread context here, so this is safe - the
+ * same call from the HardFault itself was not. */
+void plat_fault_pump(void)
+{
+    if (plat_cpu_id() == 0)
+        usb_cdc_poll();
+}
+
+
 static void usb_pump_task(void *arg)
 {
     (void)arg;
 
     for (;;) {
+        arm_fault_report_service();
         usb_cdc_poll();
         if (g_replug_req) {
             g_replug_req = 0;
