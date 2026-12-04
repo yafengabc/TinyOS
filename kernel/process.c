@@ -1233,6 +1233,16 @@ static void apply_protection(thread_t *p)
 #endif
 }
 
+/* The port changed the protection hardware behind the scheduler's back: on
+ * ARM the fault-idle trampoline turns the MPU off so its synthetic frame can
+ * be unstacked from .bss.  Without this the cache above still says the dead
+ * task's window is programmed, and a next task whose inputs happen to match
+ * would skip plat_task_protect() and run with no MPU.  Current CPU only. */
+void process_prot_invalidate(void)
+{
+    cpu_self()->prot_valid = 0;
+}
+
 /* Defined with the process table below; sched_switch() retires the zombie a
  * worker leaves behind when it exits on this CPU, and wakes a join() that
  * arrived while that worker was still switching away. */

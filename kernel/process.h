@@ -39,6 +39,12 @@ void     process_console_kick(void);
 /* Trap exit: gives the CPU away if the slice is over. */
 regs_t  *process_resched(regs_t *r);
 
+/* Forget what this CPU thinks is programmed in its protection unit.  A port
+ * that changes the hardware outside apply_protection() (the ARM fault-idle
+ * trampoline drops the MPU) must call this, or a next task with the same
+ * window would skip the reprogram and run unprotected. */
+void     process_prot_invalidate(void);
+
 /* Deferred device work: the board's pump (g_idle_poll).  The idle loop and a
  * port's trap-exit boundary both call it, so a polled controller keeps being
  * serviced while every task is runnable.  board_poll_installed() is what a

@@ -1432,6 +1432,12 @@ void plat_fault_idle_unprotect(void)
     __asm__ volatile("dsb" ::: "memory");
     __asm__ volatile("isb" ::: "memory");
     mpu_on[plat_cpu_id()] = 0;
+    /* apply_protection() caches the window it programmed, and the hardware
+     * no longer matches that cache.  A next task whose inputs happen to equal
+     * the cached ones would otherwise skip the reprogram and run user code
+     * with the MPU off (a sibling thread of the same process is the obvious
+     * case).  Force one reprogram. */
+    process_prot_invalidate();
 }
 
 void plat_task_protect(const plat_seg_t *segs, int n)
