@@ -438,19 +438,29 @@ int process_lseek(int fd, int off, int whence)
     if (!f || f->type != FD_FILE)
         return -1;
 
+    /* Same critical section as read/write: the position and the littlefs
+     * handle move together, and an unlocked update loses the other thread's
+     * write.  See the comment in process_read(). */
+    group_lock(me);
     switch (whence) {
     case 0:  base = 0;                 break;   /* SEEK_SET */
     case 1:  base = (int32_t)f->pos;   break;   /* SEEK_CUR */
     case 2:  base = (int32_t)f->size;  break;   /* SEEK_END */
     default:
+        group_unlock(me);
         return -1;
     }
     pos = base + off;
-    if (pos < 0 || (uint32_t)pos > f->size)
+    if (pos < 0 || (uint32_t)pos > f->size) {
+        group_unlock(me);
         return -1;
-    if (ramdisk_seek(f->fh, (uint32_t)pos) < 0)
+    }
+    if (ramdisk_seek(f->fh, (uint32_t)pos) < 0) {
+        group_unlock(me);
         return -1;
+    }
     f->pos = (uint32_t)pos;
+    group_unlock(me);
     return pos;
 }
 

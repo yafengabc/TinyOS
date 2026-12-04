@@ -4994,14 +4994,25 @@ regs_t *process_read(regs_t *r, int fd, uint32_t ubuf, uint32_t len)
         uint32_t avail;
         int n;
 
-        if (f->pos >= f->size)
+        /* The descriptor and littlefs handle are shared by every thread of
+         * the process (and by a dup'd fd).  Two threads on two cores must not
+         * interleave the position update with the read: f->pos/f->size is a
+         * read-modify-write and a lost update leaves lseek()/stat() wrong.
+         * group_lock is the same lock the fd table uses; the order is
+         * glock -> fs_lock, which ramdisk.c already documents.  The unlock
+         * happens before done(), because done() may switch tasks. */
+        group_lock(me);
+        if (f->pos >= f->size) {
+            group_unlock(me);
             return done(r, 0);
+        }
         avail = f->size - f->pos;
         if (len > avail)
             len = avail;
         n = ramdisk_read(f->fh, (void *)ubuf, len);
         if (n > 0)
             f->pos += (uint32_t)n;
+        group_unlock(me);
         return done(r, (uint32_t)n);
     }
 
@@ -5075,7 +5086,13 @@ regs_t *process_write(regs_t *r, int fd, uint32_t ubuf, uint32_t len)
         return done(r, (uint32_t)console_write_some((const char *)ubuf, len));
 
     case FD_FILE: {
-        int n = ramdisk_write(f->fh, (const void *)ubuf, len);
+        int n;
+
+        /* Serialized with the readers and lseek(): the handle position and
+         * the descriptor mirror have to move together.  See process_read()
+         * for the lock order and why the unlock precedes done(). */
+        group_lock(me);
+        n = ramdisk_write(f->fh, (const void *)ubuf, len);
         if (n > 0) {
             /* The descriptor, not the littlefs handle, is what lseek() and
              * fd_clone() speak: keep the mirror in step so a write followed
@@ -5084,6 +5101,7 @@ regs_t *process_write(regs_t *r, int fd, uint32_t ubuf, uint32_t len)
             if (f->pos > f->size)
                 f->size = f->pos;
         }
+        group_unlock(me);
         return done(r, (uint32_t)n);
     }
 

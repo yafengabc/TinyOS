@@ -428,6 +428,62 @@ static int probe_double_join(void)
     return fails;
 }
 
+/* Two threads write through ONE descriptor.  The kernel has to keep the
+ * descriptor's pos/size and the littlefs handle in one critical section;
+ * an unlocked `f->pos += n` loses the sibling's update and SEEK_END then
+ * reports less than the bytes actually in the file.  This is the case
+ * process_read()/process_write()/process_lseek() now serialize with
+ * group_lock. */
+#define FD_WRITES 100
+#define FD_CHUNK  64
+
+static int fd_shared;
+
+static void fd_writer(void *arg)
+{
+    char buf[FD_CHUNK];
+    int tag = (int)arg;
+    int i;
+
+    for (i = 0; i < FD_CHUNK; i++)
+        buf[i] = (char)('a' + tag);
+    for (i = 0; i < FD_WRITES; i++) {
+        if (write(fd_shared, buf, FD_CHUNK) != FD_CHUNK)
+            thread_exit(1);
+    }
+    thread_exit(0);
+}
+
+static int probe_fd_share(void)
+{
+    int fd, t1, t2, c1 = -1, c2 = -1, end;
+
+    unlink("/kt_fd");
+    fd = create("/kt_fd");
+    if (fd < 0) {
+        printf("kthreadtest: FAIL create /kt_fd\n");
+        return 1;
+    }
+    fd_shared = fd;
+    t1 = thread_create(fd_writer, (void *)0, 4096);
+    t2 = thread_create(fd_writer, (void *)1, 4096);
+    if (t1 <= 0 || t2 <= 0) {
+        printf("kthreadtest: FAIL create the fd writers\n");
+        close(fd);
+        unlink("/kt_fd");
+        return 1;
+    }
+    thread_join(t1, &c1);
+    thread_join(t2, &c2);
+    end = lseek(fd, 0, SEEK_END);
+    close(fd);
+    unlink("/kt_fd");
+    ok(c1 == 0 && c2 == 0, "both writers through one fd completed");
+    ok(end == 2 * FD_WRITES * FD_CHUNK,
+       "one fd: SEEK_END covers both writers");
+    return fails;
+}
+
 /* /proc/cpuinfo says whether this port enforces user-memory protection.  The
  * fault probe below writes to FAULT_PROBE_ADDR and expects the thread to die
  * with 139; on a port with no MPU (RP2040) that store is allowed, so the probe
@@ -828,6 +884,8 @@ int main(int argc, char *argv[])
         }
         ok(!bad, "concurrent malloc/free keeps every block intact");
     }
+
+    probe_fd_share();
 
     printf("kthreadtest: %s (%d failure(s))\n",
            fails ? "FAILED" : "all ok", fails);
