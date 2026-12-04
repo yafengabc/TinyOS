@@ -126,6 +126,12 @@ type Target struct {
 	// TOS_KSTACK_BYTES define, so this cannot drift between them.
 	KStack int
 
+	// PinDevs sizes the GPIO and ADC device tables (kernel/periph.c, passed
+	// in as TOS_MAX_PIN_DEVS).  0 keeps the kernel default of 48, which is
+	// the RP2350 headroom.  A board with fewer pins should not pay for the
+	// slack: the C3 has 22 GPIO and 5 ADC channels.
+	PinDevs int
+
 	// Window geometry, filled from board.conf by applyBoard().  Keeping it
 	// out of the literals is what lets a new board touch only its conf and
 	// layout.c.
@@ -569,6 +575,10 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 	if b.Target.CPUs > 1 {
 		archFlags = append(archFlags,
 			fmt.Sprintf("-DTOS_MAX_CPUS=%d", b.Target.CPUs))
+	}
+	if b.Target.PinDevs > 0 {
+		archFlags = append(archFlags,
+			fmt.Sprintf("-DTOS_MAX_PIN_DEVS=%d", b.Target.PinDevs))
 	}
 
 	flags := append([]string{}, archFlags...)

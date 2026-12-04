@@ -292,8 +292,14 @@ int periph_dma_memcpy(void *dst, const void *src, int len)
  * the driver that needs it.
  *
  * The RP2040 has 30 pins and 5 channels; 48 leaves room for the RP2350 without
- * a realloc path that cannot exist (registration happens at boot only). */
+ * a realloc path that cannot exist (registration happens at boot only).  A
+ * target with fewer pins passes TOS_MAX_PIN_DEVS from its conf (the C3 asks
+ * for 28) instead of paying for another board's headroom. */
+#ifdef TOS_MAX_PIN_DEVS
+#define MAX_PIN_DEVS TOS_MAX_PIN_DEVS
+#else
 #define MAX_PIN_DEVS 48
+#endif
 
 struct pin_node {
     dev_t dev;

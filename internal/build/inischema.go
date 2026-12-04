@@ -101,7 +101,7 @@ var targetSchema = iniSchema{
 			"name": true, "aliases": true, "board": true, "arch": true,
 			"march": true, "rcc_arch": true, "cpus": true, "heap": true,
 			"kstack": true, "max_procs": true, "opt": true,
-			"user_opt": true,
+			"user_opt": true, "pin_devs": true,
 		},
 	},
 }

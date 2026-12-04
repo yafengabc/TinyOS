@@ -167,5 +167,8 @@ func loadTargetFile(path string) (Target, error) {
 	if t.KStack, err = sizeField("kstack"); err != nil {
 		return Target{}, err
 	}
+	if t.PinDevs, err = intField("pin_devs"); err != nil {
+		return Target{}, err
+	}
 	return t, nil
 }
