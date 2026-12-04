@@ -168,6 +168,10 @@ static uint8_t g_fault_idle_stack[2][FAULT_IDLE_STACK_BYTES]
     __attribute__((aligned(8)));
 static regs_t  g_fault_idle_frame[2];
 
+/* Disable the MPU for the Thread-mode continuation and let the next task
+ * switch reprogram it.  Defined by the protection variant below. */
+void plat_fault_idle_unprotect(void);
+
 regs_t *plat_fault_idle_frame(void)
 {
     uint32_t id  = plat_cpu_id() & 1u;
@@ -180,6 +184,13 @@ regs_t *plat_fault_idle_frame(void)
     if (seen != 0 && seen != FAULT_IDLE_CANARY)
         kprintf("[fault] idle stack overflow on cpu %u\n", (unsigned)id);
     *canary = FAULT_IDLE_CANARY;
+
+    /* The exception return into this frame unstacks it through the MPU.  The
+     * scratch stack lives in .bss, outside every task region; with the dead
+     * task's map still active that unstack fails on M33 (MUNSTKERR, measured
+     * with `prot null`).  Drop to the flat map; apply_protection() reprograms
+     * and re-enables the MPU when a task is picked next. */
+    plat_fault_idle_unprotect();
 
     memset(f, 0, sizeof(*f));
     memset((void *)(uintptr_t)hw, 0, ARM_HW_SIZE);
@@ -1415,6 +1426,14 @@ static uint32_t mpu_blocks(uint32_t base, uint32_t end)
  * space reachable from user mode. */
 static int mpu_on[MAX_CPUS];
 
+void plat_fault_idle_unprotect(void)
+{
+    mmio_write32(ARM_MPU_CTRL, 0);
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+    mpu_on[plat_cpu_id()] = 0;
+}
+
 void plat_task_protect(const plat_seg_t *segs, int n)
 {
     uint32_t win_base = n > 0 ? segs[0].base : 0;
@@ -1554,6 +1573,10 @@ void plat_task_protect(const plat_seg_t *segs, int n)
 }
 
 #else /* M0+ or TOS_ARM_NO_MPU: user tasks run unprivileged but unprotected. */
+
+void plat_fault_idle_unprotect(void)
+{
+}
 
 void plat_task_protect(const plat_seg_t *segs, int n)
 {
