@@ -167,6 +167,15 @@ void plat_board_init(void)
 {
 }
 
+void plat_cache_sync_user(void)
+{
+    /* The P4 cache can still hold the previous image (the stock bootloader
+     * lived at these addresses before the probe).  Invalidate after the
+     * loader's stores and before the first fetch. */
+    ((void (*)(void))0x4FC0041Cu)();   /* Cache_WriteBack_Invalidate_All */
+    ((void (*)(void))0x4FC00404u)();   /* Cache_Invalidate_All */
+}
+
 void plat_shutdown(void)
 {
     for (;;)
@@ -185,6 +194,34 @@ uint32_t plat_cpu_hz(void) { return 200000000u; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
+
+int plat_board_task_protect(const plat_seg_t *segs, int n)
+{
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+
+    if (n <= 0)
+        return 1;
+
+    /* The P4 PMP granularity is G=5: pmpaddr low 5 bits read as zero, so a
+     * TOR boundary is 128-byte aligned.  TOR-mapping the kernel's exact
+     * segment tops (a 32-byte code segment, for example) rounds the range
+     * down to nothing.  For bring-up, cover the whole user region with one
+     * RWX TOR entry rounded outward to 128 bytes; splitting code/data and
+     * stack comes after user mode runs. */
+    for (int i = 0; i < n; i++) {
+        if (segs[i].base < lo)
+            lo = segs[i].base;
+        if (segs[i].top > hi)
+            hi = segs[i].top;
+    }
+    lo &= ~127u;
+    hi = (hi + 127u) & ~127u;
+
+    __asm__ volatile("csrw pmpaddr0, %0" : : "r"(lo >> 2));
+    __asm__ volatile("csrw pmpaddr1, %0" : : "r"(hi >> 2));
+    __asm__ volatile("csrw pmpcfg0, %0" : : "r"(0x0Fu << 8)); /* TOR|R|W|X */
+    return 1;
+}
 
 int plat_block_read(uint32_t lba, uint32_t count, void *buf)
 {

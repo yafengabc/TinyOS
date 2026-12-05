@@ -535,8 +535,16 @@ int plat_fault_is_user(void *frame)
 /* Implemented in start.S: restores the frame and mret's into it. */
 extern void rv32_enter_user(void *frame) __attribute__((noreturn));
 
+/* Board hook: make the code the loader just wrote visible to the
+ * instruction fetch.  A no-op on cores whose caches are coherent with
+ * stores (the C3 and qemu-virt); the P4 needs a cache invalidate. */
+__attribute__((weak)) void plat_cache_sync_user(void)
+{
+}
+
 void plat_enter_user(void *frame)
 {
+    plat_cache_sync_user();
     rv32_enter_user(frame);
 }
 
