@@ -128,6 +128,20 @@ int plat_console_tx_room(void)
     return (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) ? 63 : 0;
 }
 
+/* The USJ has a 64-byte IN FIFO and drops a byte written while it is full.
+ * The generic can_take() only looks at a secondary sink, so on this board it
+ * always said "yes" and console_write_some() reported a full write while
+ * usj_putc() was spinning 2M iterations and then storing into a full FIFO -
+ * the byte was lost with no error.  That is how a pipeline's result lines
+ * disappeared.  Reporting the FIFO state here makes the write return a short
+ * count instead, so write_all() yields and retries while the host drains;
+ * console_write_some()'s quarter-second cut-off still bounds a host that
+ * never reads. */
+int plat_console_can_take(int need)
+{
+    return need <= plat_console_tx_room();
+}
+
 int plat_console_getchar(void)
 {
     if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */

@@ -128,16 +128,32 @@ enough to stop the tick for good (`mie=0`, `mip=0`, kernel idle over JTAG).
 
 ## Known limitation: piperace
 
-Pipelines work: `ls /bin | wc` -> `5 46 330`, `cat /proc/uptime | wc` ->
-`1 1 6`, and `sleep`/`uptime` are right again.  `piperace` prints its
-summary and then blocks in `wait()`: the writer's first `write()` returns
-EPIPE because piperace wires the writer (`dup2` + `exec`) before the reader
-exists, and the P4 tick now really preempts the parent between the two.
-OPEN-ITEMS §40 has the pointer.
+One pair passes end to end on the board:
+
+```
+tos> piperace 1 1
+  spawn p0: w=3 r=4
+piperace: 1 pair(s), 1 KiB each
+  p0: sent 1 KiB, verified 1 KiB
+piperace: 4 ms  250 KiB/s
+piperace: ok
+```
+
+`piperace 2 8` and `4 32` still stall part way: the scheduler tick stops
+mid-run (`tick_count` frozen at ~660 over 1.5 s) and the console stops on a
+half line.  That is the CLIC timer line, not the pipe: the ROM flash entry
+point leaves the line with `ip=1` (`0x1fc00100` -> `0x1fc00101`) while `mie`
+reads 0 (per-line `ie` is the gate).  Re-arming the comparator is not
+enough, and rewriting the whole line from a preemptible context breaks the
+exec loader.  OPEN-ITEMS §40 has the evidence and the next step.
+
+`piperace 1 1` only became observable after `plat_console_can_take()` was
+overridden: the USJ IN FIFO was full and `usj_putc()` stored into it anyway
+after its spin expired, so whole result lines vanished silently.
 
 ## Next
 
-1. Make the two spawns in `piperace` (or the spawn preemption rule) not race.
+1. Ack the CLIC timer line properly so the tick survives a multi-process run.
 2. PMP split (code RX, data/stack RW).
 3. P3 acceptance card; then `accept.py` (P6).
 

@@ -1992,3 +1992,22 @@ JTAG 环里写端第一次 `write()` 返回 `-1`（EPIPE，管道 `readers==0`）：
   先把比较器推到未来再清 ip（或按 CLIC 的 ack 语义处理），并以
   "tick 在 `ls`/`exec` 之后仍然 1 kHz" 作为验收条件（本次实测 boot 后
   1008 tick/s，读一次目录后就不再增长）。
+
+结论（同日）：管道本身**没有问题**，真正吞掉输出的是 USJ 的发送 FIFO。
+
+- `piperace 1 1` 端到端通过（P4 实测）：`spawn p0` → 传输 1 KiB → 校验 1 KiB →
+  `piperace: 4 ms 250 KiB/s` → `piperace: ok`。
+- 之前"少几行输出/像挂起"的原因：`console_write_some()` 认为整块写完
+  （`n == len`），但 `usj_putc()` 在 64 字节 IN FIFO 满时自旋 2M 次后**照写**，
+  字节被硬件丢掉。板级没有覆盖 `plat_console_can_take()`，通用实现只看
+  secondary sink（P4 没有），于是永远返回"能收"。已在 P4 覆盖成
+  `need <= plat_console_tx_room()`：写会返回短计数，`write_all()` yield 后
+  重试，`console_write_some()` 的 250 tick 兜底保持不变。
+
+仍未解决：`piperace 2 8` / `4 32`（4+ 个子进程）会在中途让 **tick 停摆**
+（`tick_count` 冻在 ~660，1.5 s 内 +1），控制台随之停在半行。JTAG 证据：
+ROM 的 flash 读把 CLIC 定时器行留成 `ip=1`（`0x1fc00100` → `0x1fc00101`），
+而 `mie` 恒为 0——CLIC 按行 `ie` 门控，`mie` 不是开关。重设 `mtimecmp`
+不够；在可抢占上下文里重写整行会把 exec 加载器打断（两次死在 shell 入口
+`0x4ff6c000`）。下一步：在 tick 处理里（源已应答、比较器已推后）清掉行的
+`ip`，或者按 CLIC 的应答语义做，验收条件是"多进程跑动时 tick 仍 1 kHz"。
