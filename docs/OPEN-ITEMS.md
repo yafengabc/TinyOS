@@ -2075,3 +2075,31 @@ ROM 的 flash 读把 CLIC 定时器行留成 `ip=1`（`0x1fc00100` → `0x1fc00101`），
 
 结论：换 tick 源的方向是对的（16 MHz 稳定时钟已验证），剩下的是
 SYSTIMER 的 target 装载时序，需要一个内核内的自检回合，不宜再用 JTAG poke。
+
+### 更正：tick 速率本身是好的，慢的是整颗 CPU 的时钟
+
+按 Zephyr 的做法核对了一遍（`riscv,machine-timer` 就是"写 mtimecmp + `mie.MTIE`"，
+和我们一样；差别只在 CLIC 的级别处理），然后加了一个**中断进入计数**
+`g_tick_in`（trap handler 里、`plat_timer_tick()` 之前自增）和 `tick_count` 对比：
+
+| 状态 | g_tick_in | tick_count | 2 秒增量 |
+|---|---|---|---|
+| `piperace 1 1` 之后（正常） | 与 tick_count 完全相等 | 0x3c46 → 0x441b | **2005 ≈ 1 kHz** |
+| `piperace 2 8` 卡住时 | 与 tick_count 完全相等 | 0x19d → 0x298 | 251 ≈ 125 Hz |
+
+两点结论：
+
+1. **没有丢中断、没有被误分类**——进入次数和计数完全一致，所以之前的
+   "1/8 派发"不是 CLIC 的锅。
+2. 卡住时 tick 真的是 125 Hz，而 SYSTIMER（XTAL 40 MHz / 2.5 = 16 MHz，
+   与 CPU PLL 无关）在同一状态下 1 秒走了 **15.4 M**。反过来推：tick 周期
+   是 200000 个 mtime 计数，125 Hz 对应 mtime 只有约 **25 MHz**——也就是
+   **CPU 时钟被降到 ~1/8，mtime 跟着变慢**。这同时解释了：
+   - `usj_putc()` 的 2,000,000 次自旋在 25 MHz 下变成每字节 ~80 ms，
+     控制台于是停在一行中间；
+   - `piperace 2 8` 这种长任务整体慢 8 倍，看起来像挂起。
+
+所以下一步不是换 tick 源，而是**查清谁把 CPU/PMU 时钟降到 ~25 MHz 后没恢复**
+（大概率是 ROM 的 SPI-flash 访问切到 XTAL 后没有把 PLL/分频写回去）。验收条件：
+重跑 `piperace 2 8`，`g_tick_in` 的 2 秒增量仍是 ~2000，且 `sleep 2000` 的墙钟
+时间约 2 秒。SYSTIMER 那条路先搁置（寄存器时序已验证到"计数器 16 MHz 正确"）。
