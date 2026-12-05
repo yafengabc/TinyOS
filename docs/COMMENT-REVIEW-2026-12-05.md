@@ -172,3 +172,6 @@ C3 链接脚本对齐 `0x4000`，`PLAT_APP_GRAIN = 0x1000`。TOR PMP 不要求�
   `rpi-pico2-smp`、`esp32c3-generic`、`rv32` PASS。
 - 原始日志不入库；验收卡：
   `docs/acceptance/2026-12-05-comment-review-e68cbec.md`。
+- CI run `47473602709`：前两次 `qemu smoke (rv32smp)` 提示符超时，第三次
+  重跑 PASS；`rv32smp` ELF 在父提交和本提交上字节一致
+  （`842C06CE…F482B`），确认是抖动而非回归。

@@ -55,3 +55,16 @@ go run ./cmd/tos build -target rv32        -> build ok
   `cpu_init()` 校验用 `min(PLAT, TOS)`、C3 对齐空隙、未加锁计数读、
   `g_fault_exit[2]`）只记录，未修。
 - 报告同时给出未覆盖文件清单，下一轮建议按“中断上下文/锁要求”复查函数头。
+
+## CI
+
+run `47473602709`（`01c153e`）：
+
+- 第 1、2 次尝试都在 `qemu smoke (rv32smp)` 的提示符等待上超时，且失败
+  步骤不同（先 `piperace` 之后，后 `csc`/`rvm`/`cover` 之后）；第 3 次
+  重跑 PASS。属于 TCG/提示符检测的已知抖动（#107 同一类），不是回归。
+- 证据：用 `5c05d98`（本提交的父提交）的 worktree 和 `e68cbec` 各构建一次
+  `rv32smp`，两个 ELF 字节完全一致：
+  `842C06CEC31A07A02ED436194A1AE89E3A1FAAF0F9C3FE5814CCDE0AD65F482B`。
+  注释没有改变任何生成代码，因此失败的运行不可能由本提交引入。
+
