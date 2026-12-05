@@ -2242,3 +2242,39 @@ tick self-check: 5 tick(s) after boot          <- tick 真的来了
    才读一次计数器。
 3. exec 加载器期间临时把 tick 行 `ie` 清掉、加载完再打开（这是 CLINT 和
    SYSTIMER 两版共同的老问题）。
+
+### 独立定时器测试：通过（10 次 / 10 ms = 1 kHz）
+
+按"先单独测定时器、不要直接接到 tick"的思路做了一个完全隔离的探针：
+系统 tick 继续用 MTIP，另外把 SYSTIMER COMP0 装在 +1 ms 处、路由到 CLIC line 20，
+trap 里加一个只在**计数 + 应答 + 软件递推重装**后就返回的测试钩子（不进调度器）。
+忙等 ~10 ms 后打印：
+
+```
+p4 ttest: n=10 raw=0 v0=404538 v1=565490 op=20000000 line=20 clic=1fc00100
+```
+
+- `v1-v0 = 160952` ≈ 10.06 ms（16 MHz）→ **正好 10 次中断，1 kHz**；
+- `raw=0`、`clic=1fc00100`：每次都被应答，CLIC 行由内核读回正常
+  （顺带确认之前"line 20 不可写"是 halt 时 JTAG 的假象）；
+- 同时 `tick self-check: 19`，MTIP 系统 tick 不受影响。
+
+结论：**SYSTIMER 计数器 / target 装载 / 中断矩阵源 53 / CLIC line 20 / 应答，
+整条链路在隔离环境下完全正常**。`CONF` 需要 bit30（计数器）和 bit24（COMP0 闹钟）。
+
+### 接到 tick 上：只响一次
+
+把同样的逻辑接进 `plat_timer_tick()`（软件递推重装、ISR 不读计数器）后：
+`tick self-check: 1`，随后 `tick_count` 冻在 1。查寄存器：
+
+```
+T0_LO = REAL_TARGET0 = 391199 (= v0 + 2×period，说明 handler 确实重装过)
+INT_RAW = 0, INT_ENA = 1, CONF = 0x47000000
+```
+
+即 handler 的重装生效了，但之后比较器再也不报警——而**同样的序列在隔离探针里
+能连续响 10 次**。差别只剩 tick 路径多出的 `process_tick(f)` / `process_resched(f)`。
+下一步二分这两步（先只调 `process_tick`，再加 `process_resched`），
+或者把探针的重装逻辑原样搬到 `plat_timer_tick` 的第一条语句前，逐步加回。
+
+板子已回退到 MTIP 版本并复验（`piperace 1 1` ok、`ls /bin | wc` 5 46 330）。
