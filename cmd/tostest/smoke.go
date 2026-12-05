@@ -22,6 +22,36 @@ type smokeOpts struct {
 	bootWait    time.Duration
 	cmdWait     time.Duration
 	allowReboot bool
+	expect      []string
+	expectWait  time.Duration
+}
+
+func textHasAll(text string, want []string) bool {
+	for _, w := range want {
+		if !strings.Contains(text, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// A command can take longer than its per-command window: `piperace` moves
+// 64 KiB through a 2 KiB pipe, which measured 7.3 s on an idle rv32 QEMU and
+// tens of seconds on a loaded hosted runner, so the loop can move on before
+// the marker the caller asked for arrives.  Keep reading until the markers
+// are all in the transcript or the deadline.  The assertion is unchanged -
+// if a marker never appears this still fails, only later.
+func waitForExpect(sc *socketConn, want []string, timeout time.Duration) bool {
+	end := time.Now().Add(timeout)
+	for {
+		if textHasAll(sc.text(), want) {
+			return true
+		}
+		if !time.Now().Before(end) {
+			return false
+		}
+		sc.drain(200 * time.Millisecond)
+	}
 }
 
 func qemuArgs(target string, port int, image string, allowReboot bool) []string {
@@ -165,6 +195,10 @@ func runSmoke(opts smokeOpts) (string, error) {
 		}
 	}
 
+	if len(opts.expect) > 0 {
+		waitForExpect(client, opts.expect, opts.expectWait)
+	}
+
 	client.drain(300 * time.Millisecond)
 	client.close()
 	s.close()
@@ -197,6 +231,7 @@ func cmdSmoke(args []string) int {
 	allowReboot := fs.Bool("allow-reboot", false, "keep QEMU alive across a guest reset")
 	commands := fs.String("commands", "", "comma-separated commands (defaults to the standard list)")
 	expect := fs.String("expect", "", "comma-separated substrings the transcript must contain")
+	expectWait := fs.Int("expect-wait-ms", 60000, "how long to keep reading for the -expect markers")
 	_ = bootWait
 	_ = fs.Parse(args)
 
@@ -212,6 +247,13 @@ func cmdSmoke(args []string) int {
 		}
 	}
 
+	want := make([]string, 0, 4)
+	for _, w := range strings.Split(*expect, ",") {
+		if w = strings.TrimSpace(w); w != "" {
+			want = append(want, w)
+		}
+	}
+
 	transcript, err := runSmoke(smokeOpts{
 		target:      *target,
 		image:       *image,
@@ -221,6 +263,8 @@ func cmdSmoke(args []string) int {
 		bootWait:    time.Duration(*bootWait) * time.Millisecond,
 		cmdWait:     time.Duration(*cmdWait) * time.Millisecond,
 		allowReboot: *allowReboot,
+		expect:      want,
+		expectWait:  time.Duration(*expectWait) * time.Millisecond,
 	})
 	fmt.Println(transcript)
 	if err != nil {
@@ -231,13 +275,9 @@ func cmdSmoke(args []string) int {
 	 * that is silently dropped still "passes": the shell carries on after a
 	 * killed task either way.  A caller that cares about a line the kernel
 	 * prints - a fault dump, a boot marker - names it here. */
-	for _, want := range strings.Split(*expect, ",") {
-		want = strings.TrimSpace(want)
-		if want == "" {
-			continue
-		}
-		if !strings.Contains(transcript, want) {
-			fmt.Fprintf(os.Stderr, "SMOKE TEST FAILED: transcript is missing %q\n", want)
+	for _, w := range want {
+		if !strings.Contains(transcript, w) {
+			fmt.Fprintf(os.Stderr, "SMOKE TEST FAILED: transcript is missing %q\n", w)
 			return 1
 		}
 	}
