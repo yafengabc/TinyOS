@@ -1,6 +1,6 @@
 # 2026-12-05/06 ESP32-P4：管道打通（USJ FIFO 丢字节），piperace 单对通过
 
-commit: 待填
+commit: 207f825
 change: `board/esp32p4-generic/platform.c` 覆盖 `plat_console_can_take()`，
     用 USJ 的发送 FIFO 状态回答"能否再收一个字节"
 baseline: 964722a
