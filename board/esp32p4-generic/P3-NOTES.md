@@ -54,9 +54,21 @@ elf: base=0x4ffb0000 link_lo=0x0 e_entry=0x0 bias=0x4ffb0000
     problem.
   - boot `/bin/hello` instead of the shell: same fault, so it is generic
     user startup, not the shell.
-- P4 CLIC interrupt encoding is **`0x08000000 | line`**, not
-  `0x80000000 | line` (C3).  `trap_handler` only tests bit 31 today; this
-  must become a board/arch hook before interrupts are enabled.
+- P4 CLIC interrupt/exception encoding: **exceptions carry MPIE in bit 27**
+  (`mcause=0x08000001` is instruction access fault, not an interrupt), and
+  interrupts keep bit 31 plus a 12-bit code.  `trap_handler` now masks the
+  low 12 bits and rebuilds the interrupt bit; this is a no-op for the C3
+  and qemu-virt.
+- PMP: both TOR and NAPOT stick; `pmpaddr0` readback with 0xFFFFFFFF
+  gives 0x3FFFFFE0, so the granularity is **G=5 (32 B)**, not 4 KiB.
+  Open-all (TOR 0..4 GiB RWX) makes U-mode start; the per-segment TOR map
+  still faults, so the map itself needs a P4-specific layout rather than
+  the C3 one.
+- PMP experiment (reverted): a TOR entry covering 0..4 GiB RWX for U-mode
+  changed the first fault from a fetch at the window base to a **load
+  access fault at base-0x19A, tval=4, ra=base+0x26**.  So PMP is not the
+  only cause: with permissions open the user code starts but jumps/returns
+  through a bad pointer (address 4 is the classic null+offset load).
 
 ## Next concrete checks
 

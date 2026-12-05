@@ -121,7 +121,15 @@ __attribute__((weak)) int plat_irq_foreign(uint32_t line)
 
 regs_t *trap_handler(regs_t *f)
 {
-    uint32_t cause = f->mcause;
+    /* Normalise the trap cause.  The P4 runs the HP core in CLIC mode: an
+     * exception arrives as 0x08000008 (MPIE mirrored in bit 27) instead of
+     * 8, and an interrupt keeps bit 31 plus a 12-bit code.  The C3 and
+     * qemu-virt are already in basic mode, so masking the low 12 bits and
+     * rebuilding the interrupt bit leaves their values unchanged. */
+    uint32_t code = f->mcause & 0xfffu;
+    uint32_t cause = (f->mcause & RV_MCAUSE_IRQ_BIT)
+                         ? (RV_MCAUSE_IRQ_BIT | code)
+                         : code;
 
     /* A ktask's frame arrived on its own stack (start.S checked the flag);
      * mret must go back to M-mode even though the hardware cleared MPP when
