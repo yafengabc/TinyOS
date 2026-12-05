@@ -2043,3 +2043,35 @@ ROM 的 flash 读把 CLIC 定时器行留成 `ip=1`（`0x1fc00100` → `0x1fc00101`），
   时钟门控/预分频没配对）。这是 Espressif 自己的做法，MTIP 走 CLIC 在这颗
   芯片上显然不是给操作系统节拍用的。验收条件：任意负载下 `tick_count`
   都是 1 kHz（JTAG 读两次即可）。
+
+### 参考移植查到的 P4 定时器事实（Zephyr / ESP-IDF）
+
+- **SYSTIMER 基址 `0x500E2000`**，时钟是 **XTAL 40 MHz 经固定 2.5 分频 = 16 MHz**
+  （`esp_hw_support/port/esp32p4/systimer.c`：`systimer_ticks_to_us()` 就是 `/16`），
+  52 位、2 个 unit、3 个 alarm。1 ms = 16000 计数。
+- 寄存器偏移与 C3/C5/C6 一致：`CONF 0x00`、`UNIT0_OP 0x04`
+  （bit30 = 更新、bit29 = 有效）、`UNIT0_LOAD_HI/LO 0x0C/0x10`、
+  `UNIT0_LOAD 0x5C`、`TARGET0_HI/LO 0x1C/0x20`、`TARGET0_CONF 0x34`
+  （bit30 = 周期模式、bit31 = 选 unit）、`COMP0_LOAD 0x50`、
+  `UNIT0_VALUE_HI/LO 0x40/0x44`、`INT_ENA 0x64`、`INT_RAW 0x68`、
+  `INT_CLR 0x6C`、`INT_ST 0x70`。
+- 中断源号：**`ETS_SYSTIMER_TARGET0_INTR_SOURCE` = 53**（`soc/esp32p4/include/soc/interrupts.h`）。
+- 中断矩阵 **`0x500D6000`**，CORE0 的 `SYSTIMER_TARGET0_INT_MAP` = **基址 + 0xD4**，
+  位 [5:0] = CPU 中断号（即 CLIC 线）。P4 的 CLIC 是 **48 线、8 级优先级**
+  （esp-hal 元数据 `interrupts = 48`）。
+- TIMG0 仍是 `0x500C2000`（源 46），但 T0 实测不计数，维持原结论。
+
+### 本轮硬件实测
+
+- SYSTIMER 计数器**确实在跑 16 MHz**：JTAG 连读两次低 32 位，
+  1 秒从 `0x2819914f` 到 `0x29145d4c`（≈15.4 M 计数）。
+- 矩阵写入生效：`0x500D60D4` 回读 `0x14`（= line 20）。
+- 但闹钟**没有触发**：`INT_ENA=1` 时 `INT_ST` 一直为 0；按
+  "target=now+16000、周期模式、COMP0_LOAD" 写的初版初始化让
+  `tick self-check: 0 tick(s)` 并让 shell 启动失败（已回退，未提交）。
+- 卡点：`UNIT0_OP`/`UNIT0_VALUE` 是自清零/自同步寄存器，
+  **核被 halt 时经 JTAG 读不到**，所以 target/COMP_LOAD 的时序只能在内核里
+  自测（写完后自己轮询 `INT_ST` 并打印），再据此调整写入顺序或字段。
+
+结论：换 tick 源的方向是对的（16 MHz 稳定时钟已验证），剩下的是
+SYSTIMER 的 target 装载时序，需要一个内核内的自检回合，不宜再用 JTAG poke。
