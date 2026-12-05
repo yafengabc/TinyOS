@@ -387,3 +387,4 @@
 | 2026-12-05 | 内核注释复核与精简（16 处不一致、1 处锁语义、3 处过度展开） | `e68cbec` | 18 个构建目标 | T0 PASS；T1 18/18；T2/T3 `NOT RUN`（只改注释） | [注释复核](2026-12-05-comment-review-e68cbec.md) |
 | 2026-12-05 | `ps` 精简：去掉 `cpums`，单行 66-73 → 51-64 B；C3 `.text` -16 / `.rodata` -12 | `5d2245a` | QEMU rv32/rv32smp/arm；C3 COM4 | T0 PASS；T1 18/18；T2 smoke 3/3 + soak 3/3；T3 C3 accept 42/42 + emutest 0 missing | [ps compact](2026-12-05-ps-compact-5d2245a.md) |
 | 2026-12-05 | `ps` 改为逐行输出：去掉 1.5 KiB 栈缓冲，`/proc/ps` 按 `process_ps_cap()` 定尺；C3 `.text` +52 | `f68eb57` | QEMU rv32/rv32smp/arm；C3 COM4 | T0 PASS；T1 18/18；T2 smoke 3/3 + soak 3/3；T3 C3 accept 42/42 + emutest 0 missing | [ps stream](2026-12-05-ps-stream-f68eb57.md) |
+| 2026-12-05 | ESP32-P4 B-5a 探针：flash 0x2000、USJ banner、TIMG0 看门狗、两次下载恢复 | `3e903d0` | P4 rev v3.2，COM9，16 MB | image-info valid；15 s 1 次启动；default-reset 恢复 2/2；无 BOOTSEL | [P4 B-5a](2026-12-05-p4-b5a-probe-3e903d0.md) |
