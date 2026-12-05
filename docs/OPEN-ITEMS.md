@@ -2436,3 +2436,50 @@ mem = 004c4502 27a12f89 1101a001 cc22ce06       <- 一模一样
 
 长期修法（不变）：PMP 区间从 `_app_start/_app_end` 链接符号推导；且
 "加载器不可被 tick 打断"应该在端口层显式表达，而不是靠运气。
+
+### 判决：(a) 对照证明"tick 参与"，且罪魁是 exec 路径上的 CLIC 重写
+
+按三档对照做的，同时补了探针字段（mtval / mstatus / launch traps / `pmp1>entry` /
+gran / impl / last trap）。证据仍然全走内存数组。
+
+**先撤回一条错误结论**：上一轮说"入口内容是非法指令（opcode 0x02/0x09/0x01/0x06）"
+是错的——`0x004c4502` 低两位是 `10`、`27a12f89` 低两位是 `01`…… 这些是**合法的
+RVC 压缩指令**。镜像一直都在，不是"没加载"。
+
+**(a) 完全不 arm（`P4_TICK_ARM=0`）**
+
+```
+Halt cause (8) - ECALL from U-mode
+stage=4  trap count=0x128(296)  tick_count=0
+entry=4ff6c000  mem0..3 = 004c4502 27a12f89 1101a001 cc22ce06
+```
+
+→ shell 在 U 模式跑起来了、发出 296 次系统调用。**所以失败必须涉及 tick。**
+
+**(b) 但从 exec 路径重写 CLIC 也会破坏加载器**
+
+上一轮的 (a) 里 `p4_timer_reready()` 还在（它会调 `p4_tick_attach()`，写 CLIC 行和
+`mclicbase`），结果同一处仍然炸。把 `p4_timer_reready()` 变成空函数后（仍未 arm）
+→ shell 立刻正常。也就是说：
+
+> `plat_cache_sync_user()` → `p4_timer_reready()` → `p4_tick_attach()`
+> （写 `CLIC_WORD(20)` + `csrw 0x3a0`）**在加载器里执行会把第一个用户程序打坏**。
+
+这和两轮前"在 block_read 里重写 CLIC 行导致 shell 入口取指失败"是同一类问题，
+现在有了干净的 A/B：同样未 arm，只是这一个函数空/不空，行为从"296 次系统调用"
+变成"入口取指失败"。
+
+**(c) `mcause` bit27 与 OpenOCD 的标签**
+
+OpenOCD 会把 `mcause=0x08000001` 打印成 "PMP Instruction access fault"，但
+那只是它对 cause 1 的通用名称，不是"确认 PMP 拒绝"的证据；PMP 快照里
+`pmpaddr0<<2=4ff6c000`、`pmpaddr1<<2=4ffbc000`、`pmp1>entry=1`，覆盖是对的。
+
+**(b) 档实现（launch 期间关线 IE）** 已写：`plat_tick_mute(1)` 在
+`plat_enter_user()` 前调用，第一次从 U 模式进来的 trap 里 `plat_tick_unmute()`。
+但那一版 `tick self-check` 仍是 0、也没有 shell 提示——**systimer 在 init 阶段
+根本还没开始投递**（之前看到的 29 个 tick 是更晚才来的），所以 mute 还没被真正
+检验到。下一步是先解决"init 之后要几百毫秒才来第一个 tick"，mute 才有意义。
+
+`main.c` 的 self-check 已改为"等累计值变化"而不是"读窗口内是否为 0"（避免再因为
+窗口错过而误报，上一轮就浪费了一轮）。
