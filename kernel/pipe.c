@@ -18,14 +18,11 @@ struct pipe {
     uint32_t count;         /* bytes in the buffer                         */
     uint32_t readers;       /* open read ends  */
     uint32_t writers;       /* open write ends */
-    /* Only readers/writers are covered by this.  They are the one part of a
-     * pipe that is touched from outside proc_lock: fd_clone() takes a
-     * reference while exec() is building the child's table, on whichever
-     * CPU called exec, and a plain ++ there loses an increment against the
-     * other core's -- when a child exits.  A lost writer reference is what
-     * makes readers see EOF while the writer is still running: measured on
-     * the RP2350, `piperace 4 32` stopped both ends of one pair at the same
-     * 17 KiB on one run in four (OPEN-ITEMS §24). */
+    /* readers/writers are the only fields outside proc_lock: fd_clone()
+     * increments a reference while exec() builds a child table.  Without
+     * this lock a plain ++ races the other core's -- on close, and a lost
+     * writer reference makes readers see EOF while the writer is still
+     * running (RP2350 `piperace 4 32`, OPEN-ITEMS §24). */
     spin_t   lock;
     uint8_t  buf[PIPE_SIZE];
 };
@@ -40,13 +37,9 @@ struct pipe *pipe_create(void)
     return p;
 }
 
-/* The reference counters are the one part of a pipe touched from outside
- * proc_lock: fd_clone() takes a reference while exec() builds the child's
- * table, on whichever CPU called exec.  Interrupts off as well as the lock,
- * because the other side of this lock is fd_close_in(), which holds
- * proc_lock: with them on, a tick landing here would ask for proc_lock
- * while the CPU holding it waits for p->lock - both cores stuck (the same
- * ABBA shape as OPEN-ITEMS §23.3). */
+/* Interrupts off as well as p->lock: the other side is fd_close_in(), which
+ * holds proc_lock, so a tick landing here would ask for proc_lock while the
+ * holder waits for p->lock - both cores stuck (OPEN-ITEMS §23.3). */
 void pipe_ref_reader(struct pipe *p)
 {
     uint32_t irq = plat_spin_lock_irqsave(&p->lock);
@@ -108,11 +101,16 @@ uint32_t pipe_writers(struct pipe *p)
 }
 
 /* Copy whole runs instead of bytes: the run up to the wrap is contiguous in
- * the ring, so one memcpy (word-at-a-time, kernel/string.c) replaces a
- * byte loop that also did a divide per byte.  Everything here still runs
- * with proc_lock held and interrupts off, which is the other half of the
- * point - the critical section is now O(bytes / word) rather than O(bytes
- * x divide). */
+ * the ring, so one memcpy (word-at-a-time, kernel/string.c) replaces a byte
+ * loop that also did a divide per byte.  Runs with proc_lock held and
+ * interrupts off, which is the other half of the point - the critical
+ * section is O(bytes / word) rather than O(bytes x divide).
+ *
+ * pipe_read/pipe_write read readers/writers without p->lock.  Every
+ * decrement is made under proc_lock too (process_pipe_closed), so no
+ * decrement can be missed here; the only unlocked-from-proc_lock update is
+ * fd_clone()'s increment, and missing that can only turn the last write into
+ * a spurious EPIPE.  It cannot corrupt the ring or lose a reference. */
 int pipe_read(struct pipe *p, void *buf, uint32_t len)
 {
     uint8_t *dst = buf;

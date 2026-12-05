@@ -30,11 +30,12 @@
        board, cortex-m0plus for the RP2040), so do not pin it here. */
     .thumb
 
-/* Kernel stack per CPU.  Must equal KSTACK_BYTES in kernel/cpu.h, which is
- * what cpu_init() checks the pool against at boot (a mismatch does not fail
- * to link, it puts the overflow guard word somewhere else).  ARM uses half
- * the RV32/x86 size: the RP2350 has 128 KiB for the whole kernel, and two
- * 32 KiB stacks would not fit next to the 60 KiB exec arena. */
+/* Kernel stack per CPU, in bytes.  Must equal KSTACK_BYTES in kernel/cpu.h:
+ * cpu_init() checks the linked pool against it, because a mismatch still
+ * links and only moves the overflow guard word into the memory below the
+ * stack.  The target file may override the 16 KiB default (`kstack = 8k` on
+ * every RP2040 and RP2350 image); CPU_KSTACK_TOP in cpu.h scales the hart id
+ * by it, and the RV32 entry code additionally requires a power of two. */
 #ifndef TOS_KSTACK_BYTES
 #define TOS_KSTACK_BYTES 16384
 #endif
@@ -628,7 +629,8 @@ arm_core1_entry:
     .globl __kernel_stack
 __kernel_stack:
     /* One stack per CPU: core N gets
-     * [__kernel_stack_top - (N+1)*16K, __kernel_stack_top - N*16K). */
+     * [__kernel_stack_top - (N+1)*ARM_KSTACK_BYTES,
+     *  __kernel_stack_top - N*ARM_KSTACK_BYTES). */
     .space ARM_KSTACK_BYTES * TOS_MAX_CPUS
     .globl __kernel_stack_top
 __kernel_stack_top:

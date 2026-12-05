@@ -108,17 +108,17 @@ extern const uint32_t PLAT_HEAP_GUARD;
  *   - PLAT_APP_BASE is aligned to it.
  *
  * The last two are what make a single NAPOT PMP entry describe the stack
- * exactly.  The C3's windows start on a 16 KiB boundary, because the linker
- * aligns __app_base to PLAT_APP_GRAIN - so a 32 KiB stack would encode as the
- * 32 KiB region *containing* the stack instead: the guard page below it
- * becomes writable and the upper half of the real stack does not (found on
- * the real chip by leaving one PMP rule out of a test program).  The same
- * test is why TOS_STACK() cannot ask for more than the grain.
+ * exactly: a region that starts on a coarse boundary but is smaller than the
+ * distance to the next one would encode as the larger region *containing* the
+ * stack, making the guard page below writable and the top of the real stack
+ * unreadable (found on hardware by leaving one PMP rule out of a test).  The
+ * same rule is why TOS_STACK() cannot ask for more than the grain.
  *
  * The default is the floor of every window, which is why it should be small:
- * measured high-water marks (ps's stk column) are under 1 KiB for every
- * program shipped, so 8 KiB on the small boards leaves a program that needs
- * more to say so, and a program that needs less to run in half the window. */
+ * ordinary programs stay well under 1 KiB, while the deliberate stress case
+ * (`stk`, /proc/stack peak) reached 6.3 KiB and declares TOS_STACK(16 * 1024).
+ * So 4-8 KiB on the small boards leaves that escape hatch to the program that
+ * needs it, and a program that needs less runs in half the window. */
 extern const uint32_t PLAT_STACK_BYTES;
 
 /* Register frame captured when trapping from user mode.  The layout is

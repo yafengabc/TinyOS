@@ -26,29 +26,16 @@ void *memcpy(void *dst, const void *src, size_t n)
         }
         uintptr_t *dw = (uintptr_t *)d;
         const uintptr_t *sw = (const uintptr_t *)s;
-        /* Four words per pass, written out rather than left to the
-         * optimiser: clang unrolls this at -O2 for Thumb-2 but not for
-         * rv32, so on rv32 -Os and -O2 produced the same one-word loop and
-         * the kernel -O2 run showed no copy gain there at all.  Four
-         * independent loads also give the pipeline something to overlap. */
-        /* Four words per pass, written out rather than left to the optimiser:
-         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
-         * the same one-word loop at -Os and -O2.  Four independent loads also
-         * give the pipeline something to overlap.
+        /* Four words per pass, written out: clang unrolls this for Thumb-2
+         * at -O2 but not for rv32, where -Os and -O2 both produced the
+         * one-word loop.  Four independent loads also overlap better.
+         * i386 keeps a simple loop.
          *
-         * This used to be held back on ARM while the M33 soak was dying of
-         * a resets-within-2-10-cycles bug that looked like the copy block
-         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
-         * plat_prepare_user_frame() stamped the frame's kern_sp with the
-         * PREPARING core's kernel stack top, so a task resumed on the other
-         * core ran on its neighbour's 16 KiB block, and the two cores
-         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
-         * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
-         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
-         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
-         * i386 keeps its own simple loop. */
+         * The ARM version was once implicated in an M33 soak failure; the
+         * real bug was a per-core kern_sp (arm_frame_priv(), OPEN-ITEMS
+         * 36.1).  Fix that, not this loop.  M0+ (RP2040, #98) and the M33
+         * both use the unrolled block: 836->670 ms memcpy, 519->361 ms
+         * memset over 64 MiB, piperace clean. */
 #if !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw[0] = sw[0];
@@ -74,11 +61,9 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 
-/* Forward is memcpy's job (no overlap can be reached going up).  Backwards
- * gets the same word treatment from the other end: peel until the end pointer
- * is aligned, copy whole words downwards, then the tail.  This used to be a
- * byte loop in both directions, so every editor buffer shift and every
- * overlapping move ran at one byte per iteration. */
+/* Forward is memcpy's job (going up cannot overlap).  Backwards uses the
+ * same four-word block from the top: align the end pointer, copy down, then
+ * the tail.  Both directions used to run one byte per iteration. */
 void *memmove(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
@@ -97,24 +82,8 @@ void *memmove(void *dst, const void *src, size_t n)
         }
         uintptr_t *dw = (uintptr_t *)d;
         const uintptr_t *sw = (const uintptr_t *)s;
-        /* Four words per pass, written out rather than left to the optimiser:
-         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
-         * the same one-word loop at -Os and -O2.  Four independent loads also
-         * give the pipeline something to overlap.
-         *
-         * This used to be held back on ARM while the M33 soak was dying of
-         * a resets-within-2-10-cycles bug that looked like the copy block
-         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
-         * plat_prepare_user_frame() stamped the frame's kern_sp with the
-         * PREPARING core's kernel stack top, so a task resumed on the other
-         * core ran on its neighbour's 16 KiB block, and the two cores
-         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
-         * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
-         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
-         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
-         * i386 keeps its own simple loop. */
+        /* Same four-word block as memcpy (see the note there), copied
+         * downwards: align the top pointer pair, then pre-decrement. */
 #if !defined(__i386__)
         while (n >= 4 * sizeof(uintptr_t)) {
             dw -= 4;
@@ -164,24 +133,8 @@ void *memset(void *dst, int c, size_t n)
     for (unsigned i = 0; i < sizeof(uintptr_t); i++)
         w = (w << 8) | (uintptr_t)v;
 
-        /* Four words per pass, written out rather than left to the optimiser:
-         * clang unrolls this for Thumb-2 at -O2 but not for rv32, so rv32 got
-         * the same one-word loop at -Os and -O2.  Four independent loads also
-         * give the pipeline something to overlap.
-         *
-         * This used to be held back on ARM while the M33 soak was dying of
-         * a resets-within-2-10-cycles bug that looked like the copy block
-         * (HardFault pc in .bss, INVSTATE).  The real cause was not the copy:
-         * plat_prepare_user_frame() stamped the frame's kern_sp with the
-         * PREPARING core's kernel stack top, so a task resumed on the other
-         * core ran on its neighbour's 16 KiB block, and the two cores
-         * overwrote each other's frames (OPEN-ITEMS section 36.1, fixed in
-         * arm_frame_priv()).  With that fixed the unrolled block is back on
-         * ARM.  M0+ was measured last (RP2040, issue #98): 64 MiB per phase,
-         * 3 runs, 836->670 ms memcpy, 519->361 ms memset, 291->260 ms pipe,
-         * memmove flat (1211->1221 ms, inside the run-to-run spread), and
-         * piperace 4 32 x300 clean on both builds, so M0+ uses it too.
-         * i386 keeps its own simple loop. */
+        /* Same four-word block as memcpy (see the note there); the repeated
+         * word is built once outside the loop. */
 #if !defined(__i386__)
     while (n >= 4 * sizeof(uintptr_t)) {
         dw[0] = w;

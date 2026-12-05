@@ -21,24 +21,25 @@
 
 struct thread;
 
-/* Bytes of kernel stack per CPU.  The linker reserves
- * `KSTACK_BYTES * PLAT_MAX_CPUS` in .bss (start.S on rv32 and arm, entry.S on
- * x86); process.c uses the same number for the overflow guard.
+/* Bytes of kernel stack per CPU.  arch/{arm,rv32}/start.S reserve
+ * `KSTACK_BYTES * TOS_MAX_CPUS` in .bss and arch/x86/entry.S reserves the
+ * same constant; process.c uses it for the overflow guard.
  *
- * These three used to be kept in step by hand, and they drifted: i386
- * reserved 16 KiB while this said 32 KiB, so the guard word was written 16 KiB
- * below the stack - into the process table - and `ps` listed a phantom task
- * whose `state` was 0x5354414B.  cpu_init() now compares the arena against
- * this constant and panics on a mismatch, which turns a corruption bug into a
- * one-line boot error.
+ * The reservation, this constant and the guard offset are three places that
+ * must agree by construction.  When they do not, the guard word lands inside
+ * the process table instead (i386 once reserved 16 KiB while this said
+ * 32 KiB, and `ps` showed a phantom task whose state was 0x5354414B).
+ * cpu_init() therefore compares the linked pool against
+ * `KSTACK_BYTES * min(PLAT_MAX_CPUS, TOS_MAX_CPUS)` and panics on a
+ * mismatch.
  *
- * ARM and RISC-V take 16 KiB.  ARM needed it first: the RP2350 has 128 KiB
- * for the entire kernel, so two 32 KiB stacks would crowd out everything
- * else.  RISC-V then turned out to want the same number for a different
- * reason - the deepest kernel path is a trap frame plus a syscall, and a
- * recursive user program like `py` recurses on its own stack, so half of a
- * 32 KiB reservation was never touched.  i386 keeps 32 KiB because
- * arch/x86/entry.S reserves exactly that. */
+ * Default is 16 KiB for ARM and RISC-V, 32 KiB for i386 (entry.S).  The
+ * small boards override it in the target file (`kstack = 8k`): RP2040,
+ * RP2350 and the non-WiFi C3 all ship 8 KiB, because measured high-water
+ * marks are 1.7 KiB (C3) and 2.2/2.1 KiB (Pico 2 SMP), and the RP2350 has
+ * only 128 KiB of kernel RAM.  The deep user recursion (`py`) runs on the
+ * user stack, not this one.  WiFi images keep 16 KiB: the blob's call depth
+ * is unmeasured. */
 #ifndef TOS_KSTACK_BYTES
 #if defined(__arm__) || defined(__thumb__) || defined(__riscv)
 #define TOS_KSTACK_BYTES 16384
@@ -58,12 +59,14 @@ extern uint8_t __kernel_stack_top[];
 #define CPU_KSTACK_TOP(id) ((uint32_t)__kernel_stack_top - (uint32_t)(id) * KSTACK_BYTES)
 #define CPU_KSTACK_LOW(id) (CPU_KSTACK_TOP(id) - KSTACK_BYTES)
 
-/* What the linker actually reserved, for the boot-time check above. */
+/* What the linker actually reserved, for cpu_init()'s boot-time check. */
 #define KSTACK_POOL_BYTES ((uint32_t)__kernel_stack_top - (uint32_t)__kernel_stack)
 
-/* Upper bound on the CPU table.  A `const uint32_t` cannot size an array,
- * so this is a macro; four is already more than any board here needs and
- * eight costs 8 * ~24 bytes of .bss. */
+/* Maximum CPU count any table may assume.  A `const uint32_t` cannot size an
+ * array, so this is a macro.  It bounds process.c's ktask_cpu[] and
+ * ktask_entry_sp[] and arch/arm's irq_ready[]; cpus[] itself is sized by
+ * TOS_MAX_CPUS.  No board here has more than two cores, so eight is
+ * headroom, not a requirement - every slot costs real .bss. */
 #define MAX_CPUS 8
 
 /* How many CPUs this image was built for.  start.S uses the same macro with

@@ -24,11 +24,10 @@
  * mismatch, because a mismatch does not fail to link: it moves the overflow
  * guard word into whatever happens to sit below the stack.
  *
- * 16 KiB, not 32: the ARM port has run on 16 KiB since it existed (RP2350 has
- * 128 KiB for the whole kernel), and the deepest kernel path here is a trap
- * frame plus a syscall, not a user recursion - `py` recurses on its own stack
- * in user mode.  A whole 16 KiB of .bss buys a task window on boards this
- * small. */
+ * Default 16 KiB; the C3 and Hazard3 targets set `kstack = 8k` (measured
+ * high-water 1.7 KiB on the C3, and the deepest kernel path is a trap frame
+ * plus a syscall - `py` recurses on the user stack).  Keep it a power of two:
+ * the entry code scales the hart id by this size (KSTACK_SHIFT below). */
 #ifndef TOS_KSTACK_BYTES
 #define TOS_KSTACK_BYTES 16384
 #endif

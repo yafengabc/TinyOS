@@ -96,38 +96,24 @@ static uint32_t stack_used(const struct thread *p);
  * hole (rv32 PMP, ARM MPU) needs the same number. */
 #define HEAP_GUARD  PLAT_HEAP_GUARD
 
-/* Some PMP implementations (Hazard3 on the RP2350) can only describe a
- * naturally aligned power-of-two range with one entry, and cannot add a
- * second region for the code/data split.  On those boards every task window
- * is rounded up to a power of two and its base is aligned to that size, so
- * one NAPOT entry isolates the task from the kernel and from every other
- * task.  The cost is that the code/data/guard split inside the window is
- * not enforced there; the build defines this for atk-dnr2350am-rv32 only. */
+/* Ticks a task may run before the timer takes the CPU away.  1000 Hz
+   (main.c) with one tick per slice makes it 1 ms.
 
-/* Ticks a task may run before the timer takes the CPU away.  One tick at
-   1000 Hz (main.c) makes a slice 1 ms.
+   The slice is a fairness knob, not a latency knob: a blocked task is woken
+   by the interrupt that satisfied it, and a higher-priority task preempts at
+   the next trap exit.  The slice only bounds how long an already-runnable
+   task at the same level waits, so the wait grows with the number of peers:
+   on the C3, three CPU-bound tasks put the prompt 293 ms behind at a 50 ms
+   slice, 31 ms at 1 ms (31 ms is the console floor).  The tick rate matters
+   separately to samplers: samp.c gets 1000/1000 one-millisecond samples at
+   1 kHz, with a 2 ms worst gap against two peers.
 
-   The slice is a fairness knob, not a latency knob: a task that blocks is
-   woken by the interrupt that satisfied it, and a task above the current one
-   preempts at the next trap exit.  What the slice bounds is how long an
-   already-runnable task at the same level waits, and that grows with the
-   number of them - measured on the C3 with scripts/esp-c3/schedlat.py, the
-   prompt behind no, one, two and three CPU-bound `spin` tasks came back in
-   31, 92, 199 and 293 ms at a 50 ms slice, and in 31, 31, 31, 31 ms at 1 ms
-   (the 31 ms floor is the console path, not the scheduler).
-
-   The tick, not the slice, is what a sampler needs: at 1000 Hz a sleep(1)
-   loop samples every millisecond exactly - user/samp.c reports 1000 of 1000
-   samples at 1 ms - and with two same-priority CPU-bound tasks beside it the
-   worst gap is 2 ms, against 11 ms with a 5 ms slice.
-
-   What that costs, measured as the same ALU work in three builds of the same
-   tree: 100 Hz/1 tick 30101 ms, 1000 Hz/5 ticks 30586 ms, 1000 Hz/1 tick
-   31059 ms.  So a 1000 Hz tick is 1.6% of the machine and the 1 ms slice
-   another 1.6%, both only while a task is CPU-bound.  Skipping the no-op
-   "switch" to the task already running recovered 0.03%, which is why
-   sched_switch() still looks the way it always did: at this rate the price
-   is fetching the tick path's code, not the bookkeeping in it. */
+   Cost of 1 kHz / 1 tick, same ALU work in three builds: 30.10 s (100 Hz,
+   1 tick), 30.59 s (1 kHz, 5 ticks), 31.06 s (1 kHz, 1 tick).  The tick is
+   ~1.6% of the machine and the 1 ms slice another ~1.6%, both only while a
+   task is CPU-bound.  Skipping the no-op switch to the already-running task
+   recovered 0.03%, so sched_switch()'s bookkeeping is not the cost - fetching
+   the tick path is. */
 #define QUANTUM     1
 
 /* Priority levels, lower number wins.  A child starts at its parent's level
@@ -839,7 +825,7 @@ static volatile int sys_down;
 
 /* There is no guard page to fault on - no MMU - so running off the end of
  * the kernel stack used to end up as a jump into empty memory: a serial
- * driver that recursed on backspace wrapped 16 KiB and died at
+ * driver that recursed on backspace wrapped the stack and died at
  * EIP=4b976946 with the stack pointer outside RAM.  One word at the bottom
  * is enough to recognise the situation: the stack grows down, so anything
  * that overflows must overwrite it first.  With several CPUs each block
@@ -849,7 +835,7 @@ static volatile int sys_down;
 /* The kernel stack used to be unmeasurable: kstack_check() only says whether
  * the guard word at the bottom was overwritten.  Paint each block at boot and
  * scan for the deepest byte that is no longer paint; that is the high-water
- * the "is 16 KiB enough?" question needs.
+ * the "is the kernel stack big enough?" question needs.
  *
  * Secondary stacks are not in use yet when this runs (cpu_init() releases the
  * secondaries later), so they are painted whole.  The boot CPU is running on
@@ -1908,8 +1894,7 @@ static void layout_check(void)
         panic("task layout: user area starts at 0x%x, not on a %u KiB grain boundary",
               PLAT_APP_BASE, grain / 1024u);
     /* The smallest window still has to hold a stack, the guard hole and at
-       least one page of image - that is what "a 32 KiB window has 12 KiB
-       for the image" means. */
+       least one page of image. */
     min_win = ((stk + guard + PLAT_PAGE_SIZE + grain - 1u) / grain) * grain;
     if (min_win > area)
         panic("task layout: a %u KiB window needs %u KiB of user area, and there "
@@ -4909,11 +4894,11 @@ uint32_t process_threads_text(char *buf, uint32_t cap)
 
 int process_dump(void)
 {
-    /* A stack buffer, not kmalloc: this runs from a syscall, the table is
-     * bounded at 16 rows (~950 bytes with the stack column), and 1.5 KiB is
-     * small next to the 32 KiB kernel stack.  kmalloc could fail here, and
-     * "ps stops working when the heap is full" is a poor answer to "what is
-     * using the heap". */
+    /* A stack buffer, not kmalloc: kmalloc could fail here, and "ps stops
+     * working when the heap is full" is a poor answer to "what is using the
+     * heap".  1.5 KiB holds about 20 rows; a 16-process build can have 32
+     * threads, so the tail is truncated (sizing from MAX_THREADS would cost
+     * ~2.3 KiB), and this is ~19% of an 8 KiB kernel stack. */
     char buf[1536];
     uint32_t n = process_ps_text(buf, sizeof(buf));
     int count = 0;

@@ -1402,11 +1402,10 @@ static uint32_t mpu_blocks(uint32_t base, uint32_t end)
  * PRIVDEFENA).
  *
  * The window needs more than one region on ARMv7-M whenever its size is not
- * a power of two.  That is not hypothetical: windows are whole grains, and
- * a 48 KiB window (a 24 KiB image plus stack and guard, on the RP2350's
- * 16 KiB grain) is a real case.  Describing it with the largest power of
- * two that fits would leave the top of the window - where the stack lives -
- * uncovered, and the first push would fault.
+ * a power of two.  That is the normal case: windows are whole grains, and a
+ * window of a few grains is rarely a power of two.  Describing it with the
+ * largest power of two that fits would leave the top of the window - where
+ * the stack lives - uncovered, and the first push would fault.
  *
  * The one boundary even PMSAv8 cannot express exactly is `brk`, because 32
  * bytes is the granularity: the heap region ends at brk rounded *up*, so
@@ -1655,14 +1654,14 @@ regs_t *arm_frame_priv(regs_t *f)
      * stamps the preparing core's stack top, and a frame that blocked keeps
      * whatever its last trap recorded - but the task may be picked by the
      * OTHER core (sched_pick is per-CPU and a READY task can run anywhere).
-     * Resuming it there leaves two cores carving frames out of one 16 KiB
-     * block: they overwrite each other's saved registers, and the loser's
-     * stack walks down through the neighbour's block and into .bss below the
-     * pool.  That is the `sp=0x2001bf40` panic (inside cpu1's block, reported
-     * by cpu0's kstack_check) and the `sp=exc=lr=0x2001058c` dump that follows
-     * it - 0x2001058c is &proc_lock, the first .bss object under the pool, so
-     * the next exception entry stacks its frame over the process table and
-     * fails with MSTKERR, leaving pc=0.
+     * Resuming it there leaves two cores carving frames out of one
+     * kernel-stack block: they overwrite each other's saved registers, and
+     * the loser's stack walks down through the neighbour's block and into
+     * .bss below the pool.  That is the `sp=0x2001bf40` panic (inside cpu1's
+     * block, reported by cpu0's kstack_check) and the `sp=exc=lr=0x2001058c`
+     * dump that follows it - 0x2001058c is &proc_lock, the first .bss object
+     * under the pool, so the next exception entry stacks its frame over the
+     * process table and fails with MSTKERR, leaving pc=0.
      *
      * Re-base it to THIS core's stack top.  Only user frames: a Handler-mode
      * or kernel-thread frame (EXC_RETURN without bit 2) is unwound from MSP
@@ -1755,7 +1754,7 @@ void plat_set_kernel_stack(uint32_t top)
      * trap there would push its frame on top of whatever that core was
      * doing - measured on the RP2350 as the shell dying with a corrupted
      * buffer pointer a second after boot, because the two cores had been
-     * stacking exceptions in the same 16 KiB.
+     * stacking exceptions in the same kernel-stack block.
      *
      * So: whenever the scheduler installs a task on this CPU, rewrite the
      * frame's kernel stack to this CPU's.  The port hook exists for exactly
