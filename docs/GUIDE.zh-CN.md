@@ -578,11 +578,11 @@ worker 1: cpu 1, 222 blocks in 800 ms
 smp: done
 tos> run smp &
 tos> ps
- pid ppid prio state  c cpu% cpums wink stk  name
-   1    0    1 run   0    0.7     0   32   0.6  sh
-   5    1    1 wait  -    0.0     0   32   0.5  smp
-   6    5    1 rdy   -   93.7     0   32   0.4  smp
-   7    5    1 run   1   86.5     0   32   0.4  smp
+ pid  tid ppid pr state c  cpu% wink stk/sz  name
+   1    1    0  1 run   0   0.7   32    0.6/8  sh
+   5    5    1  1 wait  -   0.0   32    0.5/8  smp
+   6    6    5  1 rdy   -  93.7   32    0.4/8  smp
+   7    7    5  1 run   1  86.5   32    0.4/8  smp
 ```
 
 两个 worker 各占一个 hart（`c` 列是正在跑它的 CPU），各自接近 100% —— 是真并行，
@@ -970,10 +970,10 @@ tos> nice 2 spin &       # 2 级（LOW）
 tos> nice 0 spin &       # 0 级（实时）
 [3]
 tos> ps
- pid ppid prio state  c cpu% cpums wink stk  name
-   1    0    1 run    -    0.0     0   32   0.6  sh
-   2    1    2 rdy    -    0.1     0   32   0.2  spin
-   3    1    0 rdy    -  100.0     0   32   0.2  spin
+ pid  tid ppid pr state c  cpu% wink stk/sz  name
+   1    1    0  0 run   -   0.0   32    0.6/8  sh
+   2    2    1  1 rdy   -  51.3   32    0.2/8  spin
+   3    3    1  0 rdy   1 100.0   32    0.2/8  spin
 ```
 
 0 级的 `spin[3]` 会先打完自己的 6 条输出，2 级的 `spin[2]` 一条都插不进来；
@@ -985,9 +985,9 @@ tos> ps
 tos> run spin &
 [2]
 tos> ps
- pid ppid prio state  c cpu% cpums wink stk  name
-   1    0    1 run    -    0.0     0   32   0.6  sh
-   2    1    1 rdy    -   70.0     0   32   0.2  spin
+ pid  tid ppid pr state c  cpu% wink stk/sz  name
+   1    1    0  1 run   -   0.0   32    0.6/8  sh
+   2    2    1  1 rdy   -  70.0   32    0.2/8  spin
 ```
 
 `rdy` 的意思是"可运行、这一瞬间不在 CPU 上"。`spin` 是个只烧 CPU、从不主动让出的

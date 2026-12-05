@@ -236,10 +236,12 @@ ARM 内核线程的要求见 #58：只跑已知不阻塞路径、PendSV 优先�
 
 ## 6. ps / /proc
 
-- `ps` 的列（E2 定稿，2026-11-26）：`pid tid ppid prio state c cpu% cpums wink
-  stk/sz name`。`pid` 是进程 id，`tid` 是线程 id（主线程两者相同，工作线程靠
-  tid 区分），`ppid` 是父进程。列插在 pid 之后：`cmd/tostest/emutest.go` 只查
-  子串，`scripts/rp2350/accept33.py` 从行尾读 `wink`，两者都不受影响。
+- `ps` 的列（E2 定稿，2026-11-26；2026-12-05 去掉重复的 `cpums` 并压窄）：
+  `pid tid ppid pr state c cpu% wink stk/sz name`。`pid` 是进程 id，`tid` 是线程
+  id（主线程两者相同，工作线程靠 tid 区分），`ppid` 是父进程。`cpu%` 是从启动
+  到现在的占用，累计毫秒不再单列——行宽是预算，`process_dump()` 用 1.5 KiB
+  栈缓冲装整张表。列变化：`cmd/tostest/emutest.go` 只查子串，
+  `scripts/rp2350/accept33.py` 从行尾读 `wink`，两者都不受影响。
   `name` 列显示 `proc->name`（主线程和工作线程一样）；内核线程不在 ps 里，
   它们的名字在栈池，`/proc/ktask` 从那里读。
 - `/proc/threads` 是同一批行的机器视图，每行

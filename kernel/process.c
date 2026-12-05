@@ -4771,15 +4771,21 @@ static uint32_t stack_used(const thread_t *p)
  *
  * Column notes: the window address says nothing here (every task has the same
  * one, slots are process.c's business) and a raw tick count made CPU time
- * look tiny: one tick is 1 ms of CPU but the task runs for a whole slice
- * including the timer's own work.  cpums is the time spent on the CPU, cpu%
- * its share of the machine since the task started.  The `c` column is the CPU
+ * look tiny, so `cpu%` is the share of the machine since the task started.
+ * Cumulative milliseconds were dropped: they repeat the same signal in a
+ * wider row, and the console is 80 columns.  The `c` column is the CPU
  * running it right now ("-" when it is not on one): on a two-hart build it is
  * what makes two tasks both saying "run" readable, and it is how a program
  * checks that it migrated.  `stk/sz` is the stack high-water mark in KiB with
  * one decimal over the stack the task has: the board default or its own
  * TOS_STACK() request.  The numerator is the number that says whether the size
- * is right; the denominator says which size is being judged. */
+ * is right; the denominator says which size is being judged.
+ *
+ * Width is a budget, not cosmetics: the whole table is built in one stack
+ * buffer (process_dump), so every byte per row is a row that no longer fits.
+ * The compact layout below is ~49 bytes for the header and ~64 worst case per
+ * row (15-character name, four-digit window); a 32-thread build still
+ * truncates the tail of the 1.5 KiB buffer. */
 uint32_t process_ps_text(char *buf, uint32_t cap)
 {
     uint32_t off;
@@ -4790,7 +4796,7 @@ uint32_t process_ps_text(char *buf, uint32_t cap)
         return 0;
 
     n = ksnprintf(buf, cap,
-                  " pid  tid ppid prio state  c cpu%% cpums wink stk/sz  name\n");
+                  " pid  tid ppid pr state c  cpu%% wink stk/sz  name\n");
     if (n < 0)
         return 0;
     off = (uint32_t)n;
@@ -4837,11 +4843,11 @@ uint32_t process_ps_text(char *buf, uint32_t cap)
            column that shifts by one character when a stack doubles is a
            small price for not printing "%-2u" on the console. */
         n = ksnprintf(buf + off, cap - off,
-                      "%4d %4d %4d %4d %s %2s %4u.%u %5u %4u %4u.%u/%u  %s\n",
+                      "%4d %4d %4d %2d %s %1s %3u.%u %4u %4u.%u/%u  %s\n",
                       p->proc->pid, p->tid,
                       p->proc->parent ? p->proc->parent->pid : 0, p->prio,
                       state_name(p->state), cpubuf, pct10 / 10u, pct10 % 10u,
-                      busy / 1000u, p->proc->win_size / 1024u,
+                      p->proc->win_size / 1024u,
                       stk10 / 10u, stk10 % 10u, p->stack_size / 1024u,
                       p->proc->name);
         if (n > 0)
@@ -4896,9 +4902,10 @@ int process_dump(void)
 {
     /* A stack buffer, not kmalloc: kmalloc could fail here, and "ps stops
      * working when the heap is full" is a poor answer to "what is using the
-     * heap".  1.5 KiB holds about 20 rows; a 16-process build can have 32
-     * threads, so the tail is truncated (sizing from MAX_THREADS would cost
-     * ~2.3 KiB), and this is ~19% of an 8 KiB kernel stack. */
+     * heap".  At the compact layout's ~64 B worst-case row this holds about
+     * 23 rows; a 16-process build can have 32 threads, so the tail is still
+     * truncated (sizing from MAX_THREADS would cost ~2.1 KiB), and this is
+     * ~19% of an 8 KiB kernel stack. */
     char buf[1536];
     uint32_t n = process_ps_text(buf, sizeof(buf));
     int count = 0;

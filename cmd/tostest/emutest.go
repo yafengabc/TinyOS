@@ -131,7 +131,7 @@ func cmdEmutest(args []string) int {
 		// The C3 window is 16 KiB (4 image + 4 stack + 4 guard -> 16 after the
 		// grain); the rv32 QEMU board gives the shell 32.  stk/sz is the stack
 		// high-water mark over the stack the task holds right now.
-		{"ps", "ps", []string{"cpums wink stk/sz", "  16 "}},
+		{"ps", "ps", []string{"cpu% wink stk/sz", "  16 "}},
 		// Four frames of 2 KiB in a 16 KiB TOS_STACK: the denominator is 16
 		// and the numerator lands in the eights.  The stack is its own block
 		// in the stack area, so `wink` is the image page the task's window

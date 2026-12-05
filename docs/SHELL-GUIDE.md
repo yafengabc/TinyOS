@@ -358,10 +358,10 @@ tos> nice 1 spin &
 tos> run spin &
 [3]
 tos> ps
- pid  tid ppid prio state  c cpu% cpums wink stk/sz  name
-   1    1    0    0 run  -    0.0     0   32    0.6/8  sh
-   2    2    1    1 rdy  -   51.3     0   32    0.2/8  spin
-   3    3    1    0 rdy  -  100.0     0   32    0.2/8  spin
+ pid  tid ppid pr state c  cpu% wink stk/sz  name
+   1    1    0  0 run   -   0.0   32    0.6/8  sh
+   2    2    1  1 rdy   -  51.3   32    0.2/8  spin
+   3    3    1  0 rdy   1 100.0   32    0.2/8  spin
 ```
 
 | 列 | 含义 |
@@ -369,8 +369,7 @@ tos> ps
 | `pid` / `tid` / `ppid` | 任务号 / 父任务号（shell 的孩子 ppid=1）；主线程的 tid 等于 pid，工作线程靠 tid 区分 |
 | `prio` | 当前级别，0–2。**就是这一列在决定谁先跑** |
 | `state` | `run` 在 CPU 上；`rdy` 可运行等轮转；`wait` 等子任务；`tty` 等一整行输入；`sleep` 睡到某个 tick；`stop` 被 `^Z` 停住（保留窗口和现场，**再按一次 `^Z` 恢复**，内核打 `[pid N] continued`） |
-| `cpu%` | 最近一段的 CPU 占用 |
-| `cpums` | 累计 CPU 毫秒 |
+| `cpu%` | 从启动到现在的 CPU 占用。累计毫秒不再单列，避免把 80 列的表撑宽 |
 | `wink` | 这个任务实际占用的窗口（KiB）。窗口按需分配，镜像越大占得越多；4 KiB 默认栈 + 4 KiB guard 下，几 KiB 的小程序是 12–16、`tools` 20、`sh` 24；空闲窗口不进这一列 |
 | `stk/sz` | 分子是栈高水位（KiB，一位小数）：这个任务至今最深用到的栈。`exec` 把整块栈填 `0xCC`，从底部往上找第一个被改过的字节就是答案。实测 shell 0.6、`spin` 0.2、`stk 6` 12.3；历史上最深的那次记在 `cat /proc/stack`。分母是这个任务**声明或默认**的栈：板子的默认值，或它自己 `TOS_STACK()` 要的。隐式增长已移除（2026-11-28）：踩出栈底会被 guard 杀掉并打印 `declare TOS_STACK() for the depth you need`，不会再翻倍。分子是"够不够"的唯一依据，分母说明在给哪个尺寸打分 |
 

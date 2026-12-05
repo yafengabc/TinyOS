@@ -168,7 +168,7 @@ def cover_lines(text, echo):
 def shell_wink(ps_text):
     """`wink` from the shell row.
 
-    Columns: pid tid ppid prio state c cpu% cpums wink stk/sz name.  Read
+    Columns: pid tid ppid pr state c cpu% wink stk/sz name.  Read
     from the end, so a column inserted before wink does not move it.
     """
     for line in ps_text.splitlines():
