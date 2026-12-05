@@ -20,11 +20,15 @@
 
 /* The arena is .bss, so its size is a board decision: the build passes
    -DTOS_HEAP_BYTES for boards that say something other than the 32 KiB
-   default (the C3 dropped to 8 KiB once exec() stopped loading images
-   through the heap).  Peak use is littlefs's working set plus the small
-   per-open-file caches - exec() decompresses straight into the task window
-   and never allocates a buffer proportional to the program size.  Measured
-   on the C3: 768 B after boot, 1 024 B after `py pytest.py`. */
+   default (the C3 dropped to 16 KiB once exec() stopped loading images
+   through the heap, then to 15 KiB to step over the 16 KiB __app_base
+   alignment boundary - see docs/RESOURCE-BUDGET.md section 2).  Peak use is
+   littlefs's working set plus the small per-open-file caches - exec()
+   decompresses straight into the task window and never allocates a buffer
+   proportional to the program size.  Measured on the C3: 7.8 KiB peak under
+   3 concurrent pipes + a full fd table + exec argv (8 B block headers
+   included).  Do not size the arena from that peak alone: it is the
+   __app_base boundary, not the peak, that fixes the C3 value. */
 #ifndef TOS_HEAP_BYTES
 #define TOS_HEAP_BYTES 32768     /* 32 KiB for boards that say nothing */
 #endif
