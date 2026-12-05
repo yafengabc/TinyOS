@@ -1,4 +1,4 @@
-﻿#ifndef TINYOS_CPU_H
+#ifndef TINYOS_CPU_H
 #define TINYOS_CPU_H
 
 #include "types.h"

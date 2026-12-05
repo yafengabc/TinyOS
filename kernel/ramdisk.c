@@ -1,4 +1,4 @@
-﻿#include "ramdisk.h"
+#include "ramdisk.h"
 #include "string.h"
 #include "console.h"
 #include "cpu.h"
