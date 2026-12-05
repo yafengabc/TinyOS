@@ -462,6 +462,13 @@ rv32_enter_user:
     lw      x29, 116(sp)
     lw      x30, 120(sp)
     lw      x31, 124(sp)
+    /* The P4's CLIC restores part of the trap state from mcause on mret.
+     * A tick that nested inside another trap overwrites it, and the frame
+     * we are resuming carries the cause of the trap it was saved in; put
+     * that one back so a switch to user mode from the idle loop returns to
+     * user mode.  Plain RISC-V ignores mcause here. */
+    lw      t0,  136(sp)
+    csrw    mcause, t0
     lw      x5,   20(sp)
     lw      sp,    8(sp)
     mret

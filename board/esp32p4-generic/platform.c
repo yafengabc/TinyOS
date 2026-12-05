@@ -23,6 +23,8 @@ typedef unsigned int u32;
 #define USJ_EP1_CONF    0x04u
 #define USJ_IN_DATA_FREE (1u << 1)
 #define USJ_WR_DONE      (1u << 0)
+#define USJ_INT_ENA     0x10u
+#define USJ_INT_CLR     0x14u
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
@@ -42,6 +44,7 @@ static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
 
 static u32 tick_hz = 1000u;
 static u32 tick_count;
+static u32 tick_reload;
 
 static void wdt_flashboot_off(void)
 {
@@ -93,6 +96,15 @@ static void usj_putc(char c)
 void plat_console_init(void)
 {
     usj_pad_on();
+
+    /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and the
+     * P4 routes them through INTMTX/CLIC.  There is no ack handler for them
+     * here, so the first packet would latch and re-enter the trap for ever.
+     * RX is polled from the tick instead (one 64-byte packet, the hardware
+     * NAKs the next OUT token), so mask every USJ interrupt and drop the
+     * latches. */
+    *reg(USJ_BASE + USJ_INT_ENA) = 0;
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 }
 
 void plat_console_primary_putc(char c)
@@ -117,7 +129,9 @@ int plat_console_tx_room(void)
 
 int plat_console_getchar(void)
 {
-    return -1;
+    if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
+        return -1;
+    return (int)(*reg(USJ_BASE + USJ_EP1) & 0xFFu);
 }
 
 int plat_console_set_baud(uint32_t baud)
@@ -128,13 +142,72 @@ int plat_console_set_baud(uint32_t baud)
 
 void plat_console_irq_enable(void) { }
 
-void plat_timer_init(uint32_t hz)
+/* Machine timer (CLINT).  The HP core's mtime increments at the CPU clock:
+ * the B-5a probe measured mtime and mcycle 1:1 at the 200 MHz handoff.
+ * TIMG0 never counted on this chip (its gates and reset all read back as
+ * programmed, but T0 stayed 0), so the tick uses the standard RISC-V MTIP
+ * interrupt.  In CLIC mode the line still has to be enabled in the per-hart
+ * CLIC block; programming the memory-mapped word is also what makes the
+ * interrupt reach the core at all (mie.MTIE alone does nothing here). */
+#define CLINT_MTIMECMP   0x20004000u
+#define CLINT_MTIME      0x2000BFF8u
+#define P4_TIMER_HZ      200000000u
+#define CLIC_BASE        0x20800000u
+
+static uint64_t mtime_read(void)
 {
-    tick_hz = hz ? hz : 1000u;
-    tick_count = 0;
+    u32 hi1, lo, hi2;
+
+    do {
+        hi1 = *reg(CLINT_MTIME + 4u);
+        lo  = *reg(CLINT_MTIME);
+        hi2 = *reg(CLINT_MTIME + 4u);
+    } while (hi1 != hi2);
+    return ((uint64_t)hi1 << 32) | lo;
 }
 
-void plat_timer_tick(void) { tick_count++; }
+static void mtimecmp_write(uint64_t v)
+{
+    /* Park the high word at all ones first so the comparator cannot fire on
+     * a half-updated value. */
+    *reg(CLINT_MTIMECMP + 4u) = 0xFFFFFFFFu;
+    *reg(CLINT_MTIMECMP + 0u) = (u32)v;
+    *reg(CLINT_MTIMECMP + 4u) = (u32)(v >> 32);
+}
+
+void plat_timer_init(uint32_t hz)
+{
+    u32 mie;
+
+    tick_hz = hz ? hz : 1000u;
+    tick_reload = P4_TIMER_HZ / tick_hz;
+    tick_count = 0;
+    mtimecmp_write(mtime_read() + tick_reload);
+
+    /* MTIE = mie bit 7.  start.S leaves mie at zero (the C3 has no mie CSR;
+     * the P4 does), so add only this source. */
+    __asm__ volatile("csrr %0, mie" : "=r"(mie));
+    mie |= (1u << 7);
+    __asm__ volatile("csrw mie, %0" : : "r"(mie));
+
+    /* Point mclicbase at the memory-mapped block and enable line 7 as an
+     * M-mode level interrupt, priority 1.  One 32-bit word per line:
+     * ip | ie<<8 | attr<<16 | ctl<<24. */
+    __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
+    *reg(CLIC_BASE + 0x1000u + 4u * 7u) = 0x01C00100u;
+
+    kprintf("p4 timer: mtime=%u reload=%u clic7=%08x\n",
+            (unsigned)mtime_read(), (unsigned)tick_reload,
+            (unsigned)*reg(CLIC_BASE + 0x1000u + 4u * 7u));
+
+    plat_irq_enable();
+}
+
+void plat_timer_tick(void)
+{
+    tick_count++;
+    mtimecmp_write(mtime_read() + tick_reload);
+}
 
 uint64_t plat_ticks(void) { return tick_count; }
 
@@ -150,9 +223,19 @@ uint64_t plat_now_ns(void)
     return (uint64_t)tick_count * 1000000000ull / tick_hz;
 }
 
-int plat_irq_is_tick(uint32_t line) { (void)line; return 0; }
+int plat_irq_is_tick(uint32_t line) { return line == 7u; }
 
-void plat_irq_service(uint32_t line) { (void)line; }
+int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
+
+/* Any foreign line is acknowledged here.  The only peripheral that can
+ * still raise one is the USB-Serial/JTAG block (its ROM interrupt enable
+ * may survive a soft reboot); clear its latches unconditionally so a stray
+ * packet cannot turn into an interrupt storm. */
+void plat_irq_service(uint32_t line)
+{
+    (void)line;
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+}
 
 void plat_board_early(void)
 {
