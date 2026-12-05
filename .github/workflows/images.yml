@@ -330,7 +330,11 @@ jobs:
         # toolchain-dependent breakage (x86's clang-to-gcc link, the 90 KiB
         # kernel budget), while the release matrix uses apt.llvm.org.
         include:
-          - target: rv32
+          # rv32 UP is deliberately absent: hosted-runner TCG starvation makes
+          # the guest stop after a fork+wait command (piperace) often enough to
+          # red every other push, and a re-run does not always help (#107).
+          # The same image is covered locally (`tostest smoke -target rv32`,
+          # part of T2) and the rv32smp leg exercises the same ISA.
           - target: rv32smp
           - target: arm
           - target: x86
@@ -370,8 +374,8 @@ jobs:
           # MemManage on the M3, "store access fault" on Hazard3.
           expect=()
           case "${{ matrix.target }}" in
-            arm)         expect=(-expect MemManage) ;;
-            rv32|rv32smp) expect=(-expect "store access fault") ;;
+            arm)    expect=(-expect MemManage) ;;
+            rv32smp) expect=(-expect "store access fault") ;;
           esac
           go run ./cmd/tostest smoke -target "${{ matrix.target }}" \
             -commands "ps, ls /bin | wc, cat /proc/execfmt, piperace, prot stack, deep 3, rselftest" \
@@ -383,7 +387,7 @@ jobs:
       # means a broken rcc or a broken window geometry is caught before any
       # board run.  See docs/TESTING.md section 4.6.
       - name: Script toolchain chain (rv32)
-        if: matrix.target == 'rv32'
+        if: matrix.target == 'rv32smp'
         run: python3 scripts/rvm-cover.py
 
   release:

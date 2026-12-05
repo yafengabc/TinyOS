@@ -110,10 +110,13 @@ TinyOS。
 - 每个 job 结束前会打印 `wc -c build/user/bin/sh`（以及 `help`、`tools`），编译器
   漂移在日志里就看得见。
 - 每个目标在独立的 matrix job 里执行 `go run ./cmd/tos build -target <target>`。
-- 另有 **`qemu smoke` job**：构建 `rv32`/`rv32smp`/`arm` 三个 QEMU 目标（`x86` 暂缺，
-  见 OPEN-ITEMS §37），
-  各自跑 `tostest smoke`（`ps`、管道、`piperace`、`prot stack`、`deep 3`），再跑
-  `scripts/soak.py --cycles 3`。**打 tag 时 `release` 依赖它**——内核起不来的提交
+- 另有 **`qemu smoke` job**：`rv32smp` / `arm` / `x86` 各自构建 + 起机 + `tostest smoke`
+  （`ps`、`ls`、管道、`piperace`、`prot stack`、`deep 3`、`rselftest`），外加
+  `configs/rv32-fsro.conf` 的只读镜像构建（只编译、不起机）。
+  **rv32 UP 不在 CI 里**：hosted runner 的 TCG 饥饿会让 `piperace` 偶发卡死
+  （`#107`），重跑也不一定过；本地 T2 仍按 `docs/TESTING.md` §4.1 跑
+  `tostest smoke -target rv32`。`rv32smp` 那一条另外跑 `python3 scripts/rvm-cover.py`
+  （脚本工具链三条链，宿主执行）。**打 tag 时 `release` 依赖它**——内核起不来的提交
   不会发出镜像。
 - `mklfs` 是构建期 host 工具，由同一个 clang 编译。
 - 官方镜像里的用户程序使用 clang 构建；`toscc`（goc32） 是独立的用户态 C 编译器（自带汇

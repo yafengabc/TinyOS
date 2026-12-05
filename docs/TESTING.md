@@ -533,14 +533,17 @@ notes:
   `[P1]/[P2]`、`[smp]`、`[mpu]` 等启动轨迹；
 - `smoke` 是**按目标并行**的一组 job（每个约 50–95 s）：
   - `configs/rv32-fsro.conf` 的只读镜像构建（只编译，不起机；issue #14 的盲区）；
-  - rv32 / rv32smp / arm / x86 各自构建 + 起机 + `ps`、`ls`、`piperace`、`prot stack`、
+  - rv32smp / arm / x86 各自构建 + 起机 + `ps`、`ls`、`piperace`、`prot stack`、
     `deep 3`、`rselftest`；
-  - rv32 上额外跑 `python scripts/rvm-cover.py`：`/tests/{cover,state,ready}.c` 各走
-    一遍 `csc -> rvm -> rcc -> native`（§4.6），这是脚本工具链的上板前门禁；
+  - rv32smp 那一条额外跑 `python scripts/rvm-cover.py`：`/tests/{cover,state,ready}.c`
+    各走一遍 `csc -> rvm -> rcc -> native`（§4.6），这是脚本工具链的上板前门禁；
 - tag 触发的 Release（`release` 依赖 `[checks, build, smoke]`）。
 
 **不覆盖**：
 
+- **QEMU rv32 UP**：CI 不跑这一条。hosted runner 的 TCG 饥饿会让 `piperace` 之后
+  提示符不回来（`#107`），同镜像重跑也不一定过；本地 T2 仍必须跑
+  `tostest smoke -target rv32`（§4.1），rv32smp 那一条覆盖同一 ISA；
 - **x86 的发布资产**：它能在发行版工具链上构建并起机（HISTORY §60），但没有原始磁盘
   镜像的打包路径，所以只在 smoke 里跑，不进 Release（`OPEN-ITEMS.md` 已无此条）；
 - `rv32nc`：整个目标不在 CI 里构建（T1 本地跑）；
