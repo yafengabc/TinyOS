@@ -225,6 +225,12 @@ func TestLayoutAgreesWithBoardConf(t *testing.T) {
 		if !e.IsDir() {
 			continue
 		}
+		/* A bring-up probe may live under board/<soc>/probe without being a
+		 * board yet: no board.conf, no target, no layout.  It is not part of
+		 * the board matrix this test checks. */
+		if _, err := os.Stat(filepath.Join(root, "board", e.Name(), "board.conf")); err != nil {
+			continue
+		}
 		bc, err := LoadBoardConfig(root, e.Name())
 		if err != nil {
 			t.Errorf("%s: %v", e.Name(), err)
