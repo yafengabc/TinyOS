@@ -2350,3 +2350,46 @@ mcause = 0x08000001         (instruction access fault)
    L 位置位后不可再改。
 4. 这条线索把"定时器不行"降级为"调度器一起来就切用户程序，tick 只是把取指
    问题暴露出来"——定时器本身已在隔离测试里跑了 15 次/15 ms。
+
+### 对照实验的方法修正 + 快照结果
+
+**先承认一条方法错误**：上一轮的 M 模式跳入探针跑在**健康构建**里，而健康构建下
+U 模式取指本来就是通的，所以那个 `jmp=1` 不排除任何东西。判决必须在失败配置里做。
+
+**离线先排除"基址移动"**（不用上板）：
+
+```
+MTIP   : __app_base=0x4ff68000  __kernel_end=0x4ff67f80
+SYSTIMER: __app_base=0x4ff68000  __kernel_end=0x4ff67fa0
+```
+
+两个构建 `__app_base` 相同（内核只长 0x20 字节，没跨 0x4000 对齐边界），
+所以"换 tick 源 → 基址移动 → PMP 覆盖丢了"不成立。
+`plat_board_task_protect()` 的实现也核了：`pmpaddr0=lo>>2`、`pmpaddr1=hi>>2`、
+`pmpcfg0 = 0x0F00`（entry0=OFF 作 TOR 下界，entry1=TOR|RWX），移位和 A 字段都对。
+
+**内存快照（CPU 侧读、JTAG 只读内存）**，在出问题的 systimer 构建里：
+
+```
+stage=4  value=0x5fca0  raw=0  ena=1  conf=0x47000000
+clic20=0x1fc00100  intmap=0x14  handler_ran=1  tick_count=29
+mcause=0x08000001  mepc=0x4ff6c000   (= __app_base + 0x4000, 镜像入口)
+```
+
+结论修正：**systimer tick 在这个构建里是工作的**（handler 进过、29 个 tick、
+CLIC 行 CPU 读回正常），`tick self-check: 0` 只是那次窗口里没赶上/被吞。
+真正的失败仍是 `0x4ff6c000` 取指。
+
+**PMP 消融**：把整个配置换成一条覆盖 4 GiB 的 NAPOT RWX（L=0）后，**仍然失败**
+（而且更早停住，连 `tick self-check` 都没打出来）。所以初步看**不是 PMP 单独
+能解释**的，需要把消融重做一次并配合同一套内存快照（不能再用 kprintf 当信道），
+同时确认消融本身没引入新问题。
+
+下一步（一次启动、全走内存快照）：
+1. `stage` 计数覆盖 `process_start_shell()` 全程（进函数 / 加载完 / apply_protection /
+   进用户前）；
+2. 快照里放 `pmpcfg0..3`、`pmpaddr0..3<<2`、实现条数与粒度探测结果、
+   `[__app_base, +16)`、`[0x4ff6c000, +16)`；
+3. 先原始 PMP、再 4 GiB NAPOT 消融，两趟对比 `stage` 与 `mcause/mepc/mtval`；
+4. 长期修法：PMP 区间从链接符号（`_app_start/_app_end` 一类 `PROVIDE`）推导，
+   不要再把范围写死在 `plat_board_task_protect()` 里。
