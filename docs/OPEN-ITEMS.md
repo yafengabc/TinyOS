@@ -1973,3 +1973,22 @@ JTAG 环里写端第一次 `write()` 返回 `-1`（EPIPE，管道 `readers==0`）：
 `exec(读端)`，两句话之间现在真的会被 tick 抢占，写端先跑起来时读端还不存在。
 本轮不再改测试程序，下一步二选一：把两个 exec 之间的窗口做成不可抢占
 （spawn 后不立即重调度），或让 `piperace` 用 fork+在子进程里 dup2 的写法。
+
+补充（同日，事件环 + JTAG）：
+
+- `piperace 1 1` 的**管道本身是好的**。环里完整记录：写端 exit=1 KiB、
+  读端 exit=1 KiB、两次 `REAP` 都交回父进程 2、管道引用归零后被释放。
+  但父进程在打印 `spawn p0` 之前就卡住了，从没走到 `wait()`。
+- 卡住的地方是**控制台写**：`console_write_some()` 在 sink 满时返回短计数，
+  由用户态 `write_all()` yield 重试；它的"等 250 tick 就丢弃"用的是
+  `plat_ticks()`，所以调度 tick 一停它就永远不放弃，输出永久挂起。
+  而 sink 只在 tick 的 deferred pump 里排空，两者互相等。
+- tick 为什么会停：ROM 的 SPI-flash 读结束时会把 CLIC 定时器行留成
+  `ip=1` 挂起（`0x1fc00100` → `0x1fc00101`），而 `mie` 一直读 0——CLIC
+  是按行 `ie` 门控的，`mie` 不是我们以为的那个开关。`mtimecmp` 重设不足
+  以清掉这个挂起态；直接重写整行（清 ip）在 exec 加载器里会把加载打断
+  （两次都死在 shell 入口 0x4ff6c000）。
+- 所以下一步不是改 `piperace`，而是把 ROM 调用后的 CLIC 行应答做对：
+  先把比较器推到未来再清 ip（或按 CLIC 的 ack 语义处理），并以
+  "tick 在 `ls`/`exec` 之后仍然 1 kHz" 作为验收条件（本次实测 boot 后
+  1008 tick/s，读一次目录后就不再增长）。
