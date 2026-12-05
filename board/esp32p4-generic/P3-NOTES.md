@@ -115,3 +115,27 @@ external programs need **P5** (littlefs on SPI flash), which removes the
   flash 0x2000)
 - `arch/rv32/platform.c` (CLIC mcause normalisation, cache-sync hook)
 - `arch/rv32/start.S` (mcause restore before `mret`)
+
+## P5 attempt: littlefs in SPI flash (blocked)
+
+`fs_backing = flash` + `lfs_offset = 512k` builds (kernel 83 KiB instead of
+377 KiB, user area 0x4FF68000-0x4FFBC000) and the ROM flash API works:
+
+- `esp_rom_spiflash_read/write/erase_sector/config_param` at
+  `0x4FC00158 / 0x4FC00154 / 0x4FC0014C / 0x4FC00168` (esp32p4.rom.ld,
+  ROM eco >= 5).  `plat_flash_init()` sets the 16 MiB chip size (the ROM
+  record defaults to 2 MiB and range-checks against it).
+- The littlefs image flashed at 0x80000 mounts, and exec'd programs load
+  and run (`hello`, `help`, `cat /proc/uptime` all print).
+
+Blocker: after the first U-mode tick following an exec, the machine timer
+stops delivering (`mcause 0x88000007` handled, task switch, then silence).
+`tick_count` stops, so `sleep`/`wait` never wake and the shell stays in
+`wait`.  Not PMP (open map reproduces it), not the cache sync (required for
+the image, removing it gives `illegal instruction`), not the CLIC priority
+(1 and 0xFF), not MPIE, and re-writing `mtimecmp`/the CLIC line does not
+help.  The same kernel/T2 runs on C3/qemu/RP2350.
+
+`board.conf` therefore stays `fs_backing = embedded`; the flash block device
+is in `platform.c` under `#if TOS_HAS_FLASH`, ready to switch on once the
+CLIC post-exec tick is fixed (see OPEN-ITEMS ¡ì38).

@@ -1872,3 +1872,30 @@ warningï¼‰ï¼Œé‡è·‘ CI æœ‰æ—¶è¿‡ï¼›æ¿ä¾§ RV32ï¼ˆPico 2 / ATKï¼‰çš„ acceptã€`pi
 
 ä¸‹æ¬¡åŠ¨ rv32 çš„è°ƒåº¦/ç®¡é“/é€€å‡ºè·¯å¾„æ—¶ä¼˜å…ˆçœ‹ï¼š`process_exit()` å”¤é†’çˆ¶è¿›ç¨‹ã€pipe è¯»ç«¯
 EOFã€UP ä¸Šçš„ `sched_switch`ã€‚è·Ÿè¸ªåœ¨ `#107`ï¼›å¤çŽ°éœ€è¦ CI çš„è´Ÿè½½ï¼ˆæœ¬æœºé¡ºåºè·‘ä¸å‡ºæ¥ï¼‰ã€‚
+
+## 38. ESP32-P4: exec Ö®ºó»úÆ÷¶¨Ê±Æ÷ÖÐ¶ÏÍ£Ö¹£¨2026-12-05£¬P5 ÆÚ¼ä·¢ÏÖ£©
+
+°Ñ littlefs ´ÓÄÚÇ¶ ramdisk ÒÆµ½ SPI flash£¨`fs_backing = flash`£¬
+`lfs_offset = 512k`£©ºó£¬ÄÚºË´Ó 377 KiB Ëõµ½ 82 KiB£¬ÓÃ»§Çø´Ó 48 KiB ÕÇµ½
+Ô¼ 300 KiB£¬Íâ²¿³ÌÐòÄÜ¼ÓÔØ²¢ÔËÐÐ£¨`hello`¡¢`cat /proc/uptime`¡¢`help`
+¶¼ÓÐÊä³ö£©¡£µ«**ÈÎºÎÒ»¸ö exec ³öÀ´µÄ×Ó½ø³Ì¸Õ¿ªÊ¼ÔËÐÐ£¬»úÆ÷¶¨Ê±Æ÷ÖÐ¶Ï¾ÍÍ£**£º
+µÚÒ»¸öÀ´×Ô U Ä£Ê½µÄ tick£¨`mcause = 0x88000007`£©´¦ÀíÍê¡¢·¢ÉúÈÎÎñÇÐ»»Ö®ºó£¬
+CLIC line 7 ²»ÔÙËÍÈëÏÂÒ»´Î tick£»`tick_count` ²»ÔÙÔö³¤£¬`sleep`/`wait`
+ÓÀÔ¶ÐÑ²»À´£¬shell Í£ÔÚ `wait`¡£
+
+ÒÑÅÅ³ý£ºPMP£¨»»³ÉÈ«µØÖ·¿Õ¼ä RWX ÈÔ¸´ÏÖ£©¡¢»º´æÍ¬²½£¨`Cache_WriteBack_Invalidate_All`
+ÊÇ¼ÓÔØºóÈ¡Ö¸ÕýÈ·Ëù±ØÐè£¬È¥µô¾Í `illegal instruction`£©¡¢CLIC ÓÅÏÈ¼¶
+£¨1 ºÍ 0xFF Ò»Ñù£©¡¢`mstatus.MPIE`¡¢tick ÄÚÖØÐÂÐ´ `mtimecmp`/CLIC line¡¢
+Í¨¹ý ROM `esprv_intc_int_set_threshold` ¹éÁã£¨¸Ãµ÷ÓÃÇ©ÃûÎ´È·ÈÏ£¬ÎðÓÃ£©¡£
+Í¬Ñù´úÂëÔÚ QEMU rv32/rv32smp¡¢C3¡¢RP2350 ÉÏ T2 È«¹ý£¬ÎÊÌâÖ»ÔÚ P4 µÄ CLIC¡£
+
+µ±Ç°×´Ì¬£º`board.conf` ÈÔÊÇ `fs_backing = embedded`£¨shell ¿ÉÓÃ£¬ÄÚÖÃÃüÁî
+Õý³££»Íâ²¿³ÌÐòÒò 48 KiB ÓÃ»§Çø±¨ window ²»×ã£©¡£flash ¿éÉè±¸´úÂëÒÑ°´
+`TOS_HAS_FLASH` Ð´ºÃÁôÔÚ `board/esp32p4-generic/platform.c`£¬¸Ä board.conf
+¼´ÆôÓÃ£¬µ«±ØÐëÏÈ½â¾öÕâÒ»Ìõ¡£
+
+ÏÂÒ»²½½¨Òé£º°Ñ tick ´Ó MTIP/CLIC line 7 »»³É SYSTIMER£¨UNIT0 ±È½ÏÆ÷£©¾­
+INTMTX Â·ÓÉµ½ÆÕÍ¨ CLIC line£¬»òÕÒµ½ P4 CLIC ÔÚ U Ä£Ê½ÏÝÚå·µ»Øºó¸´Î»
+in-service ×´Ì¬µÄ¼Ä´æÆ÷/Ë³Ðò£»Ò²¿É¶Ô±È ESP-IDF `esp_timer` ÔÚ P4 ÉÏµÄ
+CLIC ÅäÖÃ¡£ÑéÊÕÒªÔÚ Pico 2 Ö®Ç°µÄ P4 ÉÏÅÜ `sleep 2000`¡¢`cat /proc/uptime`¡¢
+`help` Ö®ºó `uptime` ÈÔÔö³¤¡£

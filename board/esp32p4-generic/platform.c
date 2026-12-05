@@ -9,6 +9,7 @@
  */
 
 #include "platform.h"
+#include "board_config.h"
 #include "board.h"
 #include "console.h"
 #include "string.h"
@@ -237,10 +238,19 @@ void plat_irq_service(uint32_t line)
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 }
 
+#if TOS_HAS_FLASH
+static void plat_flash_init(void);
+#endif
+
 void plat_board_early(void)
 {
     wdt_flashboot_off();
     usj_pad_on();
+#if TOS_HAS_FLASH
+    /* Point the ROM's flash record at the real 16 MiB part before
+     * ramdisk_init() mounts the littlefs partition. */
+    plat_flash_init();
+#endif
     /* No timer/CLIC driver yet: keep every interrupt source masked so the
      * ROM's leftover enables cannot arrive as an unknown cause. */
     __asm__ volatile("csrw mie, zero");
@@ -306,6 +316,143 @@ int plat_board_task_protect(const plat_seg_t *segs, int n)
     return 1;
 }
 
+#if TOS_HAS_FLASH
+/* ---- SPI flash block device (P5) ------------------------------------
+ *
+ * Board facts: ESP32-P4, 16 MiB flash, littlefs at the shared 0x80000
+ * offset.  The ROM's second-stage loader already probed the part, so the
+ * legacy ROM entry points are usable (esp32p4.rom.ld, ROM eco >= 5):
+ *   esp_rom_spiflash_read(addr, dest, len)     0x4FC00158
+ *   esp_rom_spiflash_write(addr, src, len)     0x4FC00154
+ *   esp_rom_spiflash_erase_sector(sector)      0x4FC0014C
+ *   esp_rom_spiflash_config_param(...)         0x4FC00168
+ * Addresses are byte offsets from the flash base; the ROM wants word-aligned
+ * buffers and returns 0 on success.  The ROM's chip-size record says 2 MiB
+ * after boot and its calls range-check against it, so tell it the real 16 MiB
+ * before the first call (plat_flash_init, from plat_board_early).
+ */
+#define ROM_FLASH_READ          0x4FC00158u
+#define ROM_FLASH_WRITE         0x4FC00154u
+#define ROM_FLASH_ERASE_SECTOR  0x4FC0014Cu
+#define ROM_FLASH_CONFIG_PARAM  0x4FC00168u
+
+#define P4_FLASH_BYTES    (16u * 1024u * 1024u)
+#define P4_FLASH_BLOCK    0x10000u
+#define P4_FLASH_SECTOR   0x1000u
+#define P4_FLASH_PAGE     0x100u
+
+typedef int (*rom_flash_read_t)(uint32_t addr, uint32_t *dest, int len);
+typedef int (*rom_flash_write_t)(uint32_t addr, const uint32_t *src, int len);
+typedef int (*rom_flash_erase_t)(uint32_t sector);
+
+static rom_flash_read_t  rom_flash_read  = (rom_flash_read_t)ROM_FLASH_READ;
+static rom_flash_write_t rom_flash_write = (rom_flash_write_t)ROM_FLASH_WRITE;
+static rom_flash_erase_t rom_flash_erase = (rom_flash_erase_t)ROM_FLASH_ERASE_SECTOR;
+
+static uint32_t flash_irq_off(void)
+{
+    uint32_t m;
+
+    __asm__ volatile("csrr %0, mstatus" : "=r"(m));
+    plat_irq_disable();
+    return m & 8u;
+}
+
+static void flash_irq_restore(uint32_t mie)
+{
+    if (mie)
+        plat_irq_enable();
+}
+
+/* One word-aligned staging sector, shared by reads and writes (littlefs
+ * reaches the block device under fs_lock, so they never overlap). */
+static uint32_t g_flash_stage[512 / 4];
+
+static void plat_flash_init(void)
+{
+    ((int (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))
+        ROM_FLASH_CONFIG_PARAM)(0, P4_FLASH_BYTES, P4_FLASH_BLOCK,
+                               P4_FLASH_SECTOR, P4_FLASH_PAGE, 0xFFFFu);
+}
+
+int plat_block_read(uint32_t lba, uint32_t count, void *buf)
+{
+    uint8_t *dst = buf;
+    uint32_t addr = lba * 512u;
+
+    for (; count > 0; count--, addr += 512u, dst += 512u) {
+        if (((uint32_t)dst & 3u) == 0) {
+            if (rom_flash_read(addr, (uint32_t *)dst, 512) != 0)
+                return -1;
+        } else {
+            uint32_t i;
+            if (rom_flash_read(addr, g_flash_stage, 512) != 0)
+                return -1;
+            for (i = 0; i < 512 / 4; i++)
+                ((uint32_t *)dst)[i] = g_flash_stage[i];
+        }
+    }
+    return 0;
+}
+
+int plat_block_write(uint32_t lba, uint32_t count, const void *buf)
+{
+    const uint8_t *src = buf;
+    uint32_t addr = lba * 512u;
+    uint32_t mie = flash_irq_off();
+    int rc = 0;
+
+    for (; count > 0; count--, addr += 512u, src += 512u) {
+        if (((uint32_t)src & 3u) == 0) {
+            if (rom_flash_write(addr, (const uint32_t *)src, 512) != 0) {
+                rc = -1;
+                break;
+            }
+        } else {
+            uint32_t i;
+            for (i = 0; i < 512 / 4; i++)
+                g_flash_stage[i] = ((const uint32_t *)src)[i];
+            if (rom_flash_write(addr, g_flash_stage, 512) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+    flash_irq_restore(mie);
+    return rc;
+}
+
+int plat_block_erase(uint32_t lba, uint32_t count)
+{
+    uint32_t first = (lba * 512u) / P4_FLASH_SECTOR;
+    uint32_t last = (lba * 512u + count * 512u - 1) / P4_FLASH_SECTOR;
+    uint32_t mie = flash_irq_off();
+    int rc = 0;
+
+    for (; first <= last; first++)
+        if (rom_flash_erase(first) != 0) {
+            rc = -1;
+            break;
+        }
+    flash_irq_restore(mie);
+    return rc;
+}
+
+uint32_t plat_block_size(void)
+{
+    return 512;
+}
+
+uint32_t plat_block_count(void)
+{
+    return plat_lfs_blocks() * 8u;
+}
+
+uint32_t plat_flash_detected_bytes(void)
+{
+    return P4_FLASH_BYTES;
+}
+#else
 int plat_block_read(uint32_t lba, uint32_t count, void *buf)
 {
     uint32_t off = lba * 512u;
@@ -351,3 +498,5 @@ uint32_t plat_block_count(void)
 }
 
 uint32_t plat_flash_detected_bytes(void) { return 0; }
+#endif
+
