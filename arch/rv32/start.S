@@ -462,6 +462,21 @@ rv32_enter_user:
     or      t1, t1, t2              /* MPP -> mcause[29:28] */
     li      t3, 0x08000000          /* MPIE */
     or      t1, t1, t3
+    /* mcause[23:16] is the CLIC's saved interrupt level (MPIL): mret pops
+     * back to it.  The copy in the frame belongs to the trap that saved it,
+     * and the scheduler often resumes a *different* task's frame, so
+     * writing that one pops to a level this trap never pushed.  After a
+     * multi-process run the level could end up above the timer's and no
+     * tick arrived at all (OPEN-ITEMS 40).  Keep the live value: the
+     * hardware pushed it when this trap was taken, and mret must undo
+     * exactly one push.  Bits 23:16 are zero on the C3/qemu, so the write
+     * is a no-op there. */
+    li      t3, 0x00ff0000
+    csrr    t4, mcause
+    and     t4, t4, t3
+    not     t3, t3
+    and     t1, t1, t3
+    or      t1, t1, t4
     sw      t1, 136(sp)
 
     lw      x1,    4(sp)
