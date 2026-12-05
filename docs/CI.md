@@ -117,7 +117,8 @@ TinyOS。
   （`#107`），重跑也不一定过；本地 T2 仍按 `docs/TESTING.md` §4.1 跑
   `tostest smoke -target rv32`。`rv32smp` 那一条另外跑 `python3 scripts/rvm-cover.py`
   （脚本工具链三条链，宿主执行）。**打 tag 时 `release` 依赖它**——内核起不来的提交
-  不会发出镜像。
+  不会发出镜像。`rv32smp` 也会受宿主负载影响：2026-12-05 出现过 `ps` / `piperace`
+  之后提示符超时、重跑即过的两次；只有同一命令连续失败才按回归处理。
 - `mklfs` 是构建期 host 工具，由同一个 clang 编译。
 - 官方镜像里的用户程序使用 clang 构建；`toscc`（goc32） 是独立的用户态 C 编译器（自带汇
   编器和链接器，不依赖 clang），不在这个默认构建链路里。
