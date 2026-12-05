@@ -1295,6 +1295,16 @@ func (b *Builder) buildKernel() error {
 		// boot_trace instead of needing two knobs that can drift apart.
 		fmt.Sprintf("-DTOS_DIAG=%d", boolInt(b.BootTrace)),
 	)
+	// Does the board have a screen at all?  `peripherals` is the authoritative
+	// statement, and it is not the same question as TOS_PANEL: the panel switch
+	// decides whether the console is mirrored onto a screen the board *has*,
+	// while this one says whether a display exists to register.  A board with
+	// no lcd (esp32c3-generic, the Picos) still compiles hwdev.c for its leds
+	// and keys, and the framebuffer state there is 512 bytes of fb_line plus a
+	// cursor nobody can reach - /dev/fb0 never registers because
+	// plat_display_count() is 0.
+	display := b.BoardConfig != nil && b.BoardConfig.Peripherals["lcd"]
+	featDefs = append(featDefs, fmt.Sprintf("-DTOS_DISPLAY=%d", boolInt(display)))
 	if b.FSReadOnly {
 		featDefs = append(featDefs, "-DTOS_LFS_RO")
 	}

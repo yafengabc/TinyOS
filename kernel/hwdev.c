@@ -8,6 +8,15 @@
 #define TOS_DEVNODES 1
 #endif
 
+/* Whether this board has a screen, from its `peripherals` list.  Distinct from
+ * TOS_PANEL, which only says the console is mirrored onto it: a board with an
+ * lcd and panel = off still owns /dev/lcd0, /dev/screen and /dev/fb0 for user
+ * programs.  Defaults to 0 because the boards without an lcd are the ones that
+ * would otherwise pay for fb_line[] and the framebuffer cursor for nothing. */
+#ifndef TOS_DISPLAY
+#define TOS_DISPLAY 0
+#endif
+
 #if TOS_DEVNODES
 
 /* The device classes, with the board behind them.
@@ -20,8 +29,10 @@
 
 /* The panel-side renderers live next to the table they draw, further down;
  * the ioctl that triggers them is above. */
+#if TOS_DISPLAY
 static const char *class_short(uint8_t cls);
 static void draw_devs(void);
+#endif
 
 /* ---- weak defaults ---------------------------------------------------- */
 
@@ -144,7 +155,9 @@ static int parse_bool(const char *s, uint32_t len, int *out)
 #define MAX_CLASS_DEVS 8
 static int led_idx[MAX_CLASS_DEVS];
 static int key_idx[MAX_CLASS_DEVS];
+#if TOS_DISPLAY
 static int lcd_idx[MAX_CLASS_DEVS];
+#endif
 
 static int led_dev_read(void *priv, uint32_t off, void *buf, uint32_t len)
 {
@@ -237,6 +250,8 @@ static const struct dev_ops key_ops = {
 };
 
 /* ---- display: a character device that draws text ---------------------- */
+
+#if TOS_DISPLAY
 
 static int lcd_dev_read(void *priv, uint32_t off, void *buf, uint32_t len)
 {
@@ -400,6 +415,8 @@ static const struct dev_ops fb_ops = {
     .ioctl = fb_dev_ioctl,
 };
 
+#endif /* TOS_DISPLAY: no screen, no character device, no framebuffer */
+
 /* ---- /proc/dev: the board's own description --------------------------- */
 
 /* Left-justified append: text first, then spaces up to `width`.  A device
@@ -450,6 +467,7 @@ static const char *class_name(uint8_t cls)
 
 /* Five letters or fewer: the panel has 40 columns and eleven devices to
  * fit, so the long names exist only in /proc/dev. */
+#if TOS_DISPLAY
 static const char *class_short(uint8_t cls)
 {
     switch (cls) {
@@ -476,6 +494,7 @@ static const char *class_short(uint8_t cls)
     default:              return "?";
     }
 }
+#endif /* TOS_DISPLAY */
 
 static int dev_list_read(void *priv, uint32_t off, void *buf, uint32_t len)
 {
@@ -542,6 +561,7 @@ static int dev_list_read(void *priv, uint32_t off, void *buf, uint32_t len)
  * here, next to the data, instead of being re-derived by a user program
  * that would have to parse the long one.  Detail is truncated, not
  * reflowed - one device per row is the whole point. */
+#if TOS_DISPLAY
 static void draw_devs(void)
 {
     const board_dev_t *devs;
@@ -590,6 +610,7 @@ static void draw_devs(void)
         screen_putc('\n');
     }
 }
+#endif /* TOS_DISPLAY */
 
 static const struct dev_ops dev_list_ops = {
     .read = dev_list_read,
@@ -602,7 +623,10 @@ static int g_init_done;
 void hwdev_init(void)
 {
     const board_dev_t *devs;
-    int count = 0, nl = 0, nk = 0, nd = 0;
+    int count = 0, nl = 0, nk = 0;
+#if TOS_DISPLAY
+    int nd = 0;
+#endif
     char name[16];
 
     if (g_init_done)
@@ -630,6 +654,7 @@ void hwdev_init(void)
             nk++;
             break;
         case TOS_DEV_DISPLAY:
+#if TOS_DISPLAY
             if (nd >= MAX_CLASS_DEVS)
                 break;
             lcd_idx[nd] = nd;
@@ -643,6 +668,7 @@ void hwdev_init(void)
                 devfs_register("dev/fb0", &fb_ops, &fb_idx[0]);
             }
             nd++;
+#endif
             break;
         default:
             break;          /* described in /proc/dev, no node of its own */
