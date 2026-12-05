@@ -1,6 +1,6 @@
 # 2026-12-05 ESP32-P4：CLIC 返回窗口 + ROM 清掉 tick（管道打通）
 
-commit: 6c7d6b5
+commit: 964722a
 change:
   - `arch/rv32/start.S`：`.Lrestore` 的特权判定与 `mstatus`/`mcause` 写入挪到
     寄存器恢复之后、`mret` 之前；按被中断的 `sp` 决定 U/M
