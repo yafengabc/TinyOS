@@ -500,6 +500,8 @@ void plat_frame_set_arg(regs_t *frame, uint32_t arg)
     frame->a0 = arg;
 }
 
+void plat_cache_sync_user(void);
+
 void plat_prepare_user_frame(regs_t *frame, uint32_t entry, uint32_t sp)
 {
     memset(frame, 0, sizeof(*frame));
@@ -508,6 +510,10 @@ void plat_prepare_user_frame(regs_t *frame, uint32_t entry, uint32_t sp)
     /* Return to U-mode with interrupts "enabled" (MPIE), so mret leaves
        the machine in the same state a fresh trap from user code finds. */
     frame->mstatus = RV_MSTATUS_MPP_U | RV_MSTATUS_MPIE;
+    /* The loader just wrote this image into its window.  Make those stores
+     * visible to the instruction fetch before the program runs (no-op where
+     * the caches are coherent). */
+    plat_cache_sync_user();
 }
 
 /* RV32 syscall convention: a7 = number, a0/a1/a2 = arguments, a0 = result. */

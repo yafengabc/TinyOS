@@ -267,6 +267,12 @@ void plat_cache_sync_user(void)
      * loader's stores and before the first fetch. */
     ((void (*)(void))0x4FC0041Cu)();   /* Cache_WriteBack_Invalidate_All */
     ((void (*)(void))0x4FC00404u)();   /* Cache_Invalidate_All */
+    /* The ROM cache routines disturb the timer path: after the first exec
+     * tick_count froze, the CLIC line was enabled with ip=0 and mtimecmp was
+     * in the past (JTAG mailbox).  Re-arm the comparator and the source
+     * after the cache work so the next tick still arrives. */
+    mtimecmp_write(mtime_read() + tick_reload);
+    __asm__ volatile("csrs mie, %0" : : "r"(1u << 7));
 }
 
 void plat_shutdown(void)

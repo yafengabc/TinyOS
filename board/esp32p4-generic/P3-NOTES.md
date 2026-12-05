@@ -1,8 +1,9 @@
 # ESP32-P4 P3 working notes
 
-State: **the kernel boots to an interactive shell.**  1 kHz tick from the
-machine timer, polled console input over USB-Serial/JTAG, process switch on
-a finished console line.  Built-ins run end to end (`echo hi`, `pwd`).
+State: **the kernel boots to an interactive shell with the filesystem on SPI
+flash.**  1 kHz tick from the machine timer, polled console input over
+USB-Serial/JTAG, process switch on a finished console line, and exec'd
+programs (ls/cat/help/sleep) run in real U-mode.
 
 ## Boot
 
@@ -10,6 +11,8 @@ a finished console line.  Built-ins run end to end (`echo hi`, `pwd`).
 go run ./cmd/tos build -target esp32p4-generic
 esptool --port COM9 --before default-reset --after hard-reset write-flash \
   0x2000 build/tinyos-esp32p4-generic.bin
+esptool --port COM9 --before default-reset --after no-reset write-flash \
+  0x80000 build/tinyos-ramdisk-esp32p4-generic.bin
 python board/esp32p4-generic/probe/read.py COM9 5
 ```
 
@@ -17,24 +20,24 @@ python board/esp32p4-generic/probe/read.py COM9 5
 p4 timer: mtime=... reload=200000 clic7=1fc00100
 TinyOS - a tiny multi-platform operating system
 kernel heap: 48 KiB arena
-tick self-check: 9 tick(s) after boot
+tick self-check: 11 tick(s) after boot
 starting /bin/sh ...
 
 TinyOS shell (pid 1). Type 'help' for commands.
-tos> echo hi
-hi
-tos> pwd
-/
+tos> sleep 2000
+tos> cat /proc/uptime
+2.414
 tos>
 ```
 
 - Image at flash 0x2000 (chip id 0x12, 16 MB/80 MHz), three segments into
-  IRAM at 0x4FF40000; `__app_base=0x4FFB0000`.
+  IRAM at 0x4FF40000; `__app_base=0x4FF68000` (flash FS enabled: the kernel
+  is 83 KiB instead of 377 KiB, so the user area is ~300 KiB).
 - Console: USB-Serial/JTAG pad-only (B-5a probe), RX polled from the tick.
 - Watchdogs: TIMG0 flashboot, LP_WDT (`0x50116000`, config0 bit31/bit12),
   SuperWDT auto-feed (`swd_config` bit18).
-- FS: embedded ramdisk, 576 sectors (288 KiB); heap 48 KiB.
-- Board window: 16 KiB grain, 8 KiB stack, 4 KiB guard, 16 KiB stack area.
+- FS: littlefs in SPI flash at 0x80000 (16 MiB part, grown to the partition
+  on mount); heap 48 KiB.
 
 ## Tick: machine timer, not TIMG0
 
@@ -56,24 +59,30 @@ The ROM leaves the USB-Serial/JTAG packet interrupts enabled, routed
 through INTMTX/CLIC.  With no ack handler the first packet latched and
 re-entered the trap for ever (keystrokes echoed, no task made progress).
 `plat_console_init()` now masks every USJ interrupt (`INT_ENA = 0`) and
-drops the latches; RX is polled from the tick, which is enough for one
-64-byte packet and the hardware NAK of the next OUT token.
+drops the latches; RX is polled from the tick.
 
-## Fixed: `mret` after a wake stayed in M-mode (CLIC mcause)
+## Fixed: mret used mcause.MPP, so tasks ran privileged
 
-The shell accepted input and echoed it, but no command ran: the resumed
-task never executed one instruction after `mret`, and the timer stopped.
-Root cause: the P4 CLIC restores part of the trap state from **mcause** on
-`mret`.  A tick that nests inside the idle loop overwrites mcause with the
-tick's value (MPP=M), and the frame we finally resume is the one saved by
-the console read, whose context was U-mode.  `mcause.MPP`/`MPIE` are
-read-only in software (writing 0x12345678 reads back 0x00340678), so the
-only fix is to put the frame's own mcause back before `mret`.
+The shell accepted input and echoed it, but external programs stalled and
+the timer stopped.  JTAG (the USJ's built-in JTAG, `openocd -f
+board/esp32p4-builtin.cfg`) showed the shell's syscall trap as **`ECALL
+from M-mode`**: user tasks were running in M-mode all along.
 
-`arch/rv32/start.S` `.Lrestore` now does `csrw mcause, frame->mcause`
-(the word was already saved at offset 136).  Plain RISC-V ignores mcause
-on `mret`, so the C3 and qemu-virt are unchanged.  Proof: with the restore,
-`echo hi` prints `hi`, `pwd` prints `/`, and the prompt returns.
+The P4 CLIC takes the `mret` return privilege from **mcause.MPP (bits
+29:28)**, not from `mstatus.MPP`.  A task woken from the M-mode idle loop
+therefore kept the M bit, and a tick taken in M-mode never returned as the
+U-mode interrupt the scheduler expected.
+
+Fix in `arch/rv32/start.S` `.Lrestore`: copy the frame's `mstatus.MPP` into
+`mcause.MPP` and set `MPIE` before `mret`.  Plain RISC-V ignores mcause on
+mret, so the C3 and qemu-virt are unchanged.  After it, every syscall
+traces as `ECALL_U`.
+
+Two more P4 items were needed across exec: `plat_prepare_user_frame()`
+flushes the caches after the loader writes the image (otherwise the first
+fetch is stale), and `plat_cache_sync_user()` re-arms `mtimecmp` and
+`mie.MTIE` after the ROM cache calls (the cache routines disturb the timer
+path; JTAG showed `tick_count` frozen, mtimecmp in the past, CLIC ip=0).
 
 ## Fixed earlier: the first user fetch read the previous image from cache
 
@@ -82,28 +91,25 @@ The original symptom was an invariant instruction-access fault at
 were correct.  The cache still held the stock ESP-IDF bootloader from these
 addresses.  Board hook `plat_cache_sync_user()` (ROM
 `Cache_WriteBack_Invalidate_All` `0x4FC0041C` + `Cache_Invalidate_All`
-`0x4FC00404`) is called from `plat_enter_user()` before the first `mret`.
+`0x4FC00404`) is called before the first `mret` and after every exec load.
 
 ## PMP
 
 P4 PMP supports TOR and NAPOT; granularity is **G=5** (`pmpaddr0` readback
 of 0xFFFFFFFF is 0x3FFFFFE0), so TOR boundaries are 128-byte aligned.
 The board hook rounds the whole user region outward and grants RWX for
-bring-up; code RX / data+stack RW comes after the FS is out of SRAM.
+bring-up; code RX / data+stack RW comes after the pipe bug is fixed.
 
-## Limitation: only one user window fits
+## Known limitation: pipelines / piperace
 
-The embedded ramdisk is 288 KiB, so `__kernel_end` leaves a 48 KiB user
-area (`0x4FFB0000-0x4FFBC000`).  The shell's window is 16 KiB, the stack
-area 16 KiB and the allocator keeps one 16 KiB stack-area step free, so
-`exec` of a second program fails with
-`needs a 16 KiB window, the largest free block is 0 KiB`.  Built-ins work;
-external programs need **P5** (littlefs on SPI flash), which removes the
-288 KiB blob from SRAM and grows the user area by that much.
+`A | B` and `piperace` still hang: `tick_count` freezes and the core spins
+in the kernel (M-mode) around `0x4ff4d014`, so the second child / pipeline
+path has its own bug (OPEN-ITEMS ยง39).  Single exec (`ls`, `cat`, `help`,
+`sleep`, `hello`) works.
 
 ## Next
 
-1. P5: SPI flash + littlefs, drop the embedded ramdisk, re-run the shell.
+1. Fix the pipeline/piperace hang (ยง39).
 2. PMP split (code RX, data/stack RW).
 3. P3 acceptance card; then `accept.py` (P6).
 
@@ -113,29 +119,6 @@ external programs need **P5** (littlefs on SPI flash), which removes the
 - `board/esp32p4-generic/{board.conf,layout.c,kernel.ld,platform.c}`
 - `internal/build/{espimage.go,build.go}` (chip id 0x12, flat packer,
   flash 0x2000)
-- `arch/rv32/platform.c` (CLIC mcause normalisation, cache-sync hook)
-- `arch/rv32/start.S` (mcause restore before `mret`)
-
-## P5 attempt: littlefs in SPI flash (blocked)
-
-`fs_backing = flash` + `lfs_offset = 512k` builds (kernel 83 KiB instead of
-377 KiB, user area 0x4FF68000-0x4FFBC000) and the ROM flash API works:
-
-- `esp_rom_spiflash_read/write/erase_sector/config_param` at
-  `0x4FC00158 / 0x4FC00154 / 0x4FC0014C / 0x4FC00168` (esp32p4.rom.ld,
-  ROM eco >= 5).  `plat_flash_init()` sets the 16 MiB chip size (the ROM
-  record defaults to 2 MiB and range-checks against it).
-- The littlefs image flashed at 0x80000 mounts, and exec'd programs load
-  and run (`hello`, `help`, `cat /proc/uptime` all print).
-
-Blocker: after the first U-mode tick following an exec, the machine timer
-stops delivering (`mcause 0x88000007` handled, task switch, then silence).
-`tick_count` stops, so `sleep`/`wait` never wake and the shell stays in
-`wait`.  Not PMP (open map reproduces it), not the cache sync (required for
-the image, removing it gives `illegal instruction`), not the CLIC priority
-(1 and 0xFF), not MPIE, and re-writing `mtimecmp`/the CLIC line does not
-help.  The same kernel/T2 runs on C3/qemu/RP2350.
-
-`board.conf` therefore stays `fs_backing = embedded`; the flash block device
-is in `platform.c` under `#if TOS_HAS_FLASH`, ready to switch on once the
-CLIC post-exec tick is fixed (see OPEN-ITEMS ก์38).
+- `arch/rv32/platform.c` (CLIC mcause normalisation, cache-sync hook,
+  exec cache flush)
+- `arch/rv32/start.S` (mcause.MPP sync before `mret`)

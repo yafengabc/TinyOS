@@ -1899,3 +1899,24 @@ INTMTX 路由到普通 CLIC line，或找到 P4 CLIC 在 U 模式陷阱返回后复位
 in-service 状态的寄存器/顺序；也可对比 ESP-IDF `esp_timer` 在 P4 上的
 CLIC 配置。验收要在 Pico 2 之前的 P4 上跑 `sleep 2000`、`cat /proc/uptime`、
 `help` 之后 `uptime` 仍增长。
+
+
+**已修复（2026-12-05）**：用内置 USB-JTAG（`openocd -f board/esp32p4-builtin.cfg`）
+halt 后看到 shell 的 `ecall` 是 **ECALL from M-mode**——用户任务根本没在 U 模式。
+P4 CLIC 的 `mret` 从 **`mcause.MPP`（bit 29:28）**取返回特权级，不看
+`mstatus.MPP`；从 idle（M 模式）唤醒的任务因此一直带着 M 位。修复：`.Lrestore`
+在 `mret` 前把 frame 的 `mstatus.MPP` 拷进 `mcause.MPP` 并置 `MPIE`（普通
+RISC-V 忽略 mcause，C3/qemu 不受影响）。另外 exec 后必须刷 cache，且
+ROM cache 调用之后要重装 `mtimecmp` 和 `mie.MTIE`，否则 tick 停在 exec 那一刻
+（JTAG 邮箱：tick_count 冻结、mtimecmp 已过期、CLIC ip=0）。
+
+验收：`sleep 2000` 后 `cat /proc/uptime` 返回 2.414，`help`、`ls /bin` 正常，
+提示符返回；T0/T2 3/3。P5 的 `fs_backing = flash` 已启用。
+
+## 39. ESP32-P4: 管道 / piperace 挂起（2026-12-05）
+
+`A | B` 和 `piperace` 在 P4 上挂起：shell 不回提示符，JTAG 看到 `tick_count`
+冻结、核心在 M 模式内核里空转（约 0x4ff4d014）。单进程 exec（`cat`、`help`、
+`ls`、`sleep`）正常。下一步：抓第二个子进程 exec/pipe 前后的
+`tick_count`、`mstatus`、`ra` 和两个窗口的分配情况；怀疑第二次 exec 的
+cache 同步或 pipe 读端阻塞路径。

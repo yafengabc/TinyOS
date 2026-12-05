@@ -433,6 +433,25 @@ rv32_enter_user:
     sw      t0, 8(sp)
 
 .Lrestore_regs:
+    /* The P4's CLIC takes the return privilege from mcause.MPP, not from
+     * mstatus.MPP: a frame resumed from a trap that interrupted M-mode keeps
+     * the M bit even when its own mstatus says U, and the task then runs
+     * privileged.  Copy mstatus.MPP into mcause.MPP (and keep MPIE set) so
+     * the return lands in the mode the frame was saved in.  Plain RISC-V
+     * ignores mcause on mret.  Runs before any GPR is restored. */
+    lw      t0,  132(sp)            /* frame mstatus */
+    lw      t1,  136(sp)            /* frame mcause  */
+    srli    t2, t0, 11
+    andi    t2, t2, 3
+    slli    t2, t2, 28              /* MPP -> mcause[29:28] */
+    li      t3, 0x30000000
+    not     t3, t3
+    and     t1, t1, t3
+    or      t1, t1, t2
+    li      t3, 0x08000000          /* MPIE */
+    or      t1, t1, t3
+    csrw    mcause, t1
+
     lw      x1,    4(sp)
     lw      x3,   12(sp)
     lw      x4,   16(sp)
@@ -462,13 +481,6 @@ rv32_enter_user:
     lw      x29, 116(sp)
     lw      x30, 120(sp)
     lw      x31, 124(sp)
-    /* The P4's CLIC restores part of the trap state from mcause on mret.
-     * A tick that nested inside another trap overwrites it, and the frame
-     * we are resuming carries the cause of the trap it was saved in; put
-     * that one back so a switch to user mode from the idle loop returns to
-     * user mode.  Plain RISC-V ignores mcause here. */
-    lw      t0,  136(sp)
-    csrw    mcause, t0
     lw      x5,   20(sp)
     lw      sp,    8(sp)
     mret
