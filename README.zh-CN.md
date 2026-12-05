@@ -11,8 +11,8 @@
 
 内核用 **C 与汇编**写成，一套内核 + 一套用户态覆盖 **18 个构建目标**——
 从 264 KiB RAM 的 Cortex-M0+ 到 QEMU 与 PC。程序跑在**用户态**
-（x86 ring 3 / RISC-V U-mode / ARM Thread+PSP），每个任务有自己的**窗口**，
-崩溃只带走自己。
+（x86 ring 3 / RISC-V U-mode / ARM Thread+PSP），每个进程有自己的**数据窗**、
+每个线程有自己的**栈窗**，崩溃只带走自己。
 
 它不是 Linux 克隆，是一套完整可读的系统：调度器、无 MMU 的内存保护、文件系统、
 shell、驱动，以及用 Go 写的构建/测试工具链——小到可以通读。
@@ -36,16 +36,18 @@ shell、驱动，以及用 Go 写的构建/测试工具链——小到可以通�
 
 ### 隔离：没有 MMU 也有真实边界
 
-| 端口 | 机制 | 粒度 |
-|---|---|---|
-| ESP32-C3（RV32IMC） | **PMP TOR**，5 条 + 1 条 trap 向量 | 4 KiB |
-| RP2350 Hazard3 | **PMP NAPOT** | 4 KiB |
-| RP2350 Cortex-M33 | **PMSAv8 MPU** | 4 KiB |
-| RP2040 Cortex-M0+ | 软件栈哨兵（无 MPU） | 4 KiB |
-| x86 | 特权级，无分页 | 64 KiB |
+| 端口 | 机制 | 数据窗粒度 | 栈区 |
+|---|---|---|---|
+| ESP32-C3（RV32IMC） | **PMP TOR**，5 条 + 1 条 trap 向量 | 4 KiB | 16 KiB 初始 |
+| RP2350 Hazard3 | **PMP NAPOT** | 4 KiB | 16 KiB 初始 |
+| RP2350 Cortex-M33 | **PMSAv8 MPU** | 4 KiB | 16 KiB 初始 |
+| RP2040 Cortex-M0+ | 软件栈哨兵（无 MPU） | 4 KiB | 16 KiB 初始 |
+| x86 / QEMU virt / mps2 | 特权级，无分页 | 64 KiB | 无栈区（旧路径） |
 
-没有页表、没有 TLB、没有地址转换开销。4 KiB 粒度意味着一个小工具只占 16 KiB。
-C3 任务区 **320 KiB = 80 个 4 KiB grain**。
+没有页表、没有 TLB、没有地址转换开销。4 KiB 粒度意味着一个小工具的数据窗只有几 KiB
+（镜像 + 声明的堆），栈按线程从用户区顶部的**栈区**取。
+C3 任务区 **320 KiB**，其中 **300 KiB / 75 个 4 KiB grain** 给数据窗
+（栈区 16 KiB + 4 KiB 空洞从顶部划走）。
 
 > [!WARNING]
 > **M0+ 与 x86 没有真正的内存隔离**——M0+ 只有栈哨兵，x86 只有特权级，
@@ -99,12 +101,15 @@ clang 产出的代码更小，所以**发布镜像仍用 clang**；`toscc` 是�
 
 单位：字节。`.text`/`.rodata` 在 XIP flash，**不占 SRAM**。
 
-| 目标 | CPU | 核 | `.text` | `.bss` | SRAM 合计 | 任务区 | 窗口数 |
+| 目标 | CPU | 核 | `.text` | `.bss` | SRAM 合计 | 任务区 | 数据窗 grain 数 |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `esp32c3-generic` | RV32IMC | 1 | 59,704 | 47,344 | **48,816** | **320 KiB** | 80 |
-| `rpi-pico` | Cortex-M0+ | 1 | 128,272 | 49,408 | **51,464** | **192 KiB** | 48 |
-| `rpi-pico2-smp` | Cortex-M33 | 2 | 97,196 | 116,752 | **118,500** | **384 KiB** | 96 |
-| `atk-dnr2350am-rv32-smp` | Hazard3 | 2 | 106,424 | 93,664 | **98,544** | **400 KiB** | 100 |
+| `esp32c3-generic` | RV32IMC | 1 | 59,704 | 47,344 | **48,816** | **320 KiB** | 75 |
+| `rpi-pico` | Cortex-M0+ | 1 | 128,272 | 49,408 | **51,464** | **192 KiB** | 43 |
+| `rpi-pico2-smp` | Cortex-M33 | 2 | 97,196 | 116,752 | **118,500** | **384 KiB** | 91 |
+| `atk-dnr2350am-rv32-smp` | Hazard3 | 2 | 106,424 | 93,664 | **98,544** | **400 KiB** | 95 |
+
+> 数据窗 grain 数 = (任务区 − 栈区初始 16 KiB − 4 KiB 空洞) / 4 KiB。
+> **任务区 ≠ 数据窗容量**；栈区按 16 KiB 步进增长时这个数会下降。
 
 C3 板侧 `free`：`kernel 48816 / tasks 327680 / heap 15360 (peak 784) / unused 2144`；
 `/proc/stack` **1.7 KiB of 8 KiB**。
@@ -218,13 +223,16 @@ RP2350 Hazard3 17/17 SMP（2.00×）、PIO 17/17、RP2040 SMP `smpbench` 2.04×�
 > 文件协议是 stop-and-wait（`rx` 先写后 ACK），所以**不丢文件数据**。
 > 不要用"让出式擦除"去修——那会打破 `fs_lock` 的"持锁期间不阻塞"不变式。
 >
-> **C3 上 `deep 6` 必死**：默认栈 4 KiB、窗口只留一步增长。
-> 断言用的是 `deep 3`（4→8 KiB 后存活）。
+> **C3 上 `deep 3`（6 KiB）与 `deep 6`（12 KiB）都会被杀**：默认栈 4 KiB，
+> **没有隐式增长**——栈不会因为 fault 而变大。guard（栈区下沿的 4 KiB 空洞 /
+> 软件哨兵）杀掉任务并打印 `declare TOS_STACK() for the depth you need`。
+> 需要深递归就声明 `TOS_STACK()`（`stk` 验证的就是声明本身）。
 >
 > **RP2350 的 8 KiB 内核栈镜像 `accept33` 仍是 `NOT RUN`**：读数来自 16 KiB 镜像，
 > 按 `AGENTS.md` 不算闭环。改 `kstack` 前必须先在目标板读 `/proc/stack`。
 >
-> **没有 MMU**："保护"指每任务一个窗口，不是虚拟内存。不能 `mmap`、不能 fork COW。
+> **没有 MMU**："保护"指每进程一个数据窗 + 每线程一个栈窗，不是虚拟内存。
+> 不能 `mmap`、不能 fork COW。
 >
 > **没有硬实时**：三级优先级 + 1 ms 时间片，优先级反转无继承机制。
 

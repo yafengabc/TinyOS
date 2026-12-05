@@ -42,17 +42,22 @@
 
 ---
 
-## 2. 任务区与窗口（实测）
+## 2. 任务区、数据窗与栈区（实测）
 
-任务区 = `[__app_base, PLAT_APP_MAX)`，按 `PLAT_APP_GRAIN` 切窗口。
-**任务区是"能同时跑多少程序"的唯一上界**。
+任务区 = `[__app_base, PLAT_APP_MAX)`，按 `PLAT_APP_GRAIN` 切数据窗。
+**任务区是"能同时跑多少程序"的唯一上界，但它不等于数据窗容量**——
+栈区与 4 KiB 空洞从任务区顶部划走一块。
 
-| 目标 | `__app_base` | `PLAT_APP_MAX` | 任务区 | grain | 窗口数 |
-|---|---|---|---:|---:|---:|
-| `esp32c3-generic` | `0x4038c000` | `0x403DC000` | **320 KiB** | 4 KiB | **80** |
-| `rpi-pico2-smp` | `0x20020000` | `0x20080000` | **384 KiB** | 4 KiB | 96 |
-| `rpi-pico` | `0x20010000` | `0x20040000` | **192 KiB** | 4 KiB | 48 |
-| `atk-dnr2350am-rv32-smp` | `0x2001c000` | `0x20080000` | **400 KiB** | 4 KiB | 100 |
+| 目标 | `__app_base` | `PLAT_APP_MAX` | 任务区 | grain | 数据窗可用 | 数据窗 grain 数 |
+|---|---|---|---:|---:|---:|---:|
+| `esp32c3-generic` | `0x4038c000` | `0x403DC000` | **320 KiB** | 4 KiB | **300 KiB** | **75** |
+| `rpi-pico2-smp` | `0x20020000` | `0x20080000` | **384 KiB** | 4 KiB | **364 KiB** | 91 |
+| `rpi-pico` | `0x20010000` | `0x20040000` | **192 KiB** | 4 KiB | **172 KiB** | 43 |
+| `atk-dnr2350am-rv32-smp` | `0x2001c000` | `0x20080000` | **400 KiB** | 4 KiB | **380 KiB** | 95 |
+
+**数据窗可用 = 任务区 − 栈区初始 16 KiB − 4 KiB 空洞**（`win_data_end_locked()`）。
+栈区按 16 KiB 步进增长（位图上限 128 KiB）时这个数会下降；增长被数据窗挡住时
+`stack_area_grow_locked()` 拒绝，栈不够就用 `TOS_STACK()` 声明或换板。
 
 > [!NOTE]
 > 任务区大小随 `__kernel_end` 浮动，**同一块板的不同 ISA 镜像可以不一样**：
@@ -61,13 +66,21 @@
 > 查自己那张镜像的实际值用 `nm build/kernel-<target>.elf | grep __app_base`，
 > 或板侧 `free` 的 `tasks` 行。
 
-**窗口内布局**：镜像在底 → sbrk 在中 → 栈在顶，堆栈之间留一页（4 KiB）空洞。
-`ps` 的 `wink` 列是数据窗，`stk`/`sz` 列是栈窗。
+**布局**：数据窗 = 镜像在底、`sbrk` 往上长；栈窗按线程从用户区顶部的栈区分配；
+两者之间留一个 4 KiB 空洞。`ps` 的 `wink` 列是数据窗，`stk`/`sz` 列是栈窗。
 
 ### 最小窗口成本
 
-`min_win = round_up(stk + guard + PLAT_PAGE_SIZE, grain)`。C3 默认栈 4 KiB +
-guard 4 KiB + 页 4 KiB ≈ **12 KiB**，所以"一个小工具占 16 KiB"是典型值。
+- **有栈区的板**（C3 / RP2040 / RP2350 两个 baseline，即 `PLAT_STACK_AREA != 0`）：
+  数据窗 = `round_up(max(span, raw_size) + heap_ask, grain)`，最小 1 个 grain（4 KiB）。
+  **不含栈、也没有每窗口 guard**——栈从栈区单独申请，空洞取代了 `HEAP_GUARD`。
+- **无栈区的端口**（QEMU virt / mps2、x86）：仍是旧路径
+  `round_up(img + stk + heap_ask + HEAP_GUARD, grain)`。
+
+> [!NOTE]
+> `layout_check()` 里的 `min_win = round_up(stk + guard + PLAT_PAGE_SIZE, grain)`
+> **仍在**，但它是启动期的保守下界检查，不是这些板子的实际窗口成本。
+> 窗口组成的变更见 [`STACK-AREA-DESIGN.md`](STACK-AREA-DESIGN.md)（2026-11-28 原型 2）。
 
 > [!WARNING]
 > **`__app_base` 的对齐粒度与窗口粒度不一致，会吃掉节省。**
@@ -102,9 +115,9 @@ guard 4 KiB + 页 4 KiB ≈ **12 KiB**，所以"一个小工具占 16 KiB"是典
 `pipe()` / `open()` 明确报错，`free` 的 `peak` 说明是哪个分配被拒。
 
 > [!NOTE]
-> `heap.c:23,27` 的注释**已过期**：它写"C3 dropped to 8 KiB"、峰值 768 B / 1,024 B，
-> 而当前 `targets/esp32c3-generic.conf` 是 `heap = 15k`、实测峰值 7.8 KiB。
-> 以 conf 和本文档为准。
+> `heap.c` 的 arena 注释已与 `targets/esp32c3-generic.conf` 对齐（2026-12-05）：
+> C3 是 `heap = 15k`、实测峰值 7.8 KiB。**注释里同时写明了"不要只按峰值定尺寸"**——
+> 15 KiB 是 `__app_base` 的 16 KiB 边界决定的。
 
 ---
 
