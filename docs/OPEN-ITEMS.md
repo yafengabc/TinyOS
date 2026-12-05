@@ -2184,3 +2184,35 @@ p4 systimer: intmap=00000014 clic20=1fc00100
 差的只是 **P4 上 target 装载的确切寄存器/时序**。下一步在 `systimer_struct.h`
 （P4 版）里对一下 `comp_load` / `unit_load` 的实际偏移再改一次即可；
 在此之前板子保持 MTIP 版本（`piperace 1 1` 正常）。
+
+### SYSTIMER 有进展：少的是 CONF bit24
+
+翻 P4 的 `esp_hal_systimer/esp32p4/include/hal/systimer_ll.h` 找到了关键：
+
+```c
+systimer_ll_enable_counter: conf |= 1 << (30 - id)   /* bit30: 启动 UNIT0 */
+systimer_ll_enable_alarm:   conf |= 1 << (24 - id)   /* bit24: 使能 COMP0 闹钟 */
+```
+
+之前 `CONF` 是 `0x46000000`（bit30/29/26 已有），**bit24 一直是 0**，所以比较器
+根本没被使能——这正是 `REAL_TARGET` 恒为 0、`INT_RAW` 不置位的原因。补上后：
+
+```
+p4 systimer: period=16000 v0=360464 v1=384477 op=20000000/20000000 raw=1/1
+p4 systimer: conf=47000000 intmap=00000014 clic20=1fc00100
+tick self-check: 5 tick(s) after boot          <- tick 真的来了
+```
+
+- `raw=1/1`：闹钟按 1 ms 周期反复触发；
+- `tick self-check: 5`：中断经中断矩阵 → CLIC line 20 投递成功；
+- 另外验证了周期模式（`TARGET0_CONF` bit30）在这颗芯片上**只响一次**
+  （`REAL_TARGET` 不再推进），改用"target 模式 + handler 里显式重装"才连续。
+
+剩余卡点：tick 一起来之后 shell 加载失败（`instruction access fault at
+0x4ff6c000`，即 `__app_base` 入口）。把 `p4_timer_reready()` 里的计数器读去掉
+（避免在 exec 加载器里做 100k 次 UPDATE 握手）之后不再崩，但 tick 也不再来
+（`tick self-check: 0`）。所以下一步是让 **exec 加载期间不被打断**（例如加载器
+里临时把 tick 的 CLIC 行关掉，加载完再开），这是和之前 CLINT 版本同一个
+"加载器 vs tick"的老问题。
+
+板子已回退到 MTIP 版本并复验（`piperace 1 1` ok、`ls /bin | wc` 5 46 330）。
