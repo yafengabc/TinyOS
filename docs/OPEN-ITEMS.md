@@ -2159,3 +2159,28 @@ slot  mcause    mpil mie      mstatus
 2. **或者按"截止时间"补偿**：在 trap 入口检查 `mtime >= mtimecmp`，过期就
    补跑 tick。这能让 `tick_count` 和时间保持一致、`piperace 2 8` 不再卡，
    但抢占延迟问题仍在——属于缓解，不是修复。
+
+### SYSTIMER 尝试：计数器正常，但 target 装载不生效
+
+按"内核自检打印"的方式做了一版（`plat_timer_init` 里读计数器、写 target、
+再等 ~1 ms 读 `INT_RAW`），初始化打印：
+
+```
+p4 systimer: period=16000 v0=360305 v1=376319 op=20000000/20000000 raw=0/0
+p4 systimer: intmap=00000014 clic20=1fc00100
+```
+
+- `UNIT0_OP` 回读 `0x20000000`（VALID），`v0 -> v1` 增加 16014 ≈ 1 ms × 16 MHz：
+  **计数器和更新握手都是好的**。
+- target = v0+16000，而 v1 已经越过它，`INT_RAW` 仍是 0。
+- JTAG 读 `SYSTIMER_REAL_TARGET0_LO/HI`（0x74/0x78）**恒为 0**，说明
+  `COMP0_LOAD`（0x50）那次写入并没有把 target 装进比较器。
+- 依次往 0x50/0x54/0x58/0x5C/0x60/0x48/0x64 写 1 都没有让 REAL_TARGET 变化，
+  所以 P4 的装载触发不在这些偏移上（或需要不同的序列，例如先写
+  `UNIT0_LOAD` 启动计数器，再装 target）。
+- `intmap=0x14`、`clic20=0x1fc00100` 都按预期写进去了。
+
+所以 SYSTIMER 这条路的价值是确认的（计数 16 MHz 正确、路由写入生效），
+差的只是 **P4 上 target 装载的确切寄存器/时序**。下一步在 `systimer_struct.h`
+（P4 版）里对一下 `comp_load` / `unit_load` 的实际偏移再改一次即可；
+在此之前板子保持 MTIP 版本（`piperace 1 1` 正常）。
