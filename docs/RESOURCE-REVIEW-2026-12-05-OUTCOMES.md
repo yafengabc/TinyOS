@@ -64,3 +64,26 @@
 
 - ATK 面板（`lcdconsole`/`screen`/`fb`）：维护者暂时无法确认，记 `NOT RUN`，
   跟踪在 #108。
+
+## 附：ARM 侧的 map（评审阶段 D）
+
+`rpi-pico2-smp`（`TOS_KEEP_SYMS=1 TOS_LD_EXTRA=-Map=build/pico2.map`）：
+
+```
+.bss total 133,728
+  61,457  kernel_heap.o       (heap = 60k + 记账)
+  32,768  arm_start.o         (2 x 16 KiB 内核栈)
+  18,654  kernel_process.o    (threads 32 x 192 + procs 16 x 488 + ktask arena 4 KiB + 全局)
+   8,578  kernel_ramdisk.o
+   2,624  kernel_tty.o
+   1,536  kernel_periph.o     (48 + 48 pin 表)
+```
+
+**仍然值得做的一项**：RP2350 的内核栈 16 → 8 KiB。依据是 C3 实测上界 1.7 KiB、
+QEMU arm 2.1、QEMU rv32 1.9，且 RP2040 已经发行 8 KiB；SMP 省 16 KiB、UP 省 8 KiB。
+按评审自己的规矩，**先要一次 Pico 2 / ATK 的 `/proc/stack` 读数**再改
+（板子能跑串口即可，不需要面板）。
+
+其余是产品选择，不建议动：`max_procs = 16`（threads 32）是 Pico 2 的 RAM 许可；
+48 项 pin 表对 30 GPIO + 5 ADC 有 13 项余量（改成 40 只省 256 B）；60 KiB 堆按
+板级实测。
