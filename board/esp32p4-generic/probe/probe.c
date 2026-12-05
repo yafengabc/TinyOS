@@ -65,6 +65,57 @@ static void usj_puts(const char *s)
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
 }
 
+static void usj_puthex(u32 v)
+{
+    usj_puts("0x");
+    for (int i = 28; i >= 0; i -= 4) {
+        u32 d = (v >> i) & 0xfu;
+        usj_putc((char)(d < 10 ? '0' + d : 'a' + d - 10));
+    }
+}
+
+static void usj_putdec(u32 v)
+{
+    u32 div = 1000000000u;
+    int started = 0;
+
+    while (div) {
+        u32 d = 0;
+        while (v >= div) {
+            v -= div;
+            d++;
+        }
+        if (d || started || div == 1) {
+            usj_putc((char)('0' + d));
+            started = 1;
+        }
+        div /= 10u;
+    }
+}
+
+static u32 csr_misa(void)    { u32 v; __asm__ volatile("csrr %0, misa"    : "=r"(v)); return v; }
+static u32 csr_mhartid(void) { u32 v; __asm__ volatile("csrr %0, mhartid" : "=r"(v)); return v; }
+static u32 csr_mvendorid(void){u32 v; __asm__ volatile("csrr %0, mvendorid":"=r"(v)); return v; }
+static u32 csr_marchid(void) { u32 v; __asm__ volatile("csrr %0, marchid" : "=r"(v)); return v; }
+static u32 csr_mimpid(void)  { u32 v; __asm__ volatile("csrr %0, mimpid"  : "=r"(v)); return v; }
+static u32 csr_mcycle(void)  { u32 v; __asm__ volatile("csrr %0, mcycle"  : "=r"(v)); return v; }
+
+/* ROM exports (esp32p4.rom.ld): ets_get_cpu_frequency at 0x4FC00040 and
+ * rtc_get_reset_reason at 0x4FC00018.  Calling them keeps this probe from
+ * guessing the clock and gives the reset-cause code the kernel will have to
+ * reproduce later. */
+static u32 rom_cpu_mhz(void)      { return ((u32 (*)(void))0x4FC00040u)(); }
+static u32 rom_reset_reason(void) { return ((u32 (*)(u32))0x4FC00018u)(0); }
+
+/* misa extension bits are alphabetical: bit 0 = A, bit 8 = I, bit 12 = M. */
+static void usj_put_isa(u32 misa)
+{
+    usj_puts("rv32");
+    for (int b = 0; b < 26; b++)
+        if (misa & (1u << b))
+            usj_putc((char)('a' + b));
+}
+
 void probe_main(void)
 {
     /* The ROM's flash-boot watchdog fires ~1 s after the jump; clear it
@@ -77,6 +128,55 @@ void probe_main(void)
     *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
 
     usj_puts("TinyOS ESP32-P4 B-5a probe: alive\n");
+
+    usj_puts("csr: misa=");
+    usj_puthex(csr_misa());
+    usj_puts(" isa=");
+    usj_put_isa(csr_misa());
+    usj_puts(" hart=");
+    usj_putdec(csr_mhartid());
+    usj_puts("\ncsr: mvendorid=");
+    usj_puthex(csr_mvendorid());
+    usj_puts(" marchid=");
+    usj_puthex(csr_marchid());
+    usj_puts(" mimpid=");
+    usj_puthex(csr_mimpid());
+    usj_puts("\n");
+
+    /* HP_SYS_CLKRST: CPU_SRC_FREQ0 (RO, +0xDC) and CPU_CLK_STATUS0
+     * (RO, +0xE0).  Print raw; the ROM has not run the IDF clock tree yet,
+     * so this is the hand-off frequency, not the 400 MHz maximum. */
+    usj_puts("clk: cpu_src_freq0=");
+    usj_puthex(*reg(0x500E6000u + 0xDCu));
+    usj_puts(" status0=");
+    usj_puthex(*reg(0x500E6000u + 0xE0u));
+    usj_puts("\n");
+
+    usj_puts("rom: cpu_mhz=");
+    usj_putdec(rom_cpu_mhz());
+    usj_puts(" reset_reason=");
+    usj_puthex(rom_reset_reason());
+    usj_puts("\n");
+
+    /* Cross-check the clock register against the cycle counter: sample
+     * CLINT mtime for a fixed window and count mcycle.  The host divides
+     * the deltas; no divide is needed here (rv32 has no hardware divide
+     * and this probe links without libgcc). */
+    {
+        u32 t0 = *reg(0x2000BFF8u);          /* CLINT mtime, low word */
+        u32 c0 = csr_mcycle();
+        u32 t1, c1;
+
+        while ((u32)(*reg(0x2000BFF8u) - t0) < 1000000u)
+            ;
+        t1 = *reg(0x2000BFF8u);
+        c1 = csr_mcycle();
+        usj_puts("perf: dcycle=");
+        usj_putdec(c1 - c0);
+        usj_puts(" dmtime=");
+        usj_putdec(t1 - t0);
+        usj_puts("\n");
+    }
 
     for (;;)
         ;

@@ -12,12 +12,17 @@ before any kernel code is written.
 ESP-ROM:esp32p4-eco7-20260109
 Build:Jan  9 2026
 rst:0x17 (CHIP_USB_UART_RESET),boot:0x8 (SPI_FAST_FLASH_BOOT)
-Core0 Saved PC:0x4ff40082
+Core0 Saved PC:0x4ff40546
 Core1 Saved PC:0x4fc06020
 SPI mode:DIO, clock div:1
-load:0x4ff40000,len:0xa8
+load:0x4ff40000,len:0x6f8
 entry 0x4ff40000
 TinyOS ESP32-P4 B-5a probe: alive
+csr: misa=0x40903127 isa=rv32abcfimnux hart=0
+csr: mvendorid=0x00000612 marchid=0x80000003 mimpid=0x00000001
+clk: cpu_src_freq0=0x00000640 status0=0x0000000a
+rom: cpu_mhz=200 reset_reason=0x00000017
+perf: dcycle=1000013 dmtime=1000013
 ```
 
 - The ROM reads the image at flash **0x2000**, not 0x0 (C3 is 0x0).
@@ -35,6 +40,20 @@ TinyOS ESP32-P4 B-5a probe: alive
   wdtconfig0   +0x48          bit31 wdt_en, bit14 flashboot, bit22 update
   wdtwprotect  +0x64          write 0x50D83AA1, then 0 to lock again
   ```
+
+## P2: CSRs, clock and reset reason
+
+The same probe prints what P3's clock/interrupt code will need:
+
+- `misa=0x40903127` → `rv32abcfimnux`, `mhartid=0`,
+  `mvendorid=0x612`, `marchid=0x80000003`, `mimpid=1`.
+- `HP_SYS_CLKRST.CPU_SRC_FREQ0` (`0x500E60DC`) = `0x640`; the ROM's
+  `ets_get_cpu_frequency()` reports **200 MHz** (`0x640` = 200 MHz at
+  125 kHz per LSB).
+- `rtc_get_reset_reason(0)` = `0x17` for a host-opened USB port
+  (`CORE_USB_UART`); the watchdog case observed earlier is `0x07`.
+- 65 s after opening the port: exactly one `ESP-ROM` and one banner, so
+  clearing TIMG0 is enough to stay up.
 
 ## Build and flash
 
