@@ -22,6 +22,7 @@
 | [`PLATFORM-DESIGN.md`](PLATFORM-DESIGN.md) | 移植契约全貌：trap/用户态入口、PMP/MPU 布局、内存布局 |
 | [`BOARD-ATK-DNRP2350AM.md`](BOARD-ATK-DNRP2350AM.md) | 一个完整板级目录的样板 |
 | [`HW-ACCEPTANCE.md`](HW-ACCEPTANCE.md) | 上机验收清单：把"只构建过"变成可判 PASS/FAIL 的步骤 |
+| [`PORT-ESP32P4-2026-12-05.md`](PORT-ESP32P4-2026-12-05.md) | ESP32-P4 移植的分步计划（B-5a/b/c、验收与止损） |
 | [`RESOURCE-BUDGET.md`](RESOURCE-BUDGET.md) | 新板子该给多少 heap / kstack / max_procs，怎么测 |
 
 ## 我是内核贡献者（改调度、内存、锁、驱动）
