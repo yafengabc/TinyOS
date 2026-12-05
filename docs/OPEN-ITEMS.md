@@ -2393,3 +2393,46 @@ CLIC 行 CPU 读回正常），`tick self-check: 0` 只是那次窗口里没赶上/被吞。
 3. 先原始 PMP、再 4 GiB NAPOT 消融，两趟对比 `stage` 与 `mcause/mepc/mtval`；
 4. 长期修法：PMP 区间从链接符号（`_app_start/_app_end` 一类 `PROVIDE`）推导，
    不要再把范围写死在 `plat_board_task_protect()` 里。
+
+### 重大更正：镜像根本没加载，取指错误是"结果"不是"原因"
+
+用"一次启动出全部证据"的探针（证据全在 `g_ev[]`，JTAG 只读内存）在失败构建里跑了两趟：
+
+**原始 PMP**
+
+```
+stage=4  entry=4ff6c000  sp=4ffbbef0
+mepc=4ff6c000 mcause=08000001 mtval=4ff6c000
+cfg0=20800f00  pa0=4ff6c000  pa1=4ffbc000    <- [4ff6c000,4ffbc000) TOR|RWX
+cfg1=00001d00  pa5=4ff4cb7c  pa4=0           <- 另一条 [0,4ff4cb7c) RWX
+mem = 004c4502 27a12f89 1101a001 cc22ce06
+```
+
+**4 GiB NAPOT RWX 消融（PMP 全开）**
+
+```
+cfg0=2080001f  pa0=fffffffc                 <- 覆盖整个 4 GiB，U 模式可用
+mepc=4ff6c000 mcause=08000001 mtval=4ff6c000   <- 照样失败
+mem = 004c4502 27a12f89 1101a001 cc22ce06       <- 一模一样
+```
+
+两个结论：
+
+1. **不是 PMP**：PMP 全开仍然在同一地址失败。
+2. **入口处的内容不是指令**：opcode 分别是 `0x02 / 0x09 / 0x01 / 0x06`，
+   都不是合法 RISC-V 指令。也就是说**加载器没有把镜像写到 0x4ff6c000**，
+   `instruction access fault` 只是"跳进未加载内存"的结果，不是权限层问题。
+
+所以整条线索要改写成：**systimer 构建里 exec/加载器没写镜像**。MTIP 构建里同一个
+地址是能跑的（`piperace 1 1` 就在这个地址上跑），所以差异一定在加载路径与 tick
+的交互——最可能是 ROM flash 读期间来了 tick（P4 的 flash 访问要求 cache/多核
+静默），读回来的镜像数据被破坏或干脆没写。
+
+下一步（仍然是内存快照信道，不用 kprintf）：
+1. 在 loader 里记：目标地址、请求字节数、实际写的字节数、写完后立刻回读的
+   第一个字（`g_ld[0..7]`）；
+2. 同时记 ROM flash 读的返回码和 tick 计数，看是不是"读期间 tick 进来"；
+3. 加载期间把 tick 的 CLIC 行 `ie` 清零、加载完再开，作为对照跑一次。
+
+长期修法（不变）：PMP 区间从 `_app_start/_app_end` 链接符号推导；且
+"加载器不可被 tick 打断"应该在端口层显式表达，而不是靠运气。
