@@ -86,7 +86,7 @@ features **以及每个值来自哪一层**——"验收过"不能直接搬到�
 没有厂商构建系统**。boot2 stub、ROM 调用表、pad 寄存器、TinyUSB 要求的
 pico-sdk 形状 facade 全部 vendored 在 `third_party/` 与 `board/` 下。
 
-树里唯一的预编译二进制是 256 字节的 RP2040 boot2 和可选的 ESP32-C3 WiFi blob。
+树里唯一的预编译二进制是 252 字节的 RP2040 boot2 和可选的 ESP32-C3 WiFi blob。
 
 ### 树内自带 C 编译器
 
@@ -134,7 +134,7 @@ C3 板侧 `free`：`kernel 48816 / tasks 327680 / heap 15360 (peak 784) / unused
 
 ## 快速上手
 
-**需求：Go 1.22+、`clang`、`ld.lld` 在 `PATH` 上——没有别的。** 没有 SDK 要装。
+**需求：Go 1.21+（`go.mod` 声明的版本；CI 用 `stable`）、`clang`、`ld.lld` 在 `PATH` 上——没有别的。** 没有 SDK 要装。
 
 ```sh
 # 构建任意目标
@@ -246,7 +246,7 @@ kernel/     调度器、进程、tty/console、littlefs glue、devfs、procfs
 arch/       x86 / rv32 / arm 三个移植（trap 入口、用户态、PMP/MPU）
 board/      一板一目录：时钟、控制台、布局、flash
 drivers/    uart, gpio, adc, pwm, spi, i2c, dma, pio, usb, wifi, display
-user/       用户态：sh、40+ 工具、libc（msh 源码冻结；py 不在默认镜像）
+user/       用户态：sh、80+ 程序、libc（msh 源码冻结；py 不在默认镜像）
 cmd/        tos（构建/烧写/打包）与 tostest（QEMU harness）
 internal/   构建系统、镜像打包器、文件系统镜像生成
 goc32/      toscc：树内 C 编译器（无 libLLVM / 无 cgo）

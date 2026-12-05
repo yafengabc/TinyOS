@@ -3,263 +3,220 @@
 [![Build flashable images](https://github.com/yafengabc/TinyOS/actions/workflows/images.yml/badge.svg)](https://github.com/yafengabc/TinyOS/actions/workflows/images.yml)
 [![Latest release](https://img.shields.io/github/v/release/yafengabc/TinyOS)](https://github.com/yafengabc/TinyOS/releases)
 
-**TinyOS 是一款面向资源受限 MCU、以资源占用为第一设计目标的自研嵌入式操作系统。**
-从调度器、任务控制块、内存分配到同步原语，全链路为低资源场景做权衡——
-在可控代价下压低静态 RAM、Flash 与栈峰值。
+**English** | [中文](README.zh-CN.md)
 
-内核用 **C 与汇编**写成，一套内核 + 一套用户态覆盖 **18 个构建目标**——
-从 264 KiB RAM 的 Cortex-M0+ 到 QEMU 与 PC。程序跑在**用户态**
-（x86 ring 3 / RISC-V U-mode / ARM Thread+PSP），每个进程有自己的**数据窗**、
-每个线程有自己的**栈窗**，崩溃只带走自己。
+**TinyOS is a from-scratch embedded operating system for resource-constrained MCUs, built with resource footprint as its first design goal.**
+From the scheduler, task control blocks and memory allocator down to the synchronisation primitives, every layer trades features for a lower static RAM, flash and stack-peak footprint — at a cost that is measured rather than guessed.
 
-它不是 Linux 克隆，是一套完整可读的系统：调度器、无 MMU 的内存保护、文件系统、
-shell、驱动，以及用 Go 写的构建/测试工具链——小到可以通读。
+The kernel is written in **C and assembly**. One kernel plus one user-space tree covers **18 build targets**, from a 264 KiB Cortex-M0+ up to QEMU and a PC. Programs run in **user mode** (x86 ring 3 / RISC-V U-mode / ARM Thread+PSP); each process gets its own **data window** and each thread its own **stack window**, so a crash takes down only itself.
+
+It is not a Linux clone. It is a complete system you can actually read: scheduler, MMU-less memory protection, filesystem, shell, drivers, and a build/test toolchain written in Go — small enough to read end to end.
 
 > [!NOTE]
-> 设计优先级是 **资源 > 性能 > 功能**。为省资源做的每一处让步都写在
-> [`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md) 里，代价与触发条件一并列出。
-> 需要硬实时或 POSIX 兼容请看 [FAQ 的选型一节](docs/FAQ.md#选型)。
+> The design priority is **resources > performance > features**. Every concession made to save resources is written down in [`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md), together with its cost and the condition that triggers it. If you need hard real-time or POSIX compatibility, read the evaluation section of [`docs/FAQ.md`](docs/FAQ.md) first.
 
-## 核心优势
+## Core strengths
 
-### 资源优先：每一条都有实测数字
+### Resources first — every claim has a measurement
 
-| 能力 | 技术结果 | 代价（成对出现） |
+| Capability | What it buys | What it costs |
 |---|---|---|
-| **TCB 静态化** | `threads[]`/`procs[]` 是 `.bss` 定长数组，窗口在静态位图上按 4 KiB 切块——**运行期零堆分配，无 TCB 碎片** | 容量是编译期上界，用满时 `exec` 明确失败 |
-| **单一内核栈** | 每核一条，任务状态就是 `thread_t.saved`。省掉每任务内核栈（8 任务 × 4 KiB = 32 KiB，RP2040 的 12%） | 溢出是**全系统级**故障，不是单任务；所以哨兵在 tick 里查 |
-| **流式加载直写窗口** | `exec` 读 28 B 信封 → 流式解压**直写 `win_base`**，全程不碰内核堆。C3 堆 56 → 15 KiB，任务区 240 → **320 KiB** | 镜像格式唯一（ELF32 PIE + LZ4TOS），无兼容分支 |
-| **编译期彻底裁剪** | 未启用的模块**连同静态缓冲一起**消失：`TOS_DISPLAY` 省 608 B RAM + 1,220 B flash、`panel` 省 960 B + 1,544 B、ktask 池省 1,024 B | 裁剪是编译期的，临时打开要重新构建 |
-| **内核 `-Os`/`-Oz` 按目标实测选** | M33 上 `-O2` 让 pipe 快 54% 但 text +39%；**RV32 上 `-O2` 零收益且 pipe 反而慢 15.8%** → 不采用 | M33 放弃 54% pipe 吞吐换 30% flash |
+| **Static TCBs** | `threads[]` / `procs[]` are fixed-length `.bss` arrays and windows are cut from a static bitmap at 4 KiB — **zero heap allocation at runtime, so no TCB fragmentation** | Capacity is a compile-time bound; when it is full, `exec` fails explicitly instead of degrading silently |
+| **A single kernel stack** | One per core; a task's state *is* `thread_t.saved`. This removes a per-task kernel stack (8 tasks × 4 KiB = 32 KiB, i.e. 12% of RP2040's RAM) | Overflow is a **system-wide** failure, not a per-task one — which is why the sentinel is checked in the tick |
+| **Streaming load straight into the window** | `exec` reads a 28-byte envelope, then stream-decompresses **directly into `win_base`** without ever touching the kernel heap. C3 heap 56 → 15 KiB, task area 240 → **320 KiB** | The image format is the only one there is (ELF32 PIE + LZ4TOS); there is no compatibility branch |
+| **Compile-time trimming** | A module that is not enabled disappears **together with its static buffers**: `TOS_DISPLAY` saves 608 B RAM + 1,220 B flash, `panel` 960 B + 1,544 B, the ktask pool 1,024 B | Trimming happens at build time; turning something on temporarily means rebuilding the image |
+| **Kernel `-Os` / `-Oz` chosen per target by measurement** | On M33, `-O2` makes pipe 54% faster but costs +39% text; on RV32, `-O2` buys **nothing** and pipe is 15.8% *slower* — so it is not used | M33 gives up 54% of pipe throughput to keep 30% of its flash |
 
-### 隔离：没有 MMU 也有真实边界
+### Isolation: real boundaries without an MMU
 
-| 端口 | 机制 | 数据窗粒度 | 栈区 |
+| Port | Mechanism | Data-window granularity | Stack area |
 |---|---|---|---|
-| ESP32-C3（RV32IMC） | **PMP TOR**，5 条 + 1 条 trap 向量 | 4 KiB | 16 KiB 初始 |
-| RP2350 Hazard3 | **PMP NAPOT** | 4 KiB | 16 KiB 初始 |
-| RP2350 Cortex-M33 | **PMSAv8 MPU** | 4 KiB | 16 KiB 初始 |
-| RP2040 Cortex-M0+ | 软件栈哨兵（无 MPU） | 4 KiB | 16 KiB 初始 |
-| x86 / QEMU virt / mps2 | 特权级，无分页 | 64 KiB | 无栈区（旧路径） |
+| ESP32-C3 (RV32IMC) | **PMP TOR**, 5 entries + 1 trap vector | 4 KiB | 16 KiB initial |
+| RP2350 Hazard3 | **PMP NAPOT** | 4 KiB | 16 KiB initial |
+| RP2350 Cortex-M33 | **PMSAv8 MPU** | 4 KiB | 16 KiB initial |
+| RP2040 Cortex-M0+ | Software stack sentinel (no MPU) | 4 KiB | 16 KiB initial |
+| x86 / QEMU virt / mps2 | Privilege levels, no paging | 64 KiB | No stack area (legacy path) |
 
-没有页表、没有 TLB、没有地址转换开销。4 KiB 粒度意味着一个小工具的数据窗只有几 KiB
-（镜像 + 声明的堆），栈按线程从用户区顶部的**栈区**取。
-C3 任务区 **320 KiB**，其中 **300 KiB / 75 个 4 KiB grain** 给数据窗
-（栈区 16 KiB + 4 KiB 空洞从顶部划走）。
+No page tables, no TLB, no address-translation cost in kernel mode. The 4 KiB granularity means a small tool's data window is only a few KiB (image plus declared heap); its stack comes from the **stack area** at the top of the user region.
+The C3 task area is **320 KiB**, of which **300 KiB / 75 4-KiB grains** are available for data windows (the 16 KiB stack area and a 4 KiB hole are carved off the top).
 
 > [!WARNING]
-> **M0+ 与 x86 没有真正的内存隔离**——M0+ 只有栈哨兵，x86 只有特权级，
-> 恶意程序能读写内核内存。TinyOS 的隔离防的是"程序写坏自己"，
-> **不是"程序攻击内核"**。这是刻意的取舍，不要当安全边界依赖。
+> **M0+ and x86 have no real memory isolation** — M0+ has only a stack sentinel, x86 only privilege levels, so a malicious program can read and write kernel memory. TinyOS isolation protects a program *from corrupting itself*, **not** the kernel *from a program*. This is a deliberate trade-off; do not rely on it as a security boundary.
 
-### 轻量 SMP：单核镜像不为它付一个字节
+### Lightweight SMP: a single-core image does not pay a byte for it
 
-SMP 是独立目标（`*-smp`，`cpus = 2`）：每核 run queue、IPI 唤醒、
-flash-park 握手（避免两核同时访问 XIP flash 死锁）、每核 SCB/MPU 状态。
-`cpus[]` 按 `TOS_MAX_CPUS` 定长——单核板只分配 1 项。
+SMP is a separate target (`*-smp`, `cpus = 2`): a run queue per core, IPI wakeups, a flash-park handshake (so two cores never deadlock on XIP flash), and per-core SCB/MPU state. `cpus[]` is sized by `TOS_MAX_CPUS`, so a single-core board allocates exactly one entry.
 
-`smpbench` 实测：RP2040 **2.04×**、RP2350 M33 **1.96×**、RP2350 Hazard3 **2.00×**。
+`smpbench` measured: RP2040 **2.04×**, RP2350 M33 **1.96×**, RP2350 Hazard3 **2.00×**.
 
 > [!WARNING]
-> 烧错单核镜像只会看到 `smp: 1 CPU(s)`，看起来像"双核没起来"。
-> `*-smp` 是独立目标，不是单核镜像的开关。
+> Flashing a single-core image by mistake only shows `smp: 1 CPU(s)`, which looks like "the second core never came up". `*-smp` is a distinct target, not a switch on the single-core image.
 
-### 可观测：资源与延迟都能量化
+### Observability: footprint and latency are both quantifiable
 
 ```sh
 tos> free               # kernel / tasks / heap(used,peak) / unused
-tos> cat /proc/stack    # 每核内核栈高水位 —— 定 kstack 的唯一依据
-tos> cat /proc/lfs      # littlefs 统计 + bounce 计数（未对齐回退是否被走到）
-tos> ps                 # wink 数据窗 / stk+sz 栈窗 / cpu 时间列 / %CPU
+tos> cat /proc/stack    # per-core kernel-stack high-water mark — the only basis for sizing kstack
+tos> cat /proc/lfs      # littlefs stats + bounce counter (was the unaligned fallback ever taken?)
+tos> ps                 # wink data window / stk+sz stack window / cpu time column / %CPU
 ```
 
-配合 `mbench` / `fsbench` / `piperace`（板端自计时，含 selfcheck）与
-`scripts/esp-c3/bench.py`（宿主 5 次取中位）。
-**每张发布镜像都带 `build-config.txt`**，写明 heap / max_procs / kstack / opt /
-features **以及每个值来自哪一层**——"验收过"不能直接搬到另一个配置上。
+Plus `mbench` / `fsbench` / `piperace` (self-timed on the board, with a selfcheck) and `scripts/esp-c3/bench.py` (host side, median of 5).
+**Every release image ships a `build-config.txt`** recording heap / max_procs / kstack / opt / features **and which layer each value came from** — "this passed acceptance" cannot be carried over to a different configuration.
 
-### 无 SDK：一个板子是一个目录
+### No SDK: a board is a directory
 
-18 个目标全部由同一个 `clang` + `ld.lld` 构建，**没有 pico-sdk、没有 ESP-IDF、
-没有厂商构建系统**。boot2 stub、ROM 调用表、pad 寄存器、TinyUSB 要求的
-pico-sdk 形状 facade 全部 vendored 在 `third_party/` 与 `board/` 下。
+All 18 targets are built by the same `clang` + `ld.lld`. There is **no pico-sdk, no ESP-IDF, no vendor build system**. The boot2 stub, ROM call tables, pad registers and the pico-sdk-shaped facade that TinyUSB expects are all vendored under `third_party/` and `board/`.
 
-树里唯一的预编译二进制是 256 字节的 RP2040 boot2 和可选的 ESP32-C3 WiFi blob。
+The only prebuilt binaries in the tree are the 252-byte RP2040 boot2 and the optional ESP32-C3 WiFi blob.
 
-### 树内自带 C 编译器
+### A C compiler inside the tree
 
-`toscc`（`goc32/` 树）把一个 C 文件变成 `tos build` 会放进 littlefs 的
-**完全相同的 LZ4TOS blob**——含窗口 hint、stack/heap ask 与 LZ4 块。
-自带汇编器与链接器（`internal/as`、`internal/ld`），**无 libLLVM、无 cgo、
-无外部工具链**。支持 RV32IMC / Thumb-1 / ARMv7-M / ARMv8-M。
+`toscc` (the `goc32/` tree) turns a single C file into **exactly the same LZ4TOS blob** that `tos build` puts into littlefs — window hint, stack/heap ask and LZ4 block included. It brings its own assembler and linker (`internal/as`, `internal/ld`), with **no libLLVM, no cgo and no external toolchain**, and supports RV32IMC / Thumb-1 / ARMv7-M / ARMv8-M.
 
-clang 产出的代码更小，所以**发布镜像仍用 clang**；`toscc` 是十秒迭代循环。
+clang still produces smaller code, so **release images are built with clang**; `toscc` is the ten-second iteration loop.
 
-## 实测资源占用
+## Measured resource usage
 
-单位：字节。`.text`/`.rodata` 在 XIP flash，**不占 SRAM**。
+Units: bytes. `.text` / `.rodata` live in XIP flash and **do not occupy SRAM**.
 
-| 目标 | CPU | 核 | `.text` | `.bss` | SRAM 合计 | 任务区 | 数据窗 grain 数 |
+| Target | CPU | Cores | `.text` | `.bss` | SRAM total | Task area | Data-window grains |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `esp32c3-generic` | RV32IMC | 1 | 59,704 | 47,344 | **48,816** | **320 KiB** | 75 |
 | `rpi-pico` | Cortex-M0+ | 1 | 128,272 | 49,408 | **51,464** | **192 KiB** | 43 |
 | `rpi-pico2-smp` | Cortex-M33 | 2 | 97,196 | 116,752 | **118,500** | **384 KiB** | 91 |
 | `atk-dnr2350am-rv32-smp` | Hazard3 | 2 | 106,424 | 93,664 | **98,544** | **400 KiB** | 95 |
 
-> 数据窗 grain 数 = (任务区 − 栈区初始 16 KiB − 4 KiB 空洞) / 4 KiB。
-> **任务区 ≠ 数据窗容量**；栈区按 16 KiB 步进增长时这个数会下降。
+> Data-window grains = (task area − 16 KiB initial stack area − 4 KiB hole) / 4 KiB.
+> **The task area is not the data-window capacity**; the number drops as the stack area grows in 16 KiB steps.
 
-C3 板侧 `free`：`kernel 48816 / tasks 327680 / heap 15360 (peak 784) / unused 2144`；
-`/proc/stack` **1.7 KiB of 8 KiB**。
+On the C3 board, `free` reports `kernel 48816 / tasks 327680 / heap 15360 (peak 784) / unused 2144`, and `/proc/stack` shows **1.7 KiB of 8 KiB**.
 
-完整分解、堆与内核栈的定尺寸方法、裁剪清单：[`docs/RESOURCE-BUDGET.md`](docs/RESOURCE-BUDGET.md)。
+Full breakdown, how heap and kernel stack are sized, and the trimming table: [`docs/RESOURCE-BUDGET.md`](docs/RESOURCE-BUDGET.md).
 
-## 支持硬件
+## Supported hardware
 
-| 目标 | CPU | 板子 | RAM | Flash | 状态 |
+| Target | CPU | Board | RAM | Flash | Status |
 |---|---|---|---|---|---|
-| `rpi-pico`, `rpi-pico-smp` | 2× Cortex-M0+ | Raspberry Pi Pico | 264 KiB | 2 MiB | 真机 |
-| `rpi-pico2`, `rpi-pico2-smp` | 2× Cortex-M33 | Raspberry Pi Pico 2 | 520 KiB | 8 MiB | 真机，**RP2350 门槛** |
-| `rpi-pico2-rv32`, `-rv32-smp` | 2× Hazard3 | Pico 2，另一套 ISA | 520 KiB | 8 MiB | 真机，**RP2350 门槛** |
-| `atk-dnr2350am`, `-smp` | 2× Cortex-M33 | ATK-DNRP2350AM | 520 KiB | 4 MiB | 参考板 |
-| `atk-dnr2350am-rv32`, `-rv32-smp` | 2× Hazard3 | ATK，另一套 ISA | 520 KiB | 4 MiB | 参考板 |
-| `esp32c3-generic` | RV32IMC | ESP32-C3 devkit | 400 KiB | 4 MiB | 真机 |
+| `rpi-pico`, `rpi-pico-smp` | 2× Cortex-M0+ | Raspberry Pi Pico | 264 KiB | 2 MiB | Hardware |
+| `rpi-pico2`, `rpi-pico2-smp` | 2× Cortex-M33 | Raspberry Pi Pico 2 | 520 KiB | 8 MiB | Hardware, **RP2350 gate** |
+| `rpi-pico2-rv32`, `-rv32-smp` | 2× Hazard3 | Pico 2, the other ISA | 520 KiB | 8 MiB | Hardware, **RP2350 gate** |
+| `atk-dnr2350am`, `-smp` | 2× Cortex-M33 | ATK-DNRP2350AM | 520 KiB | 4 MiB | Reference board |
+| `atk-dnr2350am-rv32`, `-rv32-smp` | 2× Hazard3 | ATK, the other ISA | 520 KiB | 4 MiB | Reference board |
+| `esp32c3-generic` | RV32IMC | ESP32-C3 devkit | 400 KiB | 4 MiB | Hardware |
 | `rv32`, `rv32smp`, `rv32nc` | RV32IMC(+A) | QEMU virt | 256 KiB heap | — | CI smoke + soak |
 | `arm` | Cortex-M3 | QEMU mps2-an385 | — | — | CI smoke |
-| `x86` | i386 | PC / QEMU | — | disk image | 仅本地（见 OPEN-ITEMS） |
+| `x86` | i386 | PC / QEMU | — | disk image | Local only (see OPEN-ITEMS) |
 
-`*smp` 目标跑两个核；同板的单核目标是判断"SMP 特有 bug"还是"普通 bug"的基线。
+`*smp` targets run two cores; the single-core target on the same board is the baseline for telling an "SMP-specific bug" from an ordinary one.
 
-## 快速上手
+## Quick start
 
-**需求：Go 1.22+、`clang`、`ld.lld` 在 `PATH` 上——没有别的。** 没有 SDK 要装。
+**Requirements: Go 1.21+ (what `go.mod` declares; CI builds with `stable`), `clang` and `ld.lld` on `PATH` — nothing else.** There is no SDK to install.
 
 ```sh
-# 构建任意目标
+# Build any target
 go run ./cmd/tos build -target atk-dnr2350am        # -> build/tinyos-atk-dnr2350am.uf2
 go run ./cmd/tos build -target esp32c3-generic      # -> .bin + -full.bin
-go run ./cmd/tos build all                          # 全部 18 个目标
+go run ./cmd/tos build all                          # all 18 targets
 
-# RP2040 / RP2350：按住 BOOTSEL 插 USB，把 .uf2 拷进 U 盘
+# RP2040 / RP2350: hold BOOTSEL, plug in USB, copy the .uf2 onto the drive
 cp build/tinyos-atk-dnr2350am.uf2 /media/$USER/RP2350/
 
-# ESP32-C3：一次写完（内核 + 文件系统同一个文件）
+# ESP32-C3: one shot (kernel and filesystem in the same file)
 python scripts/esp-c3/flash.py --full -p /dev/ttyACM0
 
-# QEMU：启动并驱动 shell
+# QEMU: boot and drive the shell
 go run ./cmd/tostest smoke -target rv32
 ```
 
 > [!WARNING]
-> **`-target` 默认是 x86。** 不带 `-target` 只产 `tinyos.img`，不会重建
-> `build/esp32c3.bin`。烧陈旧镜像会**静默假失败**（无 `[clk]` 行、TIMG 分频跑飞）。
+> **`-target` defaults to x86.** Without it you only get `tinyos.img`; `build/esp32c3.bin` is not rebuilt. Flashing a stale image **fails silently** (no `[clk]` line, TIMG dividers running wild).
 
-起来的 shell 是 `sh`；试试 `ls`、`cat readme.txt`、`ps`、`free`、
-`echo hi > /f`、`cat /f | wc`、`deep 3`、`prot stack`。
+The shell you land in is `sh`. Try `ls`, `cat readme.txt`, `ps`, `free`, `echo hi > /f`, `cat /f | wc`, `deep 3`, `prot stack`.
 
-### 快速循环（不重刷镜像）
+### Fast loop (no re-flash)
 
-程序就是 littlefs 里的一个文件，一行改动不需要新的 300 KiB 文件系统镜像：
+A program is just a file in littlefs, so a one-line change does not need a new 300 KiB filesystem image:
 
 ```sh
 toscc user/foo.c -target rp2350 -o build/foo.tos   # C -> LZ4TOS blob
-tosput COM14 build/foo.tos /bin/foo                # base64 + CRC32 走控制台
+tosput COM14 build/foo.tos /bin/foo                # base64 + CRC32 over the console
 tos> foo
 ```
 
-`tosput` 与板上 `xfer put` 说同一种行协议（raw 模式、stop-and-wait、
-CRC32 over what reached flash），任何有控制台的板子都能用，
-内核依赖只有 `ttyraw()`。协议与"为什么 stop-and-wait 是必须的"见
-[`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md)。
+`tosput` speaks the same line protocol as the on-board `xfer put` (raw mode, stop-and-wait, CRC32 over what actually reached flash), so it works on any board with a console — the only kernel dependency is `ttyraw()`. The protocol, and why stop-and-wait is mandatory, is in [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md).
 
-### 桌面循环：tosstudio + csc / rvm / rcc
+### Desktop loop: tosstudio + csc / rvm / rcc
 
-[tosstudio](https://github.com/yafengabc/tosstudio) 是同一循环的 Windows 编辑器：
-连控制台、打开 littlefs 里的 `.c`，**F5** 跑板上 `csc`、**F6** 用 `rvm` 解释、
-**F7** 用 `rcc` 编译原生程序并运行。**Save**/**Get** 走 `xfer put/get`，
-文件双向流动都不用重刷。
+[tosstudio](https://github.com/yafengabc/tosstudio) is a Windows editor for the same loop: connect to the console, open a `.c` file in littlefs, **F5** runs the on-board `csc`, **F6** interprets it with `rvm`, **F7** compiles it to native code with `rcc` and runs it. **Save**/**Get** go through `xfer put/get`, so files move both ways without a re-flash.
 
-rir 镜像已带 `csc`/`rvm`/`rcc` 与 `xfer`，不需要宿主编译器。
+A `rir` image already carries `csc` / `rvm` / `rcc` and `xfer`; no host compiler is needed.
 
-## 按你是谁
+## Where to start
 
-| 你是 | 从这里开始 |
+| You are | Start here |
 |---|---|
-| **使用者**（用板子、跑 shell、写程序） | [`docs/SHELL-GUIDE.md`](docs/SHELL-GUIDE.md) → [`docs/GUIDE.zh-CN.md`](docs/GUIDE.zh-CN.md) |
-| **移植工程师**（放到新板子） | [`docs/PLATFORM-CONTRACT.md`](docs/PLATFORM-CONTRACT.md) → [`docs/PLATFORM-DESIGN.md`](docs/PLATFORM-DESIGN.md) |
-| **内核贡献者**（改调度/内存/锁） | [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) → [`docs/PROC-THREAD-MODEL.md`](docs/PROC-THREAD-MODEL.md) |
-| **方案选型**（要不要用） | [`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md) → [`docs/RESOURCE-BUDGET.md`](docs/RESOURCE-BUDGET.md) |
+| **A user** (driving a board, using the shell, writing programs) | [`docs/SHELL-GUIDE.md`](docs/SHELL-GUIDE.md) → [`docs/GUIDE.zh-CN.md`](docs/GUIDE.zh-CN.md) |
+| **A porter** (bringing TinyOS to a new board) | [`docs/PLATFORM-CONTRACT.md`](docs/PLATFORM-CONTRACT.md) → [`docs/PLATFORM-DESIGN.md`](docs/PLATFORM-DESIGN.md) |
+| **A kernel contributor** (scheduler, memory, locking) | [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) → [`docs/PROC-THREAD-MODEL.md`](docs/PROC-THREAD-MODEL.md) |
+| **Evaluating it** (should we use this?) | [`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md) → [`docs/RESOURCE-BUDGET.md`](docs/RESOURCE-BUDGET.md) |
 
-**完整索引**：[`docs/README.md`](docs/README.md)（按受众分层，含"过程记录"归档）。
+**Full index**: [`docs/README.md`](docs/README.md) (layered by audience, including the "process record" archive).
 
-## 测试
+## Testing
 
 ```sh
-go run ./cmd/tostest smoke -target rv32            # QEMU：启动 + 命令脚本
-python scripts/esp-c3/accept.py -p COM4            # ESP32-C3：42 项验收
+go run ./cmd/tostest smoke -target rv32            # QEMU: boot + command script
+python scripts/esp-c3/accept.py -p COM4            # ESP32-C3: 42 acceptance checks
 python scripts/rp2350/accept33.py --image atk-dnr2350am-rv32-smp \
        --uf2 build/tinyos-atk-dnr2350am-rv32-smp.uf2
-python scripts/soak.py --cycles 8                  # exec/heap/segment churn，free 不得漂移
+python scripts/soak.py --cycles 8                  # exec/heap/segment churn; free must not drift
 ```
 
-硬件结果逐次记录在 [`docs/acceptance/`](docs/acceptance/)（357 张卡）：
-ESP32-C3 **42/42**、RP2350 M33 16/16 SMP（`smpbench` 1.96×）、
-RP2350 Hazard3 17/17 SMP（2.00×）、PIO 17/17、RP2040 SMP `smpbench` 2.04×、
-1000 轮 `dd`+`rm`。ATK 四张镜像都通过 21,200 字节 `cat` 的逐字节 USB CDC 校验。
+Hardware results are recorded run by run in [`docs/acceptance/`](docs/acceptance/) (357 cards): ESP32-C3 **42/42**, RP2350 M33 16/16 SMP (`smpbench` 1.96×), RP2350 Hazard3 17/17 SMP (2.00×), PIO 17/17, RP2040 SMP `smpbench` 2.04×, 1000 rounds of `dd`+`rm`. All four ATK images pass a byte-for-byte USB CDC check of a 21,200-byte `cat`.
 
-回归纪律见 [`AGENTS.md`](AGENTS.md) 与 [`docs/TESTING.md`](docs/TESTING.md)；
-贡献流程见 [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md)。
+Regression discipline lives in [`AGENTS.md`](AGENTS.md) and [`docs/TESTING.md`](docs/TESTING.md); the contribution flow is in [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md).
 
-## 已知限制
+## Known limitations
 
 > [!WARNING]
-> **x86 不分页**：只有特权级隔离，没有每任务内存保护。
+> **x86 does not page**: privilege-level isolation only, no per-task memory protection.
 >
-> **RP2040（M0+）无 MPU**：只有软件栈哨兵，防栈溢出，不防任意写。
+> **RP2040 (M0+) has no MPU**: a software stack sentinel only — it catches stack overflow, not arbitrary writes.
 >
-> **flash 擦除期间中断屏蔽 ~20 ms**：115200 baud 下约丢 100 字节**串口粘贴输入**。
-> 文件协议是 stop-and-wait（`rx` 先写后 ACK），所以**不丢文件数据**。
-> 不要用"让出式擦除"去修——那会打破 `fs_lock` 的"持锁期间不阻塞"不变式。
+> **Interrupts are masked for ~20 ms during a flash erase**: at 115200 baud that is about 100 bytes of **pasted serial input** lost. The file protocol is stop-and-wait (`rx` writes, then ACKs), so **no file data is lost**. Do not "fix" this with a yielding erase — that would break the `fs_lock` invariant "never block while holding it".
 >
-> **C3 上 `deep 3`（6 KiB）与 `deep 6`（12 KiB）都会被杀**：默认栈 4 KiB，
-> **没有隐式增长**——栈不会因为 fault 而变大。guard（栈区下沿的 4 KiB 空洞 /
-> 软件哨兵）杀掉任务并打印 `declare TOS_STACK() for the depth you need`。
-> 需要深递归就声明 `TOS_STACK()`（`stk` 验证的就是声明本身）。
+> **On the C3, both `deep 3` (6 KiB) and `deep 6` (12 KiB) are killed**: the default stack is 4 KiB and there is **no implicit growth** — a stack does not get bigger because it faulted. The guard (the 4 KiB hole below the stack area, or the software sentinel) kills the task and prints `declare TOS_STACK() for the depth you need`. Declare `TOS_STACK()` if you need deep recursion (`stk` is the program that verifies the declaration itself).
 >
-> **RP2350 的 8 KiB 内核栈镜像 `accept33` 仍是 `NOT RUN`**：读数来自 16 KiB 镜像，
-> 按 `AGENTS.md` 不算闭环。改 `kstack` 前必须先在目标板读 `/proc/stack`。
+> **The RP2350 8 KiB-kernel-stack images still have `accept33` = `NOT RUN`**: the readings come from 16 KiB images, which by `AGENTS.md` is not a closed loop. Read `/proc/stack` on the target board before changing `kstack`.
 >
-> **没有 MMU**："保护"指每进程一个数据窗 + 每线程一个栈窗，不是虚拟内存。
-> 不能 `mmap`、不能 fork COW。
+> **No MMU**: "protection" means one data window per process plus one stack window per thread, not virtual memory. No `mmap`, no fork with COW.
 >
-> **没有硬实时**：三级优先级 + 1 ms 时间片，优先级反转无继承机制。
+> **No hard real-time**: three priority levels and a 1 ms time slice, with no priority-inheritance mechanism.
 
-完整清单：[`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md) §9（性能让步）、
-[`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md)（未结项）。
+Full list: [`docs/DESIGN-TRADEOFFS.md`](docs/DESIGN-TRADEOFFS.md) §9 (performance concessions) and [`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md) (open items).
 
-## 仓库结构
+## Repository layout
 
 ```
-kernel/     调度器、进程、tty/console、littlefs glue、devfs、procfs
-arch/       x86 / rv32 / arm 三个移植（trap 入口、用户态、PMP/MPU）
-board/      一板一目录：时钟、控制台、布局、flash
+kernel/     scheduler, processes, tty/console, littlefs glue, devfs, procfs
+arch/       three ports — x86 / rv32 / arm (trap entry, user mode, PMP/MPU)
+board/      one directory per board: clocks, console, layout, flash
 drivers/    uart, gpio, adc, pwm, spi, i2c, dma, pio, usb, wifi, display
-user/       用户态：sh、40+ 工具、libc（msh 源码冻结；py 不在默认镜像）
-cmd/        tos（构建/烧写/打包）与 tostest（QEMU harness）
-internal/   构建系统、镜像打包器、文件系统镜像生成
-goc32/      toscc：树内 C 编译器（无 libLLVM / 无 cgo）
-docs/       设计、指南、open/history 日志、acceptance/ 卡片
+user/       user space: sh, 80+ programs, libc (msh is frozen; py is not in the default image)
+cmd/        tos (build / flash / package) and tostest (QEMU harness)
+internal/   build system, image packer, filesystem image generator
+goc32/      toscc: the in-tree C compiler (no libLLVM / no cgo)
+docs/       design, guides, open/history logs, acceptance/ cards
 ```
 
-## 许可证
+## License
 
-TinyOS 采用 Apache License 2.0，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。
-第三方组件及其完整许可证文本列在 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-与 `LICENSES/`。
+TinyOS is licensed under the Apache License 2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Third-party components and their full licence texts are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `LICENSES/`.
 
-## 相关项目
+## Related projects
 
-- [tosstudio](https://github.com/yafengabc/tosstudio) — Windows 编辑器，走同一套 `xfer` 协议
-- [goc32](https://github.com/yafengabc/goc32) — `toscc` 的独立仓库（树内 `goc32/` 是同一份）
-- [RV32EMU](https://github.com/yafengabc/RV32EMU) 与
-  [RV32EMU-C](https://github.com/yafengabc/RV32EMU-C) — ESP32-C3 模拟器（Go / C），都能引导 TinyOS 镜像
+- [tosstudio](https://github.com/yafengabc/tosstudio) — Windows editor speaking the same `xfer` protocol
+- [goc32](https://github.com/yafengabc/goc32) — the standalone repo for `toscc` (the in-tree `goc32/` is the same code)
+- [RV32EMU](https://github.com/yafengabc/RV32EMU) and [RV32EMU-C](https://github.com/yafengabc/RV32EMU-C) — ESP32-C3 emulators (Go / C); both can boot a TinyOS image
