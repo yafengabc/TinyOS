@@ -284,10 +284,17 @@ trap_vectors_h1:
     sw      t0, 4(t1)               /* old t1 */
     bnez    t2, .Lm_\name
 
-    csrr    t0, mstatus
-    srli    t0, t0, 11
-    andi    t0, t0, 3               /* mstatus.MPP */
-    beqz    t0, .Luser_\name        /* 0 = came from U-mode */
+    /* Decide by the interrupted stack, not mstatus.MPP: the P4 can leave a
+     * user task executing in M-mode on the user stack after a CLIC return
+     * that did not take the U bit, and MPP then says M for a trap that is
+     * really a user task.  A stack inside the user area always means the
+     * user path (switch to the kernel stack); a kernel stack means the
+     * M-mode path.  Same rule as the mret side in .Lrestore. */
+    .option push
+    .option norelax
+    la      t0, __app_base
+    .option pop
+    bgeu    sp, t0, .Luser_\name
 
     /* ---- trap from M-mode: the current stack is already a kernel one --- */
 .Lm_\name:
@@ -433,21 +440,32 @@ rv32_enter_user:
     sw      t0, 8(sp)
 
 .Lrestore_regs:
-    /* The P4's CLIC takes the return privilege from mcause.MPP, not from
-     * mstatus.MPP: a frame resumed from a trap that interrupted M-mode keeps
-     * the M bit even when its own mstatus says U, and the task then runs
-     * privileged.  Copy mstatus.MPP into mcause.MPP (and keep MPIE set) so
-     * the return lands in the mode the frame was saved in.  Plain RISC-V
-     * ignores mcause on mret.  Runs before any GPR is restored. */
+    /* Decide the return privilege from the frame's interrupted stack: a
+     * stack inside the user area belongs to a user task.  The P4's CLIC
+     * takes mret's privilege from mcause.MPP (not mstatus.MPP), and a frame
+     * saved by an M-mode trap can otherwise be resumed as a user task and
+     * keep running privileged.  Force both mstatus.MPP and mcause.MPP to
+     * match the stack; plain RISC-V ignores mcause on mret.  Runs before
+     * any GPR is restored, so t0..t3 are scratch. */
     lw      t0,  132(sp)            /* frame mstatus */
     lw      t1,  136(sp)            /* frame mcause  */
-    srli    t2, t0, 11
-    andi    t2, t2, 3
-    slli    t2, t2, 28              /* MPP -> mcause[29:28] */
+    lw      t2,    8(sp)            /* interrupted sp */
+    la      t3, __app_base
+    bgeu    t2, t3, 1f              /* user stack -> U */
+    /* kernel stack: MPP = M */
+    li      t2, 0x00001800
+    or      t0, t0, t2
+    li      t2, 0x30000000
+    j       2f
+1:  li      t2, 0x00001800
+    not     t2, t2
+    and     t0, t0, t2              /* user: MPP = U */
+    li      t2, 0
+2:  csrw    mstatus, t0
     li      t3, 0x30000000
     not     t3, t3
     and     t1, t1, t3
-    or      t1, t1, t2
+    or      t1, t1, t2              /* MPP -> mcause[29:28] */
     li      t3, 0x08000000          /* MPIE */
     or      t1, t1, t3
     csrw    mcause, t1

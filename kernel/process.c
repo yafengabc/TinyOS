@@ -886,7 +886,9 @@ static void kstack_check(regs_t *r)
     uint32_t sp = (uint32_t)r;
 
     if (sp < KSTACK_LOW || sp >= KSTACK_TOP)
-        panic("kernel stack out of bounds: sp=%x", sp);
+        panic("kernel stack out of bounds: sp=%x mst=%x mc=%x epc=%x usp=%x",
+              sp, (unsigned)r->mstatus, (unsigned)r->mcause,
+              (unsigned)r->mepc, (unsigned)r->sp);
     if (*(volatile uint32_t *)KSTACK_LOW != KSTACK_GUARD)
         panic("kernel stack overflow");
 }

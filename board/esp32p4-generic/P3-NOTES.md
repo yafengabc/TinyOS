@@ -100,12 +100,23 @@ of 0xFFFFFFFF is 0x3FFFFFE0), so TOR boundaries are 128-byte aligned.
 The board hook rounds the whole user region outward and grants RWX for
 bring-up; code RX / data+stack RW comes after the pipe bug is fixed.
 
+## Privilege follows the stack
+
+The CLIC return bug is deeper than `mcause.MPP`: a task can still come back
+in M-mode after a U-mode ecall, so both the trap entry and `.Lrestore` now
+decide from the **interrupted stack** instead of `mstatus.MPP`/`mcause.MPP`.
+A stack at or above `__app_base` is a user task: the entry switches to the
+kernel stack, and `.Lrestore` forces MPP=U in both mstatus and mcause.  A
+kernel stack means M-mode.  This is identical to the old decision on
+C3/qemu (user stacks live above `__app_base` there too).
+
 ## Known limitation: pipelines / piperace
 
-`A | B` and `piperace` still hang: `tick_count` freezes and the core spins
-in the kernel (M-mode) around `0x4ff4d014`, so the second child / pipeline
-path has its own bug (OPEN-ITEMS §39).  Single exec (`ls`, `cat`, `help`,
-`sleep`, `hello`) works.
+`A | B` and `piperace` now spawn both ends (piperace prints both pairs and
+its summary), but the pipe data/wait path still faults: JTAG shows an
+instruction access fault at PC=0 with `ra=0` from M-mode, then the panic
+handler.  Single exec (`ls`, `cat`, `help`, `sleep`, `hello`) works.
+OPEN-ITEMS §39 has the current pointer.
 
 ## Next
 
