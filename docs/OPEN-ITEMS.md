@@ -2278,3 +2278,36 @@ INT_RAW = 0, INT_ENA = 1, CONF = 0x47000000
 或者把探针的重装逻辑原样搬到 `plat_timer_tick` 的第一条语句前，逐步加回。
 
 板子已回退到 MTIP 版本并复验（`piperace 1 1` ok、`ls /bin | wc` 5 46 330）。
+
+### 更正：周期模式是好的，"只响一次"是我自己搅的
+
+按提醒把周期模式单独测了一遍（ISR 里**只计数 + 应答，绝不重装**）：
+
+```
+p4 ttest: period-mode n=15 raw=0 v0=399957 v1=641281 real=655966 clic=1fc00100
+```
+
+- `v1-v0 = 241324` ≈ **15.08 ms** → **15 次中断 / 15 ms = 1 kHz**；
+- `real=655966`，而初始 target 是 `v0+16000 = 415957`，加 15 个 δt 应为
+  `415957 + 15×16000 = 655957` —— **REAL_TARGET 确实按 δt 在推进**；
+- 这说明 `TARGET0_CONF` 的 bit30 就是周期模式、`TARGET0_PERIOD`（[25:0]）
+  写 16000 生效、`COMP0_LOAD` 生效、矩阵源 53 → CLIC line 20 生效。
+
+所以之前那条"卡上周期模式只响一次、必须软件重装"是**错的**：那次是在
+handler 里又写了 target + `COMP0_LOAD`，和硬件自己的推进打架。正确做法就是
+周期模式 + handler 只 `INT_CLR`。
+
+### 仍然存在：接到 tick 后第一个用户程序取指失败
+
+周期模式接进 `plat_timer_tick()` 后，启动停在：
+
+```
+mepc = mtval = 0x4ff68000   (__app_base)
+ra = process_init
+mcause = 0x08000001         (instruction access fault)
+```
+
+即 `process_start_shell()` 里 `apply_protection()` + `plat_enter_user()`
+之后一取指就错——和定时器本身无关（隔离探针能跑 15 次）。下一步应该在这个
+窗口里打印 `pmpcfg0/pmpaddr0..3` 和 `__app_base` 处的两个字（这次加了打印
+但被控制台吞掉了，需要再用 `kprintf` 之外的办法，比如先写内存再用 JTAG 回读）。
