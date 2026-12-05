@@ -3,7 +3,8 @@
 原文：`docs/RESOURCE-REVIEW-2026-12-05.md`（基线 `6692bc8`）。
 落地记录：`acceptance/2026-12-05-resource-review-batch1-9e09f6e.md`、
 `acceptance/2026-12-05-review-batch2-measurements-b92c973.md`、
-`acceptance/2026-12-05-c3-kstack-8k-b693a48.md`。
+`acceptance/2026-12-05-c3-kstack-8k-b693a48.md`、
+`acceptance/2026-12-05-c3-320k-task-area-4005d49.md`。
 
 ## 已改并验证
 
@@ -21,6 +22,8 @@
 | §1.1 内核栈 | 加 `/proc/stack` 高水位；C3 实测上界 1.7 KiB → 16 → **8 KiB** | batch2 卡、C3 kstack 卡 |
 | §1.7/C4 bounce | 加 `/proc/lfs` 的 `bounce` 计数 | batch2 卡 |
 | §2.1-C1 tick | 无输入时不取 `proc_lock` | batch2 卡 |
+| §1.2 余量 | `TOS_DISPLAY` 按板级 `peripherals` 裁掉显示路径（`TOS_PANEL` 只管 console 镜像，不能代替它）；C3 再省 608 B `.bss` / 1,220 B `.text` | C3 320K 卡 |
+| 任务区对齐 | 堆 16 → 15 KiB 跨过 `__app_base` 的 16 KiB 边界，任务区 304 → **320 KiB** | C3 320K 卡 |
 
 ## 测了但**不改**
 
@@ -54,11 +57,18 @@
 | 镜像 | .bss | .text | .rodata |
 |---|---|---|---|
 | 评审基线 `6692bc8` | 60,992 | 63,412 | — |
-| 默认（本批之后） | **48,976** | **60,924** | 9,840 |
-| release（`configs/release.conf`） | 48,960 | 60,700 | 9,728 |
-| release + `proc_lite`（未采用） | 48,960 | 59,424 | 9,128 |
+| 三批之后 `76aa463` | 48,976 | 60,924 | 9,840 |
+| 当前（`4005d49`，默认） | **47,344** | **59,704** | 9,616 |
+| release（`configs/release.conf`） | 47,328 | 59,476 | 9,508 |
 
-默认镜像相对评审基线：**RAM −12,016 B（19.7%）、flash −2,488 B（text+rodata）**。
+相对评审基线：**RAM −13,664 B（21.9%）、flash −3,908 B（text+rodata）**。
+
+任务区：`__kernel_end` 从 `0x4038c510` 到 `0x4038beb0`，`__app_base` 从 `0x40390000`
+降到 `0x4038c000`，**304 → 320 KiB**，`unused` 15,088 → 2,144 B。
+注意这是靠"堆降 1 KiB 跨过 16 KiB 对齐边界"换来的：`__app_base` 的粒度是
+`ALIGN(__kernel_end, 0x4000)`，而 `PLAT_APP_GRAIN` 只有 4 KiB，所以内核在边界上方
+1,296 B 以内的任何节省都不会变成任务区。要根治得把 `kernel.ld` 的粒度改成 4 KiB，
+本次没动（C3 用 TOR PMP，无对齐要求，但那是独立的布局改动，需要单独验证）。
 
 ## 待上板
 
@@ -79,10 +89,16 @@
    1,536  kernel_periph.o     (48 + 48 pin 表)
 ```
 
-**仍然值得做的一项**：RP2350 的内核栈 16 → 8 KiB。依据是 C3 实测上界 1.7 KiB、
-QEMU arm 2.1、QEMU rv32 1.9，且 RP2040 已经发行 8 KiB；SMP 省 16 KiB、UP 省 8 KiB。
-按评审自己的规矩，**先要一次 Pico 2 / ATK 的 `/proc/stack` 读数**再改
-（板子能跑串口即可，不需要面板）。
+**已完成**：RP2350 的内核栈 16 → 8 KiB（`7baa51a`，八张镜像）。依据是 C3 实测上界
+1.7 KiB、QEMU arm 2.1、QEMU rv32 1.9，且 RP2040 已经发行 8 KiB；SMP 省 16 KiB、UP 省
+8 KiB。**8 KiB 镜像的 `accept33` 仍是 `NOT RUN`**（读数来自 16 KiB 镜像），
+见 `2026-12-05-rp2350-kstack-8k-7baa51a.md`。
+
+**下一项（布局，不是省字节）**：`board/esp32c3-generic/kernel.ld` 的
+`__app_base = ALIGN(__kernel_end, 0x4000)` 与 `PLAT_APP_GRAIN = 0x1000` 不一致。
+C3 走 TOR PMP、没有对齐要求，所以 4 KiB 粒度是安全的；改掉之后每省 4 KiB 就多 4 KiB
+任务区，不用再靠"堆降 1 KiB 卡边界"这种算术。属于独立的布局改动，要单独一轮
+T1 + T2 + T3（`free` 的 tasks 数就是判据）。
 
 其余是产品选择，不建议动：`max_procs = 16`（threads 32）是 Pico 2 的 RAM 许可；
 48 项 pin 表对 30 GPIO + 5 ADC 有 13 项余量（改成 40 只省 256 B）；60 KiB 堆按
