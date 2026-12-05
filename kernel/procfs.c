@@ -20,10 +20,9 @@
  * copy to user space - and it is why a `cat` here is a single allocation
  * rather than a generator state machine.
  *
- * The largest producer is the process table: every slot can add a row of
- * roughly 50 columns plus a header.  Scale with TOS_MAX_PROCS instead of
- * paying the 16-slot size on an 8-slot board; the 512-byte base covers the
- * other /proc files when no process is live. */
+ * The scale factor below covers the other nodes (ktask rows, execfmt).  The
+ * process table is sized separately: proc_open() gives proc/ps
+ * process_ps_cap(), which is one worst-case `ps` row per thread. */
 #ifndef TOS_MAX_PROCS
 #define TOS_MAX_PROCS 16
 #endif
@@ -446,10 +445,14 @@ static uint32_t fmt_flash(char *b, uint32_t cap){
 static int proc_open(const dev_t *d, void **priv)
 {
     char *b;
-    uint32_t n;
+    uint32_t n, cap = PROC_CAP;
     struct pfile *p;
 
-    b = kmalloc(PROC_CAP);
+    /* Only proc/ps scales with the thread table; see the note above. */
+    if (!strcmp(d->name, "proc/ps"))
+        cap = process_ps_cap();
+
+    b = kmalloc(cap);
     if (!b)
         return -1;
 
@@ -462,7 +465,7 @@ static int proc_open(const dev_t *d, void **priv)
         n = fmt_ktask(b, PROC_CAP);
 #endif
     else if (!strcmp(d->name, "proc/ps"))
-        n = process_ps_text(b, PROC_CAP);
+        n = process_ps_text(b, cap);
     else if (!strcmp(d->name, "proc/threads"))
         n = process_threads_text(b, PROC_CAP);
     else if (!strcmp(d->name, "proc/execfmt"))

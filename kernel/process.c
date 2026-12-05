@@ -4781,77 +4781,91 @@ static uint32_t stack_used(const thread_t *p)
  * TOS_STACK() request.  The numerator is the number that says whether the size
  * is right; the denominator says which size is being judged.
  *
- * Width is a budget, not cosmetics: the whole table is built in one stack
- * buffer (process_dump), so every byte per row is a row that no longer fits.
- * The compact layout below is ~49 bytes for the header and ~64 worst case per
- * row (15-character name, four-digit window); a 32-thread build still
- * truncates the tail of the 1.5 KiB buffer. */
-uint32_t process_ps_text(char *buf, uint32_t cap)
+ * Width is a budget: `ps` streams one row at a time, but /proc/ps is a
+ * snapshot, so process_ps_cap() sizes that buffer from PS_ROW_MAX.  The
+ * header is 49 bytes and the widest row is 61 (11-character name, five-digit
+ * window); PS_ROW_MAX leaves slack for a future column.
+ */
+#define PS_ROW_MAX 64
+static const char ps_header[] =
+    " pid  tid ppid pr state c  cpu% wink stk/sz  name\n";
+
+/* One row of the table.  Returns the bytes written, or 0 for a slot `ps`
+ * does not show (free, empty process, or a process still being built). */
+static uint32_t ps_row_text(char *buf, uint32_t cap, const thread_t *p,
+                            uint64_t now)
 {
-    uint32_t off;
-    uint64_t now = plat_uptime_ms();
+    char cpubuf[2];
+    uint32_t age, busy, pct10, stk10;
     int n;
 
-    if (!buf || cap < 64)
+    if (p->state == ST_FREE || !p->proc || p->proc->state == PROC_NEW)
         return 0;
 
+    if (p->cpu < 0 || p->state != ST_RUNNING)
+        cpubuf[0] = '-';
+    else
+        cpubuf[0] = (char)('0' + (p->cpu % 10));
+    cpubuf[1] = '\0';
+
+    age  = (uint32_t)(now - p->start_ns);
+    busy = (uint32_t)p->cpu_ms;
+    /* Tenths of a percent with 32-bit arithmetic only (rv32 has no 64-bit
+       divide); saturate rather than wrap. */
+    pct10 = 0;
+    if (age > 0) {
+        uint32_t t = (uint32_t)(busy / age);
+        pct10 = t * 1000u;
+        pct10 += ((busy % age) * 1000u) / age;
+    }
+    if (pct10 > 9999u)
+        pct10 = 9999u;
+
+    /* Tenths of a KiB: a task whose deepest call used 1.4 KiB is the common
+       case here, and whole KiB would round it to a 1 or a 2 that says nothing
+       about whether the board's stack size is generous. */
+    stk10 = stack_used(p) * 10u / 1024u;
+
+    /* The stack size is whatever this task holds right now, so it is printed
+       as is: the formatter has no left-justified width, and a column that
+       shifts by one character when a stack doubles is a small price for not
+       printing "%-2u" on the console. */
     n = ksnprintf(buf, cap,
-                  " pid  tid ppid pr state c  cpu%% wink stk/sz  name\n");
-    if (n < 0)
+                  "%4d %4d %4d %2d %s %1s %3u.%u %4u %4u.%u/%u  %s\n",
+                  p->proc->pid, p->tid,
+                  p->proc->parent ? p->proc->parent->pid : 0, p->prio,
+                  state_name(p->state), cpubuf, pct10 / 10u, pct10 % 10u,
+                  p->proc->win_size / 1024u,
+                  stk10 / 10u, stk10 % 10u, p->stack_size / 1024u,
+                  p->proc->name);
+    return n > 0 ? (uint32_t)n : 0;
+}
+
+/* Bytes process_ps_text() can write in this build: the header plus one
+ * worst-case row per thread.  /proc/ps allocates its snapshot from this. */
+uint32_t process_ps_cap(void)
+{
+    return (uint32_t)(sizeof(ps_header) - 1) +
+           (uint32_t)MAX_THREADS * PS_ROW_MAX;
+}
+
+uint32_t process_ps_text(char *buf, uint32_t cap)
+{
+    uint32_t off, hlen = (uint32_t)(sizeof(ps_header) - 1);
+    uint64_t now = plat_uptime_ms();
+
+    if (!buf || cap < hlen + PS_ROW_MAX)
         return 0;
-    off = (uint32_t)n;
+    memcpy(buf, ps_header, hlen);
+    off = hlen;
 
     for (int i = 0; i < MAX_THREADS; i++) {
-        thread_t *p = &threads[i];
-        char cpubuf[4];
-        uint32_t age, busy, pct10, stk10;
+        uint32_t n;
 
-        if (p->state == ST_FREE || !p->proc ||
-            p->proc->state == PROC_NEW)
-            continue;
-
-        if (p->cpu < 0 || p->state != ST_RUNNING) {
-            cpubuf[0] = '-';
-            cpubuf[1] = '\0';
-        } else {
-            cpubuf[0] = (char)('0' + (p->cpu % 10));
-            cpubuf[1] = '\0';
-        }
-
-        age  = (uint32_t)(now - p->start_ns);
-        busy = (uint32_t)p->cpu_ms;
-        /* Tenths of a percent with 32-bit arithmetic only (rv32 has no
-           64-bit divide); saturate rather than wrap. */
-        pct10 = 0;
-        if (age > 0) {
-            uint32_t t = (uint32_t)(busy / age);
-            pct10 = t * 1000u;
-            pct10 += ((busy % age) * 1000u) / age;
-        }
-        if (pct10 > 9999u)
-            pct10 = 9999u;
-
-        /* Tenths of a KiB: a task whose deepest call used 1.4 KiB is the
-           common case here, and whole KiB would round it to a 1 or a 2 that
-           says nothing about whether the board's stack size is generous. */
-        stk10 = stack_used(p) * 10u / 1024u;
-
-        if (off >= cap - 1)
+        if (cap - off < PS_ROW_MAX)
             break;
-        /* The stack size is whatever this task holds right now, so it is
-           printed as is: the formatter has no left-justified width, and a
-           column that shifts by one character when a stack doubles is a
-           small price for not printing "%-2u" on the console. */
-        n = ksnprintf(buf + off, cap - off,
-                      "%4d %4d %4d %2d %s %1s %3u.%u %4u %4u.%u/%u  %s\n",
-                      p->proc->pid, p->tid,
-                      p->proc->parent ? p->proc->parent->pid : 0, p->prio,
-                      state_name(p->state), cpubuf, pct10 / 10u, pct10 % 10u,
-                      p->proc->win_size / 1024u,
-                      stk10 / 10u, stk10 % 10u, p->stack_size / 1024u,
-                      p->proc->name);
-        if (n > 0)
-            off += (uint32_t)n;
+        n = ps_row_text(buf + off, cap - off, &threads[i], now);
+        off += n;
     }
     return off;
 }
@@ -4900,22 +4914,25 @@ uint32_t process_threads_text(char *buf, uint32_t cap)
 
 int process_dump(void)
 {
-    /* A stack buffer, not kmalloc: kmalloc could fail here, and "ps stops
-     * working when the heap is full" is a poor answer to "what is using the
-     * heap".  At the compact layout's ~64 B worst-case row this holds about
-     * 23 rows; a 16-process build can have 32 threads, so the tail is still
-     * truncated (sizing from MAX_THREADS would cost ~2.1 KiB), and this is
-     * ~19% of an 8 KiB kernel stack. */
-    char buf[1536];
-    uint32_t n = process_ps_text(buf, sizeof(buf));
+    /* Stream one row at a time.  The old version built the whole table in a
+     * 1.5 KiB stack buffer, which cost ~19% of an 8 KiB kernel stack and
+     * still cut the list at ~23 threads; a row buffer keeps `ps` working
+     * with the heap full and prints every slot.  /proc/ps keeps the snapshot
+     * form and sizes it with process_ps_cap(). */
+    char line[PS_ROW_MAX];
+    uint64_t now = plat_uptime_ms();
     int count = 0;
 
-    if (n)
-        console_write(buf, n);
+    console_write(ps_header, (uint32_t)(sizeof(ps_header) - 1));
 
-    for (int i = 0; i < MAX_THREADS; i++)
+    for (int i = 0; i < MAX_THREADS; i++) {
+        uint32_t n = ps_row_text(line, sizeof(line), &threads[i], now);
+
+        if (n)
+            console_write(line, n);
         if (threads[i].state != ST_FREE)
             count++;
+    }
     return count;
 }
 
