@@ -36,17 +36,24 @@ elf: base=0x4ffb0000 link_lo=0x0 e_entry=0x0 bias=0x4ffb0000
 
 - `e_entry` is 0 for the user PIE on the C3 too; `elf.c` computes
   `entry = e_entry + bias = 0x4FFB0000`, and the window is valid.
-- The faulting PC is `0x4FFAFA40 = base - 0x5C0`.  0x5C0 is a plausible
-  displacement inside the user image (`build/user/bin/sh`, first LOAD at
-  file 0x1A0); this looks like a **PC-relative call or relocation applied
-  with the wrong sign/offset**, not a PMP deny (that would report the
-  address inside the window).
-- Experiments already run (both reverted):
-  - clear `MPIE` in `plat_prepare_user_frame` (mask U-mode interrupts):
-    cause changes from `0x08000001` to `0x1`, PC stays the same.  So the
-    first trap was a **CLIC interrupt**, followed by the real fetch fault.
-  - LP_WDT/SuperWDT off: cause still appeared, so the CLIC line was already
-    pending; disabling the source does not clear the pending bit.
+- The 16 bytes at the entry in memory match the file exactly
+  (`004c4502 27a12f89 1101a001 cc22ce06`), and the user link map gives
+  `_start=0`, `main=0x702`, `exit=0x6FA`; crt0 disassembles as
+  `jal 702 <main>` / `jal 6fa <exit>`.  So entry and code bytes are not
+  the problem.
+- The faulting PC is `0x4FFAFA40 = base - 0x5C0`.  A raw trap print shows
+  `mcause=0x08000001 epc=0x4ffafa40 tval=0x4ffafa40 mstatus=0x80`
+  (MPP=U, MPIE=1): the CPU really fetched below the window.
+- Experiments already run (all reverted):
+  - clear `MPIE` in `plat_prepare_user_frame`: cause changes to `0x1`,
+    PC stays the same, so the first `0x08000001` is a CLIC interrupt and
+    the real fault follows.
+  - disable LP_WDT/SuperWDT: no change.
+  - set `PLAT_STACK_AREA=0` so the user stack is inside the window: `sp`
+    becomes `0x4FFB7EF0` (inside), fault unchanged.  Not a stack mapping
+    problem.
+  - boot `/bin/hello` instead of the shell: same fault, so it is generic
+    user startup, not the shell.
 - P4 CLIC interrupt encoding is **`0x08000000 | line`**, not
   `0x80000000 | line` (C3).  `trap_handler` only tests bit 31 today; this
   must become a board/arch hook before interrupts are enabled.
