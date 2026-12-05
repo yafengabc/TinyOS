@@ -27,9 +27,15 @@ func TestWindowGeometryMatchesLayouts(t *testing.T) {
 	}
 	var boards []string
 	for _, d := range dirs {
-		if d.IsDir() {
-			boards = append(boards, filepath.Join(root, "board", d.Name()))
+		if !d.IsDir() {
+			continue
 		}
+		/* Only real boards: a bring-up probe under board/<soc>/probe has no
+		 * board.conf and is not built by any target. */
+		if _, err := os.Stat(filepath.Join(root, "board", d.Name(), "board.conf")); err != nil {
+			continue
+		}
+		boards = append(boards, filepath.Join(root, "board", d.Name()))
 	}
 	names := []string{"PLAT_APP_GRAIN", "PLAT_STACK_BYTES", "PLAT_HEAP_GUARD"}
 	/* Optional, because a port that keeps the stack in the data window has
