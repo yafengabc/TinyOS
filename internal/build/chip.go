@@ -30,6 +30,7 @@ var Chips = map[string]Chip{
 	"qemu-virt": {Name: "qemu-virt", ISAs: map[string]ChipISA{"rv32": {Triple: "riscv32-unknown-elf"}}},
 	"qemu-mps2": {Name: "qemu-mps2", ISAs: map[string]ChipISA{"arm": {Triple: "thumbv7m-none-eabi", Machine: "cortex-m3"}}},
 	"esp32c3":   {Name: "esp32c3", ISAs: map[string]ChipISA{"rv32": {Triple: "riscv32-unknown-elf"}}},
+	"esp32p4":   {Name: "esp32p4", ISAs: map[string]ChipISA{"rv32": {Triple: "riscv32-unknown-elf"}}},
 	"rp2040":    {Name: "rp2040", ISAs: map[string]ChipISA{"arm": {Triple: "armv6m-none-eabi", Machine: "cortex-m0plus"}}},
 	"rp2350": {Name: "rp2350", ISAs: map[string]ChipISA{
 		"arm":  {Triple: "thumbv8m.main-none-eabi", Machine: "cortex-m33"},
