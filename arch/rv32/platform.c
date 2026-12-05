@@ -19,7 +19,13 @@
 
 static int from_user(const regs_t *f)
 {
-    return (f->mstatus & RV_MSTATUS_MPP_MASK) == RV_MSTATUS_MPP_U;
+    /* A frame belongs to a user task when the stack it interrupted is in
+     * the user area.  mstatus.MPP is not enough on the P4: a CLIC interrupt
+     * landing in the last two instructions of .Lrestore can resume a user
+     * task in M-mode for one trap, and the saved MPP then says M for a
+     * frame whose sp is still a user stack (OPEN-ITEMS §39).  The entry
+     * and the return path use the same rule, so all three agree. */
+    return f->sp >= PLAT_APP_BASE;
 }
 
 static const char *cause_name(uint32_t cause)
@@ -225,7 +231,17 @@ regs_t *trap_handler(regs_t *f)
     }
 
     if (cause == RV_MCAUSE_ECALL_M) {
+        /* A user task can execute one trap in M-mode when a CLIC interrupt
+         * lands in .Lrestore's two-instruction window (see the comment
+         * there).  Its ecall is then reported as "from M-mode" even though
+         * the stack it interrupted is a user stack: dispatch it as the user
+         * syscall it is, and .Lrestore (which decides by that same stack)
+         * puts the task back into U-mode.  Without this the frame went to
+         * process_ktask_syscall() and the shell died in the kthread exit
+         * path (OPEN-ITEMS §39). */
         f->mepc += 4;
+        if (from_user(f))
+            return syscall_dispatch(f);
         return process_ktask_syscall(f);
     }
 
@@ -269,8 +285,8 @@ regs_t *trap_handler(regs_t *f)
     kprintf("\n*** RV32 TRAP ***\n");
     kprintf("%s: mcause=0x%x mepc=0x%x mtval=0x%x\n",
             cause_name(cause), cause, f->mepc, f->mtval);
-    kprintf("ra=0x%08x sp=0x%08x s0=0x%08x s1=0x%08x a0=0x%08x a1=0x%08x\n",
-            f->ra, f->sp, f->s0, f->s1, f->a0, f->a1);
+    kprintf("pid=%d ra=0x%08x sp=0x%08x s0=0x%08x s1=0x%08x a0=0x%08x a1=0x%08x\n",
+            process_current_pid(), f->ra, f->sp, f->s0, f->s1, f->a0, f->a1);
     plat_panic_halt();
     return f;
 }

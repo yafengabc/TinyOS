@@ -210,6 +210,25 @@ void plat_timer_tick(void)
     mtimecmp_write(mtime_read() + tick_reload);
 }
 
+/* Put the timer back the way plat_timer_init() left it.  Every ROM entry
+ * point this board calls - the cache routines and the SPI-flash ones - runs
+ * with the interrupt sources masked and does not restore them, and it also
+ * leaves the CLINT comparator in the past.  The tick then stops for good:
+ * measured over JTAG after the first directory read, mie=0 and mip=0 while
+ * the kernel sat in the idle loop (OPEN-ITEMS §39).  Nothing here touches
+ * mstatus.MIE, so it is safe under a caller's critical section. */
+static void p4_timer_reready(void)
+{
+    /* Called during boot too (the first block read is the littlefs mount,
+     * before plat_timer_init).  Arming the comparator with a zero reload
+     * there is a tick storm, so leave the timer alone until it exists. */
+    if (!tick_reload)
+        return;
+    mtimecmp_write(mtime_read() + tick_reload);
+    __asm__ volatile("csrs mie, %0" : : "r"(1u << 7));
+}
+
+
 uint64_t plat_ticks(void) { return tick_count; }
 
 uint32_t plat_tick_hz(void) { return tick_hz; }
@@ -271,8 +290,7 @@ void plat_cache_sync_user(void)
      * tick_count froze, the CLIC line was enabled with ip=0 and mtimecmp was
      * in the past (JTAG mailbox).  Re-arm the comparator and the source
      * after the cache work so the next tick still arrives. */
-    mtimecmp_write(mtime_read() + tick_reload);
-    __asm__ volatile("csrs mie, %0" : : "r"(1u << 7));
+    p4_timer_reready();
 }
 
 void plat_shutdown(void)
@@ -389,16 +407,20 @@ int plat_block_read(uint32_t lba, uint32_t count, void *buf)
     for (; count > 0; count--, addr += 512u, dst += 512u) {
         if (((uint32_t)dst & 3u) == 0) {
             if (rom_flash_read(addr, (uint32_t *)dst, 512) != 0)
-                return -1;
+                goto out;
         } else {
             uint32_t i;
             if (rom_flash_read(addr, g_flash_stage, 512) != 0)
-                return -1;
+                goto out;
             for (i = 0; i < 512 / 4; i++)
                 ((uint32_t *)dst)[i] = g_flash_stage[i];
         }
     }
+    p4_timer_reready();
     return 0;
+out:
+    p4_timer_reready();
+    return -1;
 }
 
 int plat_block_write(uint32_t lba, uint32_t count, const void *buf)
@@ -424,6 +446,7 @@ int plat_block_write(uint32_t lba, uint32_t count, const void *buf)
             }
         }
     }
+    p4_timer_reready();
     flash_irq_restore(mie);
     return rc;
 }
@@ -440,6 +463,7 @@ int plat_block_erase(uint32_t lba, uint32_t count)
             rc = -1;
             break;
         }
+    p4_timer_reready();
     flash_irq_restore(mie);
     return rc;
 }

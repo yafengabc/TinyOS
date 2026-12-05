@@ -425,50 +425,44 @@ rv32_enter_user:
 .Lrestore:
     lw      t0, 128(sp)
     csrw    mepc, t0
-    lw      t0, 132(sp)
-    csrw    mstatus, t0
 
-    /* Where does sp point after this?  Returning to U-mode restores the
-       user stack the trap interrupted (frame->sp); returning to M-mode
-       simply unwinds the frame. */
-    srli    t1, t0, 11
-    andi    t1, t1, 3
-    bnez    t1, .Lkernel_sp
-    j       .Lrestore_regs
-.Lkernel_sp:
-    addi    t0, sp, FRAME_SIZE
-    sw      t0, 8(sp)
-
-.Lrestore_regs:
-    /* Decide the return privilege from the frame's interrupted stack: a
-     * stack inside the user area belongs to a user task.  The P4's CLIC
-     * takes mret's privilege from mcause.MPP (not mstatus.MPP), and a frame
-     * saved by an M-mode trap can otherwise be resumed as a user task and
-     * keep running privileged.  Force both mstatus.MPP and mcause.MPP to
-     * match the stack; plain RISC-V ignores mcause on mret.  Runs before
-     * any GPR is restored, so t0..t3 are scratch. */
-    lw      t0,  132(sp)            /* frame mstatus */
-    lw      t1,  136(sp)            /* frame mcause  */
-    lw      t2,    8(sp)            /* interrupted sp */
+    /* Where does sp point after this, and which privilege does the frame
+     * belong to?  The interrupted stack answers both: a stack inside the
+     * user area is a user task, anything else is kernel.  The saved
+     * mstatus is not trustworthy - the P4's CLIC can leave a user task
+     * running in M-mode for one trap (see the end of this routine), and
+     * then mstatus.MPP says M for a frame that is really a user frame.
+     * mstatus.MPP is what plain RISC-V obeys on mret; mcause[29:28] is what
+     * the P4's CLIC obeys, so both are written to match the stack.  The
+     * patched values go back into the frame so the tail below has one
+     * place to read them from. */
+    lw      t0, 132(sp)             /* frame mstatus */
+    lw      t1, 136(sp)             /* frame mcause  */
+    lw      t2,   8(sp)             /* interrupted sp */
+    .option push
+    .option norelax
     la      t3, __app_base
+    .option pop
     bgeu    t2, t3, 1f              /* user stack -> U */
-    /* kernel stack: MPP = M */
-    li      t2, 0x00001800
-    or      t0, t0, t2
+    /* kernel stack: MPP = M, and unwind the frame */
+    li      t3, 0x00001800
+    or      t0, t0, t3
     li      t2, 0x30000000
+    addi    t3, sp, FRAME_SIZE
+    sw      t3,   8(sp)             /* frame->sp = frame + FRAME_SIZE */
     j       2f
-1:  li      t2, 0x00001800
-    not     t2, t2
-    and     t0, t0, t2              /* user: MPP = U */
+1:  li      t3, 0x00001800
+    not     t3, t3
+    and     t0, t0, t3              /* user: MPP = U */
     li      t2, 0
-2:  csrw    mstatus, t0
+2:  sw      t0, 132(sp)
     li      t3, 0x30000000
     not     t3, t3
     and     t1, t1, t3
     or      t1, t1, t2              /* MPP -> mcause[29:28] */
     li      t3, 0x08000000          /* MPIE */
     or      t1, t1, t3
-    csrw    mcause, t1
+    sw      t1, 136(sp)
 
     lw      x1,    4(sp)
     lw      x3,   12(sp)
@@ -499,6 +493,20 @@ rv32_enter_user:
     lw      x29, 116(sp)
     lw      x30, 120(sp)
     lw      x31, 124(sp)
+
+    /* The two CSR writes and the mret are deliberately the last
+     * instructions.  A CLIC interrupt can be taken with mstatus.MIE clear,
+     * and a trap landing between the mcause write and the mret overwrites
+     * mcause[29:28] with its own (M-mode) privilege; the outer mret would
+     * then resume a user task privileged, which is how the P4 ended up
+     * executing user code in M-mode (OPEN-ITEMS §39).  Two instructions of
+     * window cannot be removed - a trap there is caught by the next one,
+     * because the entry, from_user() and this routine all decide by the
+     * interrupted stack. */
+    lw      t0, 132(sp)
+    csrw    mstatus, t0
+    lw      t0, 136(sp)
+    csrw    mcause, t0
     lw      x5,   20(sp)
     lw      sp,    8(sp)
     mret

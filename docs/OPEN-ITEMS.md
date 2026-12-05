@@ -1929,3 +1929,47 @@ M 模式；`piperace 2 8` 现在能打印 `spawn p0`、`spawn p1` 和
 `echo hi | cat` 同样。下一步抓 `ra=0` 的调用栈，重点看 pipe 写满阻塞/唤醒、
 `process_exit` 唤醒读端和任务退出帧；状态同步在
 `board/esp32p4-generic/P3-NOTES.md`。
+
+补充（同日，JTAG 邮箱）：`piperace 1 1` 和 `echo hi | cat` 都会拉起两端
+（`spawn p0: w=3 r=4`、`piperace: 1 pair(s), 1 KiB each`），随后在管道
+数据/等待阶段 fault。邮箱抓到：`pid=1`（shell 阻塞时的 idle/调度上下文）、
+`mepc=0`、`ra=0`、`mstatus=0x1880`（M 模式）、frame 在**内核栈顶**
+（0x4ff67d60，frame->sp=0x4ff67df0）、`a0=0xffffffff`、`a1=0x4ffbbd4c`
+（用户栈）。即内核上下文执行了一次 `ra=0` 的返回，跳到 0。
+
+尝试过在地址 0 下 OpenOCD 硬件断点，但 `bp 0 4 hw` 在 resume/shutdown 时
+报 "could not remove breakpoint #0"，不可用。下一步建议：在内核里把
+`ra==0` 的返回点记录到固定邮箱（例如在 `sched_switch`/`sched_idle` 的
+边界比较 ra），或者逐段注释 pipe 的阻塞/唤醒路径做二分；重点仍是
+内核栈顶 frame 的 ra 被写 0 的来源。
+
+## 40. ESP32-P4: 管道数据路径（2026-12-05，进行中）
+
+§39 的崩溃和挂起各有一个根因，都已修：
+
+1. **返回特权级的窗口**。P4 的 CLIC 在 `mstatus.MIE=0` 时照样投递中断
+   （JTAG 抓到 `mstatus=0x1880` 的 idle 循环仍被 tick 打断）。`.Lrestore`
+   原来先写 `mcause.MPP=U`、再恢复 25 个寄存器、最后 `mret`：落在这个窗口里
+   的 tick 退出时会把 `mcause.MPP` 改回 M，外层 `mret` 就把用户任务送回 M
+   模式。现在特权判定和两个 CSR 的写入都挪到寄存器恢复之后、`mret` 之前
+   （窗口 2 条指令），并且 `from_user()`、trap entry、`trap_handler` 的
+   ecall 分派统一按**被中断的 sp**判断（`sp >= __app_base` 即用户任务），
+   漏过去的任务下一拍就会被拉回 U 模式。
+2. **tick 被 ROM 关掉**。ROM 的 SPI-flash 读（每次读文件都走它）和 cache
+   例程会清 `mie` 并把 CLINT 比较器推走；只有 exec 的 `plat_cache_sync_user()`
+   重新使能过。于是第一次读目录之后 `mie=0`、`mip=0`（JTAG 实测），tick 再也
+   不来：`sleep` 立即返回、shell 收不到输入的唤醒，表现成"挂起"。
+   现在 `plat_block_read/write/erase` 结束后都调 `p4_timer_reready()`
+   （重设比较器 + `mie.MTIE`，boot 阶段 `tick_reload==0` 时跳过）。
+
+结果（P4，COM9）：
+
+- `ls /bin`、`cat /proc/uptime`、`sleep 1500` + uptime（2.020）正常；
+- `ls /bin | wc` → `5 46 330`；`cat /proc/uptime | wc` → `1 1 6`，提示符返回。
+
+仍剩一个：`piperace` 打印完 `1 pair(s), 1 KiB each` 后卡在 `wait()`。
+JTAG 环里写端第一次 `write()` 返回 `-1`（EPIPE，管道 `readers==0`）：
+`piperace` 先 `dup2(fds[1],1)` + `exec(写端)`，再 `dup2(fds[0],0)` +
+`exec(读端)`，两句话之间现在真的会被 tick 抢占，写端先跑起来时读端还不存在。
+本轮不再改测试程序，下一步二选一：把两个 exec 之间的窗口做成不可抢占
+（spawn 后不立即重调度），或让 `piperace` 用 fork+在子进程里 dup2 的写法。

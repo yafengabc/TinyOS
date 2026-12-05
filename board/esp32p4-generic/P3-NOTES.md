@@ -110,17 +110,34 @@ kernel stack, and `.Lrestore` forces MPP=U in both mstatus and mcause.  A
 kernel stack means M-mode.  This is identical to the old decision on
 C3/qemu (user stacks live above `__app_base` there too).
 
-## Known limitation: pipelines / piperace
+The P4 CLIC delivers interrupts **even with `mstatus.MIE` clear**, so the
+old `.Lrestore` (write `mcause.MPP`, restore 25 registers, `mret`) had a
+window in which a tick could overwrite `mcause.MPP` and resume a user task
+privileged.  Both CSRs are now written as the last two instructions before
+`mret`, and `from_user()` plus the ecall dispatch use the same sp rule, so
+a task that still slips through is back in U-mode on its next trap
+(OPEN-ITEMS §39/§40).
 
-`A | B` and `piperace` now spawn both ends (piperace prints both pairs and
-its summary), but the pipe data/wait path still faults: JTAG shows an
-instruction access fault at PC=0 with `ra=0` from M-mode, then the panic
-handler.  Single exec (`ls`, `cat`, `help`, `sleep`, `hello`) works.
-OPEN-ITEMS §39 has the current pointer.
+## Timer after a ROM call
+
+Every ROM entry point this board uses (the cache routines *and* the
+SPI-flash ones) clears `mie` and leaves the CLINT comparator behind.
+`plat_cache_sync_user()` re-armed only after exec; a directory read was
+enough to stop the tick for good (`mie=0`, `mip=0`, kernel idle over JTAG).
+`plat_block_read/write/erase` now call `p4_timer_reready()` too.
+
+## Known limitation: piperace
+
+Pipelines work: `ls /bin | wc` -> `5 46 330`, `cat /proc/uptime | wc` ->
+`1 1 6`, and `sleep`/`uptime` are right again.  `piperace` prints its
+summary and then blocks in `wait()`: the writer's first `write()` returns
+EPIPE because piperace wires the writer (`dup2` + `exec`) before the reader
+exists, and the P4 tick now really preempts the parent between the two.
+OPEN-ITEMS §40 has the pointer.
 
 ## Next
 
-1. Fix the pipeline/piperace hang (§39).
+1. Make the two spawns in `piperace` (or the spawn preemption rule) not race.
 2. PMP split (code RX, data/stack RW).
 3. P3 acceptance card; then `accept.py` (P6).
 
