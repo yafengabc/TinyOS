@@ -1,0 +1,233 @@
+/*
+ * Board: ESP32-P4 devkit, first kernel step (P3).
+ *
+ * Bring-up scope: USB-Serial/JTAG console (polled, the same block the ROM
+ * leaves configured), the ROM's flash-boot watchdog cleared, and a tick
+ * counter with no interrupt yet.  Timer/CLIC/PMP and the flash block device
+ * come in the next steps; until then the image is a RAM-disk build so the
+ * kernel can reach kmain without touching SPI flash.
+ */
+
+#include "platform.h"
+#include "board.h"
+#include "console.h"
+#include "string.h"
+
+extern uint8_t __ramdisk_start[];
+extern uint8_t __ramdisk_end[];
+
+typedef unsigned int u32;
+
+#define USJ_BASE        0x500D2000u
+#define USJ_EP1         0x00u
+#define USJ_EP1_CONF    0x04u
+#define USJ_IN_DATA_FREE (1u << 1)
+#define USJ_WR_DONE      (1u << 0)
+#define USJ_CONF0       0x18u
+#define USJ_DP_PULLUP    (1u << 9)
+#define USJ_USB_PAD_EN   (1u << 14)
+
+#define TIMG0_BASE        0x500C2000u
+#define TIMG_WDTCONFIG0   0x48u
+#define TIMG_WDTWPROTECT  0x64u
+#define WDT_WKEY          0x50D83AA1u
+
+#define LP_WDT_BASE       0x50116000u
+#define LP_WDT_CONFIG0    0x00u
+#define LP_WDT_WPROTECT   0x18u
+#define LP_WDT_SWD_CONFIG 0x1Cu
+#define LP_WDT_SWD_WPROT  0x20u
+
+static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
+
+static u32 tick_hz = 1000u;
+static u32 tick_count;
+
+static void wdt_flashboot_off(void)
+{
+    u32 v;
+
+    *reg(TIMG0_BASE + TIMG_WDTWPROTECT) = WDT_WKEY;
+    v = *reg(TIMG0_BASE + TIMG_WDTCONFIG0);
+    v &= ~((1u << 31) | (1u << 14));
+    v |= (1u << 22);
+    *reg(TIMG0_BASE + TIMG_WDTCONFIG0) = v;
+    *reg(TIMG0_BASE + TIMG_WDTWPROTECT) = 0;
+
+    /* The ROM also leaves LP_WDT running; its interrupt is matrix line 1
+     * (observed as mcause 0x08000001) and it would reset us later.  The
+     * config0 layout differs from TIMG: flashboot is bit 12, no update bit. */
+    *reg(LP_WDT_BASE + LP_WDT_WPROTECT) = WDT_WKEY;
+    v = *reg(LP_WDT_BASE + LP_WDT_CONFIG0);
+    v &= ~((1u << 31) | (1u << 12));
+    *reg(LP_WDT_BASE + LP_WDT_CONFIG0) = v;
+    *reg(LP_WDT_BASE + LP_WDT_WPROTECT) = 0;
+
+    /* SuperWDT is a separate counter gated by swd_wprotect.  Auto-feed is
+     * what the IDF bootloader does; disabling it has inverted semantics on
+     * this chip. */
+    *reg(LP_WDT_BASE + LP_WDT_SWD_WPROT) = WDT_WKEY;
+    v = *reg(LP_WDT_BASE + LP_WDT_SWD_CONFIG);
+    v |= (1u << 18);
+    *reg(LP_WDT_BASE + LP_WDT_SWD_CONFIG) = v;
+    *reg(LP_WDT_BASE + LP_WDT_SWD_WPROT) = 0;
+}
+
+static void usj_pad_on(void)
+{
+    *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
+}
+
+static void usj_putc(char c)
+{
+    u32 spins = 0;
+
+    while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
+        if (++spins > 2000000u)
+            break;
+    }
+    *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
+    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+}
+
+void plat_console_init(void)
+{
+    usj_pad_on();
+}
+
+void plat_console_primary_putc(char c)
+{
+    usj_putc(c);
+}
+
+void plat_console_primary_tryc(char c)
+{
+    if (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)
+        usj_putc(c);
+}
+
+void plat_console_putc(char c) { usj_putc(c); }
+
+void plat_console_flush(void) { }
+
+int plat_console_tx_room(void)
+{
+    return (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) ? 63 : 0;
+}
+
+int plat_console_getchar(void)
+{
+    return -1;
+}
+
+int plat_console_set_baud(uint32_t baud)
+{
+    (void)baud;
+    return 0;
+}
+
+void plat_console_irq_enable(void) { }
+
+void plat_timer_init(uint32_t hz)
+{
+    tick_hz = hz ? hz : 1000u;
+    tick_count = 0;
+}
+
+void plat_timer_tick(void) { tick_count++; }
+
+uint64_t plat_ticks(void) { return tick_count; }
+
+uint32_t plat_tick_hz(void) { return tick_hz; }
+
+uint32_t plat_uptime_ms(void)
+{
+    return (uint32_t)((uint64_t)tick_count * 1000u / tick_hz);
+}
+
+uint64_t plat_now_ns(void)
+{
+    return (uint64_t)tick_count * 1000000000ull / tick_hz;
+}
+
+int plat_irq_is_tick(uint32_t line) { (void)line; return 0; }
+
+void plat_irq_service(uint32_t line) { (void)line; }
+
+void plat_board_early(void)
+{
+    wdt_flashboot_off();
+    usj_pad_on();
+    /* No timer/CLIC driver yet: keep every interrupt source masked so the
+     * ROM's leftover enables cannot arrive as an unknown cause. */
+    __asm__ volatile("csrw mie, zero");
+}
+
+void plat_board_init(void)
+{
+}
+
+void plat_shutdown(void)
+{
+    for (;;)
+        ;
+}
+
+void plat_reboot(void)
+{
+    for (;;)
+        ;
+}
+
+const char *plat_cpu_model(void) { return "ESP32-P4"; }
+
+uint32_t plat_cpu_hz(void) { return 200000000u; }
+uint32_t plat_apb_hz(void) { return 200000000u; }
+
+int plat_window_needs_stack_alignment(void) { return 1; }
+
+int plat_block_read(uint32_t lba, uint32_t count, void *buf)
+{
+    uint32_t off = lba * 512u;
+    uint32_t len = count * 512u;
+    if (lba != 0 && off < lba)
+        return -1;
+    if (off + len < off ||
+        off + len > (uint32_t)(__ramdisk_end - __ramdisk_start))
+        return -1;
+    memcpy(buf, __ramdisk_start + off, len);
+    return 0;
+}
+
+int plat_block_write(uint32_t lba, uint32_t count, const void *buf)
+{
+    uint32_t off = lba * 512u;
+    uint32_t len = count * 512u;
+    if (lba != 0 && off < lba)
+        return -1;
+    if (off + len < off ||
+        off + len > (uint32_t)(__ramdisk_end - __ramdisk_start))
+        return -1;
+    memcpy(__ramdisk_start + off, buf, len);
+    return 0;
+}
+
+int plat_block_erase(uint32_t lba, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = (lba + i) * 512u;
+        if (off + 512u > (uint32_t)(__ramdisk_end - __ramdisk_start))
+            return -1;
+        memset(__ramdisk_start + off, 0xFF, 512);
+    }
+    return 0;
+}
+
+uint32_t plat_block_size(void) { return 512; }
+
+uint32_t plat_block_count(void)
+{
+    return (uint32_t)(__ramdisk_end - __ramdisk_start) / 512u;
+}
+
+uint32_t plat_flash_detected_bytes(void) { return 0; }

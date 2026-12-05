@@ -1466,6 +1466,24 @@ func (b *Builder) buildKernel() error {
 		 * flash partition or in a RAM disk linked into the image, so the
 		 * packer - not this switch - decides whether there is a filesystem
 		 * partition to splice in. */
+		if chip == "esp32p4" {
+			/* The P4 ROM reads the image at flash 0x2000, not 0x0, and
+			 * copies the segments into HP L2MEM.  No XIP/MMU image in v1. */
+			img, segs, err := ESPImageFromELFFlat(elfPath, true,
+				ESPChipP4, ESPFlash16MB80MHz)
+			if err != nil {
+				return err
+			}
+			out := filepath.Join(b.BuildDir, "tinyos-"+b.Target.Name+".bin")
+			if err := os.WriteFile(out, img, 0o644); err != nil {
+				return err
+			}
+			b.logf("      %s (%d bytes, %d segment(s))\n",
+				relName(b.Root, out), len(img), len(segs))
+			b.logf("      burn: esptool --chip esp32p4 write-flash 0x2000 %s\n",
+				relName(b.Root, out))
+		}
+
 		if b.Target.FSBacking == "flash" && chip == "esp32c3" {
 			xipVaddr := uint32(espXipVaddrLow) +
 				(b.Target.XipFlashBase - b.Target.XipMapBase)
@@ -1515,6 +1533,8 @@ func (b *Builder) buildKernel() error {
 		switch {
 		case chip == "esp32c3":
 			// The linear flash image was written above; it has no UF2.
+		case chip == "esp32p4":
+			// The flat image at flash 0x2000 was written above.
 		case chip == "rp2040":
 			if err := b.emitRP2040UF2(elfPath); err != nil {
 				return err

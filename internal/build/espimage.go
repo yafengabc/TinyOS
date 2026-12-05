@@ -40,6 +40,7 @@ import (
 const (
 	ESPImageMagic = 0xE9
 	ESPChipC3     = 5
+	ESPChipP4     = 0x12
 
 	/* Byte 2: 0 = QIO, 1 = QOUT, 2 = DIO, 3 = DOUT.  DIO is what every
 	   devkit flashes with, and it is the mode the ROM can always do. */
@@ -48,6 +49,8 @@ const (
 	/* Byte 3: high nibble = size (2 = 4 MiB), low nibble = frequency
 	   (0 = 40 MHz). */
 	ESPFlash4MB40MHz = 0x20
+	/* 16 MiB, 80 MHz (4 << 4 | 0xF), what the P4 devkit reports. */
+	ESPFlash16MB80MHz = 0x4F
 
 	espHeaderLen    = 24
 	espSegHeaderLen = 8
@@ -121,6 +124,19 @@ var espC3Loadable = []addrRange{
 	{0x50000000, 0x50002000, "RTC memory"}, /* 8 KiB, survives reset    */
 }
 
+/* ESP32-P4: the ROM copies the second-stage image from flash 0x2000 into
+ * HP L2MEM.  The kernel is one flat IRAM image (no flash MMU in v1). */
+var espP4Loadable = []addrRange{
+	{0x4FF00000, 0x4FFC0000, "HP L2MEM"},
+}
+
+func espLoadable(chip uint16) ([]addrRange, string) {
+	if chip == ESPChipP4 {
+		return espP4Loadable, "ESP32-P4"
+	}
+	return espC3Loadable, "ESP32-C3"
+}
+
 func (a addrRange) contains(addr, size uint32) bool {
 	return addr >= a.lo && addr+size <= a.hi && addr+size >= addr
 }
@@ -151,6 +167,7 @@ func BuildESPImage(img ESPImage) ([]byte, error) {
 	copy(segs, img.Segments)
 	sort.Slice(segs, func(i, j int) bool { return segs[i].Addr < segs[j].Addr })
 
+	ranges, chipName := espLoadable(img.ChipID)
 	for i, s := range segs {
 		if len(s.Data) == 0 {
 			return nil, fmt.Errorf("esp image: segment %d is empty", i)
@@ -168,15 +185,15 @@ func BuildESPImage(img ESPImage) ([]byte, error) {
 				segs[i-1].Addr, s.Addr)
 		}
 		ok := false
-		for _, r := range espC3Loadable {
+		for _, r := range ranges {
 			if r.contains(s.Addr, uint32(len(s.Data))) {
 				ok = true
 				break
 			}
 		}
 		if !ok {
-			return nil, fmt.Errorf("esp image: segment %d (0x%x, %d bytes) is not in ESP32-C3 memory",
-				i, s.Addr, len(s.Data))
+			return nil, fmt.Errorf("esp image: segment %d (0x%x, %d bytes) is not in %s memory",
+				i, s.Addr, len(s.Data), chipName)
 		}
 	}
 
@@ -363,6 +380,68 @@ func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint3
 		XipBlob:      xipBlob(xip, xipVaddrBase),
 		XipOffset:    xipOffset,
 		XipVaddrBase: xipVaddrBase,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return img, segs, nil
+}
+
+/* ESPImageFromELFFlat packages an image from a chip whose ROM copies every
+ * PT_LOAD segment into RAM and jumps to it - no flash MMU, no XIP blob.
+ *
+ * The ESP32-P4 is the first user: its ROM reads the image at flash 0x2000,
+ * copies segments to HP L2MEM (0x4FF0_0000-0x4FFC_0000) and jumps to the
+ * entry point.  The flash offset is a property of the write command, not the
+ * image, so it is the caller's business (build.go logs 0x2000). */
+func ESPImageFromELFFlat(path string, withSHA256 bool, chipID uint16, flashByte byte) ([]byte, []ESPSegment, error) {
+	f, err := elf.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	if f.Class != elf.ELFCLASS32 || f.Machine != elf.EM_RISCV {
+		return nil, nil, fmt.Errorf("%s: not a RISC-V ELF32 file", path)
+	}
+
+	ranges, chipName := espLoadable(chipID)
+	var segs []ESPSegment
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || p.Filesz == 0 {
+			continue
+		}
+		if p.Vaddr%4 != 0 || p.Filesz%4 != 0 {
+			return nil, nil, fmt.Errorf("%s: segment at 0x%x has a non-word size/address",
+				path, p.Vaddr)
+		}
+		ok := false
+		for _, r := range ranges {
+			if r.contains(uint32(p.Vaddr), uint32(p.Filesz)) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, nil, fmt.Errorf("%s: segment at 0x%x (%d bytes) is not in %s memory",
+				path, p.Vaddr, p.Filesz, chipName)
+		}
+		buf := make([]byte, p.Filesz)
+		if _, err := p.ReadAt(buf, 0); err != nil {
+			return nil, nil, fmt.Errorf("%s: reading segment at 0x%x: %w", path, p.Vaddr, err)
+		}
+		segs = append(segs, ESPSegment{Addr: uint32(p.Vaddr), Data: buf})
+	}
+	if len(segs) == 0 {
+		return nil, nil, fmt.Errorf("%s: no loadable segments", path)
+	}
+	img, err := BuildESPImage(ESPImage{
+		Entry:         uint32(f.Entry),
+		Segments:      segs,
+		FlashMode:     ESPFlashDIO,
+		FlashFreqSize: flashByte,
+		ChipID:        chipID,
+		AppendSHA256:  withSHA256,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", path, err)

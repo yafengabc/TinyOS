@@ -23,7 +23,7 @@ const uint32_t PLAT_RAM_TOP     = 0x4FFBC000;
  * windows.  A 4 KiB grain keeps small images cheap, the same choice as the
  * C3; the P4 has enough RAM that the stack default can be 8 KiB. */
 const uint32_t PLAT_APP_MAX     = 0x4FFBC000;
-const uint32_t PLAT_APP_GRAIN   = 0x00001000;   /* 4 KiB per step */
+const uint32_t PLAT_APP_GRAIN   = 0x00004000;   /* 16 KiB: multiple of the 8 KiB stack */
 
 /* P4 PMP supports exact ranges (TOR/NAPOT); the window base does not have
  * to be a power of two, so do not spend gaps on buddy placement. */
@@ -36,9 +36,15 @@ const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;
  * 16 KiB aligned (0x4FFBC000) as layout_check() requires. */
 const uint32_t PLAT_STACK_AREA = 16u * 1024u;
 
-/* littlefs on SPI flash; the generated header carries the offsets from
- * board.conf (16 MiB part, 1 MiB kernel region). */
+/* littlefs geometry.  P3a boots with the filesystem linked into the image
+ * (embedded), so the partition starts at block 0; the flash layout comes
+ * back with the SPI driver in P5. */
+#if TOS_HAS_FLASH
 const uint32_t PLAT_LFS_LBA = TOS_LFS_OFFSET / 512u;
 const uint32_t PLAT_LFS_BLOCKS = TOS_LFS_BLOCKS;
+#else
+const uint32_t PLAT_LFS_LBA = 0;
+const uint32_t PLAT_LFS_BLOCKS = 128;
+#endif
 
 const uint32_t PLAT_MAX_CPUS = 1;
