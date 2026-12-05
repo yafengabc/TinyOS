@@ -2216,3 +2216,29 @@ tick self-check: 5 tick(s) after boot          <- tick 真的来了
 "加载器 vs tick"的老问题。
 
 板子已回退到 MTIP 版本并复验（`piperace 1 1` ok、`ls /bin | wc` 5 46 330）。
+
+### SYSTIMER 第二轮：闹钟好了，投递还不稳
+
+- **`CONF` bit24（COMP0 闹钟使能）是关键**：补上后 `INT_RAW` 按 1 ms 反复置位
+  （自检打印 `raw=1/1`），说明比较器和 target 装载都正常。
+- 周期模式（`TARGET0_CONF` bit30）在这颗芯片上**只响一次**（`REAL_TARGET`
+  不再推进）；改成 "target 模式 + handler 里用新读数重装" 后闹钟连续。
+- **周期模式那版**曾经真的投递过：`tick self-check: 5 tick(s)`，说明
+  中断矩阵（源 53）→ CLIC line 20 这条路由是能通的。
+- **target 模式那版**却一次都没进（`tick self-check: 0`），并且板子最后停在
+  `mcause=0x08000001`（指令访问错误）——加载/运行状态被破坏了。两者的差别
+  只有 handler 里多了一次 `systimer_value()`（最多 10 万次 UPDATE 轮询）。
+- 教训：**JTAG 在核被 halt 时读写 CLIC 块不可靠**（往 0x2080101C 写
+  `0x01C00100` 再读回是 0，而内核在启动时读到的是 `1fc00100`），所以
+  "line 20 不可写" 这个结论不成立，必须像 systimer 自检那样在内核里回读。
+
+下一步（按顺序）：
+
+1. 在内核里回读并打印：attach 之后的 `CLIC_WORD(TICK_LINE)`、第一次 tick
+   之后的同一个字、`INT_RAW`——确认 line 20 到底有没有被写进去、`ip` 有没有
+   起来。
+2. handler 里不要做 UPDATE 轮询（那 10 万次循环直接放在中断上下文里太重）；
+   重装 target 用 `tick_next += tick_reload` 的软件递推，只在初始化/异常时
+   才读一次计数器。
+3. exec 加载器期间临时把 tick 行 `ie` 清掉、加载完再打开（这是 CLINT 和
+   SYSTIMER 两版共同的老问题）。
