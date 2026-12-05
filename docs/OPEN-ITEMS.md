@@ -2311,3 +2311,42 @@ mcause = 0x08000001         (instruction access fault)
 之后一取指就错——和定时器本身无关（隔离探针能跑 15 次）。下一步应该在这个
 窗口里打印 `pmpcfg0/pmpaddr0..3` 和 `__app_base` 处的两个字（这次加了打印
 但被控制台吞掉了，需要再用 `kprintf` 之外的办法，比如先写内存再用 JTAG 回读）。
+
+### M 模式跳入探针：取指是允许的，问题在权限层
+
+按建议做了"从 M 模式直接跳进 `__app_base`"的判决实验，并把它做成安全版本：
+把入口第一个字临时换成 `jr ra`（`0x00008067`），设 `ra` 为返回标签后 `jr entry`。
+只执行一条指令、不碰栈、不改寄存器，取指被拒时由 trap 钩子记录并回到返回标签。
+
+健康构建（MTIP）下的结果：
+
+```
+[p4] probe jmp=1 mc=0 mepc=0 mtval=0
+```
+
+`jmp=1` = 入口那条指令**执行成功、没有 trap**。按二分法：
+
+- **不是地址/属性问题**（窗口可执行、地址存在、L2MEM 归属也对）；
+- **是权限层**：PMP 或 SoC 级 APM/PMA 在 U 模式下拒绝取指，而 M 模式不检查。
+
+补充确认的地址归属：0x4ff68000 - 0x4ff00000 = 0x68000 ≈ 416 KiB，落在 HP L2MEM
+（768 KiB，cache-able 侧起点 0x4FF0_0000）之内，是片上 SRAM，不是 PSRAM。
+
+### 在会失败的 systimer 配置里，探针自己的输出都没出来
+
+把同一探针放进 systimer 版本后：`tick self-check: 0`、`starting /bin/sh ...`
+之后没有任何 `[p4] probe` 行——要么这条 `kprintf` 又被控制台吞了，要么在
+`process_start_shell()` 之前就停住了。所以下一步的结果不能走 `kprintf`：
+把探针结果写进 `g_probe[]` 内存数组，用 JTAG 回读（和数据通路读入口一样，
+不受控制台影响）。
+
+下一步清单（按顺序）：
+1. systimer 配置下，用 JTAG 回读 `g_probe[]`：`jmp`、`mcause/mepc/mtval`、
+   `pmpcfg0..3`、`pmpaddr0..3<<2` —— 判断是 PMP 区间不对还是 APM 拒绝。
+2. 便宜的对照：把用户窗口换到 L2MEM 内另一个 64 KiB 对齐地址（或 non-cache
+   别名）看行为是否变化——变了就是窗口/属性，与权限区间无关。
+3. 若确认是 PMP：核对 `plat_board_task_protect()` 给出的区间是否覆盖
+   `[__app_base, wx)`，注意 RV32 的 `pmpaddr` 存的是 `addr[..:2]`、以及
+   L 位置位后不可再改。
+4. 这条线索把"定时器不行"降级为"调度器一起来就切用户程序，tick 只是把取指
+   问题暴露出来"——定时器本身已在隔离测试里跑了 15 次/15 ms。
