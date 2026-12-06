@@ -3193,3 +3193,25 @@ help               -> 完整 2 KiB 文本 + tos>
 **顺便记录（既有失败，不是本次引入）**：	ostest smoke 里的 selftest 在 QEMU rv32/rv32smp 上、在本次改动前的 4868021（含 1ca66de）上同样输出 selftest: FAIL（emote_selftest() 返回非 0）；本次回退不改变它，留到 B-6/真 lower 一起处理。
 
 
+
+### §40 补充：P4 控制台丢字（2000 次等待太短，已改 8000，2026-12-06）
+
+**现象。** `ls /` 等多行输出偶尔丢首字节（`dev/` 显示成 `de/`，`bin/` 成
+`in/`），每条命令丢 0~1 字节，位置不固定。
+
+**对账方法。** `/proc/console` 在命令前后各读一次：offered = `wr` 增量减去
+读取自身已经到达主机的字节；received = 命令实际收到的字节。
+
+**测量（基线 `USJ_WAIT_SPINS=2000`）。** 3 次 `ls /` 里 1 次 lost=1，
+`drop`/`busy` 各 +1；offered=109，received=108。`help` 的 1962 字节在同样的
+窗口里刚好全部送达，说明是“主机偶尔晚一两个 USB 帧”，不是固定丢。
+
+**修改。** `USJ_WAIT_SPINS` 2000 -> 8000（约 8 个 1 ms 全速帧）。实测 10 次
+`ls /` + 5 次 `help`：offered 与 received 全部相等，`drop` 全程 0；期间 tick
+从 75 到 73662，控制台没有拖住时钟。
+
+**代价与后续。** 端点真的卡死时每字节最多等 8 ms 再 `usj_unwedge`/drop，
+2 KB 写仍会结束，不会无限自旋。长期方案仍是 C3 的 TX ring +
+`SERIAL_IN_EMPTY` 中断（IDF 也走这条路），任务上下文完全不碰 FIFO；本轮先用
+有界等待把真实数据损失消掉。
+

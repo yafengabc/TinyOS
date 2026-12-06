@@ -292,19 +292,21 @@ static void usj_ctx_timeout(void)
     g_usj_ctx[4] = g_usj_wr;
 }
 
-/* How long to wait for the IN endpoint to take the previous byte.  The host
- * normally ACKs within microseconds; a burst that starts while the last
- * packet is still in flight used to drop its first bytes, which is what made
- * every line of output lose its head ("0.386" for "12.386", "iB each" for
- * "8 KiB each").  20000 iterations is well under a millisecond, and the wait
- * happens in task context, never in the tick. */
-/* Bounded wait for the IN endpoint.  It used to be 20000, which is ~20 ms on
- * this core: a 2 KB console write then cost ~40 s with interrupts enabled but
- * nobody else getting anywhere, and the shell's next prompt arrived half a
- * minute later.  200 is a few hundred microseconds - enough to pace a host
- * that is merely busy, short enough that a wedged endpoint cannot stall the
- * machine. */
-#define USJ_WAIT_SPINS 2000u
+/* Bounded wait for the IN endpoint to hand the previous packet to the host.
+ *
+ * The host normally ACKs within microseconds, but a full-speed host polls
+ * the IN endpoint once per 1 ms frame, so a busy Windows scheduler can take
+ * a couple of frames.  The old 2000 (~2 ms on this core) was just below
+ * that: measured 2026-12-06 with /proc/console around repeated `ls /`, one
+ * run in three lost a byte (drop/busy +1; "dev/" arrived as "de/"), while
+ * the same command offered and delivered 109/109 bytes in the other runs.
+ * 8000 (~8 ms, eight frames) then delivered every byte over 10 `ls /` and
+ * 5 `help` runs, with drop at 0 throughout.
+ *
+ * The wait stays bounded on purpose.  A wedged endpoint costs 8 ms per byte
+ * before usj_unwedge()/drop, so a 2 KB write against a host that never
+ * reads still ends (OPEN-ITEMS 40) instead of spinning forever. */
+#define USJ_WAIT_SPINS 8000u
 
 static void usj_putc(char c)
 {
