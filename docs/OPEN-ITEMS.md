@@ -2563,3 +2563,39 @@ late= 4199 ms  nr=1     <- 连续两个 tick 各迟 4 秒
 
 **已提交**：`arch/rv32/start.S` 的 `MPIE=1`（只此一处；T0 PASS、T2 3/3 PASS、
 P4 `piperace 1 1` ok、`ls /bin | wc` 5 46 330）。其余实验代码已撤。
+
+### "停在 `  s`" 定位：USJ 发送端点卡死（不是管道/调度）
+
+卡住时抓到的现场：
+
+```
+线程: slot0 = shell WAIT_CHILD(2)；slot1 = pid 2 RUNNING
+PC   = 0x4ff6c45a  (= app_base+0x45a) → 反汇编是 a7=1(SYS_WRITE) ecall 后面的 ret
+USJ  = 0x500D2004 (EP1_CONF) = 0x00000000   → IN_DATA_FREE = 0
+       0x500D2010 (INT_ENA)  = 0x00000004   → 一个 USJ 中断被重新打开
+```
+
+即：piperace 的父进程在**反复重试 `write(1, …)`**，因为
+`plat_console_can_take()` 依据 `IN_DATA_FREE=0` 永远回答"没空间"，
+`console_write_some()` 返回 0 → `write_all()` 一直 yield 重试；输出就停在
+`"  s"` 这 3 个字节。
+
+三条相关事实：
+
+1. `usj_putc()` 的旧实现在自旋 2,000,000 次后**仍然写入**；向满 FIFO 写入正是
+   把端点搞成"永远不 free"的最可能原因（本文件早先也记录过 ROM 留下的
+   packet 中断没应答会风暴）。
+2. `INT_ENA` 在 init 里被清零，卡住时却是 `0x04` → **有东西（ROM 或端点自身）
+   把它重新打开了**，而我们的 `plat_irq_service()` 只清 latch、不清 enable。
+3. 这条线与 tick 无关：`MPIE=1` + 短自旋把 tick 的最长迟到从 20 s 压到 360 ms，
+   但 `"  s"` 的停点完全不变。
+
+下一步（一次启动可判定）：
+
+1. 在 `plat_irq_service()` 里把 `USJ_INT_ENA` 再写 0（我们全程轮询，不需要它的
+   中断），同时**永不在 `IN_DATA_FREE=0` 时写 EP1**（丢弃该字节）；
+2. 若仍卡，就在 `usj_putc` 检测 `IN_DATA_FREE` 连续 N 次为 0 时重新初始化 USJ
+   端点（写 `EP1_CONF` 的复位位 / 重跑 `plat_console_init()` 的掩码+清 latch），
+   这属于 bring-up 期的兜底；
+3. 验收：`piperace 2 8` 跑完并打印 `piperace: ok`，且 `EP1_CONF` 在卡点回读
+   仍为 `IN_DATA_FREE=1`。
