@@ -3432,3 +3432,35 @@ P4 的 `piperace`/`smp -s` 在内核侧能跑完；问题在 USB-Serial/JTAG 的 IN/OUT
 看 `g_ps_seq`/`g_ps_n`/`g_last_nr`/两个 hart 的 tick，或用 `in_waiting` 读法。
 后续可选：换 Linux 主机（不同 CDC 驱动）做对照；或把 USJ 收发完全改成
 IDF 的中断 + 64 字节 ring 模型（包括 ISR 里的 ZLP 时序）。
+
+### 2026-12-07（续）：按 IDF 模型改写 USJ 之后的结果——仍停，已回退
+
+按 `esp_driver_usb_serial_jtag.c` 重写了 P4 的控制台驱动：任务上下文只入 ring、
+启动 IN_EMPTY；中断里一次取最多 64 字节写 fifo + `WR_DONE`，ring 空时再
+`WR_DONE` 发 zero-length packet；OUT 方向由同一中断吸到软件 RX ring，
+`plat_console_getchar()` 从 ring 取。编译、启动、回显、`help`（1962 字节）都正常。
+
+但 `smp -s 2 1`（两个子进程）**仍然在第一个 worker 的输出中间停住**，状态和旧驱动一模一样：
+TX ring 空、`EP1_CONF` IN_DATA_FREE=1、所有字节已 commit；然后主机写也超时（OUT 也死）。
+用 **PowerShell SerialPort**（完全不同的主机读法）也起于同一位置（95 字节），
+所以**不是** pyserial 的读法问题。
+
+进一步缩小范围（旧驱动，同一个 `read(512)` 读法）：
+
+```text
+help              1962 B    ok
+ls /bin            349 B    ok
+cat /proc/mem      294 B    ok
+smp -w 0 1          63 B    ok
+smp -s 1 1         122 B    ok   （两次都 ok）
+smp -s 2 1          停在 "worker 0: cpu 0"
+```
+
+即输出量、包长都不是触发条件；**两个并存子进程**才能稳定复现。
+停住时内核仍在走：1 s 内 `g_ps_seq` +54（~27 次 syscall）、`tick_count`
+~1 kHz、shell 回到 SYS_READ；`out_lock`/`out_lock_cpu` 均为空闲，`g_last_nr` 不再变化后
+又会变。所以既不是控制台锁，也不是调度器。
+
+**回退理由**：IDF 模型对这个停住没有改善（且在 `in_waiting` 读法下反而更容易复现），
+旧驱动结构更简单、`help` 等长输出也正常，所以未保留。下一步需要能看到
+USB 总线的手段（分析仪或 Linux 主机），判断停住时 IN 包到底有没有离开设备。
