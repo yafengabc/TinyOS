@@ -2642,3 +2642,39 @@ SYSTIMER app_base=4ff68000  004c4502 27a12f89 1101a001 cc22ce06 c84aca26 …   完
   PASS"的结论不可靠。现在这些字段只在 `__riscv` 下出现。
 - T0 PASS；T2 rv32/rv32smp/arm 3/3 PASS（修复后重跑）；全平台构建通过
   （arm、x86、rv32、rv32smp、rv32nc、rp2350、rp2350rv、esp32c3、esp32p4）。
+
+### 现场钉死：exec 路径两个构建完全相同，差的是 `__app_base` 的绝对地址
+
+按"四个 u32"的做法，在 exec 路径记录 `window base / window size / 载入器返回的
+entry / 写进 frame 的 PC`：
+
+```
+MTIP     : base=4ff68000  win=0x4000  entry=4ff68000  pc=4ff68000   正常
+SYSTIMER : base=4ff6c000  win=0x4000  entry=4ff6c000  pc=4ff6c000   取指失败
+```
+
+- **exec 路径没有退化**：`entry == base` 就是这板的布局（16 KiB 窗口、镜像从
+  窗口基址开始），两版逐项相同；
+- 唯一的差别是 `__app_base` 的**绝对值**：内核长大 0x4000，`__app_base` 从
+  `4ff68000` 移到 `4ff6c000`；
+- 所以"某个代码地址等值于 `__app_base`"不是 bug，而"**首窗口基址在哪**"才是
+  变量。配合此前的两条：PMP 已用 `0x1F`（NAPOT|RWX）消融过且仍然失败，
+  原始配置下 `pmpaddr0<<2 = base`、`pmpaddr1<<2 = 4ffbc000`、下界含入口。
+
+结论：**取指失败与窗口基址的绝对地址相关**，而不是与入口计算、镜像内容或 PMP
+区间相关。下一批可疑对象是"该 16 KiB 块作为首窗口时的 I-cache/PMA 属性"，
+以及"内核跨过 0x4ff6_0000 边界"这件事本身（0x4ff68000 换成 0x4ff6c000 后
+才坏）。下一步建议把首窗口人为挪到 `0x4ff70000`（64 KiB 对齐、仍在 L2MEM 内）
+再跑一次：地址变了行为也变 → 就是地址/属性层。
+
+### 三条待办（本轮未做，按你给的优先级）
+
+1. **全 target build-only 闸**：这次是编译失败，build matrix 比 test matrix
+   更早、更便宜地抓住它；确认覆盖 arm、x86、rv32、rv32smp、rv32nc、rp2350、
+   rp2350rv、esp32c3、esp32p4。
+2. **平台无关访问器** `regs_pc()/regs_sp()/regs_irq()`，各 arch 各自实现，
+   诊断代码不直接摸字段——把"新字段某平台没实现"变成编译期错误。
+3. **`g_mst_viol` 的非空性反例**：临时把某条返回路径改回"整份恢复 frame"，
+   确认计数变非零；并核实判定用的是 **frame 原值、发生在构造之前**
+   （`first_frame_mstatus` 存的就是原值，但顺序要读一遍确认）。
+4. pipe 阻塞分支"进入/退出计数" + 合成关中断用例，同一轮插桩。
