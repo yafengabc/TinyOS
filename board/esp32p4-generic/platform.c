@@ -436,7 +436,13 @@ void plat_console_irq_enable(void) { }
  * interrupt.  In CLIC mode the line still has to be enabled in the per-hart
  * CLIC block; programming the memory-mapped word is also what makes the
  * interrupt reach the core at all (mie.MTIE alone does nothing here). */
-#define P4_TIMER_HZ      200000000u
+/* mtime ticks at the core clock.  Measured on this part (2026-12-06): a
+ * reload of 200000 for a 1 kHz tick produced 801 Hz, i.e. mtime runs at
+ * 160.2 MHz, not the 200 MHz this constant used to assume (the 200 was
+ * plat_cpu_hz()'s label, never a measurement).  160 MHz is the ROM's default
+ * core clock here; if a bootloader ever raises it, this and plat_cpu_hz()
+ * must follow the new rate. */
+#define P4_TIMER_HZ      160000000u
 
 static uint64_t mtime_read(void)
 {
@@ -647,7 +653,7 @@ void plat_reboot(void)
 
 const char *plat_cpu_model(void) { return "ESP32-P4"; }
 
-uint32_t plat_cpu_hz(void) { return 200000000u; }
+uint32_t plat_cpu_hz(void) { return 160000000u; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
