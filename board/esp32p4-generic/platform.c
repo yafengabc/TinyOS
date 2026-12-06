@@ -45,6 +45,10 @@ static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
 
 static u32 tick_hz = 1000u;
 static u32 tick_count;
+/* Host-readable liveness: if this advances, the kernel is running and ticking
+ * no matter what the USB-Serial/JTAG endpoint is doing.  "No output" has been
+ * misread as "hung" at least twice. */
+volatile uint32_t g_alive_mtime;
 static u32 tick_reload;
 
 static void wdt_flashboot_off(void)
@@ -192,18 +196,14 @@ static void mtimecmp_write(uint64_t v)
 
 void plat_timer_init(uint32_t hz)
 {
-    u32 mie;
-
     tick_hz = hz ? hz : 1000u;
     tick_reload = P4_TIMER_HZ / tick_hz;
     tick_count = 0;
     mtimecmp_write(mtime_read() + tick_reload);
 
-    /* MTIE = mie bit 7.  start.S leaves mie at zero (the C3 has no mie CSR;
-     * the P4 does), so add only this source. */
-    __asm__ volatile("csrr %0, mie" : "=r"(mie));
-    mie |= (1u << 7);
-    __asm__ volatile("csrw mie, %0" : : "r"(mie));
+    /* No `mie` write: on this core mie reads constant 0 and writes do not
+     * stick, so a read-modify-write would hand a fake old value back.  The
+     * real gate is the CLIC line's own ie bit, set below. */
 
     /* Point mclicbase at the memory-mapped block and enable line 7 as an
      * M-mode level interrupt, priority 1.  One 32-bit word per line:
@@ -220,6 +220,7 @@ void plat_timer_init(uint32_t hz)
 
 void plat_timer_tick(void)
 {
+    g_alive_mtime = (uint32_t)mtime_read();
     tick_count++;
     mtimecmp_write(mtime_read() + tick_reload);
 }
@@ -239,7 +240,6 @@ static void p4_timer_reready(void)
     if (!tick_reload)
         return;
     mtimecmp_write(mtime_read() + tick_reload);
-    __asm__ volatile("csrs mie, %0" : : "r"(1u << 7));
 }
 
 
