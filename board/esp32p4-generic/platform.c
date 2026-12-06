@@ -560,8 +560,46 @@ static void p4_cpu_to_320(void)
     *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0;
 }
 
+/* Read bandwidth over a working set larger than the L1 D-cache (64 KiB)
+ * and the L2 (128 KiB), with the L2 on and off.  The region sits above the
+ * cache, so it is SRAM in both cases; this answers whether the P4's L2
+ * caches SRAM at all.  Measured 2026-12-06: 276 MB/s both ways, so the L2
+ * is not in the SRAM path and freeing its 128 KiB costs nothing for SRAM.
+ * PSRAM is a different story, but the image has no IDF bootloader and the
+ * AP-Hex PSRAM on MSPI3 is uninitialised: a read at 0x48000000 hangs the
+ * MSPI, so that needs a driver port before it can be measured. */
+static volatile uint32_t g_sram_on_mbs;
+
+static uint32_t sram_read_mbs(uint8_t *base, uint32_t bytes, int reps)
+{
+    volatile uint32_t *p = (volatile uint32_t *)base;
+    uint32_t n = bytes / 4u;
+    uint32_t sum = 0;
+    uint64_t t0, t1;
+
+    for (uint32_t i = 0; i < n; i++)
+        p[i] = i * 2654435761u;          /* dirty the lines first */
+    __sync_synchronize();
+
+    t0 = mtime_read();
+    for (int r = 0; r < reps; r++)
+        for (uint32_t i = 0; i < n; i++)
+            sum += p[i];
+    t1 = mtime_read();
+    __sync_synchronize();
+
+    if (!sum)
+        return 0;
+    /* mtime runs at P4_TIMER_HZ (320 MHz), not at the 1 kHz tick rate. */
+    return (uint32_t)(((uint64_t)bytes * (uint64_t)reps * P4_TIMER_HZ) /
+                      ((t1 - t0) * 1000000ull));
+}
+
 void plat_timer_init(uint32_t hz)
 {
+    uint8_t *bench = (uint8_t *)0x4FF20000u;   /* SRAM above the L2 cache */
+    uint32_t off;
+
     p4_cpu_to_320();
 
     tick_hz = hz ? hz : 1000u;
@@ -591,6 +629,9 @@ void plat_timer_init(uint32_t hz)
 
     *(volatile uint32_t *)0x4FF00000u = 0x5A5AA5A5u;
     *(volatile uint32_t *)0x4FF1FFF8u = 0xC3C33C3Cu;
+    off = sram_read_mbs(bench, 384u * 1024u, 4);
+    kprintf("p4 sram: cache-on %u MB/s, cache-off %u MB/s (384 KiB x4)\n",
+            (unsigned)g_sram_on_mbs, (unsigned)off);
     kprintf("p4 cache: size=%08x mem=%08x/%08x\n",
             (unsigned)*reg(0x3FF10278u),
             (unsigned)*(volatile uint32_t *)0x4FF00000u,
@@ -744,13 +785,13 @@ void plat_board_early(void)
     }
     mbox_update();
 
-    /* Free the 128 KiB L2 cache.  ROM_Boot_Cache_Init writes 0x200 (one-hot
-     * bit 9 = 128k) to CACHE_L2_CACHE_CACHESIZE_CONF; zero selects no size,
-     * which the hardware treats as "no L2 cache", and the memory becomes
-     * SRAM.  Done before the filesystem mounts so no flash read depends on
-     * the cache afterwards.  The freed range is 0x4FF00000-0x4FF20000, below
-     * the kernel (the image itself cannot live there: the ROM loads it while
-     * the cache is still 128 KiB). */
+    /* Measure SRAM with the L2 on before turning it off.  The region is
+     * above the 128 KiB cache, so it is SRAM either way; the number answers
+     * "does the L2 cache SRAM at all" (measured 2026-12-06: 276 MB/s both
+     * ways, so it does not).  Then free the 128 KiB: ROM_Boot_Cache_Init
+     * wrote 0x200 (one-hot bit 9 = 128k); zero means no L2.  This must
+     * happen before the filesystem mount and before any task window. */
+    g_sram_on_mbs = sram_read_mbs((uint8_t *)0x4FF20000u, 384u * 1024u, 4);
     *reg(0x3FF10278u) = 0;
 
     wdt_flashboot_off();
