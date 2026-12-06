@@ -3348,3 +3348,22 @@ plat_ticks() + n`），所以补记账是安全的。实测：
   cache-MMU（ROM 已有 `Cache_FLASH_MMU_Init/Set`）。内核在 RAM 的优势是
   flash 读写时不需要为“取指不能走 flash”而关中断。
 
+
+### §40 补充：P4 SRAM 与 L2 cache 的关系（2026-12-06）
+
+在 cache 之上（`0x4FF20000`）对 384 KiB × 4 做读循环：
+
+- L2 开（128 KiB，`0x3FF10278=0x200`）：**276 MB/s**
+- L2 关（写 0）：**276 MB/s**
+
+说明 P4 的 L2 **不在 SRAM 路径上**：HIMEM 关 cache 换 128 KiB 任务区，对
+SRAM 带宽没有代价。
+
+**PSRAM 还不能测**：镜像没有 IDF bootloader，AP Hex PSRAM（MSPI3，
+`0x48000000`）未初始化，直接读会挂住 MSPI（实测）。需要移植
+`esp_psram_impl_ap_hex.c` 的 MPLL/MSPI3/DLL/时序 tuning/MMU 初始化
+（千行级），这是下一项。
+
+当前停在 **HIMEM**：内核链接 `0x4FF90000`，任务区
+`0x4FF00000-0x4FF90000` = 576 KiB 连续，L2 cache 关闭。
+
