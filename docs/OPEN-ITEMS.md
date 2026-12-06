@@ -2678,3 +2678,50 @@ SYSTIMER : base=4ff6c000  win=0x4000  entry=4ff6c000  pc=4ff6c000   取指失败
    确认计数变非零；并核实判定用的是 **frame 原值、发生在构造之前**
    （`first_frame_mstatus` 存的就是原值，但顺序要读一遍确认）。
 4. pipe 阻塞分支"进入/退出计数" + 合成关中断用例，同一轮插桩。
+
+### 用户程序是 PIE；挪动 `__app_base` 的实验结果
+
+**先否掉"镜像钉死"这个解释**：`user/user.ld` 明确写着"Position independent:
+link near 0, the kernel relocates to APP_BASE"，`. = 0`，重定位由内核在
+`ifmt->load()` 里按 `bias = load_base - 0` 完成。所以镜像不钉在 0x4ff68000，
+"绝对跳转落回 base 之下"这条解释不成立。
+
+**挪动 `__app_base` 的实验**（把链接脚本临时改成 64 KiB 对齐 →
+`__app_base = 0x4ff70000`，MTIP 构建）：
+
+```
+tick self-check: 6 tick(s) after boot
+starting /bin/sh ...
+TinyOS shell (pid 1). Type 'help' for commands.
+tos>
+```
+
+- shell **能起来**（说明 0x4ff70000 本身不是"不可取指"）；
+- 但随后 `piperace 1 1` **没有任何输出**（同一份命令在 0x4ff68000 上是
+  `piperace: ok`）。
+
+所以：**用户态能否启动依赖 `__app_base` 的具体地址**，而且这种依赖不是
+"某个地址一律坏"这么简单——它随地址与内核体积一起变。这正面印证了
+"扳机变量 ≠ 根因变量"：现在能跑是**布局巧合**，不是不变量。
+
+### 因此的收尾建议（按成本）
+
+1. **把 app 窗口钉死**（`kernel.ld` 里给一个固定的 `__app_base` + ASSERT
+   `__kernel_end <= that`），让内核体积不再影响用户态。但上面的实验说明
+   "随便钉一个更高地址"也不安全（0x4ff70000 上 piperace 就坏），所以钉之前
+   要先查清"哪些地址能用"——这正是那条地雷，不能靠试。
+2. **启动时做一次 U 模式取指探针**：进 U 模式前用最小 frame 指向窗口基址，
+   失败则由 trap 钩子记录并恢复，然后明确报
+   `app base 落在不可执行区/与链接地址不符`，并在代码里写明
+   "当前可用状态依赖内核体积小于某个值"。这是"不修"时最低成本的止损。
+3. **四条闸**（与本条线无关，仍然有效）：
+   - 全 target build-only（这次是编译失败，build matrix 更早更便宜）；
+   - `regs_pc()/regs_sp()/regs_irq()` 平台无关访问器，诊断不再摸字段；
+   - `g_mst_viol` 的非空性反例 + 判定顺序核实（读 frame 原值、构造之前）；
+   - pipe 阻塞"进入/退出"计数 + 合成关中断用例。
+
+### 通用教训（写在这里，防止再犯）
+
+"换 X 就坏"时，先问**换 X 还顺带改变了什么量**（体积、对齐、布局、初始化
+顺序）。这两天前段的结论几乎都押在"tick 源"这个变量上，而它只是让内核长了
+16 KiB、把 `__app_base` 顶过了一条界——真正的根因是"app 基址不是不变量"。
