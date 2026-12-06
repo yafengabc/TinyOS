@@ -2909,3 +2909,37 @@ OpenOCD 走 JTAG，CDC 端口若没人打开/没人读，`IN_DATA_FREE` 可能永远不置位，
   验收：`piperace 2 8` 里 ready 的父进程能拿到 CPU。
 
 两块都能用现有的 `g_ps_snap` / `g_tr_*` / `tick_count` 判，不依赖控制台。
+
+### §40 续三：调度饥饿的机制已确认；两种修法都会回归 `ls | wc`
+
+机制（已用计数器确认，2026-12-06）：
+
+```
+g_tick_user = 4      g_tick_kern = 395     (399 次 tick 采样)
+g_rs_req = 399  g_rs_take = 5  g_rs_skip = 395
+```
+
+- `process_tick()` 的 quantum 只在 **tick 打断用户态** 时才递减。tick 只有
+  4/399 落在用户态，其余都在内核里 → quantum 几乎不减 → `need_resched`
+  几乎不置位 → ready 的父进程永远不被选。**"请求根本没发出"**，不是丢唤醒。
+- 同一场景：`piperace 2 8` 期间 2 s 内 `ring_n +1849`（几乎全是 tick）、
+  系统调用只有 +16，而子进程在用户态空转。
+
+两种修法都试过，**都能救活父进程，但都会让 `ls /bin | wc` 回归**：
+
+1. 把 quantum 递减移到 `plat_fault_is_user()` 判断之前（tick 落在内核也计数，
+   只在 `process_resched()` 消费时仍要求用户帧）；
+2. 在 syscall 返回调用者时兑现 `need_resched`（`out == r` 才调用
+   `process_resched`）。
+
+结果：`piperace 2 8` 的父进程能拿到 CPU、整轮**跑完**（`g_ps_n` 回到 1），
+但 `ls /bin | wc` 之后 shell 卡在 `write()`（`g_last_nr=1`、`g_ps_n=1`、
+`g_sc_n` 持续增长），不再打印任何东西。两次都回退，main 保持 `c2fdc82`
+（`ls /bin | wc` = `5 46 330`、`piperace 1 1` = ok、`sleep` 正常）。
+
+另外一并记录（同批回退，未单独验证）：`console_echo_tick()` 每 tick 最多
+drain 1 字节，避免 tx_room=63 时 tick 在 echo 上每字节自旋 ~0.1 ms；以及
+`plat_console_tx_room()` 实际上只有 1 字节/包。
+
+下一步应先查"频繁抢占为什么会让 `ls | wc` 的 shell 困在 write"，再重新
+启用上面任一修法；判据用 `g_ps_n`/`g_last_nr`/`g_sc_n`，不看控制台输出。
