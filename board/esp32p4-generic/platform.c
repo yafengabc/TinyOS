@@ -86,13 +86,47 @@ static void usj_pad_on(void)
     *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
 }
 
+/* TEMP (§40): is the host reading at all, or is the fifo simply stuck?
+ *   g_usj_wr         bytes we tried to send
+ *   g_usj_full       entries with IN_DATA_FREE clear
+ *   g_usj_wait_ok    entries where we had to wait but it cleared
+ *   g_usj_timeout    entries where the spin expired
+ *   g_usj_free_seen  times we saw the fifo free (progress signal)
+ *   g_usj_last_conf  EP1_CONF at the last timeout
+ */
+volatile uint32_t g_usj_wr;
+volatile uint32_t g_usj_full;
+volatile uint32_t g_usj_wait_ok;
+volatile uint32_t g_usj_timeout;
+volatile uint32_t g_usj_free_seen;
+volatile uint32_t g_usj_last_conf;
+volatile uint32_t g_usj_dropped;
+
+/* Never store into a busy endpoint.  Measured: once one byte was written
+ * after the spin expired, `wait_ok` stopped advancing and every later write
+ * timed out - the host never got another packet, i.e. the endpoint was dead
+ * and the console silent from that instant (OPEN-ITEMS §40).  Dropping the
+ * byte costs one character; writing it costs the console. */
 static void usj_putc(char c)
 {
     u32 spins = 0;
 
-    while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
-        if (++spins > 2000000u)
-            break;
+    g_usj_wr = g_usj_wr + 1u;
+    if (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) {
+        g_usj_free_seen = g_usj_free_seen + 1u;
+    } else {
+        g_usj_full = g_usj_full + 1u;
+        while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
+            if (++spins > 2000000u) {
+                /* Host is not draining.  Keep the endpoint healthy: count it
+                 * and drop this byte instead of storing into a full fifo. */
+                g_usj_timeout = g_usj_timeout + 1u;
+                g_usj_last_conf = *reg(USJ_BASE + USJ_EP1_CONF);
+                g_usj_dropped = g_usj_dropped + 1u;
+                return;
+            }
+        }
+        g_usj_wait_ok = g_usj_wait_ok + 1u;
     }
     *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
