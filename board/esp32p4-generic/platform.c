@@ -119,11 +119,21 @@ volatile uint32_t g_last_nr;
 
 static uint64_t mtime_read(void);
 
+extern uint8_t __app_base[];        /* the user window (linker script)    */
+
 volatile uint32_t g_tr_n[8];        /* traps by (raw mcause & 7)          */
 volatile uint32_t g_tr_mpil_last;   /* mcause[23:16] at the last trap     */
 volatile uint32_t g_tr_clic_last;   /* CLIC word for the tick line        */
-volatile uint32_t g_tr_ring[16][3]; /* {raw mcause, clic word, mepc}      */
+volatile uint32_t g_tr_ring[16][4]; /* {raw mcause, clic word, mepc, mstatus} */
 volatile uint32_t g_tr_ring_n;
+/* The privilege the hardware saw, not the one start.S infers from sp.
+ * mcause[29:28] mirrors MPP on CLIC.  g_tr_m_userpc counts traps taken from
+ * M-mode while mepc was inside the user window - a task running user code
+ * privileged, which is the one state where a level-31 tick line can be
+ * starved (OPEN-ITEMS §40). */
+volatile uint32_t g_tr_mpp_m;
+volatile uint32_t g_tr_mpp_u;
+volatile uint32_t g_tr_m_userpc;
 volatile uint32_t g_tick_clic7;     /* line word inside the tick handler  */
 volatile uint32_t g_tick_mpil;
 volatile uint32_t g_tick_dt;        /* mtime since the previous tick      */
@@ -140,13 +150,28 @@ void plat_note_trap(uint32_t cause, uint32_t mepc)
 {
     uint32_t clic = clic7_read();
     uint32_t i = g_tr_ring_n & 15u;
+    uint32_t mstatus;
+    uint32_t mpp;
+
+    /* Still the trap-entry value: trap_handler() calls this before anything
+     * else looks at the frame. */
+    __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
+    mpp = (cause >> 28) & 3u;
 
     g_tr_n[cause & 7u] = g_tr_n[cause & 7u] + 1u;
     g_tr_mpil_last = (cause >> 16) & 0xFFu;
     g_tr_clic_last = clic;
+    if (mpp == 3u) {
+        g_tr_mpp_m = g_tr_mpp_m + 1u;
+        if (mepc >= (uint32_t)__app_base)
+            g_tr_m_userpc = g_tr_m_userpc + 1u;
+    } else if (mpp == 0u) {
+        g_tr_mpp_u = g_tr_mpp_u + 1u;
+    }
     g_tr_ring[i][0] = cause;
     g_tr_ring[i][1] = clic;
     g_tr_ring[i][2] = mepc;
+    g_tr_ring[i][3] = mstatus;
     g_tr_ring_n = g_tr_ring_n + 1u;
 }
 

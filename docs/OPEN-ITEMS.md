@@ -2872,3 +2872,40 @@ OpenOCD 走 JTAG，CDC 端口若没人打开/没人读，`IN_DATA_FREE` 可能永远不置位，
 3. 若在内核里：看 `pipe_write` 满环后的 `block_on_pipe_locked` 是否真的
    被走到（现在有 `g_wait_block`/`g_wait_wake` 与 `wpipe/wdir` 快照）。
 4. 不建议再动 tick 源；`sleep 1000` 已能在同一启动内给出 +1.001 s。
+
+### §40 续二：tick 被"系统调用风暴"饿死，不是优先级低（2026-12-06）
+
+上一问"pid 3 怎么会卡 tick"，现在有数据了：
+
+- **MPP 直方图**（trap ring 存 `mcause`，CLIC 下 `mcause[29:28]=MPP`）：
+  `g_tr_mpp_m=408`、`g_tr_mpp_u=367`、`g_tr_m_userpc=1`。
+  即"用户 pc 却从 M 模式陷入"共 **1 次**，下一次陷阱就自愈。**权限泄漏存在，
+  但不是本次卡死的主因**。
+- 卡住时（去掉 WFI 的对照构建，CPU 确认在跑）：2 s 内 `minstret` 涨 **2500 万**、
+  `ring_n` 涨 **27441**（≈13.5k 次系统调用/秒），而 `tick_count` 只涨
+  **2**；`mcause=0x08000008`（MPIL=0）、`mstatus=0x80`、CLIC line7 `ie=1 ip=1`。
+  所以 **CPU 活着、时钟源 pending、级别账本=0，tick 却几乎不投递**。
+- 表里：pid 1（shell）在等 pid 2；**pid 2 是 ready，却永远得不到调度**；
+  pid 3 一直 running，每秒 1.3 万次 write/read。
+
+结论有两层，互相独立：
+
+1. **tick 速率塌了**（约 1–11 次/秒，正常 1000）。在 tick handler 里对
+   line 7 做一次 `ie` 0→1 的强制边沿后，同一场景从 1–2 tick/2 s 变成
+   253 tick/2 s —— **有量级差别，说明 CLIC 对 MTIP 的 pending 不是靠
+   比较器自己重新触发**。这个改法仍是实验性的（可能打断正在服务的中断），
+   未合入。
+2. **调度饥饿**：`tick` 落在 M 模式的系统调用里时，`process_resched()` 按设计
+   拒绝切换；一个以 13.5k syscall/s 循环的任务可以让 ready 任务永远不运行。
+   这与 tick 快慢无关——即使 1 kHz，只要 syscall 密度高，落点仍多为 M 模式。
+
+下一步两个可独立验证的修法：
+
+- **A（时间不丢）**：`syscall_dispatch()` 入口检查 `mtime >= mtimecmp`，
+  过期就补跑一次 `plat_timer_tick()`（重装+计数）。验收：syscall 风暴下
+  `/proc/uptime` 仍与墙钟一致。
+- **B（调度不饿）**：syscall 返回用户态前，若有更高优先级 ready 任务就
+  让出（`preempt_if_higher` 的等价点），而不是只在 tick 里判。
+  验收：`piperace 2 8` 里 ready 的父进程能拿到 CPU。
+
+两块都能用现有的 `g_ps_snap` / `g_tr_*` / `tick_count` 判，不依赖控制台。
