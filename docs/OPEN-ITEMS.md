@@ -2982,3 +2982,32 @@ live MPIL。这样：中断返回 pop 一级，异常返回不 pop，正好一次。
 | 启动 | 横幅、提示符正常 |
 
 T0：19 个 target 全构建通过，`go test ./...` 全绿。
+
+### §40 更正：MIL=31 不是充分条件；控制台端点会永久"不 free"
+
+**更正前一条。** 之后又测到 `mintstatus = 0x1f000000`（MIL=31）**同时 tick 稳定
+1 kHz**（423→3478/3 s、`g_tick_dt`≈200k），所以"MIL 卡 31 导致停钟"不成立为
+充分条件。`.Lrestore` 里"按当前陷阱的 bit31 决定 pop"仍按体系结构保留，但
+**不能记为修复**；`piperace 2 8` 之后仍会复现。
+
+**另一个角度（按"先看别的测试项"）：控制台端点自己会卡死。** 直接读
+`USJ EP1_CONF`：
+
+```
+g_room_ep1_conf = 0x00000000   （1973 次连续采样，IN_DATA_FREE 恒 0）
+g_usj_wr = 304  g_usj_flush = 304  g_usj_dropped = 0
+```
+
+即启动横幅那 304 字节发完、主机也读到了之后，**端点再也不报告 free**。
+之前的 `plat_console_can_take()` 以 free 为准，于是 shell 在 `write()` 里
+活锁：`help` 期间 `g_last_nr=13`（yield）刷 2000 多次、写出 0 字节、tick 仍在
+跑。这不是调度、不是 tick，是**写路径把"端点忙"当成"永远不能写"**。
+
+现在 `plat_console_can_take()` 恒返回 1：字节交给 `usj_putc()`，它有界等待
+后丢弃并计数。效果是 shell 不再活锁（`help` 后回到 `read`，`g_ps_n=1`），
+但端点不 free 期间输出仍然丢失——这被 `g_usj_dropped` 如实记录。
+
+**仍未解释**：同一构建里 `help` 只让 `g_usj_wr` 增加 4（= 回显），2 KB 的
+帮助文本根本没到驱动；需要从 shell 侧或 `console_write_some` 的短写返回
+路径继续查。判据继续用 `g_usj_wr/flush/dropped` 和 `g_ps_n/last_nr`，
+不看控制台是否有字。

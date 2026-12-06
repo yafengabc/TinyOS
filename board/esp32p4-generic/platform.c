@@ -258,9 +258,16 @@ void plat_console_putc(char c) { usj_putc(c); }
 
 void plat_console_flush(void) { usj_flush(); }
 
+volatile uint32_t g_room_ep1_conf;
+volatile uint32_t g_room_n;
+
 int plat_console_tx_room(void)
 {
-    return (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) ? 63 : 0;
+    uint32_t v = *reg(USJ_BASE + USJ_EP1_CONF);
+
+    g_room_ep1_conf = v;
+    g_room_n = g_room_n + 1u;
+    return (v & USJ_IN_DATA_FREE) ? 63 : 0;
 }
 
 /* The USJ has a 64-byte IN FIFO and drops a byte written while it is full.
@@ -274,9 +281,15 @@ int plat_console_tx_room(void)
  * never reads. */
 int plat_console_can_take(int need)
 {
-    /* Report the fifo so a bulk writer comes back short and yields instead
-     * of dropping: the spin on this fifo is what starved the tick. */
-    return plat_console_tx_room() >= need;
+    (void)need;
+    /* Never answer "no".  The IN endpoint can stop reporting IN_DATA_FREE
+     * for good (measured 2026-12-06: EP1_CONF read 0 on 1973 consecutive
+     * calls while the host was reading, after 304 bytes of boot output).
+     * Gating the writer on it turned that into a livelock: the shell's
+     * `help` produced 0 bytes and 13 syscalls (yield) per loop while the
+     * tick ran on.  usj_putc() already waits a bounded moment and then
+     * drops with g_usj_dropped, so output stays lossy but alive. */
+    return 1;
 }
 
 int plat_console_getchar(void)
