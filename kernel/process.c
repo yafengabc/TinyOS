@@ -885,10 +885,18 @@ static void kstack_check(regs_t *r)
 {
     uint32_t sp = (uint32_t)r;
 
-    if (sp < KSTACK_LOW || sp >= KSTACK_TOP)
+    if (sp < KSTACK_LOW || sp >= KSTACK_TOP) {
+#if defined(__riscv)
+        /* mstatus/mcause/mepc are rv32 trap-frame members; 7a6b750 printed
+         * them unconditionally and broke the arm/x86 build. */
         panic("kernel stack out of bounds: sp=%x mst=%x mc=%x epc=%x usp=%x",
               sp, (unsigned)r->mstatus, (unsigned)r->mcause,
-              (unsigned)r->mepc, (unsigned)r->sp);
+              (unsigned)r->mepc, (unsigned)plat_frame_get_user_sp(r));
+#else
+        panic("kernel stack out of bounds: sp=%x usp=%x",
+              sp, (unsigned)plat_frame_get_user_sp(r));
+#endif
+    }
     if (*(volatile uint32_t *)KSTACK_LOW != KSTACK_GUARD)
         panic("kernel stack overflow");
 }

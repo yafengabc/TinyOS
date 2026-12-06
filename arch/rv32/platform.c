@@ -17,6 +17,15 @@
 
 /* ---- traps ----------------------------------------------------------- */
 
+/* Frames whose saved mstatus did not already say "return to U with
+ * interrupts enabled".  Each one used to mean a task that ran with MIE=0 and
+ * never took another tick, and it took a day to find; the counter is what
+ * makes a recurrence visible in seconds (OPEN-ITEMS §40). */
+/* count, first_pc, first frame mstatus, path id (1 = U return).  A bare
+ * counter only says 'it happened'; the path id and the first frame are what
+ * point at the return path that was added without constructing mstatus. */
+volatile uint32_t g_mst_viol[4];
+
 static int from_user(const regs_t *f)
 {
     /* A frame belongs to a user task when the stack it interrupted is in

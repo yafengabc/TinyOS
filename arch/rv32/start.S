@@ -451,16 +451,34 @@ rv32_enter_user:
     addi    t3, sp, FRAME_SIZE
     sw      t3,   8(sp)             /* frame->sp = frame + FRAME_SIZE */
     j       2f
-1:  li      t3, 0x00001800
-    not     t3, t3
-    and     t0, t0, t3              /* user: MPP = U */
-    li      t3, 0x00000080
-    or      t0, t0, t3              /* user: MPIE = 1, so mret enters
-                                     * U-mode with interrupts enabled.  A
-                                     * frame saved inside an M-mode trap has
-                                     * MPIE=0; restoring it verbatim left the
-                                     * task running with MIE=0 and no tick was
-                                     * ever taken again (OPEN-ITEMS 40). */
+1:  /* User return: build mstatus instead of restoring it.  The saved copy
+     * is whatever the trap that produced the frame had, and a frame saved
+     * inside an M-mode trap carries MPIE=0 - restoring that verbatim ran the
+     * task with interrupts disabled, after which no tick was ever taken
+     * again (OPEN-ITEMS §40).  MPP=U and MPIE=1 is the whole contract for a
+     * user frame, so write exactly that and count the frames that needed
+     * fixing. */
+    .option push
+    .option norelax
+    la      t3, g_mst_viol
+    .option pop
+    lw      t4, 0(t3)
+    lw      t5, 132(sp)             /* saved mstatus */
+    li      t6, 0x00001880          /* MPP mask | MPIE */
+    and     t5, t5, t6
+    li      t6, 0x00000080
+    beq     t5, t6, 3f
+    addi    t4, t4, 1
+    sw      t4, 0(t3)
+    lw      t4, 4(t3)               /* first offence only */
+    bnez    t4, 3f
+    lw      t4, 128(sp)             /* where it was going */
+    sw      t4, 4(t3)
+    lw      t4, 132(sp)             /* the frame's own mstatus */
+    sw      t4, 8(t3)
+    li      t4, 1                   /* path id: U return */
+    sw      t4, 12(t3)
+3:  li      t0, 0x00000080          /* MPIE=1, MPP=U, everything else 0 */
     li      t2, 0
 2:  sw      t0, 132(sp)
     li      t3, 0x30000000
