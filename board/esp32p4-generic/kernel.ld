@@ -22,7 +22,7 @@ SECTIONS
      * bottom 128 KiB is the L2 cache until plat_board_early() turns it off;
      * the ROM loads this image above the cache, so no two-stage boot is
      * needed. */
-    . = 0x4FF90000;
+    . = 0x4FF98000;
 
     .text : {
         *(.text.entry)
@@ -68,7 +68,7 @@ SECTIONS
 
     /* Same 16 KiB boundary as the other boards; __app_base is the first
      * one above the kernel and every byte below it is kernel RAM. */
-    __kernel_base = 0x4FF90000;
+    __kernel_base = 0x4FF98000;
     __app_base = 0x4FF00000;             /* user area runs below the image */
     ASSERT(__kernel_end <= 0x4FFBC000 - 0x1000,
            "kernel does not fit below the ROM stacks/data")

@@ -25,7 +25,7 @@
 
 /* Mirrors __kernel_base in kernel.ld (the image starts there); the linker
  * ASSERT fails the build if the kernel no longer fits below the ROM. */
-const uint32_t PLAT_KERNEL_BASE = 0x4FF90000;
+const uint32_t PLAT_KERNEL_BASE = 0x4FF98000;
 const uint32_t PLAT_RAM_BASE    = 0x4FF00000;
 const uint32_t PLAT_RAM_TOP     = 0x4FFBC000;
 
@@ -35,7 +35,7 @@ const uint32_t PLAT_RAM_TOP     = 0x4FFBC000;
 /* The task area ends at the kernel image: HIMEM puts the kernel at the top,
  * so [0x4FF00000, __kernel_base) is one contiguous span (576 KiB with the
  * L2 cache off). */
-const uint32_t PLAT_APP_MAX     = 0x4FF90000;
+const uint32_t PLAT_APP_MAX     = 0x4FF98000;
 const uint32_t PLAT_APP_GRAIN   = 0x00004000;   /* 16 KiB: multiple of the 8 KiB stack */
 
 /* P4 PMP supports exact ranges (TOR/NAPOT); the window base does not have

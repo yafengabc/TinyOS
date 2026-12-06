@@ -27,7 +27,7 @@ func TestTargetsLoadFromConf(t *testing.T) {
 		"x86":                    {"pc", "x86", "", 0, 256 * 1024},
 		"rv32":                   {"qemu-virt", "rv32", "rv32imc", 0, 256 * 1024},
 		"esp32c3-generic":        {"esp32c3-generic", "rv32", "rv32imc", 0, 15 * 1024},
-		"esp32p4-generic":        {"esp32p4-generic", "rv32", "rv32imac", 0, 48 * 1024},
+		"esp32p4-generic":        {"esp32p4-generic", "rv32", "rv32imac", 0, 16 * 1024},
 		"arm":                    {"qemu-mps2", "arm", "", 0, 128 * 1024},
 		"rpi-pico":               {"rpi-pico", "arm", "", 0, 8 * 1024},
 		"rpi-pico-smp":           {"rpi-pico", "arm", "", 2, 8 * 1024},
