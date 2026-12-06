@@ -454,6 +454,13 @@ rv32_enter_user:
 1:  li      t3, 0x00001800
     not     t3, t3
     and     t0, t0, t3              /* user: MPP = U */
+    li      t3, 0x00000080
+    or      t0, t0, t3              /* user: MPIE = 1, so mret enters
+                                     * U-mode with interrupts enabled.  A
+                                     * frame saved inside an M-mode trap has
+                                     * MPIE=0; restoring it verbatim left the
+                                     * task running with MIE=0 and no tick was
+                                     * ever taken again (OPEN-ITEMS 40). */
     li      t2, 0
 2:  sw      t0, 132(sp)
     li      t3, 0x30000000

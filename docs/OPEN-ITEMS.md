@@ -2528,3 +2528,38 @@ tick 就会被整段挡住——与"只在长任务坏、越忙越稀"完全吻合。
 3. 回读 `0x3a0`（mclicbase）与 `CLIC_WORD()` 用的基址是否同一套；`init` 与
    `attach` 两处都写 `0x20800000`，若 CSR 回读不同，那 exec 路径重写 CLIC 的
    悬案就有了机制。
+
+### 归因结果：长延迟跟着 SYS_WRITE，主因是 2,000,000 次自旋
+
+给"迟到"加了归因（迟到量、最后一条 syscall、最后一次 ROM 读耗时、当时的 mstatus、
+`0x3a0` 回读），跑 `piperace 2 8`：
+
+```
+late=20083 ms  nr=0  (SYS_EXIT)   mst=0x80
+late= 3672 ms  nr=0
+late=   40 ms  nr=1  (SYS_WRITE)
+late=  6.8 ms  nr=13 (SYS_YIELD)
+late= 3199 ms  nr=1
+late= 4199 ms  nr=1     <- 连续两个 tick 各迟 4 秒
+```
+
+**所有秒级延迟都紧跟在 `SYS_WRITE` 之后。** `usj_putc()` 在 FIFO 满时自旋
+2,000,000 次，而 syscall 里 `MIE=0`，一次自旋约 50 ms/字节——一行 30 字节就是
+1.5 秒的屏蔽窗口。这就是"延迟被永久吸收"里的那个延迟。
+
+顺带确认两条：
+
+- `0x3a0` 回读 `0x20800f00`，与 `CLIC_BASE = 0x20800000` 同页（低 12 位是 WARL），
+  所以 `mclicbase` 与 `CLIC_WORD()` 用的是同一基址，**exec 路径重写 CLIC 的悬案
+  不能用"两套基址"解释**。
+- `.Lrestore` 里发现并修掉一个真问题：返回用户态时整份 `mstatus` 从 frame 恢复，
+  若该 frame 是在 M 模式 trap 里保存的（`MPIE=0`），任务会以 `MIE=0` 跑用户态，
+  此后再也不会有 tick。现在返回 U 前强制 `MPIE=1`。实测最长迟到从
+  **20,083 ms 降到 3,672 ms**（再叠加短自旋后降到 360 ms）。
+
+**尚未收口**：`piperace 2 8` 仍然停在 `  s`（3 个字符），即使把自旋压到 2000 次、
+并且让超时"照写"（`return` 会让端点等一个永远不来的包）也没变。它和 tick 无关，
+是控制台写/加载路径上的另一条线。
+
+**已提交**：`arch/rv32/start.S` 的 `MPIE=1`（只此一处；T0 PASS、T2 3/3 PASS、
+P4 `piperace 1 1` ok、`ls /bin | wc` 5 46 330）。其余实验代码已撤。
