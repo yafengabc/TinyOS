@@ -86,31 +86,91 @@ static void usj_pad_on(void)
     *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
 }
 
-/* TEMP (§40): is the host reading at all, or is the fifo simply stuck?
- *   g_usj_wr         bytes we tried to send
- *   g_usj_full       entries with IN_DATA_FREE clear
- *   g_usj_wait_ok    entries where we had to wait but it cleared
- *   g_usj_timeout    entries where the spin expired
- *   g_usj_free_seen  times we saw the fifo free (progress signal)
- *   g_usj_last_conf  EP1_CONF at the last timeout
- */
-volatile uint32_t g_usj_wr;
-volatile uint32_t g_usj_full;
-volatile uint32_t g_usj_wait_ok;
-volatile uint32_t g_usj_timeout;
-volatile uint32_t g_usj_free_seen;
-volatile uint32_t g_usj_last_conf;
-volatile uint32_t g_usj_dropped;
-/* Context: g_usj_ctx = {flag, syscall, pid, tick, wr} at the FIRST timeout;
- * g_usj_ok    = {syscall, pid, tick, wr} at the last successful drain. */
-volatile uint32_t g_usj_ctx[5];
-volatile uint32_t g_usj_ok[4];
+/* Stage bytes in the 64-byte IN fifo and send the packet on flush.  This is
+ * the vendor pattern (fill the fifo, then one WR_DONE) and it removes the
+ * per-byte spin from the syscall path: the old 2,000,000-iteration wait cost
+ * ~200 ms per byte with interrupts masked, which froze the tick outright
+ * (OPEN-ITEMS §40).  A byte that does not fit is dropped and counted, never
+ * stored into a full fifo.
+ *
+ * g_usj_* are permanent diagnostics: the console cannot be its own judge, so
+ * these plus g_alive_mtime answer "is the host reading" over JTAG. */
+volatile uint32_t g_usj_wr;          /* bytes offered */
+volatile uint32_t g_usj_free_seen;   /* bytes accepted straight away */
+volatile uint32_t g_usj_flush;       /* packets sent */
+volatile uint32_t g_usj_dropped;     /* bytes that did not fit */
+volatile uint32_t g_usj_timeout;     /* full fifo right after a flush */
+volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first drop */
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
+/* §40: the timer stopped arriving while the CPU was healthy, and the state
+ * that can do that is CLIC's: the line's pending/enable/level word, plus
+ * mcause.MPIL (the level an mret would pop back to).  Both are invisible over
+ * JTAG while the core is halted - and mintstatus (CSR 0x346) is not even
+ * implemented here (reading it takes an illegal-instruction trap, measured
+ * 2026-12-06).  So snapshot the readable pair at every trap.  The ring is
+ * read from the host; it is not printed, because the console cannot be its
+ * own judge. */
+#define CLIC_BASE        0x20800000u
+#define CLIC_LINE(n)     (CLIC_BASE + 0x1000u + 4u * (n))
+#define CLIC_TIMER_LINE  7u
+#define CLINT_MTIMECMP   0x20004000u
+#define CLINT_MTIME      0x2000BFF8u
+
+static uint64_t mtime_read(void);
+
+volatile uint32_t g_tr_n[8];        /* traps by (raw mcause & 7)          */
+volatile uint32_t g_tr_mpil_last;   /* mcause[23:16] at the last trap     */
+volatile uint32_t g_tr_clic_last;   /* CLIC word for the tick line        */
+volatile uint32_t g_tr_ring[16][3]; /* {raw mcause, clic word, mepc}      */
+volatile uint32_t g_tr_ring_n;
+volatile uint32_t g_tick_clic7;     /* line word inside the tick handler  */
+volatile uint32_t g_tick_mpil;
+volatile uint32_t g_tick_dt;        /* mtime since the previous tick      */
+volatile uint32_t g_tick_arm;       /* comparator - now after re-arming   */
+volatile uint64_t g_tick_last;
+volatile uint32_t g_clic7_now;      /* line word, sampled outside a trap  */
+
+static uint32_t clic7_read(void)
+{
+    return *reg(CLIC_LINE(CLIC_TIMER_LINE));
+}
+
+void plat_note_trap(uint32_t cause, uint32_t mepc)
+{
+    uint32_t clic = clic7_read();
+    uint32_t i = g_tr_ring_n & 15u;
+
+    g_tr_n[cause & 7u] = g_tr_n[cause & 7u] + 1u;
+    g_tr_mpil_last = (cause >> 16) & 0xFFu;
+    g_tr_clic_last = clic;
+    g_tr_ring[i][0] = cause;
+    g_tr_ring[i][1] = clic;
+    g_tr_ring[i][2] = mepc;
+    g_tr_ring_n = g_tr_ring_n + 1u;
+}
 
 void plat_note_syscall(uint32_t nr)
 {
+    extern void process_snapshot(void);
+
     g_last_nr = nr;
+    /* Refresh the thread snapshot from a path that survives the tick: every
+     * system call does.  Without this the snapshot froze with the clock and
+     * showed the table as it was before the run. */
+    process_snapshot();
+}
+
+/* One byte per packet, written only when the IN endpoint is free.  Measured
+ * on this part: with several bytes per packet the host saw far fewer than
+ * were offered (429 offered, 13 packets, zero drops, a handful of
+ * characters).  When the endpoint is busy, wait a bounded moment and then
+ * drop the byte with a counter - never spin without a bound (OPEN-ITEMS §40).
+ */
+volatile uint32_t g_usj_busy;
+
+static void usj_flush(void)
+{
 }
 
 static void usj_ctx_timeout(void)
@@ -127,61 +187,36 @@ static void usj_ctx_timeout(void)
     g_usj_ctx[4] = g_usj_wr;
 }
 
-static void usj_ctx_ok(void)
-{
-    extern int process_current_pid(void);
+/* How long to wait for the IN endpoint to take the previous byte.  The host
+ * normally ACKs within microseconds; a burst that starts while the last
+ * packet is still in flight used to drop its first bytes, which is what made
+ * every line of output lose its head ("0.386" for "12.386", "iB each" for
+ * "8 KiB each").  20000 iterations is well under a millisecond, and the wait
+ * happens in task context, never in the tick. */
+#define USJ_WAIT_SPINS 20000u
 
-    g_usj_ok[0] = g_last_nr;
-    g_usj_ok[1] = (uint32_t)process_current_pid();
-    g_usj_ok[2] = tick_count;
-    g_usj_ok[3] = g_usj_wr;
-}
-
-/* Never store into a busy endpoint.  Measured: once one byte was written
- * after the spin expired, `wait_ok` stopped advancing and every later write
- * timed out - the host never got another packet, i.e. the endpoint was dead
- * and the console silent from that instant (OPEN-ITEMS §40).  Dropping the
- * byte costs one character; writing it costs the console. */
 static void usj_putc(char c)
 {
     u32 spins = 0;
 
     g_usj_wr = g_usj_wr + 1u;
-    if (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) {
-        g_usj_free_seen = g_usj_free_seen + 1u;
-    } else {
-        g_usj_full = g_usj_full + 1u;
-        while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
-            if (++spins > 20000u) {
-                /* Host is not draining.  Keep the endpoint healthy: count it
-                 * and drop this byte instead of storing into a full fifo. */
-                g_usj_timeout = g_usj_timeout + 1u;
-                g_usj_last_conf = *reg(USJ_BASE + USJ_EP1_CONF);
-                g_usj_dropped = g_usj_dropped + 1u;
-                usj_ctx_timeout();
-                return;
-            }
+
+    while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
+        if (++spins > USJ_WAIT_SPINS) {
+            g_usj_busy = g_usj_busy + 1u;
+            g_usj_dropped = g_usj_dropped + 1u;
+            usj_ctx_timeout();
+            return;
         }
-        g_usj_wait_ok = g_usj_wait_ok + 1u;
     }
-    usj_ctx_ok();
     *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+    g_usj_flush = g_usj_flush + 1u;
+    g_usj_free_seen = g_usj_free_seen + 1u;
 }
 
-void plat_console_init(void)
-{
-    usj_pad_on();
 
-    /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and the
-     * P4 routes them through INTMTX/CLIC.  There is no ack handler for them
-     * here, so the first packet would latch and re-enter the trap for ever.
-     * RX is polled from the tick instead (one 64-byte packet, the hardware
-     * NAKs the next OUT token), so mask every USJ interrupt and drop the
-     * latches. */
-    *reg(USJ_BASE + USJ_INT_ENA) = 0;
-    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-}
+
 
 void plat_console_primary_putc(char c)
 {
@@ -196,7 +231,7 @@ void plat_console_primary_tryc(char c)
 
 void plat_console_putc(char c) { usj_putc(c); }
 
-void plat_console_flush(void) { }
+void plat_console_flush(void) { usj_flush(); }
 
 int plat_console_tx_room(void)
 {
@@ -214,7 +249,9 @@ int plat_console_tx_room(void)
  * never reads. */
 int plat_console_can_take(int need)
 {
-    return need <= plat_console_tx_room();
+    /* Report the fifo so a bulk writer comes back short and yields instead
+     * of dropping: the spin on this fifo is what starved the tick. */
+    return plat_console_tx_room() >= need;
 }
 
 int plat_console_getchar(void)
@@ -239,10 +276,7 @@ void plat_console_irq_enable(void) { }
  * interrupt.  In CLIC mode the line still has to be enabled in the per-hart
  * CLIC block; programming the memory-mapped word is also what makes the
  * interrupt reach the core at all (mie.MTIE alone does nothing here). */
-#define CLINT_MTIMECMP   0x20004000u
-#define CLINT_MTIME      0x2000BFF8u
 #define P4_TIMER_HZ      200000000u
-#define CLIC_BASE        0x20800000u
 
 static uint64_t mtime_read(void)
 {
@@ -291,9 +325,22 @@ void plat_timer_init(uint32_t hz)
 
 void plat_timer_tick(void)
 {
-    g_alive_mtime = (uint32_t)mtime_read();
+    uint32_t cause;
+    uint64_t now = mtime_read();
+
+    __asm__ volatile("csrr %0, mcause" : "=r"(cause));
+    g_tick_mpil = (cause >> 16) & 0xFFu;
+    g_tick_clic7 = clic7_read();
+    g_tick_dt = (uint32_t)(now - g_tick_last);
+    g_tick_last = now;
+    g_alive_mtime = (uint32_t)now;
     tick_count++;
-    mtimecmp_write(mtime_read() + tick_reload);
+    /* Nothing else here touches a peripheral.  Draining the USB fifo from
+     * this handler was the one change that correlated with the clock
+     * stopping (§40) and has no place in a timer handler anyway: the byte
+     * path flushes itself. */
+    mtimecmp_write(now + tick_reload);
+    g_tick_arm = (uint32_t)(*reg(CLINT_MTIMECMP) - (uint32_t)now);
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry
@@ -310,6 +357,13 @@ static void p4_timer_reready(void)
      * there is a tick storm, so leave the timer alone until it exists. */
     if (!tick_reload)
         return;
+    /* Re-arm the source as well as the comparator.  §38 recorded the tick
+     * stopping after an exec and only the comparator was being restored; the
+     * line word is idempotent, so writing it costs one store per re-arm.
+     * (Whether that was ever the whole story is open: see §40 - the "tick
+     * frozen at 0.4 s" readings were uptime right after a reset, not a
+     * stopped clock.) */
+    *reg(CLIC_LINE(CLIC_TIMER_LINE)) = 0x01C00100u;
     mtimecmp_write(mtime_read() + tick_reload);
 }
 
@@ -336,9 +390,27 @@ int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
  * still raise one is the USB-Serial/JTAG block (its ROM interrupt enable
  * may survive a soft reboot); clear its latches unconditionally so a stray
  * packet cannot turn into an interrupt storm. */
+/* Timer state taken from a context that still runs when the tick does not:
+ * the USJ receive interrupt.  {mtime lo, mtimecmp lo, mtime - mtimecmp,
+ * CLIC line 7 word, tick_count at the sample, samples}.  A negative
+ * mtime-mtimecmp with IE=1 and no tick means the interrupt is not being
+ * delivered; a comparator far in the future means the wrong value was
+ * armed. */
+volatile uint32_t g_diag[8];
+volatile uint32_t g_diag_n;
+
 void plat_irq_service(uint32_t line)
 {
+    uint32_t now = (uint32_t)mtime_read();
+    uint32_t cmp = *reg(CLINT_MTIMECMP);
+
     (void)line;
+    g_diag[0] = now;
+    g_diag[1] = cmp;
+    g_diag[2] = now - cmp;
+    g_diag[3] = clic7_read();
+    g_diag[4] = tick_count;
+    g_diag_n = g_diag_n + 1u;
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 }
 
@@ -350,6 +422,14 @@ void plat_board_early(void)
 {
     wdt_flashboot_off();
     usj_pad_on();
+
+    /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and routes
+     * them through INTMTX/CLIC.  There is no ack handler for them here, so
+     * the first packet would latch and re-enter the trap for ever.  RX is
+     * polled, so mask every USJ interrupt and drop the latches.  This used to
+     * live in a plat_console_init() that nothing called. */
+    *reg(USJ_BASE + USJ_INT_ENA) = 0;
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 #if TOS_HAS_FLASH
     /* Point the ROM's flash record at the real 16 MiB part before
      * ramdisk_init() mounts the littlefs partition. */

@@ -71,6 +71,7 @@ regs_t  *process_current_frame(void);
  * process_ktask_trap_init() is called once per CPU (it puts the per-hart
  * state where the trap entry expects to find it). */
 int      process_ktask_running(void);
+void     process_snapshot(void);
 void     process_ktask_trap_init(void);
 /* `cpu` pins the thread to one hart (-1 = anywhere).  A thread that owns a
  * device passes the hart that owns it. */

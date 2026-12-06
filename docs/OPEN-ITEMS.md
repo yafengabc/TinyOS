@@ -2817,3 +2817,58 @@ OpenOCD 走 JTAG，CDC 端口若没人打开/没人读，`IN_DATA_FREE` 可能永远不置位，
 2. **消融/探针必须带"确实生效"的读回证据**——PMP 消融只回了 `cfg0`，没回
    `pmpaddr0`；NAPOT 的类型看 A 字段（`11`=NAPOT），`0x1F` 才对。
 3. 记档写"观察 + 未排除项"，不写"已结案"；否则下一个人会照着错的结论查。
+
+### §40 续：测量方法本身的坑（2026-12-06）
+
+这一轮先证伪了三件"结论"，其中两件是自己测量方法的产物，先说清楚，免得
+下一个人照着查：
+
+1. **`p4-run.py` 每次打开 COM9 都会复位芯片**（`rst:0x17 CHIP_USB_UART_RESET`）。
+   所以 `cat /proc/uptime` 在每次运行里都显示 ~0.4 s 是**正确**的——板子刚
+   启动 0.4 s，不是时钟停了。此前"tick 冻在 0.40 s"的整条推理作废。
+2. **JTAG 在核被 halt 后 `reg pc` / `minstret` 不能当"CPU 是否在跑"的判据**。
+   卡住时连续 resume/halt 读到同一个 pc、`minstret` 2 s 只涨 13800，而
+   `mcycle` 涨 4 亿（mcycle 在 halt 时也照走）。健康空闲态同样口径则是
+   2 s 涨 468 万条。要看"有没有在跑"，只能用内核写的快照，不能用 halt 采样。
+3. **把 `usj_flush()` 从 tick 里拿掉后出现的 "15.3 s" 与 "0.4 s" 的对比
+   不能当证据**：两次运行都可能差在"端口打开时有没有复位"。所以"USJ 写
+   会打死定时器"目前只是**观察到一次相关，未证实**。代码里仍然不让 tick
+   碰外设，理由是定时器中断里做 USB I/O 本身就不该做，而不是因为已证实。
+
+### 仍然成立的事实
+
+- `mintstatus`（CSR 0x346）**不可读**，读它会非法指令陷入（实测）。
+- 卡住时的内核快照（`process_snapshot`，由 syscall 刷新，tick 死了也能读）：
+
+  ```
+  tick 409  ps_tick 409   wait_block 2  wait_wake 1  lag_push 0
+  pid 1 WAIT_CHILD(wait 3)  pid 3 running  pid 4 ready  pid 5 ready
+  ```
+
+  即：shell 在等 piperace，piperace 在等 pid 3，pid 3 占着 CPU 不再进系统
+  调用，另外两个任务 ready 但得不到调度。**不是丢唤醒**（lag/wake 计数都
+  对得上），是"占着 CPU 的任务不再让出"。
+- 同样状态下 `mcause = 0x081f0008`（MPIL=0x1f）和 `0x08000008`（MPIL=0）
+  都出现过；用户态返回现在**固定 pop 到 0**（`.Lrestore`），因为用户任务
+  永远跑在 0 级——这是体系结构上正确的写法，不管 0x1f 那次是不是元凶。
+- 健康的一次运行（同一启动内）：`cat /proc/uptime` 0.404 → `sleep 1000`
+  → 1.405（+1.001 s，时钟正常）、`ls /bin | wc` = `5 46 330`、
+  `piperace 1 1` = ok。`piperace 2 8` / `2 1` / `1 8` 仍挂起。
+
+### 控制台
+
+- 一次包发多字节会丢（429 字节进 13 个包，主机只收到几个字符），所以
+  **一包一字节**；端点忙时**有界等待**（20000 次）后丢弃并计数，不再无界
+  自旋。抓原始字节可见完整启动横幅与提示符。
+- `console_putc()` 末尾恢复 `plat_console_flush()`；tick 不再碰 USJ。
+
+### 下一步（按顺序）
+
+1. 抓 pid 3 在卡住时的**内核栈**（它是"running"且不再进 syscall）：判断
+   它是在用户态死循环，还是在某个 syscall 里转圈。判据用 `saved`/`kframe`
+   里的 mepc/ra，而不是 halt 时的 pc。
+2. 若在用户态死循环：查 piperace 的 `write_all`/`read` 在短写/短读后的
+   重试条件，以及 `-w`/`-r` 子进程的退出路径。
+3. 若在内核里：看 `pipe_write` 满环后的 `block_on_pipe_locked` 是否真的
+   被走到（现在有 `g_wait_block`/`g_wait_wake` 与 `wpipe/wdir` 快照）。
+4. 不建议再动 tick 源；`sleep 1000` 已能在同一启动内给出 +1.001 s。

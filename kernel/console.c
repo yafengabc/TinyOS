@@ -435,6 +435,9 @@ void console_putc(char c)
         return;
     echo_drain_locked(-1);
     out_char(c);
+    /* Task context, so the fifo write is safe here: the tick must never do
+     * it (see the board's usj_flush()). */
+    plat_console_flush();
     out_lock_give();
 }
 
@@ -534,6 +537,7 @@ size_t console_write_some(const char *s, size_t n)
     }
     if (i > 0)
         stall_t0 = 0;           /* progress: the clock restarts next time */
+    plat_console_flush();
     out_lock_give();
     return i;
 }

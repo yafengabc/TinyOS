@@ -134,6 +134,23 @@ __attribute__((weak)) int plat_irq_foreign(uint32_t line)
     return 0;
 }
 
+/* Board hook run at the top of every trap, before anything else looks at the
+ * frame.  A CLIC board needs it: mintstatus.MIL (the level currently in
+ * service) is invisible over JTAG and is the one state that can stop the tick
+ * while the CPU is healthy, so the board snapshots it here (OPEN-ITEMS §40). */
+__attribute__((weak)) void plat_note_trap(uint32_t cause, uint32_t mepc)
+{
+    (void)cause;
+    (void)mepc;
+}
+
+/* Board hook for the syscall number, so a board can publish what the CPU is
+ * doing without the console (the P4 keeps its last number in RAM). */
+__attribute__((weak)) void plat_note_syscall(uint32_t nr)
+{
+    (void)nr;
+}
+
 regs_t *trap_handler(regs_t *f)
 {
     /* Normalise the trap cause.  The P4 runs the HP core in CLIC mode: an
@@ -145,6 +162,8 @@ regs_t *trap_handler(regs_t *f)
     uint32_t cause = (f->mcause & RV_MCAUSE_IRQ_BIT)
                          ? (RV_MCAUSE_IRQ_BIT | code)
                          : code;
+
+    plat_note_trap(f->mcause, f->mepc);
 
     /* A ktask's frame arrived on its own stack (start.S checked the flag);
      * mret must go back to M-mode even though the hardware cleared MPP when

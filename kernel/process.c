@@ -65,6 +65,17 @@ __attribute__((weak)) regs_t *plat_fault_idle_frame(void)
 #endif
 #endif
 #define MAX_THREADS TOS_MAX_THREADS
+/* Host-readable counters for the wait/exit handoff (OPEN-ITEMS §40). */
+volatile uint32_t g_wait_block;     /* wait() calls that slept            */
+volatile uint32_t g_wait_wake;      /* waiters handed a code by exit      */
+volatile uint32_t g_lag_push_n;     /* exit codes remembered              */
+volatile uint32_t g_lag_take_n;     /* remembered codes consumed          */
+/* First exit that could not find its waiter: {parent pid, child pid, the
+ * proc pid and state and wait_child of any thread that was waiting for that
+ * child, tick}.  A miss here is the `piperace 2 8` hang (§40): the code is
+ * failed to be delivered, the waiter sleeps for ever and the shell with it. */
+volatile uint32_t g_lag_dbg[8];
+volatile uint32_t g_lag_dbg_n;
 #define MAX_ARGS    12
 
 /* Unwaited exit codes a parent remembers (see lag_pid/lag_code).  Costs
@@ -1690,6 +1701,15 @@ void process_console_kick(void)
 
 void process_tick(regs_t *r)
 {
+    /* Host-readable thread snapshot once in a while (see process_snapshot):
+     * "the shell is hung" and "the console is dead" look identical from the
+     * outside, and this is the cheap way to tell them apart. */
+    {
+        static unsigned snap_div;
+
+        if (cpu_id() == 0 && (++snap_div & 63u) == 0)
+            process_snapshot();
+    }
     /* `current` is a macro (cpu_self()->cur), so every mention re-reads the
      * CPU slot.  Taking a snapshot is not cosmetic: the null check below and
      * the dereference that follows used to be two separate loads, and a tick
@@ -3615,6 +3635,7 @@ static void lag_push(proc_t *pr, int pid, int code)
     pr->lag_pid[pr->lag_n] = pid;
     pr->lag_code[pr->lag_n] = code;
     pr->lag_n++;
+    g_lag_push_n++;
 }
 
 /* Take the code of child `pid` (any child when pid < 0).  Returns 0 when
@@ -3628,6 +3649,7 @@ static int lag_take(proc_t *pr, int pid, int *code)
         pr->lag_n--;            /* order does not matter, so fill the hole */
         pr->lag_pid[i] = pr->lag_pid[pr->lag_n];
         pr->lag_code[i] = pr->lag_code[pr->lag_n];
+        g_lag_take_n++;
         return 1;
     }
     return 0;
@@ -3674,6 +3696,7 @@ static thread_t *reap_into_parent_locked(thread_t *p, int code)
         thread_t *w = wait_waiter_locked(pp, cp->pid);
 
         if (w) {
+            g_wait_wake++;
             /* Same as make_ready(), but the lock is already held and this
              * must not release it: the frame write and the state store stay
              * in the sender's critical section. */
@@ -3681,6 +3704,27 @@ static thread_t *reap_into_parent_locked(thread_t *p, int code)
             proc_set_state(w, ST_READY);
             woke = w;
         } else {
+            if (!g_lag_dbg_n) {
+                uint32_t *d = (uint32_t *)g_lag_dbg;
+
+                g_lag_dbg_n = 1;
+                d[0] = (uint32_t)pp->pid;
+                d[1] = (uint32_t)cp->pid;
+                d[2] = 0xffffffffu;
+                for (int i = 0; i < MAX_THREADS; i++) {
+                    thread_t *q = &threads[i];
+
+                    if (q->state == ST_FREE || !q->proc)
+                        continue;
+                    if (q->wait_child != cp->pid)
+                        continue;
+                    d[2] = (uint32_t)q->proc->pid;
+                    d[3] = (uint32_t)q->state;
+                    d[4] = (uint32_t)q->wait_child;
+                    break;
+                }
+                d[5] = (uint32_t)plat_ticks();
+            }
             lag_push(pp, cp->pid, code);
         }
     }
@@ -3879,6 +3923,43 @@ regs_t *process_exit(regs_t *r, int code)
     return nr;
 }
 
+/* ---- host-readable diagnostics (OPEN-ITEMS §40) ----------------------
+ *
+ * `piperace 2 8` leaves the shell without a prompt; the console cannot say
+ * whether the shell is blocked, the children are blocked, or the output path
+ * died.  These counters and the thread snapshot answer that over JTAG,
+ * without the console judging itself.  The snapshot reads the table without
+ * proc_lock on purpose: it runs from the tick, and a task that is holding
+ * the lock is exactly the thing being inspected.  A torn row is acceptable
+ * for a diagnostic; g_ps_seq changes when a row may be inconsistent. */
+volatile uint32_t g_ps_seq;
+volatile uint32_t g_ps_n;
+volatile uint32_t g_ps_tick;  /* tick_count when the snapshot was taken */
+volatile uint32_t g_ps_snap[MAX_THREADS * 4];   /* pid, state, wait_child, flags */
+
+void process_snapshot(void)
+{
+    int n = 0;
+
+    g_ps_seq++;
+    g_ps_tick = (uint32_t)plat_ticks();
+    for (int i = 0; i < MAX_THREADS && n < MAX_THREADS; i++) {
+        thread_t *t = &threads[i];
+
+        if (t->state == ST_FREE || !t->proc)
+            continue;
+        g_ps_snap[n * 4 + 0] = (uint32_t)t->proc->pid;
+        g_ps_snap[n * 4 + 1] = (uint32_t)t->state;
+        g_ps_snap[n * 4 + 2] = (uint32_t)t->wait_child;
+        g_ps_snap[n * 4 + 3] = ((uint32_t)t->wdir << 1) |
+                               (t->wpipe ? 1u : 0u) |
+                               ((uint32_t)(t->cpu + 1) << 8);
+        n++;
+    }
+    g_ps_n = (uint32_t)n;
+    g_ps_seq++;
+}
+
 regs_t *process_wait(regs_t *r, int pid)
 {
     thread_t *p = current;
@@ -3922,6 +4003,7 @@ regs_t *process_wait(regs_t *r, int pid)
         if (pid >= 0 && c->proc->pid != pid)
             continue;
         p->wait_child = pid;
+        g_wait_block++;
         return block_locked(r, ST_WAIT_CHILD, irq);
     }
 
