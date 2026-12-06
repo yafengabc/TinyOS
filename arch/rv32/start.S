@@ -501,10 +501,12 @@ rv32_enter_user:
      * The M-mode path keeps the live value: the hardware pushed it when this
      * trap was taken and mret must undo exactly one push.  Bits 23:16 are
      * zero on the C3/qemu, so this is a no-op there. */
+    csrr    t4, mcause
+    li      t5, 0x80000000
+    and     t5, t4, t5          /* was the trap we are returning from an IRQ? */
     li      t3, 0x00ff0000
     beqz    t2, .Lmil_user
-    csrr    t4, mcause
-    and     t4, t4, t3
+    and     t4, t4, t3          /* kernel frame: pop to the level we came from */
     j       .Lmil_set
 .Lmil_user:
     li      t4, 0
@@ -512,6 +514,19 @@ rv32_enter_user:
     not     t3, t3
     and     t1, t1, t3
     or      t1, t1, t4
+
+    /* mcause[31] must describe the trap we are returning from, not the frame:
+     * on this core mret pops mintstatus.mil from mcause[23:16] only for an
+     * interrupt return, and leaves the level alone for an exception return.
+     * A task resumed by the scheduler carries the frame of its last trap -
+     * usually an ecall (bit 31 clear) - so the tick handler's own level was
+     * never popped: mintstatus.mil stayed 31 and a level-31 timer can never
+     * preempt the same level again.  Measured at the piperace 2 8 stall:
+     * mintstatus=0x1f000000, comparator armed 1 ms ahead, ip=1, no ticks. */
+    li      t3, 0x80000000
+    not     t3, t3
+    and     t1, t1, t3
+    or      t1, t1, t5
     sw      t1, 136(sp)
 
     lw      x1,    4(sp)
