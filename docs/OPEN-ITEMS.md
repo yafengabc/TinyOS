@@ -3011,3 +3011,50 @@ g_usj_wr = 304  g_usj_flush = 304  g_usj_dropped = 0
 帮助文本根本没到驱动；需要从 shell 侧或 `console_write_some` 的短写返回
 路径继续查。判据继续用 `g_usj_wr/flush/dropped` 和 `g_ps_n/last_nr`，
 不看控制台是否有字。
+
+### §40 续四：合并 IDF/Zephyr 的 USJ 结论 + 现在的可观测性障碍
+
+按"参考其他系统"核对了 USB-Serial/JTAG 的写法：
+
+- **ESP-IDF GH #19509**：复位后 CDC IN 端点会进入 `EP1_CONF = 0x0` 的死状态，
+  `serial_in_ep_data_free` 恒 0，主机 IN token 全被 NAK；**写一次 `WR_DONE`
+  重新提交**即可恢复（约 20 ms）。死状态附带 `INT_RAW = 0xb103`。
+- **Zephyr** `drivers/serial/serial_esp32_usb.c`：同样在不可写时调
+  `txfifo_flush()`，注释写明 WR_DONE 会重新提交"被 USB bus reset 丢掉的
+  提交"。
+- **C6/P4 TRM**：`SERIAL_IN_EP_DATA_FREE` 在写 WR_DONE 后为 0，直到主机取走
+  数据；"FIFO 满"和"没主机"在寄存器上无法区分。
+
+据此加了 `usj_unwedge()`（`INT_CLR` 全清 + `WR_DONE`），启动时调用一次、
+`usj_putc` 有界等待超时后再试一次，计数 `g_usj_recover` / `g_usj_recover_ok`。
+
+**实测仍不够**：`help` 期间主机 60 s 只收到 6 字节（回显）+ 5 字节（提示符，
+约 20 s 后才到），帮助文本一个字都没有。结合"每字节有界等待 20000 次"，
+量级正好是 2 KB × ~10 ms/字节、全部丢弃。`g_usj_recover_ok` 仍为 0，说明
+这次 `WR_DONE` 没能把端点从死状态里救回来（可能需要 `in_ep1_st==idle &&
+wr_addr==0` 的条件，或芯片复位后另有状态位）。
+
+### 测得 tick 一直是好的
+
+不接串口时连续两次读：
+
+```
+48216 -> 51220 (+3004 / 3 s)
+17815 -> 20818 (+3003 / 3 s)
+```
+
+**1 kHz。** 此前 `tick ≈ 400` 的读数都是"刚复位"——串口 open/close 会触发
+`CHIP_USB_UART_RESET`，JTAG 紧接着读到启动 0.4 s 的状态。
+
+### 现在的可观测性障碍（重要）
+
+**串口保持打开时，JTAG attach 会把芯片复位**（实测读数 `tick=78`、计数器
+全部归零），所以"命令执行期间的计数器"和"主机收到的字节"无法同时测。
+现有的替代：把计数写进 **RTC/retention RAM**（核心复位不清零），或者在
+命令结束后由内核把 `g_usj_*` / `g_wr_*` 直接回显到控制台。
+
+下一步二选一：
+
+1. 先把计数放进 RTC RAM，再复现 `help`，复位后用 JTAG 读"上一次"的数；
+2. 直接查 `EP1_CONF` 死状态的完整条件（`in_ep1_st`/`wr_addr` 在哪些位），
+   照 IDF 的条件精确复现 un-wedge。

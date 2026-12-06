@@ -271,6 +271,11 @@ static int list_name_at(const char *dir, uint32_t index, char *name, int cap)
 /* Every handler returns the frame to resume: most hand back the one that
  * came in, but a syscall that blocks gives the CPU to another task and
  * returns its frame instead. */
+/* §40 probe: what does a write syscall actually ask for and get back? */
+volatile uint32_t g_wr_n, g_wr_fd, g_wr_len, g_wr_ret, g_wr_short;
+volatile uint32_t g_wr_in_n, g_wr_in_len, g_wr_in_fd;
+volatile uint32_t g_wr_long_n, g_wr_long_ret;
+
 static regs_t *dispatch(regs_t *r);
 
 regs_t *syscall_dispatch(regs_t *r)
@@ -394,13 +399,41 @@ static regs_t *dispatch(regs_t *r)
 
     case SYS_WRITE: {
         uint32_t fd = sc.a0, ptr = sc.a1, len = sc.a2;
+        extern volatile uint32_t g_wr_n, g_wr_fd, g_wr_len, g_wr_ret,
+                                g_wr_short, g_wr_long_n, g_wr_long_ret;
+        regs_t *out;
+
         if (!process_user_ok(ptr, len)) {
             plat_frame_set_ret(r, (uint32_t)-1);
             return r;
         }
         /* Console, file or pipe: process_write decides, and may block (a
          * full pipe), which is why it hands back a frame. */
-        return process_write(r, (int)fd, ptr, len);
+        {
+            extern volatile uint32_t g_wr_in_n, g_wr_in_len, g_wr_in_fd;
+
+            g_wr_in_n++;
+            g_wr_in_len = len;
+            g_wr_in_fd = fd;
+        }
+        out = process_write(r, (int)fd, ptr, len);
+        g_wr_n++;
+        g_wr_fd = fd;
+        g_wr_len = len;
+#if defined(__riscv)
+        if (out == r) {
+            g_wr_ret = out->a0;
+            if (out->a0 != len)
+                g_wr_short++;
+            if (len > 64) {
+                g_wr_long_n++;
+                g_wr_long_ret = out->a0;
+            }
+        }
+#else
+        (void)out;
+#endif
+        return out;
     }
 
     case SYS_READ: {

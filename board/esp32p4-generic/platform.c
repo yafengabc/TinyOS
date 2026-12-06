@@ -86,6 +86,34 @@ static void usj_pad_on(void)
     *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
 }
 
+/* The CDC IN endpoint can come out of a reset with IN_DATA_FREE stuck at 0
+ * and an empty fifo, and it then NAKs every IN token for ever (ESP-IDF
+ * GH #19509: EP1_CONF reads 0 in that state; Zephyr's serial_esp32_usb
+ * recommits the same way).  A single WR_DONE re-commits the packet and
+ * releases the endpoint.  We could never recover because WR_DONE was only
+ * written together with a byte, and a byte was only written when the
+ * endpoint already said it was free. */
+volatile uint32_t g_usj_recover;
+volatile uint32_t g_usj_recover_ok;
+
+static int usj_free(void)
+{
+    return (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) != 0;
+}
+
+static void usj_unwedge(void)
+{
+    if (usj_free())
+        return;
+    /* The wedged state also has stale latched interrupts (IDF GH #19509
+     * reports INT_RAW = 0xb103 with EP1_CONF = 0).  Drop them first: the
+     * IN-done latch is what the peripheral is waiting to see cleared
+     * before it will own the fifo again. */
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+    g_usj_recover = g_usj_recover + 1u;
+}
+
 /* Stage bytes in the 64-byte IN fifo and send the packet on flush.  This is
  * the vendor pattern (fill the fifo, then one WR_DONE) and it removes the
  * per-byte spin from the syscall path: the old 2,000,000-iteration wait cost
@@ -226,12 +254,19 @@ static void usj_putc(char c)
 
     g_usj_wr = g_usj_wr + 1u;
 
-    while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
+    while (!usj_free()) {
         if (++spins > USJ_WAIT_SPINS) {
-            g_usj_busy = g_usj_busy + 1u;
-            g_usj_dropped = g_usj_dropped + 1u;
-            usj_ctx_timeout();
-            return;
+            /* Idle long enough that no host is mid-packet: recommit and try
+             * once more before giving up on this byte. */
+            usj_unwedge();
+            if (!usj_free()) {
+                g_usj_busy = g_usj_busy + 1u;
+                g_usj_dropped = g_usj_dropped + 1u;
+                usj_ctx_timeout();
+                return;
+            }
+            g_usj_recover_ok = g_usj_recover_ok + 1u;
+            break;
         }
     }
     *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
@@ -460,6 +495,7 @@ void plat_board_early(void)
 {
     wdt_flashboot_off();
     usj_pad_on();
+    usj_unwedge();
 
     /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and routes
      * them through INTMTX/CLIC.  There is no ack handler for them here, so
