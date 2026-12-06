@@ -2599,3 +2599,46 @@ USJ  = 0x500D2004 (EP1_CONF) = 0x00000000   → IN_DATA_FREE = 0
    这属于 bring-up 期的兜底；
 3. 验收：`piperace 2 8` 跑完并打印 `piperace: ok`，且 `EP1_CONF` 在卡点回读
    仍为 `IN_DATA_FREE=1`。
+
+### 免费判决实验：加载器无罪，差的是"哪个地址被当成代码"
+
+两个构建各读 `__app_base` 起的 64 字节：
+
+```
+MTIP     app_base=4ff68000  004c4502 27a12f89 1101a001 cc22ce06 c84aca26 …
+SYSTIMER app_base=4ff68000  004c4502 27a12f89 1101a001 cc22ce06 c84aca26 …   完全一致
+```
+
+- 两个构建 `__app_base` 相同、入口内容**逐字节相同** → **加载器无罪**，
+  之前"镜像没加载"的推断彻底作废。
+- MTIP 版用户代码跑在 `__app_base + 0x4000`（trap 里 `mepc` 都是 `0x4ff6c6xx`），
+  systimer 版却是在 `mepc = __app_base`（数据区）取指失败。
+- 所以两版的差别是：**某个"代码地址"等值于 `__app_base`**，而不是镜像内容或
+  加载过程。
+
+下一步方向随之改变：去查"谁把 `__app_base` 当作入口/返回地址发出去的"
+（`PLAT_APP_BASE` 被当真地址用的地方），而不是继续查加载器。
+
+### 记录两处方法/数据更正
+
+1. **PMP 消融字节**：RISC-V PMP 的 A 字段是 `00=OFF / 01=TOR / 10=NA4 /
+   11=NAPOT`，所以覆盖全空间的正确字节是 **0x1F**（NAPOT|RWX），而 0x17 是
+   NA4（只覆盖 4 字节）。上一轮用的 0x1F 是对的；"PMP 清白"仍由静态解码
+   （`pmpaddr0<<2=4ff6c000`、`pmpaddr1<<2=4ffbc000`、下界含入口）支撑。
+2. **`mie` 的写应当清掉**：这颗核上 `mie` 读恒 0、写不进去，真正的门控是
+   CLIC 行里的 `ie`。对"读回恒 0"的 CSR 做 `csrs` 等于拿假旧值回写，既无效
+   又在换 tick 源时变成噪音。MTIP 构建里 `plat_timer_init()` 和
+   `p4_timer_reready()` 里的 `csrs mie, 1<<7` 都应删除（只保留 CLIC 行 `ie`）。
+
+### 已提交（53bcc8c）
+
+- 返回 U 时**显式构造** `mstatus`（MPP=U、MPIE=1、其余清零），不再整份恢复
+  frame 里的值；frame 那份当垃圾。
+- 违规计数改成 4 字段：`count / first_pc / first_frame_mstatus / path_id`，
+  只记第一次，用来指认"新增的返回路径忘了构造 mstatus"。
+- **修掉我自己在 7a6b750 引入的构建回归**：`kstack_check()` 无条件打印
+  `r->mstatus/mcause/mepc`，而 arm/x86 的 `struct regs` 没有这些成员，
+  `tos build -target arm` 与 `-target x86` 从那时起就是失败的——当时"T2 arm
+  PASS"的结论不可靠。现在这些字段只在 `__riscv` 下出现。
+- T0 PASS；T2 rv32/rv32smp/arm 3/3 PASS（修复后重跑）；全平台构建通过
+  （arm、x86、rv32、rv32smp、rv32nc、rp2350、rp2350rv、esp32c3、esp32p4）。
