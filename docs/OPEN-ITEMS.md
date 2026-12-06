@@ -3234,3 +3234,28 @@ help               -> 完整 2 KiB 文本 + tos>
 任务上下文不再长时间占用 console 写路径后，再集中修抢占；届时应看到
 busy 也回到约 1000 Hz。
 
+
+### §40 补充：P4 CPU 160 -> 320 MHz（数字分频，2026-12-06）
+
+**读到的初始状态**：`hp_clk_ctrl=0x1ffffffd`（CPU 源 = CPLL），
+`root_clk_ctrl0=0x20`（CPU 分频 2），`root_clk_ctrl1=0`（MEM 分频 1），
+`root_clk_ctrl2=0x10000`（APB 分频 2）→ CPLL 320 MHz、CPU 160 MHz。
+
+**320 MHz 不需要模拟校准**：CPLL 本来就是 320 MHz，只要把 MEM 分频改 2、
+APB 分频保持 2、CPU 分频改 1，再置 `root_clk_ctrl0` bit4
+（`reg_soc_clk_div_update`）应用。寄存器顺序：先总线下调（MEM=160、
+APB=80，满足 MEM<=200/APB<=100），再抬 CPU。
+
+**实测**（`P4_TIMER_HZ=320000000`、reload 320000）：
+- 空闲 tick 1007 Hz，`sleep 1000` 墙钟 1.058 s；
+- 5 次 `ls /`：118/118，lost 0，drop 0；
+- `help` 1962 字节完整；
+- `USJ_WAIT_SPINS` 同步 8000 -> 16000：等待按 CPU 迭代数计，320 MHz 下
+  16000 仍约 8 ms 墙钟；
+- 持续 `help` 时 tick 仍约 591 Hz（MIL=31 的既有抑制，和频率无关）。
+
+**360/400 仍需要模拟步骤**：CPLL 要从 320 改到 360/400，走
+`clk_ll_cpll_set_config` + `regi2c_ctrl_ll_cpll_calibration_start/done/stop`
+（regi2c 模拟寄存器写入），失败会挂死、需要物理插拔 USB。这一步单独做，
+先保留 320 MHz 这个可回退的版本。
+

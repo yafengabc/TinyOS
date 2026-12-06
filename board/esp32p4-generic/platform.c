@@ -306,7 +306,7 @@ static void usj_ctx_timeout(void)
  * The wait stays bounded on purpose.  A wedged endpoint costs 8 ms per byte
  * before usj_unwedge()/drop, so a 2 KB write against a host that never
  * reads still ends (OPEN-ITEMS 40) instead of spinning forever. */
-#define USJ_WAIT_SPINS 8000u
+#define USJ_WAIT_SPINS 16000u
 
 static void usj_putc(char c)
 {
@@ -442,7 +442,7 @@ void plat_console_irq_enable(void) { }
  * plat_cpu_hz()'s label, never a measurement).  160 MHz is the ROM's default
  * core clock here; if a bootloader ever raises it, this and plat_cpu_hz()
  * must follow the new rate. */
-#define P4_TIMER_HZ      160000000u
+#define P4_TIMER_HZ      320000000u
 
 static uint64_t mtime_read(void)
 {
@@ -465,8 +465,36 @@ static void mtimecmp_write(uint64_t v)
     *reg(CLINT_MTIMECMP + 4u) = (u32)(v >> 32);
 }
 
+#define HP_SYS_CLKRST_BASE 0x500E6000u
+
+/* CPLL is 320 MHz at reset and the CPU divider is 2 (160 MHz).  CPLL/1 is a
+ * pure digital change (no analog PLL re-calibration): set the bus dividers
+ * first (MEM <= 200 MHz, APB <= 100 MHz), then the CPU divider, then pulse
+ * reg_soc_clk_div_update.  Registers read on this part before the change:
+ *   hp_clk_ctrl = 0x1ffffffd  (source = CPLL)
+ *   root0 = 0x20 (cpu div 2), root1 = 0 (mem div 1), root2 = 0x10000
+ *   (apb div 2)
+ * After it: CPU 320, MEM 160, APB 80.  mtime follows the CPU clock, so
+ * P4_TIMER_HZ above is 320 MHz and the reload keeps the tick at 1 kHz. */
+static void p4_cpu_to_320(void)
+{
+    u32 c1 = *reg(HP_SYS_CLKRST_BASE + 0x08u);
+    u32 c2 = *reg(HP_SYS_CLKRST_BASE + 0x0Cu);
+    u32 c0 = *reg(HP_SYS_CLKRST_BASE + 0x04u);
+
+    c1 = (c1 & ~0xFFu) | 1u;                       /* mem divider 2 */
+    *reg(HP_SYS_CLKRST_BASE + 0x08u) = c1;
+    c2 = (c2 & ~(0xFFu << 16)) | (1u << 16);       /* apb divider 2 */
+    *reg(HP_SYS_CLKRST_BASE + 0x0Cu) = c2;
+    c0 = (c0 & ~(0xFFu << 5)) | (0u << 5);         /* cpu divider 1 */
+    c0 |= (1u << 4);                               /* apply dividers */
+    *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0;
+}
+
 void plat_timer_init(uint32_t hz)
 {
+    p4_cpu_to_320();
+
     tick_hz = hz ? hz : 1000u;
     tick_reload = P4_TIMER_HZ / tick_hz;
     tick_count = 0;
@@ -482,6 +510,9 @@ void plat_timer_init(uint32_t hz)
     __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
     *reg(CLIC_BASE + 0x1000u + 4u * 7u) = 0x01C00100u;
 
+    kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
+            (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
+            (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
     kprintf("p4 timer: mtime=%u reload=%u clic7=%08x\n",
             (unsigned)mtime_read(), (unsigned)tick_reload,
             (unsigned)*reg(CLIC_BASE + 0x1000u + 4u * 7u));
@@ -653,7 +684,7 @@ void plat_reboot(void)
 
 const char *plat_cpu_model(void) { return "ESP32-P4"; }
 
-uint32_t plat_cpu_hz(void) { return 160000000u; }
+uint32_t plat_cpu_hz(void) { return 320000000u; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
