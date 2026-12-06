@@ -16,6 +16,7 @@
 
 extern void process_snapshot(void);
 extern volatile uint32_t g_ps_n;
+extern volatile int cpu_count;          /* kernel/cpu.c: online harts */
 static void mbox_flash_save(void);
 static volatile int mbox_saved;
 #if TOS_HAS_FLASH
@@ -139,6 +140,9 @@ static int usj_free(void)
 
 static void usj_unwedge(void)
 {
+    /* Device-level recovery is CPU 0's job, like the drain it unblocks. */
+    if (plat_cpu_id() != 0)
+        return;
     if (usj_free())
         return;
     /* The wedged state also has stale latched interrupts (IDF GH #19509
@@ -197,6 +201,10 @@ static void mbox_update(void)
  * read from the host; it is not printed, because the console cannot be its
  * own judge. */
 #define CLIC_BASE        0x20800000u
+/* Line words live in a core-local CLIC block: each hart addresses its own at
+ * the same place, and one hart's write is invisible to the other (the same
+ * per-core decode the machine-timer comparator has).  Hart 1 writes the same
+ * address hart 0 does. */
 #define CLIC_LINE(n)     (CLIC_BASE + 0x1000u + 4u * (n))
 #define CLIC_TIMER_LINE  7u
 #define CLINT_MTIMECMP   0x20004000u
@@ -231,6 +239,20 @@ volatile uint32_t g_tick_dt_max;    /* worst interval seen                */
 volatile uint32_t g_tick_arm;       /* comparator - now after re-arming   */
 volatile uint64_t g_tick_last;
 volatile uint32_t g_clic7_now;      /* line word, sampled outside a trap  */
+
+/* SMP bring-up: what each hart actually sees, readable from CPU 0 through
+ * /proc/console.  A secondary that never wakes is otherwise indistinguishable
+ * from one that wakes and finds nothing to run, and the console cannot be
+ * used to tell them apart (it is the thing a wedged secondary would print
+ * on).  These are written by the hart itself, so they are evidence, not a
+ * reconstruction from the boot CPU's side. */
+volatile uint32_t g_p4_hart_ticks[2];  /* timer interrupts taken, by hart */
+volatile uint32_t g_p4_hart_clic[2];   /* that hart's own line-7 word     */
+volatile uint32_t g_p4_hart_mpil[2];   /* mcause MPIL seen in its tick    */
+volatile uint32_t g_sync_n;            /* plat_cache_sync_user() calls    */
+volatile uint32_t g_sync_wb_dt;        /* mtime ticks spent writing back  */
+volatile uint32_t g_sync_inv_dt;       /* ... and invalidating I-caches   */
+volatile uint32_t g_sync_wb_max, g_sync_inv_max;
 
 static uint32_t clic7_read(void)
 {
@@ -321,6 +343,16 @@ static unsigned usj_tx_drain(void)
     uint32_t irq = plat_irq_save();
     unsigned n = 0;
 
+    /* One IN fifo, one driver: the boot CPU.  A second hart only enqueues
+     * and kicks (the ring is the handoff), so two harts never splice the
+     * same packet or race on tail.  The drain runs from task context and
+     * from the IN_EMPTY interrupt on CPU 0; the interrupt's level gate is
+     * shared, so a hart-1 drain would need a lock across both. */
+    if (plat_cpu_id() != 0) {
+        plat_irq_restore(irq);
+        return 0;
+    }
+
     /* 63, not 64: a full 64-byte packet is an unfinished USB transfer and
      * the host buffers it until a short packet arrives, which showed up as
      * an 8 s stall in the middle of a 2 KB help (2026-12-06).  Every
@@ -355,6 +387,8 @@ static void usj_flush(void)
  * not clear the RX latch: a pending OUT packet belongs to tty_poll(). */
 static void usj_recommit(void)
 {
+    if (plat_cpu_id() != 0)
+        return;
     *reg(USJ_BASE + USJ_INT_CLR) = USJ_INT_IN_EMPTY;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
     *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY;
@@ -420,8 +454,10 @@ volatile uint32_t g_room_n;
 
 /* Snapshot for /proc/console: tick, last_nr, ps_n, wr, flush, drop, busy,
  * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st,
- * then the interrupted-level histogram {0, 31, other}, dt, dt_max. */
-static uint32_t console_stats[20];
+ * then the interrupted-level histogram {0, 31, other}, dt, dt_max, and the
+ * per-hart SMP view (ticks, line-7 word, MPIL) plus the core-1 launch
+ * state. */
+static uint32_t console_stats[33];
 
 const uint32_t *plat_console_stats(void)
 {
@@ -445,6 +481,19 @@ const uint32_t *plat_console_stats(void)
     console_stats[17] = g_mpil_hist[2];
     console_stats[18] = g_tick_dt;
     console_stats[19] = g_tick_dt_max;
+    console_stats[20] = g_p4_hart_ticks[0];
+    console_stats[21] = g_p4_hart_ticks[1];
+    console_stats[22] = g_p4_hart_clic[0];
+    console_stats[23] = g_p4_hart_clic[1];
+    console_stats[24] = g_p4_hart_mpil[0];
+    console_stats[25] = g_p4_hart_mpil[1];
+    console_stats[26] = *reg(0x50110164u);         /* core-1 boot register   */
+    console_stats[27] = (uint32_t)cpu_count;
+    console_stats[28] = g_sync_n;
+    console_stats[29] = g_sync_wb_dt;
+    console_stats[30] = g_sync_inv_dt;
+    console_stats[31] = g_sync_wb_max;
+    console_stats[32] = g_sync_inv_max;
     return console_stats;
 }
 
@@ -525,13 +574,24 @@ static uint64_t mtime_read(void)
     return ((uint64_t)hi1 << 32) | lo;
 }
 
+/* CLINT mtimecmp: the ESP32-P4 maps the machine timer core-locally, so each
+ * hart sees its own comparator at the same address (writing hart 1's at
+ * 0x20004008 read back on hart 1 but stayed 0 for hart 0, and never fired).
+ * The single-core build and hart 0 both use 0x20004000. */
+static u32 mtimecmp_addr(void)
+{
+    return CLINT_MTIMECMP;
+}
+
 static void mtimecmp_write(uint64_t v)
 {
+    volatile u32 *cmp = reg(mtimecmp_addr());
+
     /* Park the high word at all ones first so the comparator cannot fire on
      * a half-updated value. */
-    *reg(CLINT_MTIMECMP + 4u) = 0xFFFFFFFFu;
-    *reg(CLINT_MTIMECMP + 0u) = (u32)v;
-    *reg(CLINT_MTIMECMP + 4u) = (u32)(v >> 32);
+    cmp[1] = 0xFFFFFFFFu;
+    cmp[0] = (u32)v;
+    cmp[1] = (u32)(v >> 32);
 }
 
 #define HP_SYS_CLKRST_BASE 0x500E6000u
@@ -641,21 +701,57 @@ void plat_timer_init(uint32_t hz)
             (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
     kprintf("p4 timer: mtime=%u reload=%u clic7=%08x\n",
             (unsigned)mtime_read(), (unsigned)tick_reload,
-            (unsigned)*reg(CLIC_BASE + 0x1000u + 4u * 7u));
+            (unsigned)*reg(CLIC_LINE(CLIC_TIMER_LINE)));
+    /* What the ROM left for core 1, sampled before cpu_init kicks it: the
+     * boot register is in the always-on domain, so a value from the previous
+     * boot can survive a chip reset and send the hart into a half-loaded
+     * image.  The clk/rst/PMU words say whether the hart was ever allowed to
+     * run at all. */
+    kprintf("p4 core1: boot=%08x clk=%08x rst=%08x pmu=%08x\n",
+            (unsigned)*reg(0x50110164u),
+            (unsigned)*reg(HP_SYS_CLKRST_BASE + 0x14u),
+            (unsigned)*reg(HP_SYS_CLKRST_BASE + 0xC0u),
+            (unsigned)*reg(0x50115200u));
 
     mbox_flash_report();
 
     plat_irq_enable();
 }
 
+/* Called on a secondary hart after it has joined.  The machine-timer
+ * comparator and the CLIC line words are both core-local, so this hart just
+ * arms the same addresses hart 0 uses; there is no per-hart offset. */
+void plat_timer_start_cpu(void)
+{
+    if (!tick_reload)
+        return;
+    __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
+    *reg(CLIC_LINE(CLIC_TIMER_LINE)) = 0x01C00100u;
+    mtimecmp_write(mtime_read() + tick_reload);
+}
+
 void plat_timer_tick(void)
 {
     uint32_t cause;
     uint32_t periods;
-    uint64_t now = mtime_read();
+    uint64_t now;
     uint64_t elapsed;
+    uint32_t h = (uint32_t)plat_cpu_id() & 1u;
 
     __asm__ volatile("csrr %0, mcause" : "=r"(cause));
+    g_p4_hart_ticks[h] = g_p4_hart_ticks[h] + 1u;
+    g_p4_hart_mpil[h] = (cause >> 16) & 0xFFu;
+    g_p4_hart_clic[h] = *reg(CLIC_LINE(CLIC_TIMER_LINE));
+
+    if (h != 0u) {
+        /* Secondary hart: re-arm its own (core-local) comparator and leave.
+         * The wall clock and the tick counters belong to hart 0; this
+         * handler exists to preempt whatever this hart is running. */
+        mtimecmp_write(mtime_read() + tick_reload);
+        return;
+    }
+
+    now = mtime_read();
     g_tick_mpil = (cause >> 16) & 0xFFu;
     g_mpil_hist[g_tick_mpil == 0u ? 0 : (g_tick_mpil >= 31u ? 1 : 2)]++;
     g_tick_clic7 = clic7_read();
@@ -678,13 +774,16 @@ void plat_timer_tick(void)
         periods = 1u;
     if (periods > 64u)
         periods = 64u;
+    /* Every hart needs its own tick (that is what preempts it), but the
+     * shared counter is a wall clock: incrementing it on both harts makes
+     * time run at 2x.  Only the boot CPU counts, as on qemu-virt. */
     tick_count += periods;
     /* Nothing else here touches a peripheral.  Draining the USB fifo from
      * this handler was the one change that correlated with the clock
      * stopping (§40) and has no place in a timer handler anyway: the byte
      * path flushes itself. */
     mtimecmp_write(now + tick_reload);
-    g_tick_arm = (uint32_t)(*reg(CLINT_MTIMECMP) - (uint32_t)now);
+    g_tick_arm = (uint32_t)(*reg(mtimecmp_addr()) - (uint32_t)now);
     mbox_update();
 }
 
@@ -727,6 +826,56 @@ uint64_t plat_now_ns(void)
     return (uint64_t)tick_count * 1000000000ull / tick_hz;
 }
 
+/* The ROM parks core 1 in a loop that polls 0x50110164 and jumps to the
+ * value once it is non-zero (ROM 0x4FC06018 -> lw 356(0x50110); 0x4FC02938
+ * waits for it and jalr's).  Writing the kernel entry address is the whole
+ * kick - provided the hart is actually running.  After reset it is not:
+ * the core-1 CPU clock is off (HP_SYS_CLKRST_SOC_CLK_CTRL0 bit 4, default
+ * 0) and core 1 is held in global reset (HP_SYS_CLKRST_HP_RST_EN0 bit 8,
+ * default 1).  The ESP-IDF start_other_core() sequence is exactly these
+ * four steps: unstall, clock on, reset released, boot address. */
+#define HP_SYS_SOC_CLK_CTRL0 (HP_SYS_CLKRST_BASE + 0x14u)
+#define HP_SYS_HP_RST_EN0    (HP_SYS_CLKRST_BASE + 0xC0u)
+#define CORE1_CPU_CLK_EN     (1u << 4)
+#define CORE1_GLOBAL_RST_EN  (1u << 8)
+#define PMU_CPU_SW_STALL     0x50115200u
+#define PMU_STALL_CORE1(code) (((u32)(code) & 0xFFu) << 16)
+
+extern void _start(void);
+
+int plat_start_cpu(int id)
+{
+    u32 v;
+
+    if (id != 1)
+        return 0;
+
+    /* 1. Unstall: PMU CPU_SW_STALL holds a per-core code, 0xFF = run. */
+    v = *reg(PMU_CPU_SW_STALL);
+    *reg(PMU_CPU_SW_STALL) = (v & ~PMU_STALL_CORE1(0xFF)) |
+                             PMU_STALL_CORE1(0xFF);
+
+    /* 2. Give core 1 its CPU clock. */
+    v = *reg(HP_SYS_SOC_CLK_CTRL0);
+    *reg(HP_SYS_SOC_CLK_CTRL0) = v | CORE1_CPU_CLK_EN;
+
+    /* 3. Drop any stale address before the hart is let out, then release
+     *    its global reset.  Order matters: the reset release can put the
+     *    hart on the ROM's poll loop immediately, and it must not find an
+     *    address left over from the previous boot. */
+    *reg(0x50110164u) = 0u;
+    v = *reg(HP_SYS_HP_RST_EN0);
+    *reg(HP_SYS_HP_RST_EN0) = v & ~CORE1_GLOBAL_RST_EN;
+
+    /* 4. Hand it the entry point.  The ROM's core-1 loop reads this until
+     *    it is non-zero, then jalr's to it; the kernel is up by now, so the
+     *    hart needs no RAM flag (start.S skips that wait when the build
+     *    says the board launches its secondaries - TOS_SECONDARY_LAUNCHED). */
+    *reg(0x50110164u) = (u32)(unsigned long)&_start;
+    __sync_synchronize();
+    return 1;
+}
+
 int plat_irq_is_tick(uint32_t line) { return line == 7u; }
 
 int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
@@ -747,7 +896,7 @@ volatile uint32_t g_diag_n;
 void plat_irq_service(uint32_t line)
 {
     uint32_t now = (uint32_t)mtime_read();
-    uint32_t cmp = *reg(CLINT_MTIMECMP);
+    uint32_t cmp = *reg(mtimecmp_addr());
 
     (void)line;
     g_diag[0] = now;
@@ -819,13 +968,47 @@ void plat_board_init(void)
 {
 }
 
+/* ROM cache entry points (components/esp_rom/esp32p4/ld/esp32p4.rom.ld).
+ * The user window is rewritten in place by exec(), and the two L1 I-caches
+ * are per core: after the loader's stores, the window has to be written back
+ * from the D-cache and both I-caches invalidated for that range.  The
+ * "All"-cache variants are not usable here on the P4: with the second hart
+ * running they never return (the core-local flush waits for a handshake this
+ * kernel does not service), which is how exec first wedged the console.  The
+ * per-address API is what the ROM header recommends on this part and it does
+ * the whole map in one call. */
+#define ROM_Cache_WriteBack_Addr      0x4FC003F4u
+#define ROM_Cache_Invalidate_Addr     0x4FC003E4u
+#define CACHE_MAP_L1_ICACHE_0 0x01u
+#define CACHE_MAP_L1_ICACHE_1 0x02u
+#define CACHE_MAP_L1_DCACHE   0x10u
+
 void plat_cache_sync_user(void)
 {
-    /* The P4 cache can still hold the previous image (the stock bootloader
-     * lived at these addresses before the probe).  Invalidate after the
-     * loader's stores and before the first fetch. */
-    ((void (*)(void))0x4FC0041Cu)();   /* Cache_WriteBack_Invalidate_All */
-    ((void (*)(void))0x4FC00404u)();   /* Cache_Invalidate_All */
+    uint32_t base = (uint32_t)__app_base;
+    uint32_t size = (uint32_t)PLAT_APP_MAX - base;
+    uint64_t t0 = mtime_read();
+
+    /* 1. Push the loader's stores out of the D-cache so the other hart can
+     *    read the image from SRAM. */
+    ((int (*)(uint32_t, uint32_t, uint32_t))ROM_Cache_WriteBack_Addr)
+        (CACHE_MAP_L1_DCACHE, base, size);
+    {
+        uint64_t t1 = mtime_read();
+
+        g_sync_wb_dt = (uint32_t)(t1 - t0);
+        if (g_sync_wb_dt > g_sync_wb_max)
+            g_sync_wb_max = g_sync_wb_dt;
+        /* 2. Drop both cores' I-cache lines for the window: a task may run on
+         *    either hart, and the old image is exactly what a stale line
+         *    holds. */
+        ((int (*)(uint32_t, uint32_t, uint32_t))ROM_Cache_Invalidate_Addr)
+            (CACHE_MAP_L1_ICACHE_0 | CACHE_MAP_L1_ICACHE_1, base, size);
+        g_sync_inv_dt = (uint32_t)(mtime_read() - t1);
+        if (g_sync_inv_dt > g_sync_inv_max)
+            g_sync_inv_max = g_sync_inv_dt;
+        g_sync_n = g_sync_n + 1u;
+    }
     /* The ROM cache routines disturb the timer path: after the first exec
      * tick_count froze, the CLIC line was enabled with ip=0 and mtimecmp was
      * in the past (JTAG mailbox).  Re-arm the comparator and the source

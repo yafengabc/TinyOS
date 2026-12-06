@@ -100,6 +100,11 @@ static uint32_t fmt_console_stats(char *b, uint32_t cap)
     off = put(b, cap, off, "mpil0 %u mpil31 %u mpilmid %u\n",
               s[15], s[16], s[17]);
     off = put(b, cap, off, "tick_dt %u tick_dt_max %u\n", s[18], s[19]);
+    off = put(b, cap, off, "hart ticks %u/%u clic %08x/%08x mpil %u/%u\n",
+              s[20], s[21], s[22], s[23], s[24], s[25]);
+    off = put(b, cap, off, "core1 boot %08x cpus %u\n", s[26], s[27]);
+    off = put(b, cap, off, "cache sync n %u wb %u/%u inv %u/%u (last/max)\n",
+              s[28], s[29], s[31], s[30], s[32]);
     return off;
 }
 

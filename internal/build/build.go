@@ -582,6 +582,23 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 		archFlags = append(archFlags,
 			fmt.Sprintf("-DTOS_MAX_CPUS=%d", b.Target.CPUs))
 	}
+
+	// Boards whose ROM parks the secondaries must have them kicked by
+	// plat_start_cpu(), which the kernel calls only after .bss, the process
+	// table and the timer exist.  Such a hart has nothing to wait for, and
+	// on the ESP32-P4 a RAM flag is not a safe handoff either: the boot
+	// CPU's L1 D-cache owns the line while the secondary reads SRAM.  QEMU
+	// virt is not in this set - its harts start at the reset vector.
+	//
+	// Every P4 image also holds core 1 in reset until then: the core-1
+	// reset bit and the boot-address register are always-on, so a boot after
+	// an SMP run would otherwise start core 1 pointed at the old image.
+	if chip == "esp32p4" {
+		archFlags = append(archFlags, "-DTOS_SECONDARY_HOLD")
+		if b.Target.CPUs > 1 {
+			archFlags = append(archFlags, "-DTOS_SECONDARY_LAUNCHED")
+		}
+	}
 	if b.Target.PinDevs > 0 {
 		archFlags = append(archFlags,
 			fmt.Sprintf("-DTOS_MAX_PIN_DEVS=%d", b.Target.PinDevs))

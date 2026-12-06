@@ -58,6 +58,10 @@ have to read them from somewhere anyway.
   the arena is .bss, so each 16 KiB returned is another 16 KiB window);
   `board/esp32c3-generic/board.conf`
   supplies `xip_flash_base`, which is what selects `kernel-xip.ld`.
+- **esp32p4-smp**: 12 KiB heap where the single-core image ships 16 KiB.  The
+  second 8 KiB kernel stack makes the image 8 KiB larger and it still has to
+  stay below the ROM's data at `0x4FFBC000`; 12 KiB keeps the measured peak
+  (3888 B under the SMP soak: help/dd/exec/littlefs) at 3x.
 - **rp2350 family**: 60 KiB on ARM (validated size), 32 KiB on the RISC-V
   image.  `atk-dnr2350am-rv32-smp` keeps the same 32 KiB: the second kernel stack comes
   out of .bss, not the heap.

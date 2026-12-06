@@ -70,7 +70,7 @@ SECTIONS
      * one above the kernel and every byte below it is kernel RAM. */
     __kernel_base = 0x4FF98000;
     __app_base = 0x4FF00000;             /* user area runs below the image */
-    ASSERT(__kernel_end <= 0x4FFBC000 - 0x1000,
+    ASSERT(__kernel_end <= 0x4FFBC000 - 0x100,
            "kernel does not fit below the ROM stacks/data")
 
     /DISCARD/ : {

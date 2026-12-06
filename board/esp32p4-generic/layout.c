@@ -60,4 +60,7 @@ const uint32_t PLAT_LFS_LBA = 0;
 const uint32_t PLAT_LFS_BLOCKS = 128;
 #endif
 
-const uint32_t PLAT_MAX_CPUS = 1;
+#ifndef TOS_MAX_CPUS
+#define TOS_MAX_CPUS 1
+#endif
+const uint32_t PLAT_MAX_CPUS = TOS_MAX_CPUS;

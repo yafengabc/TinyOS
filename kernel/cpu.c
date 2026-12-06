@@ -130,12 +130,15 @@ void cpu_init(void)
         for (int i = 1; i < n; i++)
             (void)plat_start_cpu(i);
 
-        for (uint32_t spins = 0; spins < plat_pre_tick_spins(20000000u); spins++) {
-            if (cpu_count == n) {
-                __sync_synchronize();
-                break;
-            }
-        }
+        /* Give the secondaries 100 ms to appear.  The old spin bound was
+         * written for a 125 MHz part and scales to ~51M iterations at
+         * 320 MHz (2.6 s measured on the P4).  The timer is already running
+         * here (plat_timer_init ran), so wait on ticks instead. */
+        uint64_t deadline = plat_ticks() + (uint64_t)plat_tick_hz() / 10u;
+
+        while (cpu_count != n && plat_ticks() < deadline)
+            ;
+        __sync_synchronize();
 #if TOS_BOOT_TRACE
         kprintf("[smp] %d of %d CPU(s) online\n", cpu_count, n);
 #endif

@@ -65,6 +65,22 @@ _start:
     csrr    t0, mhartid
     bnez    t0, .Lsecondary
 
+#if defined(TOS_SECONDARY_HOLD)
+    /* Boards that launch their secondaries from plat_start_cpu() must keep
+     * them off until then.  On the ESP32-P4 the core-1 reset bit and the
+     * core-1 boot-address register live in the always-on domain and survive
+     * a chip reset, so a boot after a previous kick starts with core 1 out
+     * of reset and pointed at the old image - it then runs whatever is in
+     * SRAM while the ROM is loading the new one.  Hold it in reset and drop
+     * the stale address before .bss is cleared. */
+    li      t0, 0x500E60C0              /* HP_SYS_CLKRST_HP_RST_EN0      */
+    lw      t1, 0(t0)
+    ori     t1, t1, 0x100               /* RST_EN_CORE1_GLOBAL |         */
+    sw      t1, 0(t0)
+    li      t0, 0x50110164              /* core-1 boot address           */
+    sw      zero, 0(t0)
+#endif
+
     /* Park a secondary hart.  QEMU virt passes the hart id in a0 (0 on
        the one that matters); the C3's ROM hands over a0 = 17 - it is not
        a hart id at all - so this must not be the only thing deciding
@@ -177,11 +193,26 @@ park:
 /* structure before that - the boot CPU is still clearing .bss.          */
 
 .Lsecondary:
+#if !defined(TOS_SECONDARY_LAUNCHED)
     la      t0, cpu_release
     li      t1, 0x534D5031              /* "SMP1", see kernel/cpu.c */
 1:  lw      t2, 0(t0)
     bne     t2, t1, 1b
     fence   rw, rw                      /* acquire: cpu.c wrote this last */
+#else
+    /* This board starts its secondaries itself, from plat_start_cpu(), after
+     * the kernel, .bss and the timer are up - so a released hart has nothing
+     * to wait for.  A RAM flag is also the wrong handoff here: the boot
+     * CPU's L1 D-cache may still hold it dirty while this hart reads SRAM.
+     * The boot-register write is ordered by the ROM's own loop.
+     *
+     * Clear the boot register on the way in: the ROM has already consumed
+     * it, and leaving it set means the next chip reset starts this hart
+     * pointed at a half-loaded image (the register is always-on). */
+    li      t0, 0x50110164
+    sw      zero, 0(t0)
+    fence   rw, rw
+#endif
 
     .option push
     .option norelax
