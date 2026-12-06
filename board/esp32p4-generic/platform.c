@@ -34,6 +34,16 @@ typedef unsigned int u32;
 #define USJ_WR_DONE      (1u << 0)
 #define USJ_INT_ENA     0x10u
 #define USJ_INT_CLR     0x14u
+#define USJ_INT_RECV_PKT (1u << 2)
+#define USJ_INT_IN_EMPTY (1u << 3)
+
+/* Interrupt matrix: peripheral source 22 (USB-Serial/JTAG) -> CPU line 21.
+ * One 32-bit map register per source; the CLIC line word is programmed like
+ * the timer's line 7.  Both were verified firing on this part (the generic
+ * foreign-line path drains RX and calls plat_irq_service()). */
+#define INTMTX_BASE      0x500D6000u
+#define USJ_SRC          22u
+#define USJ_LINE         21u
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
@@ -274,8 +284,74 @@ void plat_note_syscall(uint32_t nr)
  */
 volatile uint32_t g_usj_busy;
 
+/* TX ring: task/echo context only enqueues; the SERIAL_IN_EMPTY interrupt
+ * moves packets into the 64-byte IN fifo.  The generic console serialises
+ * every writer with out_lock, so there is one producer at a time and the
+ * consumer only advances tail.  A full ring drops the newest byte and
+ * counts it - the same trade a UART makes when its transmitter is full. */
+#define USJ_TXQ 1024u
+#define USJ_TXQ_MASK (USJ_TXQ - 1u)
+static char usj_txq[USJ_TXQ];
+static volatile unsigned usj_tx_head, usj_tx_tail;
+static volatile uint32_t g_last_unwedge;
+static volatile uint32_t g_last_flush_seen;
+
+static unsigned usj_tx_used(void)
+{
+    return (usj_tx_head - usj_tx_tail) & USJ_TXQ_MASK;
+}
+
+static unsigned usj_tx_room(void)
+{
+    return USJ_TXQ - 1u - usj_tx_used();
+}
+
+/* Move up to one packet from the ring into the fifo.  Called from task
+ * context (putc) and from the IN_EMPTY interrupt, so tail is advanced with
+ * interrupts masked: the interrupt can land between the fifo write and the
+ * tail update, and both would otherwise advance the same index. */
+static unsigned usj_tx_drain(void)
+{
+    uint32_t irq = plat_irq_save();
+    unsigned n = 0;
+
+    /* 63, not 64: a full 64-byte packet is an unfinished USB transfer and
+     * the host buffers it until a short packet arrives, which showed up as
+     * an 8 s stall in the middle of a 2 KB help (2026-12-06).  Every
+     * packet being short makes the host release each one immediately. */
+    while (usj_tx_tail != usj_tx_head && n < 63u && usj_free()) {
+        *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)usj_txq[usj_tx_tail];
+        usj_tx_tail = (usj_tx_tail + 1u) & USJ_TXQ_MASK;
+        n++;
+    }
+    if (n) {
+        *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+        g_usj_flush = g_usj_flush + 1u;         /* one packet */
+        g_usj_free_seen = g_usj_free_seen + n;  /* bytes moved */
+    }
+    plat_irq_restore(irq);
+    return n;
+}
+
+/* Ask for an IN_EMPTY interrupt for the bytes the ring still holds.  With no
+ * host the fifo never frees, no interrupt arrives, and nothing spins. */
+static void usj_tx_kick(void)
+{
+    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY;
+}
+
 static void usj_flush(void)
 {
+    usj_tx_drain();
+}
+
+/* Watchdog recommit for a stalled IN fifo.  Unlike usj_unwedge(), this does
+ * not clear the RX latch: a pending OUT packet belongs to tty_poll(). */
+static void usj_recommit(void)
+{
+    *reg(USJ_BASE + USJ_INT_CLR) = USJ_INT_IN_EMPTY;
+    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY;
 }
 
 static void usj_ctx_timeout(void)
@@ -292,48 +368,28 @@ static void usj_ctx_timeout(void)
     g_usj_ctx[4] = g_usj_wr;
 }
 
-/* Bounded wait for the IN endpoint to hand the previous packet to the host.
- *
- * The host normally ACKs within microseconds, but a full-speed host polls
- * the IN endpoint once per 1 ms frame, so a busy Windows scheduler can take
- * a couple of frames.  The old 2000 (~2 ms on this core) was just below
- * that: measured 2026-12-06 with /proc/console around repeated `ls /`, one
- * run in three lost a byte (drop/busy +1; "dev/" arrived as "de/"), while
- * the same command offered and delivered 109/109 bytes in the other runs.
- * 8000 (~8 ms, eight frames) then delivered every byte over 10 `ls /` and
- * 5 `help` runs, with drop at 0 throughout.
- *
- * The wait stays bounded on purpose.  A wedged endpoint costs 8 ms per byte
- * before usj_unwedge()/drop, so a 2 KB write against a host that never
- * reads still ends (OPEN-ITEMS 40) instead of spinning forever. */
-#define USJ_WAIT_SPINS 16000u
-
 static void usj_putc(char c)
 {
-    u32 spins = 0;
+    unsigned next = (usj_tx_head + 1u) & USJ_TXQ_MASK;
 
     g_usj_wr = g_usj_wr + 1u;
 
-    while (!usj_free()) {
-        if (++spins > USJ_WAIT_SPINS) {
-            /* Idle long enough that no host is mid-packet: recommit and try
-             * once more before giving up on this byte. */
-            usj_unwedge();
-            if (!usj_free()) {
-                g_usj_busy = g_usj_busy + 1u;
-                g_usj_dropped = g_usj_dropped + 1u;
-        mbox_flash_save();
-                usj_ctx_timeout();
-                return;
-            }
-            g_usj_recover_ok = g_usj_recover_ok + 1u;
-            break;
-        }
+    if (next == usj_tx_tail) {
+        /* Nobody is draining (no host, or the fifo stopped reporting room):
+         * drop the newest byte, count it, and try a recommit once. */
+        g_usj_busy = g_usj_busy + 1u;
+        g_usj_dropped = g_usj_dropped + 1u;
+        usj_ctx_timeout();
+        usj_unwedge();
+        usj_tx_kick();
+        return;
     }
-    *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
-    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
-    g_usj_flush = g_usj_flush + 1u;
-    g_usj_free_seen = g_usj_free_seen + 1u;
+    usj_txq[usj_tx_head] = c;
+    __sync_synchronize();               /* byte visible before the index */
+    usj_tx_head = next;
+
+    usj_tx_drain();                     /* push the first packet now */
+    usj_tx_kick();
 }
 
 
@@ -346,8 +402,7 @@ void plat_console_primary_putc(char c)
 
 void plat_console_primary_tryc(char c)
 {
-    if (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)
-        usj_putc(c);
+    usj_putc(c);                        /* the ring never waits */
 }
 
 void plat_console_putc(char c) { usj_putc(c); }
@@ -388,29 +443,31 @@ int plat_console_tx_room(void)
     g_room_ep1_conf = v;
     g_room_n = g_room_n + 1u;
     mbox_update();
-    return (v & USJ_IN_DATA_FREE) ? 63 : 0;
+
+    /* Slow recovery for a fifo that stops reporting room: the ring would
+     * otherwise fill and never drain because no IN_EMPTY interrupt comes.
+     * One recommit per second is enough; the normal path never gets here. */
+    if (usj_tx_tail != usj_tx_head && !usj_free() &&
+        g_usj_flush == g_last_flush_seen &&
+        (uint32_t)(tick_count - g_last_unwedge) >= 1000u) {
+        g_last_unwedge = tick_count;
+        usj_recommit();
+    }
+    g_last_flush_seen = g_usj_flush;
+    return (int)usj_tx_room();
 }
 
-/* The USJ has a 64-byte IN FIFO and drops a byte written while it is full.
- * The generic can_take() only looks at a secondary sink, so on this board it
- * always said "yes" and console_write_some() reported a full write while
- * usj_putc() was spinning 2M iterations and then storing into a full FIFO -
- * the byte was lost with no error.  That is how a pipeline's result lines
- * disappeared.  Reporting the FIFO state here makes the write return a short
- * count instead, so write_all() yields and retries while the host drains;
- * console_write_some()'s quarter-second cut-off still bounds a host that
- * never reads. */
+/* Pacing is the ring, not the fifo: a short count makes write_all() yield
+ * and the IN_EMPTY interrupt drains the ring in the meantime.  With the
+ * interrupt enabled that is a real handover, not the old livelock where the
+ * only drainer was the deferred pump and the fifo could stay "full" for
+ * good.  console_write_some()'s quarter-second cut-off still bounds a host
+ * that never reads, and a full ring drops (counted) after that. */
 int plat_console_can_take(int need)
 {
-    (void)need;
-    /* Never answer "no".  The IN endpoint can stop reporting IN_DATA_FREE
-     * for good (measured 2026-12-06: EP1_CONF read 0 on 1973 consecutive
-     * calls while the host was reading, after 304 bytes of boot output).
-     * Gating the writer on it turned that into a livelock: the shell's
-     * `help` produced 0 bytes and 13 syscalls (yield) per loop while the
-     * tick ran on.  usj_putc() already waits a bounded moment and then
-     * drops with g_usj_dropped, so output stays lossy but alive. */
-    return 1;
+    if (need < 1)
+        need = 1;
+    return usj_tx_room() >= (unsigned)need;
 }
 
 int plat_console_getchar(void)
@@ -509,6 +566,14 @@ void plat_timer_init(uint32_t hz)
      * ip | ie<<8 | attr<<16 | ctl<<24. */
     __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
     *reg(CLIC_BASE + 0x1000u + 4u * 7u) = 0x01C00100u;
+
+    /* USB-Serial/JTAG: source 22 -> CPU line 21, enabled like the timer.
+     * RX and the IN_EMPTY drain both run from this line; the generic
+     * foreign-line path drains RX first, then plat_irq_service(). */
+    *reg(INTMTX_BASE + 4u * USJ_SRC) = USJ_LINE;
+    *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT;
 
     kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
             (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
@@ -611,6 +676,14 @@ void plat_irq_service(uint32_t line)
     g_diag[3] = clic7_read();
     g_diag[4] = tick_count;
     g_diag_n = g_diag_n + 1u;
+
+    /* Serial input: tty_poll() has already drained RX (the trap path does
+     * that first).  Push the next packet out of the TX ring and ack both
+     * sources.  When the ring is empty, stop asking for IN_EMPTY: leaving
+     * the bit on re-enters for every idle USB frame. */
+    usj_tx_drain();
+    if (usj_tx_tail == usj_tx_head)
+        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT;
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 }
 

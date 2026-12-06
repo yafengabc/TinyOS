@@ -3259,3 +3259,30 @@ APB=80，满足 MEM<=200/APB<=100），再抬 CPU。
 （regi2c 模拟寄存器写入），失败会挂死、需要物理插拔 USB。这一步单独做，
 先保留 320 MHz 这个可回退的版本。
 
+
+### §40 补充：P4 控制台改为 C3 式 TX ring + SERIAL_IN_EMPTY 中断（2026-12-06）
+
+**改动。**
+- 1 KiB TX ring：`usj_putc` 只入队（满则丢最新字节并计数），任务上下文不再等 FIFO；
+- `usj_tx_drain` 每次从 ring 取最多 **63** 字节写进 FIFO + 一次 `WR_DONE`。
+  63 而不是 64：64 字节包会被主机当成未完成 USB 传输，要等短包/ZLP 才释放；
+  实测 2 KB `help` 中途停 8 s（2026-12-06），改成短包后消失；
+- `SERIAL_IN_EMPTY` 中断驱动后续排空；INTMTX source 22 -> CLIC line 21；
+  RX 也走同一中断线（trap 路径先 `tty_poll()`，再 `plat_irq_service()`）；
+- `can_take` 返回 ring 余量：ring 满时短写，`write_all` yield，中断排空；
+- 1 秒看门狗只在 `g_usj_flush` 完全没推进时重提交，且只清 IN_EMPTY、不清 RX 锁存。
+
+**实测。**
+- `help` 连续 1926 次：0 失败，最慢 0.09 s；改前 481 次里 1 次只收到 42 字节
+  （后续数据在 8 s 后才到）；
+- 5 次 `ls /`：offered/received 118/118，drop 0；
+- `echo`/`cat`/`sleep 1000`（1.054 s）/littlefs 写读/`dd` 128 KiB 校验全过；
+- 10 分钟 soak：3080 轮 0 失败、drop 0、154 次 dd 校验、308 次 help 对账；
+- 持续 `help` 时 tick 从 591 Hz 提到约 877 Hz（任务上下文不再长时间占用 console）。
+
+**代价。** ring 满时丢最新字节（有计数），与 UART 发送器满的行为一致；
+`USJ_WAIT_SPINS` 不再使用，旧的逐字节等待/FIFO 忙丢字节路径删除。
+
+**仍未决。** soak 中 `uptime` 只走到墙钟的约 73%（419/573 s）：连续用户负载下
+tick 仍被抑制，即 §40 的 MIL=31 抢占问题；下一步用 `mcause[23:16]` 直方图定位。
+
