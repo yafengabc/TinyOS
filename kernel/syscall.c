@@ -275,6 +275,10 @@ static regs_t *dispatch(regs_t *r);
 
 regs_t *syscall_dispatch(regs_t *r)
 {
+    {
+        extern void plat_note_syscall(uint32_t nr);
+        plat_note_syscall(r->a7);
+    }
 #if defined(__riscv) || defined(__arm__)
     /* A fault left no runnable task on this core and the port resumed a
      * Thread-mode trampoline; its SVC is a request to finish the switch, not

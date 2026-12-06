@@ -101,6 +101,41 @@ volatile uint32_t g_usj_timeout;
 volatile uint32_t g_usj_free_seen;
 volatile uint32_t g_usj_last_conf;
 volatile uint32_t g_usj_dropped;
+/* Context: g_usj_ctx = {flag, syscall, pid, tick, wr} at the FIRST timeout;
+ * g_usj_ok    = {syscall, pid, tick, wr} at the last successful drain. */
+volatile uint32_t g_usj_ctx[5];
+volatile uint32_t g_usj_ok[4];
+volatile int      g_usj_first;
+volatile uint32_t g_last_nr;
+
+void plat_note_syscall(uint32_t nr)
+{
+    g_last_nr = nr;
+}
+
+static void usj_ctx_timeout(void)
+{
+    extern int process_current_pid(void);
+
+    if (g_usj_first)
+        return;
+    g_usj_first = 1;
+    g_usj_ctx[0] = 1;
+    g_usj_ctx[1] = g_last_nr;
+    g_usj_ctx[2] = (uint32_t)process_current_pid();
+    g_usj_ctx[3] = tick_count;
+    g_usj_ctx[4] = g_usj_wr;
+}
+
+static void usj_ctx_ok(void)
+{
+    extern int process_current_pid(void);
+
+    g_usj_ok[0] = g_last_nr;
+    g_usj_ok[1] = (uint32_t)process_current_pid();
+    g_usj_ok[2] = tick_count;
+    g_usj_ok[3] = g_usj_wr;
+}
 
 /* Never store into a busy endpoint.  Measured: once one byte was written
  * after the spin expired, `wait_ok` stopped advancing and every later write
@@ -117,17 +152,19 @@ static void usj_putc(char c)
     } else {
         g_usj_full = g_usj_full + 1u;
         while (!(*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE)) {
-            if (++spins > 2000000u) {
+            if (++spins > 20000u) {
                 /* Host is not draining.  Keep the endpoint healthy: count it
                  * and drop this byte instead of storing into a full fifo. */
                 g_usj_timeout = g_usj_timeout + 1u;
                 g_usj_last_conf = *reg(USJ_BASE + USJ_EP1_CONF);
                 g_usj_dropped = g_usj_dropped + 1u;
+                usj_ctx_timeout();
                 return;
             }
         }
         g_usj_wait_ok = g_usj_wait_ok + 1u;
     }
+    usj_ctx_ok();
     *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)c;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
 }
