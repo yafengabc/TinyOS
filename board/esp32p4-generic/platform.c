@@ -14,6 +14,14 @@
 #include "console.h"
 #include "string.h"
 
+extern void process_snapshot(void);
+extern volatile uint32_t g_ps_n;
+static void mbox_flash_save(void);
+static volatile int mbox_saved;
+#if TOS_HAS_FLASH
+static void mbox_flash_report(void);
+#endif
+
 extern uint8_t __ramdisk_start[];
 extern uint8_t __ramdisk_end[];
 
@@ -142,6 +150,7 @@ static void usj_unwedge(void)
  * g_usj_* are permanent diagnostics: the console cannot be its own judge, so
  * these plus g_alive_mtime answer "is the host reading" over JTAG. */
 volatile uint32_t g_usj_wr;          /* bytes offered */
+volatile uint32_t g_usj_rx;          /* bytes received from the host */
 volatile uint32_t g_usj_free_seen;   /* bytes accepted straight away */
 volatile uint32_t g_usj_flush;       /* packets sent */
 volatile uint32_t g_usj_dropped;     /* bytes that did not fit */
@@ -246,6 +255,11 @@ void plat_note_syscall(uint32_t nr)
     extern void process_snapshot(void);
 
     g_last_nr = nr;
+    /* First system call after the host has sent anything: flash the
+     * counters so the next boot can print what happened (the port close
+     * resets the chip, so RAM cannot keep them). */
+    if (g_usj_rx && !mbox_saved)
+        mbox_flash_save();
     /* Refresh the thread snapshot from a path that survives the tick: every
      * system call does.  Without this the snapshot froze with the clock and
      * showed the table as it was before the run. */
@@ -306,6 +320,7 @@ static void usj_putc(char c)
             if (!usj_free()) {
                 g_usj_busy = g_usj_busy + 1u;
                 g_usj_dropped = g_usj_dropped + 1u;
+        mbox_flash_save();
                 usj_ctx_timeout();
                 return;
             }
@@ -400,6 +415,7 @@ int plat_console_getchar(void)
 {
     if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
         return -1;
+    g_usj_rx = g_usj_rx + 1u;
     return (int)(*reg(USJ_BASE + USJ_EP1) & 0xFFu);
 }
 
@@ -461,6 +477,8 @@ void plat_timer_init(uint32_t hz)
     kprintf("p4 timer: mtime=%u reload=%u clic7=%08x\n",
             (unsigned)mtime_read(), (unsigned)tick_reload,
             (unsigned)*reg(CLIC_BASE + 0x1000u + 4u * 7u));
+
+    mbox_flash_report();
 
     plat_irq_enable();
 }
@@ -786,6 +804,61 @@ int plat_block_erase(uint32_t lba, uint32_t count)
     p4_timer_reready();
     flash_irq_restore(mie);
     return rc;
+}
+
+/* Post-mortem mailbox in the flash gap before the littlefs partition
+ * (lfs_offset = 512 KiB).  DRAM and LP SRAM both lose it across the chip
+ * reset that closing the CDC port causes, and the console cannot report a
+ * console that is wedged - but flash keeps it until the next boot prints
+ * it. */
+#define MBOX_FLASH_ADDR 0x60000u
+static void mbox_flash_save(void)
+{
+    static uint32_t buf[128];
+    uint32_t mie;
+
+    if (mbox_saved)
+        return;
+    mbox_saved = 1;
+
+    for (int i = 0; i < 128; i++)
+        buf[i] = 0;
+    buf[0] = 0x50424d58u;                 /* "PBMX"                    */
+    buf[1] = tick_count;
+    buf[2] = g_last_nr;
+    buf[3] = g_usj_wr;
+    buf[4] = g_usj_flush;
+    buf[5] = g_usj_dropped;
+    buf[6] = g_usj_free_seen;
+    buf[7] = g_usj_rx;
+    buf[8] = g_ps_n;
+    buf[9] = *reg(USJ_BASE + USJ_EP1_CONF);
+    buf[10] = *reg(USJ_BASE + 0x08u);     /* INT_RAW                   */
+    buf[11] = *reg(USJ_BASE + 0x0Cu);     /* INT_ST                    */
+    buf[12] = g_tick_dt;
+    buf[13] = g_tick_arm;
+    buf[14] = g_usj_busy;
+    buf[15] = g_usj_recover;
+
+    mie = flash_irq_off();
+    rom_flash_erase(MBOX_FLASH_ADDR / P4_FLASH_SECTOR);
+    rom_flash_write(MBOX_FLASH_ADDR, buf, 512);
+    p4_timer_reready();
+    flash_irq_restore(mie);
+}
+
+static void mbox_flash_report(void)
+{
+    static uint32_t buf[128];
+
+    if (rom_flash_read(MBOX_FLASH_ADDR, buf, 512) != 0)
+        return;
+    if (buf[0] != 0x50424d58u)
+        return;
+    kprintf("p4 last: tick=%u nr=%u ps=%u rx=%u wr=%u flush=%u drop=%u free=%u\n",
+            buf[1], buf[2], buf[8], buf[7], buf[3], buf[4], buf[5], buf[6]);
+    kprintf("p4 last: ep1=%08x raw=%08x st=%08x dt=%u arm=%u busy=%u rec=%u\n",
+            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
 }
 
 uint32_t plat_block_size(void)

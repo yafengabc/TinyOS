@@ -3114,3 +3114,32 @@ tick 是否还在跑"。在拿到这个判断之前，不再改 USJ 的时序参数。
 `trap_handler` 的 tick 分支里调用的，任何在那里发生的 EP1 写都会停钟；把
 echo 改成"只入队 + 由 line 21 中断排空"（现在中断已经可用）是剩下的最后
 一刀。
+
+### §40 续七：判决实验否掉"端点卡死"，并做出跨复位的计数器邮箱
+
+**判决（关键）**：在 `plat_board_early` 里用最原始的"轮询 FREE + 写一字节 +
+WR_DONE"连打 4 KB 字符，主机收到 `4710` 字节（含字符流尾部 + 完整启动）。
+**4 KB 都能出去**，所以 USB 端点、主机、线都没问题，问题在我们的环/中断驱动。
+
+据此逐项排除：满 64 字节包的 ZLP、改 63 字节短包、改 1 字节/包、ISR 先清
+后 drain、USB APB/48M 时钟与 PHY（IDF 默认已是开/`0x4200`）、以及 syscall /
+idle / 中断三种排空点——**都没有让 `help` 的输出出现**。
+
+另一个线索：提示符是 shell 经 `write()`（syscall 上下文）写的，**它出现了**；
+之后消失的是 **echo（在 tick 里产生）**和命令输出。所以 TX 端点无罪，剩下的
+嫌疑在"tick 收到 RX → 入 echo 队列 → 排空"这条链。
+
+**新instrument：flash 邮箱**（`0x60000`，在 `lfs_offset` 之前的空闲区）。
+关串口/attach 都会复位芯片，RAM 与 LP SRAM 都留不住；flash 可以。启动时
+`plat_timer_init` 之后（`kprintf` 已可用）读出来打印，第一次收到输入的
+系统调用里存一次。已验证跨复位可读：
+
+```
+p4 last: tick=0 nr=0 ps=0 rx=0 wr=162 flush=161 drop=1 free=161
+p4 last: ep1=00000000 raw=00000000 st=00000000 dt=0 arm=200000 busy=1 rec=1
+```
+
+注意 `kprintf` 在 `plat_board_early` 阶段不输出（实测），必须放在 timer 初始化
+之后。
+
+T0：19 个 target 构建、`go test` 全绿。
