@@ -3143,3 +3143,53 @@ p4 last: ep1=00000000 raw=00000000 st=00000000 dt=0 arm=200000 busy=1 rec=1
 之后。
 
 T0：19 个 target 构建、`go test` 全绿。
+
+### §40 补充：P4 输入后 shell 停住，根因是 1ca66de 的 mret 等级修改（2026-12-06）
+
+**现象。** 启动、横幅、行回显都正常；第一行输入（单独一个 Enter 也算）之后
+shell 不再运行：没有新提示符，命令不执行（`echo zzz > /zzz` 不落盘，事后
+读 flash 文件系统也没有 `zzz`），内核心跳也停；但 tick 仍在计数（JTAG 实测
+315 -> 1925 / 2 s）。`cat /proc/uptime`、`help`、`piperace` 全部无输出。
+
+**二分。** 以 `561bfed`（P3，U-mode + flash 文件系统）为 good、`main` 为 bad，
+每次只构建/烧录 `esp32p4-generic` 并发送同一行 `echo hi`：
+
+- `561bfed`、`de43387`、`32a5867`、`5fe8f2b` 通过；
+- `1ca66de`（`mret` 按当前陷阱的 `mcause[31]` 弹 CLIC 等级）失败。
+
+`1ca66de` 的父提交（`5fe8f2b`）通过，所以回归只来自它。另一个独立症状：
+`sleep 500` 之后提示符不再出现（`sleep` 是 shell 内置，走 SYS_SLEEP 和 tick
+唤醒）；`1ca66de^` 没有这个问题。
+
+**尝试过的修法（都实测过，都不够）：**
+
+- A：内核帧用 live `mcause`，用户帧保持异常式返回。控制台恢复、`piperace 2 8`
+  通过，但 `sleep 500` 之后不再唤醒。
+- B：只在真正从陷阱返回时用 live `mcause`（`rv32_enter_user` 合成入口不算）。
+  `echo hi` 仍然失败，说明 tick 唤醒用户帧时弹等级就是会停住 shell。
+- C：只在 ecall 返回用户帧时把 `mcause[31]` 置 1（弹到 0）。`echo`/`sleep`/
+  `cat`/`help` 全部通过，但 `piperace` 仍停在 `spawn p0` 之后。
+
+**采用的处理：整体回退 `1ca66de` 的 `start.S` 改动**
+（`git checkout 1ca66de^ -- arch/rv32/start.S`）。P4 上实测：
+
+```
+echo hi            -> hi + tos>
+sleep 500          -> tos>（按时唤醒）
+echo after         -> after + tos>
+cat /proc/uptime   -> 4.388
+echo zzz > /zzz    -> tos>
+cat /zzz           -> zzz
+help               -> 完整 2 KiB 文本 + tos>
+```
+
+**代价。** `1ca66de` 想修的 MIL=31 抢占问题回到未决（它的测量仍然成立：
+任务在 tick 返回后可能停在 level 31；`piperace 2 8` 在它之前也停）。这次
+不能用“输入后 shell 不再运行”去换抢占；等 §39/§40 的 pipe/调度问题有独立
+证据时一起修。`piperace 1 1` / `piperace 2 8` 在本次回退后仍停在
+`spawn p0` 之后，这是既有未决项，不是回退引入的（§39/§40）。
+
+
+**顺便记录（既有失败，不是本次引入）**：	ostest smoke 里的 selftest 在 QEMU rv32/rv32smp 上、在本次改动前的 4868021（含 1ca66de）上同样输出 selftest: FAIL（emote_selftest() 返回非 0）；本次回退不改变它，留到 B-6/真 lower 一起处理。
+
+
