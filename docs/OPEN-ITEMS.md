@@ -3367,3 +3367,36 @@ SRAM 带宽没有代价。
 当前停在 **HIMEM**：内核链接 `0x4FF90000`，任务区
 `0x4FF00000-0x4FF90000` = 576 KiB 连续，L2 cache 关闭。
 
+
+### SMP 后的 P4：core 1、每 hart tick、执行窗口与 `smp -s` 的既有停顿（2026-12-07）
+
+双 HP 核已启动并调度（`0a94c0a`）。新得到的事实：
+
+- `0x50110164` 和 core1 global reset 位在 always-on 域，**芯片复位不清零**。
+  上一轮 SMP 启动会把核 1 指向旧镜像，而新镜像还在被 ROM 加载；
+  所以 `_start` 先把它按回 reset、清启动地址，`plat_start_cpu` 再放。
+- 启动 core1 需要四步（IDF `start_other_core`）：PMU stall code 0xFF、
+  `HP_SYS_CLKRST_SOC_CLK_CTRL0` bit4（CPU 时钟）、`HP_RST_EN0` bit8（global reset）、
+  写 `0x50110164`。只写启动地址不够（测过：cpu_count 一直是 1）。
+- **CLIC 行字与 `mtimecmp` 是核内局部的**：两个 hart 用同一个地址
+  （`0x2080101c` / `0x20004000`）访问自己的副本。hart1 写 `+8` 比较器或
+  `+0x11000` CLIC 块时，它自己读得到，hart0 读到 0 且不会 fire。
+- `tick_count` 只由 hart0 累加（墙钟）；hart1 的 tick 只重装自己的比较器，
+  `process_tick`/`process_resched` 仍在 hart1 上执行（1 kHz 抢占）。
+- exec 原地重写用户窗口，两个核的 L1 I-cache 分开。`plat_cache_sync_user`
+  改用 ROM 的 `Cache_WriteBack_Addr`/`Cache_Invalidate_Addr`（map = ICACHE0|ICACHE1 / DCACHE，
+  实测 6.9 us）。**不能用 `Cache_*_All`**：第二个 hart 运行时它们不返回
+  （exec 会卡在那里，控制台同时失语）。
+- 控制台：只有 CPU0 驱动 USB IN FIFO；hart1 只入 TX ring + kick。
+
+**`smp -s` 的偶发停顿不是 SMP 引入的**：
+双核上 10 分钟 `smp -s 2 120` 循环 136 轮，3 轮没有结果行（下一轮恢复）；
+用 baseline `3bcca83` 的**单核**镜像跑同样的循环，**第 1 轮**就停在
+worker 0 之后，所以这仍是 §39/§40 那个 exec+wait/调度未决项。
+halt 时两个核都在运行、`tick_count` 2 s +2110（时钟在走）、shell 在
+`ST_WAIT_CHILD`，不是死机。
+另外 `ls /bin` 会丢 1.37 s 的 tick（`tick_dt_max=438106540`/320 MHz），单核镜像
+完全一样，是既有 flash 读路径的问题。
+
+**待办**：把这次的 halt 证据并入 §39/§40 的根因分析（exec+wait 下
+父进程为何不再被调度）；PSRAM/XIP 仍未动。
