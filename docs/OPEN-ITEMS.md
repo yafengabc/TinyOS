@@ -3081,3 +3081,36 @@ CPU 按住（tick 不跑 → RX 不回显 → 我们看不到任何后续证据）。
 **下一步（不依赖控制台与复位）**：把 tick 心跳引到一个 GPIO（板上有 LED），
 或者把 tick 计数写进 RTC 域，然后用示波器/复位后读取判断"写大段输出期间
 tick 是否还在跑"。在拿到这个判断之前，不再改 USJ 的时序参数。
+
+### §40 续六：USJ 中断源号找到（22），泵接通但回显仍停在第 1 字节
+
+**来源**：GitHub 拉不到，Gitee 的 esp-idf 镜像可以，直接拿到
+`components/soc/esp32p4/include/soc/interrupts.h`：
+
+```
+22  ETS_USB_SERIAL_JTAG_INTR_SOURCE      <- P4 上是 22，不是 C3 的 26
+53  ETS_SYSTIMER_TARGET0_INTR_SOURCE     <- 与之前的记录一致
+```
+
+**照 C3 的驱动接上后**（`drivers/serial/esp32c3/usj_console.c` 是成熟实现：
+4 KiB 环 + 一次一包 + `SERIAL_IN_EMPTY`）：
+
+- 源 22 映射到 CLIC line 21、打开 line 21、`usj_irq_init()` 只开 RECV_PKT；
+- **中断确实在跑**：`g_diag_n = 78`（line 21 被取到 78 次）；
+- 但第一次运行出现 **4 KiB 的 0x00**：`g_usj_flush=4400` 而 `g_usj_wr=364`。
+  原因正是 C3 注释里点名的竞争——**中断里的 drain 和写者的 drain 同时推进
+  `tail`**。C3 用 `plat_irq_save()` 包住整个 drain，我们漏了；补上后 0x00
+  消失。
+
+**仍未解决**：补上竞争保护后，启动干净、提示符正常，但 `help` 只回显
+**第一个字符**就停。已知的成因线索：
+
+1. `usj_in_timer` 只覆盖 `plat_timer_tick()`，而 echo 是在其后的
+   `process_tick()` 里写的——等于没防住"定时器陷阱里写 EP1"；
+2. 改成"写者永不排空、只在 syscall 入口和中断里排空"后，仍然在最开始停住。
+
+**已回退**到 `fc2ea3a`（19 target 全构建、`go test` 全绿），上面这些改动没有
+留在 main。下一步应当从 `process_tick()` 的 echo 路径入手：它确实是在
+`trap_handler` 的 tick 分支里调用的，任何在那里发生的 EP1 写都会停钟；把
+echo 改成"只入队 + 由 line 21 中断排空"（现在中断已经可用）是剩下的最后
+一刀。
