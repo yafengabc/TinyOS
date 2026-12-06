@@ -216,7 +216,7 @@ static uint32_t fmt_mem(char *b, uint32_t cap)
 
     /* The machine, not just the arena: this is the map `free` explains. */
     uint32_t ram_total   = PLAT_RAM_TOP - PLAT_RAM_BASE;
-    uint32_t kernel_used = (uint32_t)__bss_end - PLAT_RAM_BASE;
+    uint32_t kernel_used = (uint32_t)__bss_end - PLAT_KERNEL_BASE;
     uint32_t app_total   = PLAT_APP_MAX - PLAT_APP_BASE;
     uint32_t ram_unused  = (kernel_used + app_total < ram_total)
                            ? ram_total - kernel_used - app_total : 0;

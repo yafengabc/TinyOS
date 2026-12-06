@@ -49,6 +49,10 @@ type BoardConfig struct {
 	RamdiskSectors int
 	XipFlashBase   uint32
 	XipMapBase     uint32
+	// KernelMem selects where the kernel image lives: "" (the historic
+	// layout: image below the task area), "himem" (image at the top, task
+	// area contiguous below it) or "xip" (code in the flash window).
+	KernelMem string
 	// Flash geometry, for boards whose filesystem lives on the QSPI chip.
 	// Both are board facts: the same silicon with a different flash part is a
 	// different board (or a different variant of one), not a different image.
@@ -261,6 +265,15 @@ func LoadBoardConfig(root, board string) (*BoardConfig, error) {
 	if !xipMapSet && bc.XipFlashBase != 0 {
 		bc.XipMapBase = bc.XipFlashBase
 	}
+	if v := strings.TrimSpace(s["kernel_mem"]); v != "" {
+		switch v {
+		case "himem", "xip":
+			bc.KernelMem = v
+		default:
+			return nil, fmt.Errorf("%s: kernel_mem: %q is not himem or xip",
+				relName(root, path), v)
+		}
+	}
 	bc.Drivers = splitList(s["drivers"])
 	bc.DefaultFeatures = splitList(s["features"])
 	w := sections["window"]
@@ -434,6 +447,7 @@ func (t *Target) applyBoard(bc *BoardConfig) error {
 	t.FSBacking = bc.FSBacking
 	t.RamdiskSectors = bc.RamdiskSectors
 	t.XipFlashBase = bc.XipFlashBase
+	t.KernelMem = bc.KernelMem
 	t.XipMapBase = bc.XipMapBase
 	t.Drivers = bc.Drivers
 	t.DefaultFeatures = bc.DefaultFeatures

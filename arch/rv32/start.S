@@ -290,11 +290,25 @@ trap_vectors_h1:
      * really a user task.  A stack inside the user area always means the
      * user path (switch to the kernel stack); a kernel stack means the
      * M-mode path.  Same rule as the mret side in .Lrestore. */
+#ifdef TOS_KERNEL_HIMEM
+    .option push
+    .option norelax
+    la      t0, __app_base
+    .option pop
+    bltu    sp, t0, .Lm_\name      /* below the user area: kernel */
+    .option push
+    .option norelax
+    la      t0, __kernel_base
+    .option pop
+    bgeu    sp, t0, .Lm_\name      /* at/above the image: kernel */
+    j       .Luser_\name           /* inside [app_base, kernel_base): user */
+#else
     .option push
     .option norelax
     la      t0, __app_base
     .option pop
     bgeu    sp, t0, .Luser_\name
+#endif
 
     /* ---- trap from M-mode: the current stack is already a kernel one --- */
 .Lm_\name:
@@ -439,12 +453,28 @@ rv32_enter_user:
     lw      t0, 132(sp)             /* frame mstatus */
     lw      t1, 136(sp)             /* frame mcause  */
     lw      t2,   8(sp)             /* interrupted sp */
+#ifdef TOS_KERNEL_HIMEM
+    .option push
+    .option norelax
+    la      t3, __app_base
+    .option pop
+    bltu    t2, t3, 9f              /* below the user area: kernel */
+    .option push
+    .option norelax
+    la      t3, __kernel_base
+    .option pop
+    bgeu    t2, t3, 9f              /* at/above the image: kernel */
+    j       1f                      /* user stack -> U */
+    /* kernel stack: MPP = M, and unwind the frame */
+9:
+#else
     .option push
     .option norelax
     la      t3, __app_base
     .option pop
     bgeu    t2, t3, 1f              /* user stack -> U */
     /* kernel stack: MPP = M, and unwind the frame */
+#endif
     li      t3, 0x00001800
     or      t0, t0, t3
     li      t2, 0x30000000

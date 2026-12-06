@@ -2,8 +2,11 @@
  *
  * The ROM reads the ESP image at flash 0x2000, copies the PT_LOAD segments
  * into HP L2MEM and jumps to the entry.  There is no flash MMU and no XIP in
- * v1: code, rodata and data all live in the 0x4FF40000-0x4FFBC000 window,
- * which is above the ROM's stack and below its reserved top.
+ * v1: code, rodata and data all live in the 0x4FF20000-0x4FFBC000 window.
+ * The bottom 128 KiB of L2MEM is the L2 cache (0x4FF00000-0x4FF20000,
+ * CACHE_L2_CACHE_CACHESIZE_CONF = 128k), so the kernel starts at
+ * 0x4FF20000; the top ends below the ROM's stacks and data
+ * (0x4FFBCFC0 / 0x4FFBF000).  See layout.c for the measurements.
  *
  * The image packer copies whole words and rejects a short trailing word, so
  * each section ends with an explicit padding word (same trick as the C3
@@ -14,7 +17,12 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x4FF40000;
+    /* HIMEM: the image sits at the top of SRAM, above the user area, so the
+     * region [__app_base, __kernel_base) is one contiguous task area.  The
+     * bottom 128 KiB is the L2 cache until plat_board_early() turns it off;
+     * the ROM loads this image above the cache, so no two-stage boot is
+     * needed. */
+    . = 0x4FF90000;
 
     .text : {
         *(.text.entry)
@@ -60,9 +68,10 @@ SECTIONS
 
     /* Same 16 KiB boundary as the other boards; __app_base is the first
      * one above the kernel and every byte below it is kernel RAM. */
-    __app_base = ALIGN(__kernel_end, 0x4000);
-    ASSERT(__app_base + 0x4000 <= 0x4FFBC000,
-           "kernel leaves no room for a task window")
+    __kernel_base = 0x4FF90000;
+    __app_base = 0x4FF00000;             /* user area runs below the image */
+    ASSERT(__kernel_end <= 0x4FFBC000 - 0x1000,
+           "kernel does not fit below the ROM stacks/data")
 
     /DISCARD/ : {
         *(.comment)

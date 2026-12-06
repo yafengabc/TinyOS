@@ -85,7 +85,8 @@ var boardSchema = iniSchema{
 		"board": {
 			"schema": true, "chip": true, "variant": true, "base": true,
 			"peripherals": true, "fs_backing": true, "ramdisk_sectors": true,
-			"xip_flash_base": true, "xip_map_base": true, "drivers": true,
+			"xip_flash_base": true, "xip_map_base": true, "kernel_mem": true,
+			"drivers": true,
 			"features": true, "flash_bytes": true, "lfs_offset": true,
 		},
 		"user":   {"exclude": true, "rvc": true},

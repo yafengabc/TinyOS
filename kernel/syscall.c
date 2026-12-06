@@ -706,7 +706,7 @@ static regs_t *dispatch(regs_t *r)
          * user asking `free` after being told the chip has 400 KiB deserves
          * the real map rather than the 32 KiB arena. */
         uint32_t ram_total   = PLAT_RAM_TOP - PLAT_RAM_BASE;
-        uint32_t kernel_used = (uint32_t)__bss_end - PLAT_RAM_BASE;
+        uint32_t kernel_used = (uint32_t)__bss_end - PLAT_KERNEL_BASE;
         uint32_t app_total   = PLAT_APP_MAX - PLAT_APP_BASE;
         /* A board can reserve more than its SRAM claims (the mps2's app
          * range is sized for a 4 MiB part): report zero, not a wrap. */

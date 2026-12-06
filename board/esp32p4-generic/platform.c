@@ -589,6 +589,12 @@ void plat_timer_init(uint32_t hz)
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
     *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT;
 
+    *(volatile uint32_t *)0x4FF00000u = 0x5A5AA5A5u;
+    *(volatile uint32_t *)0x4FF1FFF8u = 0xC3C33C3Cu;
+    kprintf("p4 cache: size=%08x mem=%08x/%08x\n",
+            (unsigned)*reg(0x3FF10278u),
+            (unsigned)*(volatile uint32_t *)0x4FF00000u,
+            (unsigned)*(volatile uint32_t *)0x4FF1FFF8u);
     kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
             (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
             (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
@@ -737,6 +743,16 @@ void plat_board_early(void)
         }
     }
     mbox_update();
+
+    /* Free the 128 KiB L2 cache.  ROM_Boot_Cache_Init writes 0x200 (one-hot
+     * bit 9 = 128k) to CACHE_L2_CACHE_CACHESIZE_CONF; zero selects no size,
+     * which the hardware treats as "no L2 cache", and the memory becomes
+     * SRAM.  Done before the filesystem mounts so no flash read depends on
+     * the cache afterwards.  The freed range is 0x4FF00000-0x4FF20000, below
+     * the kernel (the image itself cannot live there: the ROM loads it while
+     * the cache is still 128 KiB). */
+    *reg(0x3FF10278u) = 0;
+
     wdt_flashboot_off();
     usj_pad_on();
     usj_unwedge();

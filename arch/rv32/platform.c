@@ -33,8 +33,17 @@ static int from_user(const regs_t *f)
      * landing in the last two instructions of .Lrestore can resume a user
      * task in M-mode for one trap, and the saved MPP then says M for a
      * frame whose sp is still a user stack (OPEN-ITEMS §39).  The entry
-     * and the return path use the same rule, so all three agree. */
+     * and the return path use the same rule, so all three agree.
+     *
+     * Two bounds, not one: HIMEM puts the kernel image at the top of SRAM,
+     * so a kernel stack is also >= __app_base.  User means
+     * [app_base, kernel_base).  The define is set by board.conf's
+     * kernel_mem; every other board keeps the single-bound rule. */
+#ifdef TOS_KERNEL_HIMEM
+    return f->sp >= PLAT_APP_BASE && f->sp < PLAT_KERNEL_BASE;
+#else
     return f->sp >= PLAT_APP_BASE;
+#endif
 }
 
 static const char *cause_name(uint32_t cause)

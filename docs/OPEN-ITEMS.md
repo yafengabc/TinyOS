@@ -3318,3 +3318,33 @@ plat_ticks() + n`），所以补记账是安全的。实测：
 **仍未做**：把 exec 的 flash 读临界区切小。现在只是把丢的时间补回来；
 关中断期间调度器仍然无法抢占（这是硬件/临界区的物理限制）。
 
+
+### §40 补充：P4 HIMEM 布局，任务区 448 -> 576 KiB（2026-12-06）
+
+**静态分析结论**（dump ROM + 读寄存器）：
+- L2MEM 底部 128 KiB 是 **L2 cache**（`CACHE_L2_CACHE_CACHESIZE_CONF`
+  `0x3FF10278` 读 `0x200`，one-hot bit9 = 128k），不是 SRAM；
+- ROM 的 data/bss 拷贝到 `0x4FFBF000-0x4FFC0000`，栈在
+  `0x4FFBCFC0`（core0）/ `0x4FFBEFC0`（core1）；
+- `ROM_Boot_Cache_Init` 无条件把 L2 设成 128k，所以内核镜像不能链接在
+  `0x4FF00000`（ROM 加载时那块还是 cache 存储）。
+
+**HIMEM 布局**：
+- 内核链接到 `0x4FF90000`（cache 之上、ROM 之下），ROM 直接加载；
+- `__app_base = 0x4FF00000`，`PLAT_APP_MAX = __kernel_base`；
+- `plat_board_early` 写 0 到 `0x3FF10278` 关 L2，底部 128 KiB 变成 SRAM；
+- 用户区 `[0x4FF00000, 0x4FF90000)` = **576 KiB 连续**；
+- 用户/内核栈判定从 `sp >= __app_base` 改为
+  `__app_base <= sp < __kernel_base`（`start.S` 的 trap entry / `.Lrestore`
+  和 `from_user()`）。
+
+**实测**：`/proc/mem` SRAM 752 KiB、kernel 166 KiB、tasks **576 KiB**；
+`echo`/`sleep 500`(0.50 s)/`help`/`ls`/`mem`/`wheap`/`stk`/`deep 3`/`dd`
+128 KiB 校验/文件系统写读全部通过。
+
+**代价与后续**：
+- L2 关闭后 flash 读略慢（`help` 0.06 -> 0.09 s），可接受；
+- 下一步加 **config 开关** 选择 HIMEM / XIP；XIP 需要移植 P4 的
+  cache-MMU（ROM 已有 `Cache_FLASH_MMU_Init/Set`）。内核在 RAM 的优势是
+  flash 读写时不需要为“取指不能走 flash”而关中断。
+

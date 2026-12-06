@@ -110,6 +110,9 @@ type Target struct {
 	// The packer writes the code at this offset and the linker places it at
 	// 0x42000000 + (XipFlashBase - XipMapBase).
 	XipFlashBase uint32
+	// KernelMem is the board's kernel placement ("", "himem", "xip");
+	// ensureBoardConfig copies it from board.conf.
+	KernelMem string
 	// XipMapBase is the 64 KiB flash page the boot stub maps at 0x42000000.
 	// It equals XipFlashBase unless the code starts inside the mapping page,
 	// which is what lets the ESP32-C3 put code at 0x2000 instead of 0x10000.
@@ -519,6 +522,9 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 	if heap > 0 {
 		archFlags = append(archFlags,
 			fmt.Sprintf("-DTOS_HEAP_BYTES=%d", heap))
+	}
+	if b.Target.KernelMem == "himem" {
+		archFlags = append(archFlags, "-DTOS_KERNEL_HIMEM")
 	}
 
 	// Kernel stack per CPU.  cpu.h and the arch start.S must agree; both read
