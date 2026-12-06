@@ -3286,3 +3286,35 @@ APB=80，满足 MEM<=200/APB<=100），再抬 CPU。
 **仍未决。** soak 中 `uptime` 只走到墙钟的约 73%（419/573 s）：连续用户负载下
 tick 仍被抑制，即 §40 的 MIL=31 抢占问题；下一步用 `mcause[23:16]` 直方图定位。
 
+
+### §40 补充：tick 丢失不是 MIL=31，而是 exec 的长关中断（2026-12-06）
+
+给 `/proc/console` 加了 tick 打断时的 `mcause[23:16]`（被中断上下文的 MIL）
+直方图。持续 `help` 8 s：
+
+```
+mpil0 = 7044    mpil31 = 0    mpilmid = 0
+```
+
+用户任务一直在 level 0，所以 **MIL=31 不是** 879 Hz 的原因。对比：
+
+- `echo x`（shell 内建，不 exec）：1002 Hz
+- `help`（每次 exec `/bin/tools`，从 SPI flash 读）：882 Hz
+- `tick_dt_max` = 13,575,421（约 42 ms）
+
+即 exec 的 flash 读路径有一段约 42 ms 的关中断；原来的 tick 在延迟后
+从 `now` 重新计时，每次停顿都永久丢掉时间。
+
+**修改**：`plat_timer_tick` 按 `mtime` 实际经过的周期数累加 `tick_count`
+（上限 64），不再每次只 +1。sleep 走 deadline（`wake_tick =
+plat_ticks() + n`），所以补记账是安全的。实测：
+
+- `help` 8 s 循环：882 -> **1000 Hz**
+- `sleep 1000`：**1.001 s**（墙钟）
+- `echo x`：1007 Hz，空闲 1008 Hz
+
+`/proc/console` 现在也输出 `tick_dt` / `tick_dt_max`，方便下次看定时器问题。
+
+**仍未做**：把 exec 的 flash 读临界区切小。现在只是把丢的时间补回来；
+关中断期间调度器仍然无法抢占（这是硬件/临界区的物理限制）。
+

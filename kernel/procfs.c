@@ -97,6 +97,9 @@ static uint32_t fmt_console_stats(char *b, uint32_t cap)
     off = put(b, cap, off, "wr_in %u len %u room_n %u ep1_conf %08x\n",
               s[9], s[10], s[11], s[12]);
     off = put(b, cap, off, "int_raw %08x int_st %08x\n", s[13], s[14]);
+    off = put(b, cap, off, "mpil0 %u mpil31 %u mpilmid %u\n",
+              s[15], s[16], s[17]);
+    off = put(b, cap, off, "tick_dt %u tick_dt_max %u\n", s[18], s[19]);
     return off;
 }
 

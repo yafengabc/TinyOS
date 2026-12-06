@@ -221,7 +221,13 @@ volatile uint32_t g_tr_mpp_u;
 volatile uint32_t g_tr_m_userpc;
 volatile uint32_t g_tick_clic7;     /* line word inside the tick handler  */
 volatile uint32_t g_tick_mpil;
+/* What level the interrupted context was running at, bucketed: 0, 1..30,
+ * 31.  A user task should always be in bucket 0; a large 31 bucket means
+ * the task is running at the timer's own level and the tick is suppressed
+ * (OPEN-ITEMS 40).  Exposed through /proc/console. */
+volatile uint32_t g_mpil_hist[3];
 volatile uint32_t g_tick_dt;        /* mtime since the previous tick      */
+volatile uint32_t g_tick_dt_max;    /* worst interval seen                */
 volatile uint32_t g_tick_arm;       /* comparator - now after re-arming   */
 volatile uint64_t g_tick_last;
 volatile uint32_t g_clic7_now;      /* line word, sampled outside a trap  */
@@ -413,8 +419,9 @@ volatile uint32_t g_room_ep1_conf;
 volatile uint32_t g_room_n;
 
 /* Snapshot for /proc/console: tick, last_nr, ps_n, wr, flush, drop, busy,
- * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st. */
-static uint32_t console_stats[15];
+ * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st,
+ * then the interrupted-level histogram {0, 31, other}, dt, dt_max. */
+static uint32_t console_stats[20];
 
 const uint32_t *plat_console_stats(void)
 {
@@ -433,6 +440,11 @@ const uint32_t *plat_console_stats(void)
     console_stats[12] = g_room_ep1_conf;
     console_stats[13] = *reg(USJ_BASE + 0x08u);   /* INT_RAW */
     console_stats[14] = *reg(USJ_BASE + 0x0Cu);   /* INT_ST  */
+    console_stats[15] = g_mpil_hist[0];
+    console_stats[16] = g_mpil_hist[1];
+    console_stats[17] = g_mpil_hist[2];
+    console_stats[18] = g_tick_dt;
+    console_stats[19] = g_tick_dt_max;
     return console_stats;
 }
 
@@ -555,7 +567,9 @@ void plat_timer_init(uint32_t hz)
     tick_hz = hz ? hz : 1000u;
     tick_reload = P4_TIMER_HZ / tick_hz;
     tick_count = 0;
-    mtimecmp_write(mtime_read() + tick_reload);
+    g_tick_dt_max = 0;
+    g_tick_last = mtime_read();
+    mtimecmp_write(g_tick_last + tick_reload);
 
     /* No `mie` write: on this core mie reads constant 0 and writes do not
      * stick, so a read-modify-write would hand a fake old value back.  The
@@ -590,15 +604,34 @@ void plat_timer_init(uint32_t hz)
 void plat_timer_tick(void)
 {
     uint32_t cause;
+    uint32_t periods;
     uint64_t now = mtime_read();
+    uint64_t elapsed;
 
     __asm__ volatile("csrr %0, mcause" : "=r"(cause));
     g_tick_mpil = (cause >> 16) & 0xFFu;
+    g_mpil_hist[g_tick_mpil == 0u ? 0 : (g_tick_mpil >= 31u ? 1 : 2)]++;
     g_tick_clic7 = clic7_read();
-    g_tick_dt = (uint32_t)(now - g_tick_last);
+    elapsed = now - g_tick_last;
+    g_tick_dt = (uint32_t)elapsed;
+    if (g_tick_dt > g_tick_dt_max)
+        g_tick_dt_max = g_tick_dt;
     g_tick_last = now;
     g_alive_mtime = (uint32_t)now;
-    tick_count++;
+
+    /* Account for wall time, not handler entries.  An exec reads the program
+     * from SPI flash inside a long critical section (dt_max measured 42 ms),
+     * and re-arming from 'now' made every such gap a permanent loss: a
+     * help loop ran the clock at 882 Hz while echo x (no exec) stayed at
+     * 1002 Hz.  Adding the elapsed periods keeps uptime and every
+     * plat_ticks() deadline on wall time; the scheduler still runs once per
+     * entry, which is all it can do while interrupts were off. */
+    periods = (uint32_t)(elapsed / tick_reload);
+    if (periods == 0u)
+        periods = 1u;
+    if (periods > 64u)
+        periods = 64u;
+    tick_count += periods;
     /* Nothing else here touches a peripheral.  Draining the USB fifo from
      * this handler was the one change that correlated with the clock
      * stopping (§40) and has no place in a timer handler anyway: the byte
