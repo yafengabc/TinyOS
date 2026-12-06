@@ -3400,3 +3400,35 @@ halt 时两个核都在运行、`tick_count` 2 s +2110（时钟在走）、shell 在
 
 **待办**：把这次的 halt 证据并入 §39/§40 的根因分析（exec+wait 下
 父进程为何不再被调度）；PSRAM/XIP 仍未动。
+
+### 2026-12-07：`piperace` / `smp -s` 停住的定位——内核活着，卡在串口/U屏输出通道
+
+同一现象在 baseline `3bcca83` 的**单核**镜像上也能复现（`smp -s 2 100`
+第 1 轮就停），所以不是 SMP 引入的。用 OpenOCD halt 后读内核计数器：
+
+- `g_ps_seq`（每次 syscall +2）在停住期间**持续增加**；
+- `tick_count` 以 ~1 kHz 继续增加，`g_ps_n` 从 3 降到 1，`g_last_nr=2`（SYS_READ）
+  —— shell 已回到提示符在等输入，**内核没有死**；
+- `g_usj_wr` / `g_usj_flush` 表明字节已全部交给 USB IN 端点：TX ring 空、
+  `EP1_CONF` IN_DATA_FREE=1、`drop=0`、`recover=0`；
+- 向主机发 1 个字节后，挂起的输出会一起出现（新的短包把 USB
+  传输补完）。
+
+主机读取方式很关键：pyserial 用 `read(512)`（固定大块 + 超时）时很容易停；
+改成 `in_waiting` + `read(n)`（按到达字节数读）后，`smp -s 2 1` **10/10**、
+`piperace 1 8` **3/3** 通过（37 ms、216 KiB/s）。但长时间高频循环（3 分钟
+`smp -s 2 100`）仍会在某一轮后出现主机写超时（OUT 端点不再被服务），
+所以**读法能改善但不能消除**。
+
+尝试过、都没有解决：
+- 按 IDF 做法在 IN_EMPTY 中补发 zero-length packet（`wr_done` 再写一次），
+  并在 flush 后保持 IN_EMPTY 使能；`g_usj_zlp` 确实在增加，但停住仍然发生；
+- 每 64 ms 从 tick 清一次 USJ INT 锁存；
+- 包长 1 / 63 / 64 字节各试一遍。
+
+**结论：** 之前把“串口不再吐字”当成内核/调度 hang 的判断需要修正。
+P4 的 `piperace`/`smp -s` 在内核侧能跑完；问题在 USB-Serial/JTAG 的 IN/OUT
+传输完成语义与主机驱动的交互。判据不要用控制台自己：
+看 `g_ps_seq`/`g_ps_n`/`g_last_nr`/两个 hart 的 tick，或用 `in_waiting` 读法。
+后续可选：换 Linux 主机（不同 CDC 驱动）做对照；或把 USJ 收发完全改成
+IDF 的中断 + 64 字节 ring 模型（包括 ISR 里的 ZLP 时序）。
