@@ -78,6 +78,28 @@ static uint32_t put(char *b, uint32_t cap, uint32_t off, const char *fmt, ...)
     return off;
 }
 
+/* P4 console/tick counters, readable *after* a command has wedged the USB
+ * endpoint and recovered: same boot, so no reset wipes them (OPEN-ITEMS 40).
+ * Boards without the counters answer zero and the node is still harmless. */
+__attribute__((weak)) const uint32_t *plat_console_stats(void) { return 0; }
+
+static uint32_t fmt_console_stats(char *b, uint32_t cap)
+{
+    const uint32_t *s = plat_console_stats();
+    uint32_t off = 0;
+
+    if (!s)
+        return put(b, cap, 0, "none\n");
+    off = put(b, cap, off, "tick %u last_nr %u ps_n %u\n",
+              s[0], s[1], s[2]);
+    off = put(b, cap, off, "wr %u flush %u drop %u busy %u recover %u/%u\n",
+              s[3], s[4], s[5], s[6], s[7], s[8]);
+    off = put(b, cap, off, "wr_in %u len %u room_n %u ep1_conf %08x\n",
+              s[9], s[10], s[11], s[12]);
+    off = put(b, cap, off, "int_raw %08x int_st %08x\n", s[13], s[14]);
+    return off;
+}
+
 static uint32_t fmt_uptime(char *b, uint32_t cap)
 {
     uint32_t ms = (uint32_t)plat_uptime_ms();
@@ -464,6 +486,8 @@ static int proc_open(const dev_t *d, void **priv)
     else if (!strcmp(d->name, "proc/ktask"))
         n = fmt_ktask(b, PROC_CAP);
 #endif
+    else if (!strcmp(d->name, "proc/console"))
+        n = fmt_console_stats(b, PROC_CAP);
     else if (!strcmp(d->name, "proc/ps"))
         n = process_ps_text(b, cap);
     else if (!strcmp(d->name, "proc/threads"))
@@ -550,6 +574,7 @@ static const struct dev_ops proc_ops = {
 void procfs_init(void)
 {
     devfs_register("proc/uptime", &proc_ops, NULL);
+    devfs_register("proc/console", &proc_ops, NULL);
     devfs_register("proc/cdcstat", &proc_ops, NULL);
     devfs_register("proc/ps",     &proc_ops, NULL);
     devfs_register("proc/threads", &proc_ops, NULL);

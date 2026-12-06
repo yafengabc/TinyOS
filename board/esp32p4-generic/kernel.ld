@@ -46,6 +46,16 @@ SECTIONS
         __bss_end = .;
     }
 
+    /* Diagnostic mailbox that must survive a core reset (the USB-UART reset
+     * happens every time the host closes the port).  NOLOAD and outside the
+     * bss range, so the startup clear leaves it alone. */
+    .noinit (NOLOAD) : ALIGN(16) {
+        __noinit_start = .;
+        *(.noinit*)
+        . = ALIGN(16);
+        __noinit_end = .;
+    }
+
     __kernel_end = .;
 
     /* Same 16 KiB boundary as the other boards; __app_base is the first

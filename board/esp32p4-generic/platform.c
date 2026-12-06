@@ -96,6 +96,24 @@ static void usj_pad_on(void)
 volatile uint32_t g_usj_recover;
 volatile uint32_t g_usj_recover_ok;
 
+/* Survives the core reset that closing the CDC port causes (see the .noinit
+ * section in kernel.ld).  g_mbox is this boot's live state; plat_board_early
+ * copies the previous boot's copy into g_mbox_prev before touching it. */
+#define MBOX_MAGIC 0x50424d58u
+extern uint32_t __noinit_start[];
+/* Published by process.c / syscall.c. */
+extern volatile uint32_t g_wr_in_n, g_wr_in_len;
+extern volatile uint32_t g_usj_busy, g_room_n;
+extern volatile uint32_t g_ps_n;
+__attribute__((section(".noinit"))) volatile uint32_t g_mbox[16];
+__attribute__((section(".noinit"))) volatile uint32_t g_mbox_prev[16];
+/* The longest run seen so far: several resets in a row (port close, then the
+ * JTAG attach) each start a boot of a few ticks, so "previous" is not the
+ * interesting one.  Keep the record with the highest tick_count. */
+__attribute__((section(".noinit"))) volatile uint32_t g_mbox_best[16];
+
+static void mbox_update(void);
+
 static int usj_free(void)
 {
     return (*reg(USJ_BASE + USJ_EP1_CONF) & USJ_IN_DATA_FREE) != 0;
@@ -131,6 +149,26 @@ volatile uint32_t g_usj_timeout;     /* full fifo right after a flush */
 volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first drop */
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
+
+static void mbox_update(void)
+{
+    g_mbox[0] = MBOX_MAGIC;
+    g_mbox[1] = tick_count;
+    g_mbox[2] = g_last_nr;
+    g_mbox[3] = *reg(USJ_BASE + USJ_EP1_CONF);
+    g_mbox[4] = *reg(USJ_BASE + USJ_INT_ENA - 8u);   /* INT_RAW  (0x08)   */
+    g_mbox[5] = *reg(USJ_BASE + USJ_INT_ENA - 4u);   /* INT_ST   (0x0c)   */
+    g_mbox[6] = g_usj_wr;
+    g_mbox[7] = g_usj_flush;
+    g_mbox[8] = g_usj_dropped;
+    g_mbox[9] = g_usj_busy;
+    g_mbox[10] = g_usj_recover;
+    g_mbox[11] = g_usj_recover_ok;
+    g_mbox[12] = g_room_n;
+    g_mbox[13] = g_wr_in_n;
+    g_mbox[14] = g_wr_in_len;
+    g_mbox[15] = g_ps_n;
+}
 /* §40: the timer stopped arriving while the CPU was healthy, and the state
  * that can do that is CLIC's: the line's pending/enable/level word, plus
  * mcause.MPIL (the level an mret would pop back to).  Both are invisible over
@@ -246,7 +284,13 @@ static void usj_ctx_timeout(void)
  * every line of output lose its head ("0.386" for "12.386", "iB each" for
  * "8 KiB each").  20000 iterations is well under a millisecond, and the wait
  * happens in task context, never in the tick. */
-#define USJ_WAIT_SPINS 20000u
+/* Bounded wait for the IN endpoint.  It used to be 20000, which is ~20 ms on
+ * this core: a 2 KB console write then cost ~40 s with interrupts enabled but
+ * nobody else getting anywhere, and the shell's next prompt arrived half a
+ * minute later.  200 is a few hundred microseconds - enough to pace a host
+ * that is merely busy, short enough that a wedged endpoint cannot stall the
+ * machine. */
+#define USJ_WAIT_SPINS 2000u
 
 static void usj_putc(char c)
 {
@@ -296,12 +340,37 @@ void plat_console_flush(void) { usj_flush(); }
 volatile uint32_t g_room_ep1_conf;
 volatile uint32_t g_room_n;
 
+/* Snapshot for /proc/console: tick, last_nr, ps_n, wr, flush, drop, busy,
+ * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st. */
+static uint32_t console_stats[15];
+
+const uint32_t *plat_console_stats(void)
+{
+    console_stats[0] = tick_count;
+    console_stats[1] = g_last_nr;
+    console_stats[2] = g_ps_n;
+    console_stats[3] = g_usj_wr;
+    console_stats[4] = g_usj_flush;
+    console_stats[5] = g_usj_dropped;
+    console_stats[6] = g_usj_busy;
+    console_stats[7] = g_usj_recover;
+    console_stats[8] = g_usj_recover_ok;
+    console_stats[9] = g_wr_in_n;
+    console_stats[10] = g_wr_in_len;
+    console_stats[11] = g_room_n;
+    console_stats[12] = g_room_ep1_conf;
+    console_stats[13] = *reg(USJ_BASE + 0x08u);   /* INT_RAW */
+    console_stats[14] = *reg(USJ_BASE + 0x0Cu);   /* INT_ST  */
+    return console_stats;
+}
+
 int plat_console_tx_room(void)
 {
     uint32_t v = *reg(USJ_BASE + USJ_EP1_CONF);
 
     g_room_ep1_conf = v;
     g_room_n = g_room_n + 1u;
+    mbox_update();
     return (v & USJ_IN_DATA_FREE) ? 63 : 0;
 }
 
@@ -414,6 +483,7 @@ void plat_timer_tick(void)
      * path flushes itself. */
     mtimecmp_write(now + tick_reload);
     g_tick_arm = (uint32_t)(*reg(CLINT_MTIMECMP) - (uint32_t)now);
+    mbox_update();
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry
@@ -493,6 +563,17 @@ static void plat_flash_init(void);
 
 void plat_board_early(void)
 {
+    if (g_mbox[0] == MBOX_MAGIC) {
+        for (int i = 0; i < 16; i++)
+            g_mbox_prev[i] = g_mbox[i];
+        g_mbox_prev[0] = MBOX_MAGIC;
+        if (g_mbox_best[0] != MBOX_MAGIC || g_mbox[1] > g_mbox_best[1]) {
+            for (int i = 0; i < 16; i++)
+                g_mbox_best[i] = g_mbox[i];
+            g_mbox_best[0] = MBOX_MAGIC;
+        }
+    }
+    mbox_update();
     wdt_flashboot_off();
     usj_pad_on();
     usj_unwedge();
