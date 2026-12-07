@@ -15,10 +15,13 @@ python board/esp32p4-generic/probe/read.py COM9 5
 
 **Do not use `esptool write-flash` directly.**  The kernel disables the
 USB-Serial/JTAG chip reset at boot (a terminal close must not reboot the
-board), and esptool's automatic reset uses the same DTR/RTS pulse, so plain
-esptool stops at `Invalid head of packet`.  `scripts/esp32p4/flash.py` enters
-the ROM download mode through `FORCE_DOWNLOAD_BOOT` over OpenOCD instead and
-returns the chip to the application afterwards.  Pass `--fs` to rewrite the
+board), so esptool's reset pulse no longer resets the chip; it recognises the
+pulse followed by the SYNC byte instead and enters the ROM download mode
+itself.  Plain esptool therefore can write, but leaves the board in download
+mode: `FORCE_DOWNLOAD_BOOT` survives a chip reset and has to be cleared.
+`scripts/esp32p4/flash.py` does the whole handshake host-side (no OpenOCD):
+pulse + `0xC0`, write with `--before no-reset`, then one `write-mem` clears
+the bit and the port close boots the application.  Pass `--fs` to rewrite the
 filesystem image at 0x80000 as well (that replaces whatever the board has
 stored).  See `docs/PORT-ESP32P4-2026-12-05.md` §7.
 

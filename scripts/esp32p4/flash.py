@@ -3,36 +3,36 @@
 
 Why this is not plain ``esptool write-flash``
 ---------------------------------------------
-The P4's USB-Serial/JTAG resets the whole chip when the host drops DTR while
+The P4's USB-Serial/JTAG resets the whole SoC when the host drops DTR while
 RTS is high (``rst:0x17 CHIP_USB_UART_RESET``).  esptool uses exactly that
 pulse to enter the ROM download mode - and every terminal produces the same
 pulse when it closes the port, which used to reboot the board and drop every
 task.  The kernel therefore disables the path at boot
-(``USB_UART_CHIP_RST_DIS``, see ``board/esp32p4-generic/platform.c``), and
-esptool can no longer reset the chip by itself.
+(``USB_UART_CHIP_RST_DIS``, see ``board/esp32p4-generic/platform.c``).
 
-This script enters the ROM download mode through the part's own
-``FORCE_DOWNLOAD_BOOT`` bit instead (LP_SYS + 0x08, bit 2), using OpenOCD over
-the same USB-JTAG interface, and leaves it the same way:
+The kernel still understands the download request: it remembers a DTR falling
+edge and treats a ``0xC0`` (the first byte of esptool's SYNC frame) that
+follows within five seconds as "the host wants the ROM", then enters download
+mode itself.  A terminal close never sends the byte, so it stays harmless.
+This script drives that handshake:
 
-  1. OpenOCD sets FORCE_DOWNLOAD_BOOT and pulses SYS_SW_RST: the ROM takes
-     over and exposes its USB download interface.
-  2. esptool writes the image with ``--before no-reset`` (pass ``--fs`` to
-     write the filesystem image at 0x80000 in the same go).
-  3. OpenOCD clears FORCE_DOWNLOAD_BOOT and re-enables the USB chip reset
-     (``USB_UART_CHIP_RST_DIS`` = 0 + CONFIG_UPDATE) so the pulse works.
-  4. The script opens and closes the port once: the close releases EN with
-     IO0 high, i.e. a normal boot, and the application runs again.
+  1. DTR low (RTS high), then 0xC0: the kernel sets FORCE_DOWNLOAD_BOOT
+     (LP_SYS + 0x08, bit 2) and SYS_SW_RST (bit 1); the ROM takes over.
+  2. esptool writes the image with ``--before no-reset`` (``--fs`` adds the
+     filesystem image at 0x80000).
+  3. one ``write-mem`` clears FORCE_DOWNLOAD_BOOT.  The ROM download mode
+     leaves the USB chip reset enabled, so the reset that ends the esptool
+     session boots the application again.  The bit lives in the always-on
+     domain and survives a chip reset, which is why it must be cleared.
 
-FORCE_DOWNLOAD_BOOT lives in the always-on domain and survives a chip reset:
-leaving it set sends every later boot back into download mode, which is why
-step 3 is not optional.
+No OpenOCD is needed.  ``--openocd PATH`` selects the JTAG-based path instead,
+for a board whose application cannot run the detector (hung kernel, wrong
+image); that path also uses FORCE_DOWNLOAD_BOOT, but writes it over the debug
+port and clears it atomically afterwards.
 
     scripts/esp32p4/flash.py -p COM9 --target esp32p4-smp
     scripts/esp32p4/flash.py -p COM9 --image build/tinyos-esp32p4-smp.bin
-    OPENOCD=/path/to/openocd scripts/esp32p4/flash.py -p COM9
-
-OpenOCD is found through $OPENOCD, then PATH, then the ESP-IDF tools tree.
+    scripts/esp32p4/flash.py -p COM9 --target esp32p4-generic --fs
 """
 
 import argparse
@@ -60,6 +60,7 @@ USJ_CHIP_RST_DIS = 1 << 2
 USJ_CFG_UPDATE = 0x500D2060
 
 BOARD_CFG = "board/esp32p4-builtin.cfg"
+SYNC_BYTE = b"\xc0"          # first wire byte of esptool's SYNC frame
 
 
 def find_openocd(explicit):
@@ -112,7 +113,27 @@ def read_word(ocd, addr):
     return read_regs(ocd, [addr])[0]
 
 
-def enter_download(ocd):
+def enter_download_usb(port):
+    s = serial.Serial(port, 115200, timeout=0.2)
+    try:
+        time.sleep(0.2)
+        s.rts = True
+        s.dtr = False                 # DTR low, RTS high: esptool's phase 1
+        time.sleep(0.15)
+        s.dtr = True
+        time.sleep(0.1)
+        s.write(SYNC_BYTE)            # the second half of the handshake
+        s.flush()
+        time.sleep(0.3)
+    finally:
+        try:
+            s.close()
+        except serial.SerialException:
+            pass
+    time.sleep(2.0)
+
+
+def enter_download_jtag(ocd):
     # Preserve the other sys_ctrl fields (dig_fib/lp_fib_sel are clock
     # dividers) by reading them first; only the two control bits are ours.
     v = read_word(ocd, LP_SYS_SYS_CTRL) & ~(SYS_SW_RST | FORCE_DOWNLOAD_BOOT)
@@ -129,7 +150,7 @@ def enter_download(ocd):
                   "shutdown"], check=False)
 
 
-def leave_download(ocd):
+def leave_download_jtag(ocd):
     v = read_word(ocd, LP_SYS_SYS_CTRL)
     clear = v & ~(FORCE_DOWNLOAD_BOOT | SYS_SW_RST)
     openocd(ocd, ["init", "halt",
@@ -148,16 +169,7 @@ def leave_download(ocd):
 def esptool(port, *args):
     cmd = [sys.executable, "-m", "esptool", "-p", port, *args]
     print("+ " + " ".join(cmd[3:]), flush=True)
-    subprocess.run(cmd, check=True)
-
-
-def reset_to_app(port):
-    # Open raises DTR/RTS, close drops them: EN falls with IO0 high, which is
-    # the normal-boot pulse (the one a terminal's close produces).
-    s = serial.Serial(port, 115200, timeout=0.2)
-    time.sleep(0.3)
-    s.close()
-    print("normal-boot pulse sent", flush=True)
+    return subprocess.run(cmd).returncode
 
 
 def wait_prompt(port, timeout):
@@ -196,8 +208,9 @@ def main():
     ap.add_argument("--fs", action="store_true",
                     help="also write the filesystem image at 0x80000"
                          " (replaces everything the board has stored)")
-    ap.add_argument("--openocd", help="openocd binary (else $OPENOCD/PATH)")
-    ap.add_argument("--wait", type=float, default=20.0,
+    ap.add_argument("--openocd", metavar="PATH",
+                    help="use the JTAG path (for a hung application)")
+    ap.add_argument("--wait", type=float, default=25.0,
                     help="seconds to wait for the shell prompt")
     args = ap.parse_args()
 
@@ -213,14 +226,30 @@ def main():
             raise SystemExit("missing filesystem image: %s" % fs)
         writes += ["0x80000", str(fs)]
 
-    ocd = find_openocd(args.openocd)
+    ocd = find_openocd(args.openocd) if args.openocd else None
 
-    enter_download(ocd)
+    if ocd:
+        enter_download_jtag(ocd)
+    else:
+        enter_download_usb(args.port)
     time.sleep(0.5)
-    esptool(args.port, "--before", "no-reset", "--after", "no-reset",
-            "write-flash", *writes)
-    leave_download(ocd)
-    reset_to_app(args.port)
+
+    rc = esptool(args.port, "--before", "no-reset", "--after", "no-reset",
+                 "write-flash", *writes)
+    if rc != 0:
+        raise SystemExit("esptool write-flash failed (if the application is "
+                         "hung, retry with --openocd PATH)")
+
+    if ocd:
+        leave_download_jtag(ocd)
+    else:
+        # Clear FORCE_DOWNLOAD_BOOT and let the reset that ends this session
+        # boot the application (the ROM leaves the USB chip reset enabled).
+        rc = esptool(args.port, "--before", "no-reset", "--after", "no-reset",
+                     "write-mem", "0x%x" % LP_SYS_SYS_CTRL, "0x0",
+                     "0x%x" % FORCE_DOWNLOAD_BOOT)
+        if rc != 0:
+            raise SystemExit("could not clear FORCE_DOWNLOAD_BOOT")
 
     if wait_prompt(args.port, args.wait):
         print("flash ok, shell is up", flush=True)

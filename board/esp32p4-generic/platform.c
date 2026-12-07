@@ -35,8 +35,11 @@ typedef unsigned int u32;
 #define USJ_WR_DONE      (1u << 0)
 #define USJ_INT_ENA     0x10u
 #define USJ_INT_CLR     0x14u
+#define USJ_INT_RAW      0x08u
 #define USJ_INT_RECV_PKT (1u << 2)
 #define USJ_INT_IN_EMPTY (1u << 3)
+#define USJ_INT_DTR_CHG  (1u << 13)
+#define USJ_DTR_LEVEL    (1u << 1)
 
 /* Interrupt matrix: peripheral source 22 (USB-Serial/JTAG) -> CPU line 21.
  * One 32-bit map register per source; the CLIC line word is programmed like
@@ -378,7 +381,8 @@ static unsigned usj_tx_drain(void)
  * host the fifo never frees, no interrupt arrives, and nothing spins. */
 static void usj_tx_kick(void)
 {
-    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY;
+    *reg(USJ_BASE + USJ_INT_ENA) =
+            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
 }
 
 static void usj_flush(void)
@@ -394,7 +398,8 @@ static void usj_recommit(void)
         return;
     *reg(USJ_BASE + USJ_INT_CLR) = USJ_INT_IN_EMPTY;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
-    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY;
+    *reg(USJ_BASE + USJ_INT_ENA) =
+            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
 }
 
 static void usj_ctx_timeout(void)
@@ -534,12 +539,44 @@ int plat_console_can_take(int need)
     return usj_tx_room() >= (unsigned)need;
 }
 
+/* The host asks for the ROM download mode with esptool's reset sequence: DTR
+ * goes low while RTS stays high and, when the hardware reset path is off
+ * (USB_UART_CHIP_RST_DIS, see plat_board_early), esptool follows with its
+ * SYNC frame, whose first byte on the wire is the SLIP delimiter 0xC0.
+ * Recognise the pair - a terminal close only produces the first half - and
+ * take the chip to the ROM in software.  Like the USB-JTAG reset, this is
+ * the download request; the flasher clears FORCE_DOWNLOAD_BOOT afterwards
+ * (the bit lives in the always-on domain and survives a chip reset). */
+#define LP_SYS_SYS_CTRL  0x50110008u
+#define LP_SYS_SW_RST    (1u << 1)
+#define LP_SYS_FORCE_DL  (1u << 2)
+
+static volatile uint32_t g_usj_dtr_low_tick;
+static volatile int g_usj_dtr_low_seen;
+
+static void usj_enter_download(void)
+{
+    uint32_t v = *reg(LP_SYS_SYS_CTRL) & ~(LP_SYS_SW_RST | LP_SYS_FORCE_DL);
+
+    *reg(LP_SYS_SYS_CTRL) = v | LP_SYS_FORCE_DL;
+    *reg(LP_SYS_SYS_CTRL) = v | LP_SYS_FORCE_DL | LP_SYS_SW_RST;
+    for (;;)
+        ;
+}
+
 int plat_console_getchar(void)
 {
     if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
         return -1;
     g_usj_rx = g_usj_rx + 1u;
-    return (int)(*reg(USJ_BASE + USJ_EP1) & 0xFFu);
+    {
+        uint32_t c = *reg(USJ_BASE + USJ_EP1) & 0xFFu;
+
+        if (c == 0xC0u && g_usj_dtr_low_seen &&
+            (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
+            usj_enter_download();
+        return (int)c;
+    }
 }
 
 int plat_console_set_baud(uint32_t baud)
@@ -688,7 +725,7 @@ void plat_timer_init(uint32_t hz)
     *reg(INTMTX_BASE + 4u * USJ_SRC) = USJ_LINE;
     *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT;
+    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
 
     *(volatile uint32_t *)0x4FF00000u = 0x5A5AA5A5u;
     *(volatile uint32_t *)0x4FF1FFF8u = 0xC3C33C3Cu;
@@ -915,7 +952,15 @@ void plat_irq_service(uint32_t line)
      * the bit on re-enters for every idle USB frame. */
     usj_tx_drain();
     if (usj_tx_tail == usj_tx_head)
-        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT;
+        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+
+    /* Remember when DTR fell, so a SYNC byte shortly after it can be told
+     * from a terminal close (which never sends one). */
+    if ((*reg(USJ_BASE + USJ_INT_RAW) & USJ_INT_DTR_CHG) &&
+        !(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
+        g_usj_dtr_low_seen = 1;
+        g_usj_dtr_low_tick = tick_count;
+    }
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
 }
 

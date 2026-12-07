@@ -14,8 +14,9 @@ the small probe shells in the same directory) on purpose — esptool and
 pyserial are the ESP ecosystem standard, the chips can only be flashed through
 the download-mode protocol, and there is no Go equivalent worth depending on.
 `esp32p4/flash.py` is the P4 flash path: the kernel disables the USB-Serial/
-JTAG chip reset so that closing a terminal cannot reboot the board, which also
-defeats esptool's DTR/RTS reset, so the script enters the ROM download mode
-through `FORCE_DOWNLOAD_BOOT` over OpenOCD instead.
+JTAG chip reset so that closing a terminal cannot reboot the board, and it
+recognises esptool's download request (DTR pulse + the `0xC0` SYNC byte)
+instead, so the script needs no OpenOCD; `--openocd PATH` keeps the JTAG path
+for a hung application.
 Everything a porter needs for build and CI is Go + a C toolchain; the board
 scripts are the one documented exception (see README.md "环境准备").

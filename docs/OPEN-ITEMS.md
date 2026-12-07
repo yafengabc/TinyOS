@@ -3190,7 +3190,10 @@ help               -> 完整 2 KiB 文本 + tos>
 `spawn p0` 之后，这是既有未决项，不是回退引入的（§39/§40）。
 
 
-**顺便记录（既有失败，不是本次引入）**：	ostest smoke 里的 selftest 在 QEMU rv32/rv32smp 上、在本次改动前的 4868021（含 1ca66de）上同样输出 selftest: FAIL（emote_selftest() 返回非 0）；本次回退不改变它，留到 B-6/真 lower 一起处理。
+**顺便记录（既有失败，不是本次引入）**：	ostest smoke 里的 
+selftest 在 QEMU rv32/rv32smp 上、在本次改动前的 4868021（含 1ca66de）上同样输出 
+selftest: FAIL（
+emote_selftest() 返回非 0）；本次回退不改变它，留到 B-6/真 lower 一起处理。
 
 
 
@@ -3586,3 +3589,42 @@ IN 端点的假死，因为没有复位也没有 USB 重新枚举。之前文档
   否则下一次复位又进下载模式。
 - C3（COM4）关终端不复位：用户实测；差异就在 P4 这条默认开启的
   DTR/RTS 到芯片复位路径上。P4 侧的行为与寄存器描述一致。
+
+
+### 2026-12-07（续）：下载请求改由内核识别（DTR 脉冲 + SYNC 0xC0）
+
+关掉 `USB_UART_CHIP_RST_DIS` 之后 esptool 的 DTR/RTS 复位也失效了。为了
+保住 `esptool` 的用法，又不把“终端关闭”误当成烧写请求，内核认一对信号：
+
+- USJ 的 `DTR_CHG` 中断记下 DTR 下降（`INT_RAW` bit13，用 1 ms tick 计时）；
+- 5 s 内收到 `0xC0`（esptool SYNC 帧的第一个线上字节，在
+  `plat_console_getchar` 里判）就置 `FORCE_DOWNLOAD_BOOT`（`LP_SYS+0x08`
+  bit2）再置 `SYS_SW_RST`（bit1），进 ROM 下载模式。
+
+终端关闭只有前半段（DTR 下降），不会发 `0xC0`；实测关终端、连打一串
+`U`（SYNC 的载荷就是 `0x55` 连续 32 个）都不触发。
+
+实测（UP 与 SMP 镜像）：
+
+```text
+close（DTR/RTS 仍高）→ 重开：uptime 连续（9.226 -> 11.965 s）
+
+脚本（无 OpenOCD）：pulse + 0xC0 → write-flash → write-mem 清位
+  Wrote 87952 bytes at 0x2000  / 294912 bytes at 0x80000，Hash verified
+  flash ok, shell is up
+
+普通 esptool：`--before default-reset write-flash` 也能进下载模式并写完，
+  但 `--after hard-reset` 之后仍停在 stub（FORCE_DOWNLOAD_BOOT 跨复位
+  存活），还要一条 `write-mem 0x50110008 0x0 0x4` 才能回到应用。
+```
+
+`FORCE_DOWNLOAD_BOOT` 的清理放在烧写侧（脚本的最后一步），是因为 ROM
+下载模式不会清它，而 TinyOS 没有第二阶段 bootloader 去清（IDF 是在
+bootloader 里清的）。脚本里清位之后再关串口，ROM 下载模式里 USJ 的复位
+路径是开着的，这次关闭产生的复位就把应用重新拉起来。
+
+移植到 C3/C5/C6：`CHIP_RST`（+0x4c bit2）和 `CONFIG_UPDATE`（+0x60）
+的偏移在 USJ 这个 IP 上是共用的，基址按各芯片内存映射填；`FORCE_DOWNLOAD_BOOT`
+的位置不同（C3/C6 在 `RTC_CNTL_OPTION1`，P4 在 `LP_SYS+0x08` bit2），
+系统复位寄存器也不同。检测逻辑（DTR 下降 + 5 s 内 0xC0）可以直接复用，
+只要把“置位 + 复位”做成板级的一个函数。
