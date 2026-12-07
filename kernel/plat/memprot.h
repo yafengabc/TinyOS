@@ -85,6 +85,15 @@ void plat_task_protect(const plat_seg_t *segs, int n);
  * 32 KiB window is 12 KiB of image or 4. */
 extern const uint32_t PLAT_HEAP_GUARD;
 
+/* Grain the heap break has to stay on (0 = no constraint).  A protection
+ * unit that rounds a bound needs this: the ESP32-P4's TOR PMP has G=5, so
+ * the data entry's top lands on a 128-byte boundary and the last block of a
+ * grown heap would fall outside it.  sbrk() rounds the new break up to this
+ * grain; rounding the PMP bound up instead would leave the first bytes past
+ * the break writable, which is exactly what `prot heap` checks.  Weak
+ * default in process.c returns 0. */
+uint32_t plat_sbrk_grain(void);
+
 /* Bytes of stack at the top of a task window, for tasks that do not ask for
  * anything else.
  *

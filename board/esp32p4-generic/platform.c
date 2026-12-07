@@ -1240,6 +1240,12 @@ uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
 
+/* PMP G=5: the data entry's top is a 128-byte TOR bound, so the heap break
+ * has to stay on that grain.  Otherwise the last block of a grown heap falls
+ * outside the rounded top (wheap/bench took a store access fault on their
+ * first store past the 128-byte boundary). */
+uint32_t plat_sbrk_grain(void) { return 128; }
+
 /* Task PMP.  The generic TOR split in arch/rv32 uses entries 0..4, but the
  * P4 ROM leaves entries 2 and 3 locked (pmpcfg0 reads back 0x80 / 0x20 and
  * their addresses cannot be written), so the data and guard entries there

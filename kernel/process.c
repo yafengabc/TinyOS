@@ -1906,6 +1906,18 @@ __attribute__((weak)) int plat_window_needs_stack_alignment(void)
     return 1;
 }
 
+/* Grain the heap break has to stay on, or 0 for a port whose protection unit
+ * can end a region at any byte the break lands on.  A TOR PMP entry would be
+ * exact, but the ESP32-P4's G=5 makes pmpaddr bits [4:0] read as zero, so the
+ * data entry's top rounds down by up to 127 bytes and the last block of a
+ * grown heap falls outside it.  sbrk() then rounds the new break *up* to this
+ * grain, which keeps the range exact - rounding the PMP bound up instead
+ * would map the first bytes past the break and make `prot heap` survivable. */
+__attribute__((weak)) uint32_t plat_sbrk_grain(void)
+{
+    return 0;
+}
+
 static void layout_check(void)
 {
     uint32_t grain = PLAT_APP_GRAIN;
@@ -4701,7 +4713,25 @@ uint32_t process_sbrk(uint32_t bytes)
     group_lock(current);
     old = PROC_RES(g)->brk;
     if (bytes != 0) {
+        uint32_t grain = plat_sbrk_grain();
+
         newbrk = old + bytes;
+        if (newbrk < old) {                 /* overflow */
+            group_unlock(current);
+            return 0;
+        }
+        /* Keep the break on the protection unit's grain.  The heap top is
+         * [wx, brk): rounding the *bound* instead would leave the bytes just
+         * past the break writable ("prot heap" then survives), so the break
+         * itself moves to the next grain boundary and the slack is inside
+         * the allocation rather than in the guard hole. */
+        if (grain > 1) {
+            if (newbrk > 0xFFFFFFFFu - (grain - 1u)) {
+                group_unlock(current);
+                return 0;
+            }
+            newbrk = (newbrk + (grain - 1u)) & ~(grain - 1u);
+        }
         if (newbrk < PROC_RES(g)->heap_base || newbrk > PROC_RES(g)->heap_end) {
             group_unlock(current);
             return 0;

@@ -3772,3 +3772,22 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   1. `scripts/esp32p4/rescue.py`（0x1C，最轻，芯片不复位）；
   2. OpenOCD `reset` + `resume`（整芯片复位，core1 还在 ROM 的复位里，
      `reset` 会报 “Hart didn't leave reset”，core0 正常启动）。
+
+
+### 2026-12-07（堆边界）：G=5 让 sbrk() 必须按 128 对齐
+
+- 现象：PMP 分区生效后，`wheap` 和 `bench` 在写堆时 `store access fault`
+  （故障地址正好落在 brk 向下取整到 128 的边界上）；同一个镜像在 QEMU
+  rv32（TOR，无 G）上通过。`top` 之后的程序扫描也因此暴露了这两条。
+- 根因：数据段是 `[wx, brk)`，P4 硬件把 `pmpaddr` 低 5 位清零，brk 不是
+  128 的倍数时，最后 `brk % 128` 字节落在 entry 之外。`wheap` 的
+  `malloc(12 KiB)` 把 brk 推到 `...8040`，从 `...8000` 起的写就故障。
+- 修复：新增 `plat_sbrk_grain()`（kernel/plat/memprot.h；弱默认 0，
+  P4 返回 128）。`process_sbrk()` 把新 brk **向上**取整到该粒度，保持
+  `[wx, brk)` 精确。不能反过来把 PMP 上界向上取整——那会把 brk 之后最多
+  127 字节也映射成可写，`prot heap`（写 `brk+64`）就会重新“存活”。
+- 实测（P4，COM9）：`wheap: 12 KiB declared, 12 KiB taken, pattern intact`；
+  `bench` 三个 phase 全部 `done`；`prot heap` 仍在 `0x4ff05040`
+  （brk+64）`store access fault`；`prot rodata/stack/null` 不变。
+- 验收加了两条：`wheap` 和 `bench`（33 项）。
+
