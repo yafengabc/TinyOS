@@ -3840,3 +3840,36 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   ROM 调用返回后同时重写两条 line，并把 `mtimecmp` 钳在
   `g_tick_last + reload` 附近，防止一次坏读把下一 tick 推到很远。
 - 现场恢复仍以 JTAG `reset` + `resume` 为准（0x1C 仅在 tick 活着时可用）。
+
+
+### 2026-12-08（停顿排查，负结果）：CLIC/mtimecmp 的重武装都没修好
+
+在 `piperace 3 1` 上逐项试过，均在原始位置复现同样的停顿，
+所以下面这些**不是**根因（改动已回退，树保持干净）：
+
+- `p4_timer_reready()` 同时重写 CLIC line 7（timer）和 line 21（USB）：
+  让 tick 与 USB 两条线一起恢复，仍然停顿。
+- 在 `p4_timer_reready()` 里重写 `mclicbase`（CSR 0x3a0，CLIC_BASE）：
+  假设 ROM 的保存/恢复带回了 0，仍然停顿。
+- 把 `mtimecmp` 钳在 `g_tick_last + reload` 附近（>1 s 的读视为坏读）：
+  防止一次坏读把下一 tick 推远，仍然停顿。
+- 在定时器 handler 里每个 tick 重写 USB line（line 21）：仍然停顿。
+- 自动 D+ 重枚举（IN fifo 2 s 不 free）：tick 死了就永远到不了 2 s，
+  回退。
+
+调试过程中还确认了一个读数的坑：OpenOCD 读 `tick_count` 可能读到
+D-cache 里的旧值（CPU 写的是 cache，调试总线读的是 DRAM），所以
+“tick 冻住”的读数不能单独当证据；`resume` 后数字跳变不一定说明
+中断恢复。下一次要拿一个**不经 D-cache** 的心跳（LP_AON scratch 或
+SYSTIMER 计数）来判定。
+
+下一步（二选一，倾向 1）：
+
+1. **把 tick 换到 SYSTIMER**。P4 的 machine timer（CLINT/mtime）已经
+   在 §39/§40 里反复出问题，而 `SYSTIMER`（16 MHz 固定时钟，自己的
+   比较器和中断）是 IDF 在 P4 上实际使用的定时源，不依赖 CPU 时钟分频，
+   也不走 CLIC 的 machine-timer 那条线。板级已有 `p4_systimer_reg.h`。
+2. 继续在 machine timer 上做非缓存心跳 + `g_diag` 采样（USB ISR 里已有
+   现成的 mtime/mtimecmp/CLIC 采样数组），先确定 tick 到底停在哪一步。
+
+在此之前，`piperace` 仍不进验收；现场恢复用 JTAG `reset` + `resume`。
