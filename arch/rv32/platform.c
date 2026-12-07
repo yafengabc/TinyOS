@@ -456,11 +456,22 @@ __attribute__((weak)) void plat_flash_park_poll(void)
 {
 }
 
+__attribute__((weak)) int plat_idle_spin(void)
+{
+    return 0;
+}
+
 void plat_cpu_idle(void)
 {
     /* A core parked in sched_idle() is already inside its timer trap, so the
      * tick check can never see the park flag; poll here before sleeping. */
     plat_flash_park_poll();
+    if (plat_idle_spin()) {
+        /* Polled idle: some ports (ESP32-P4) can lose an interrupt while
+         * the hart sleeps, so they keep the poll running instead of wfi. */
+        __asm__ volatile("csrsi mstatus, 8");
+        return;
+    }
     __asm__ volatile("csrsi mstatus, 8; wfi");
 }
 

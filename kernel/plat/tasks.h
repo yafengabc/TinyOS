@@ -27,4 +27,11 @@ int plat_has_memprot(void);
  * One register write, safe from any context. */
 void plat_watchdog_feed(void);
 
+/* 1 when the idle loop should poll instead of sleeping.  A port whose
+ * interrupt delivery is unreliable (the ESP32-P4 CLIC loses a pending line
+ * while the hart sits in wfi) still has to service the console and the
+ * clock; spinning in the idle loop keeps those alive at the cost of power.
+ * Weak default 0: sleep. */
+int plat_idle_spin(void);
+
 #endif /* TINYOS_PLAT_TASKS_H */

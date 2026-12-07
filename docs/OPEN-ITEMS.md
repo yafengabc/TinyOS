@@ -3941,3 +3941,33 @@ SYSTIMER 计数）来判定。
    过了就手工跑一次 tick 记账（`tick_count`、`process_tick`）。这样即使
    CLIC 投递丢失，时间、sleep 唤醒和控制台仍然活着，丢失的只是抢占延迟。
 3. 之后再回头查 cache/PMA 对该外设窗口的属性（为什么 CPU 读 raw 是 0）。
+
+
+### 2026-12-08（轮询 idle + 自动重枚举）：停顿后设备自己重连
+
+- 先定位到一个关键事实：停顿后 CPU 连续 6 次采样都停在 `plat_cpu_idle`
+  的 **wfi** 之后。也就是说 idle 循环本身在跑，但一进 `wfi` 就再也不醒；
+  之前“在 idle 里轮询兜底”的方案每次进 idle 只执行一次，被 wfi 挡在
+  后面，所以无效。
+- 改动：
+  - 新增 `plat_idle_spin()`（`kernel/plat/tasks.h`，弱默认 0）；P4 返回 1，
+    idle 不再 `wfi`，持续轮询。
+  - P4 的 `plat_flash_park_poll()`（idle 循环里调用）：排空 USB TX 环、
+    清 USB latch（否则主机下一个包会被 NAK）、`process_console_kick()`
+    唤醒控制台读者。
+  - 同一个钩子里做**自动重枚举**：IN fifo 连续 2 s 不 free 就拉低 D+ 50 ms
+    再恢复（不再依赖 tick）。主机看到一次断开/重连。
+- 实测（P4，COM9）：
+  - `piperace 3 1` 停顿后 `g_usj_rescue_n=1`、`EP1_CONF` 回到 `0x2`
+    （设备侧确实恢复），说明自动重枚举从轮询里执行成功；
+  - 正常路径 `accept.py` **34/34**；`reboot`、文件系统、SMP 镜像都不受影响。
+- 代价与限制：
+  - P4 的 idle 变成自旋（一直占 CPU），功耗会高；后续可以改成“target
+    已过期才自旋，否则 wfi”。
+  - 终端如果暂停读数 >2 s 且有输出挂着，会触发重枚举（端口会断一次）。
+  - Windows 的 usbser 在设备主动重枚举后仍可能卡住，需要重启“USB 串行
+    设备”或拔插一次；设备侧不再需要 JTAG/rescue.py 才能恢复。
+- 测试环境备注：本机 `soak.py --targets rv32` 这一轮报 `0/1`，但 smoke
+  本身打印 `SMOKE TEST OK`，失败在“命令没回提示符/free 报告解析”。把
+  本改动 stash 掉、用基线重跑 rv32 soak，结果**完全相同**，与本改动无关，
+  按规则记在这里而不是隐藏。

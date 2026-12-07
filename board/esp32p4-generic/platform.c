@@ -1102,6 +1102,74 @@ static void p4_timer_reready(void)
 }
 
 
+/* Polled message: the idle loop does not sleep on this port.  When the CLIC
+ * stops delivering (OPEN-ITEMS 40) the hart would otherwise sit in wfi for
+ * ever with the systimer raw pending; polling keeps the console alive:
+ * tty_poll() in sched_idle() reads the OUT fifo, this hook pushes the TX ring
+ * into the IN fifo, acknowledges the USB latches (otherwise the host's next
+ * packet is NAKed) and wakes whoever is waiting for a line. */
+extern void process_console_kick(void);
+
+/* When the idle poll first saw the IN fifo stuck with bytes still queued, in
+ * systimer counts; 0 when it is moving. */
+static uint32_t g_poll_stuck_at;
+
+void plat_flash_park_poll(void)
+{
+    uint32_t raw;
+    uint32_t now;
+
+    if (plat_cpu_id() != 0)
+        return;
+    raw = *reg(USJ_BASE + USJ_INT_RAW);
+    if (raw & (USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG)) {
+        usj_tx_drain();
+        *reg(USJ_BASE + USJ_INT_CLR) = raw;
+        *reg(USJ_BASE + USJ_INT_ENA) =
+            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
+    }
+    process_console_kick();
+
+    /* The endpoint can wedge with a packet committed and the host no longer
+     * polling (OPEN-ITEMS 40).  Nothing in the fifo path clears that; only a
+     * re-enumeration does.  The idle poll is the one context that still runs
+     * when the interrupts are gone, so do the D+ drop here: the host sees a
+     * disconnect/reconnect and reopens, instead of the board staying dead
+     * until somebody runs rescue.py.  Two seconds of no progress, then a
+     * 50 ms drop. */
+    if (!usj_free() && syst_reload) {
+        now = (uint32_t)syst_read64();
+        if (!g_poll_stuck_at)
+            g_poll_stuck_at = now ? now : 1u;
+        if ((uint32_t)(now - g_poll_stuck_at) >
+            2000u * (uint32_t)syst_reload) {
+            uint32_t conf = *reg(USJ_BASE + USJ_CONF0);
+            uint32_t t0;
+
+            g_poll_stuck_at = 0;
+            *reg(USJ_BASE + USJ_CONF0) =
+                (conf | USJ_PAD_OVERRIDE) & ~USJ_DP_PULLUP;
+            *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
+            t0 = (uint32_t)syst_read64();
+            while ((uint32_t)((uint32_t)syst_read64() - t0) <
+                   50u * (uint32_t)syst_reload)
+                ;
+            *reg(USJ_BASE + USJ_CONF0) = conf;
+            *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+            *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
+            usj_tx_tail = usj_tx_head;
+            *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+            *reg(USJ_BASE + USJ_INT_ENA) =
+                USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+            g_usj_rescue_n = g_usj_rescue_n + 1u;
+        }
+    } else {
+        g_poll_stuck_at = 0;
+    }
+}
+
+int plat_idle_spin(void) { return 1; }
+
 uint64_t plat_ticks(void) { return tick_count; }
 
 uint32_t plat_tick_hz(void) { return tick_hz; }
