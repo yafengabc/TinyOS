@@ -3816,3 +3816,27 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
 - 结论：PMP entry 6..10 的板级钩子和 `plat_sbrk_grain()=128` 没有单核
   假设；每个 hart 各自编程自己的 PMP。
 
+
+
+### 2026-12-07（停顿的真正形态）：不是 wait 丢唤醒，是中断一起停了
+
+- 用 JTAG dump 进程/线程表确认：`piperace 3 1` 停顿后 **7 个 piperace
+  进程全部退出并被回收**，shell 线程在 `ST_WAIT_INPUT`（在提示符上等
+  输入），不是卡在 `wait()`。`g_wait_block/wake/push/take` 为 3/3/4/4，
+  每个退出码都送达了；此前“shell 卡在 wait”的判断不成立。
+- 停顿的全貌：定时器 tick 停在停顿那一刻（`tick_count` 多次读取不变），
+  同时 USB 的 IN/OUT 都不再服务；主机写超时、读不到提示符。也就是说
+  **中断一起停了**，控制台只是受害者。`perf` 上的表现和 §39 的
+  “ROM 调用后 tick 消失”同类。
+- 这解释了为什么补救时好时坏：`usj_rescue_poll` 在定时器 tick 里跑，
+  0x1C 救援和自动救援都依赖 tick；tick 停了就都不会执行（本次自动救援
+  计数一直为 0）。
+- 试过的自动救援（IN fifo 2 s 不 free → 自动 D+ 重枚举）已回退：它在
+  tick 活着的停顿里能触发（`rescue` 计数 +1、`EP1_CONF` 回到 0x2），
+  但 tick 一停就永远不会到 2 s，不能当修复。
+- 下一步应直接查“谁清掉了中断”：CLIC line 7（timer）和 line 21（USB）
+  的使能、`mtimecmp` 是否被写成很远的值、以及 `p4_timer_reready()`
+  只恢复 line 7 而 USB line 只在 `plat_init` 里写一次。修复方向：
+  ROM 调用返回后同时重写两条 line，并把 `mtimecmp` 钳在
+  `g_tick_last + reload` 附近，防止一次坏读把下一 tick 推到很远。
+- 现场恢复仍以 JTAG `reset` + `resume` 为准（0x1C 仅在 tick 活着时可用）。
