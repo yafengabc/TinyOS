@@ -3803,3 +3803,16 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   重枚举有误触发和驱动重连风险，已回退，只保留 0x1C 手动救援。
 - 因此 §40 的停顿仍按“主机不再发 IN token”处理，验收不跑 ≥3 对的
   `piperace`；需要时报 `rescue 1`（`cat /proc/console` 可看计数）。
+
+
+### 2026-12-07（SMP 镜像）：PMP/sbrk 在两核上同样成立
+
+- `esp32p4-smp`（`TOS_MAX_CPUS=2`）刷入同一块板，`/proc/cpuinfo` 两个
+  processor 都是 400 MHz，`cpus 2`；`smp` 两个 worker 分别落在 cpu1/cpu0
+  （约 52k blocks / 800 ms）；`smpbench` single 96 ms、dual 105+105 ms
+  （wall 105，1.82x）。
+- `scripts/esp32p4/accept.py` 在 SMP 镜像上 **34/34**，与单核一致；
+  `reboot`（`SYS_SW_RST`）之后 core1 能重新起来，`cpus 2`、`smp` 都正常。
+- 结论：PMP entry 6..10 的板级钩子和 `plat_sbrk_grain()=128` 没有单核
+  假设；每个 hart 各自编程自己的 PMP。
+
