@@ -3500,3 +3500,35 @@ TX ring 空、`EP1_CONF` IN_DATA_FREE=1、INT_RAW 里有 IN_TOKEN（主机还在 poll IN）
 中断点 reset 位）。下一步只能看总线：USBPcap（需重启）或 Linux 主机，
 重点看 IN 包的 DATA0/DATA1 toggle 和 host 是否 ACK。ETW 原始文件在
 `%TEMP%\p4-usb.etl` / `p4-usb.xml`。
+
+### 2026-12-07（USBPcap）：主机 URB 证据——第二个 exec 之后 IN 端点“假死”
+
+装了 **USBPcap 1.5.4.0**（官方签名，从 GitHub 镜像取得），并用
+`pnputil /restart-device` 重启根集线器让过滤驱动挂上（不用整机重启）。
+P4 在 `\\.\USBPcap3`（bus 3, dev 1, VID 303A / PID 1001）。
+
+复现序列：`help`（正常）→ `smp -s 2 1`（停在 worker 0）→ CR → `echo back\r`。
+pcap 里的时间线（ep 0x81 = IN，ep 0x01 = OUT）：
+
+```text
+10.058  OUT  submit  'smp -s 2 1\r'      -> complete
+10.095  IN   complete 45 B 'orker 0: cpu 0, ...'
+10.095  IN   submit    <-- 从此不再完成
+14.101  OUT  submit  '\r'                -> complete   (回车到了设备)
+16.148  OUT  submit  'echo back\r'       -> 18.148 complete, status=0xC0010000 (cancelled)
+20.210  IN   complete 0 B, status=0xC0010000 (cancelled)
+```
+
+设备侧同一时间段：`g_usj_rx` 11→12→22（收到 CR 与 echo），
+`g_usj_wr` 768→926→948（内核回显 + 挂起的行 + `tos> `）；TX ring 空、
+`drop=0`。USJ 寄存器块在“健康”和“停住”时**逐字相同**（EP1_CONF=2、
+INT_RAW=0x10b、ENA=4），只有 0x500D2024 这个计数器变了。
+
+**结论：** OUT 一直通；IN 端点在第二个 exec 之后开始对每个 IN token
+回 NAK（主机 URB 一直 pending），而软件侧的 fifo 仍报“可写”、没有任何
+错误位。已试过且无效：IDF 的 ISR+ZLP 模型、每包等待 WR_DONE 后的
+“free→0→1”手握、每 64 ms 清锁存、包长 1/63/64、并在 baseline `3bcca83`
+上复现（与读法无关）。
+
+唯一剩下的软件手段是**检测到该状态后重新枚举**（拉低/拉高 D+ pull-up），或把这个现象交给 Espressif。pcap 在
+`%TEMP%\p4cap.pcap`（bus 3 dev 1），解析脚本 `%TEMP%\usbpcap_parse.py`。
