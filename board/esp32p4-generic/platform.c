@@ -1235,6 +1235,11 @@ void plat_reboot(void)
 
 const char *plat_cpu_model(void) { return "ESP32-P4"; }
 
+/* /proc/cpuinfo and the boot banner: the board is a P4 devkit with the
+ * USB-Serial/JTAG console; the kernel cannot tell which carrier board it is
+ * on, so the chip and the console are what it claims. */
+const char *plat_board_name(void) { return "ESP32-P4 devkit"; }
+
 uint32_t plat_cpu_hz(void) { return 400000000u; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 

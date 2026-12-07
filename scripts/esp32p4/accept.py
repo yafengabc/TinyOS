@@ -147,6 +147,8 @@ def main():
          ("load access fault",)),
         ("crash: an illegal instruction only kills its task", "crash",
          ("illegal instruction", "tos>")),
+        ("deep 6 overruns the stack and is killed", "deep 6",
+         ("stack overflow", "declare TOS_STACK()", "killing")),
         ("shell survives everything above", "", ("tos>",)),
     ]:
         out = b.cmd(line)
