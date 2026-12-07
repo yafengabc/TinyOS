@@ -3532,3 +3532,31 @@ INT_RAW=0x10b、ENA=4），只有 0x500D2024 这个计数器变了。
 
 唯一剩下的软件手段是**检测到该状态后重新枚举**（拉低/拉高 D+ pull-up），或把这个现象交给 Espressif。pcap 在
 `%TEMP%\p4cap.pcap`（bus 3 dev 1），解析脚本 `%TEMP%\usbpcap_parse.py`。
+
+### 2026-12-07（更正）：“打开串口就复位”是错的——是 DTR/RTS 脉冲，不是 open
+
+用 uptime 逐项量了一下（同一块 P4，同一个固件）：
+
+```text
+A）正常 open（不碰 DTR/RTS），读 u1=26.4 s
+   关闭再打开 -> u2=2.0 s            ← 复位（在关闭时发生）
+B）关闭前先 RTS=False、再 DTR=False（干净关闭）
+   u1=6.19 s，关闭、等 3 s、重开 -> u2=10.87 s   ← 没复位
+C）带着 DTR/RTS 仍为高电平直接 close（PuTTY 的行为）
+   u3=2.54 s，关闭、等 3 s、重开 -> u4=4.54 s     ← 复位了
+```
+
+机制是经典的 ESP 自动复位电路：**DTR 低、RTS 高** 的瞬态拉低 EN。
+所以：
+
+- **连接（open）不会复位**（用户的经验是对的，PuTTY 源码也只是
+  `fDtrControl/fRtsControl = ENABLE`，没有任何拉低动作）；
+- **关闭（close）会复位**：驱动退出时把 DTR/RTS 拉低，形成上述脉冲；
+- 我们之前每个脚本都“一连就启动”，是因为脚本在 open 后显式写了
+  `s.dtr=False; s.rts=False`——DTR 先下降而 RTS 还高，正好是复位脉冲。
+  要干净关闭就先 `rts=False` 再 `dtr=False`（或干脆不碰，接受 close 时的复位）。
+
+**对“重连能否恢复”的影响**：PuTTY 断开时会复位，所以重连看到的是
+刚重启的 shell（会话丢失）；而不复位的重开（例如先 RTS 后 DTR）并不会恢复
+IN 端点的假死，因为没有复位也没有 USB 重新枚举。之前文档里写的
+“Opening or closing COM9 resets the chip” 应看作“closing with DTR/RTS asserted resets”。
