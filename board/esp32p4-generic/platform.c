@@ -1240,33 +1240,72 @@ uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
 
+/* Task PMP.  The generic TOR split in arch/rv32 uses entries 0..4, but the
+ * P4 ROM leaves entries 2 and 3 locked (pmpcfg0 reads back 0x80 / 0x20 and
+ * their addresses cannot be written), so the data and guard entries there
+ * are ignored and the stack entry's TOR chain starts at pmpaddr3 = 0 -
+ * which maps the whole address space below the stack as RW, making the heap
+ * and stack guard holes writable.  Program the same five TOR entries in
+ * 6..10 instead; entry 5 stays the trap vector and 2/3 stay as the ROM left
+ * them.  Values are the generic ones: entry 6 is the lower bound (A=OFF),
+ * then code (RX), data (RW), a disabled gap and the stack (RW).
+ *
+ * The G=5 grain (128 bytes: pmpaddr bits [4:0] read as zero) is why
+ * user/user.ld aligns the writable split to 128; every segment top here is
+ * 128-aligned, so the rounded TOR bounds do not clip a segment. */
+#define PMP_R 0x01u
+#define PMP_W 0x02u
+#define PMP_X 0x04u
+#define PMP_TOR 0x08u
+
 int plat_board_task_protect(const plat_seg_t *segs, int n)
 {
-    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    uint32_t addr[5] = { 0, 0, 0, 0, 0 };
+    uint32_t cfg[5] = { 0, 0, 0, 0, 0 };
+    uint32_t c1, c2;
+    int k = 0;
 
     if (n <= 0)
-        return 1;
+        return 0;
 
-    /* The P4 PMP granularity is G=5: pmpaddr low 5 bits read as zero, so a
-     * TOR boundary is 128-byte aligned.  TOR-mapping the kernel's exact
-     * segment tops (a 32-byte code segment, for example) rounds the range
-     * down to nothing.  For bring-up, cover the whole user region with one
-     * RWX TOR entry rounded outward to 128 bytes; splitting code/data and
-     * stack comes after user mode runs. */
+    /* Same TOR walk as arch/rv32: a gap closes the piece below with a
+     * disabled entry, so the hole is not covered by either neighbour. */
+    addr[0] = segs[0].base >> 2;
     for (int i = 0; i < n; i++) {
-        if (segs[i].base < lo)
-            lo = segs[i].base;
-        if (segs[i].top > hi)
-            hi = segs[i].top;
+        if (i > 0 && segs[i].base > segs[i - 1].top) {
+            if (k + 1 >= 5)
+                break;
+            addr[++k] = segs[i].base >> 2;
+        }
+        if (k + 1 >= 5)
+            break;
+        addr[++k] = (segs[i].top & ~3u) >> 2;
+        cfg[k] = PMP_TOR | PMP_R |
+                 ((segs[i].attr == PLAT_SEG_CODE) ? PMP_X : PMP_W);
     }
-    lo &= ~127u;
-    hi = (hi + 127u) & ~127u;
 
-    __asm__ volatile("csrw pmpaddr0, %0" : : "r"(lo >> 2));
-    __asm__ volatile("csrw pmpaddr1, %0" : : "r"(hi >> 2));
-    __asm__ volatile("csrw pmpcfg0, %0" : : "r"(0x0Fu << 8)); /* TOR|R|W|X */
+    __asm__ volatile("csrw pmpaddr6,  %0" : : "r"(addr[0]));
+    __asm__ volatile("csrw pmpaddr7,  %0" : : "r"(addr[1]));
+    __asm__ volatile("csrw pmpaddr8,  %0" : : "r"(addr[2]));
+    __asm__ volatile("csrw pmpaddr9,  %0" : : "r"(addr[3]));
+    __asm__ volatile("csrw pmpaddr10, %0" : : "r"(addr[4]));
+
+    /* Entries 6/7 live in pmpcfg1 bytes 2/3, entries 8/9/10 in pmpcfg2
+     * bytes 0/1/2.  Preserve everything else (entry 5 is the trap vector,
+     * 4 is unused, 11 shares pmpcfg2's top byte). */
+    __asm__ volatile("csrr %0, pmpcfg1" : "=r"(c1));
+    c1 &= ~(0xFFu << 16) & ~(0xFFu << 24);
+    c1 |= (cfg[0] << 16) | (cfg[1] << 24);
+    __asm__ volatile("csrw pmpcfg1, %0" : : "r"(c1));
+
+    __asm__ volatile("csrr %0, pmpcfg2" : "=r"(c2));
+    c2 &= ~0x00FFFFFFu;
+    c2 |= cfg[2] | (cfg[3] << 8) | (cfg[4] << 16);
+    __asm__ volatile("csrw pmpcfg2, %0" : : "r"(c2));
+
     return 1;
 }
+
 
 #if TOS_HAS_FLASH
 /* ---- SPI flash block device (P5) ------------------------------------

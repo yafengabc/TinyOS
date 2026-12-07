@@ -2,9 +2,9 @@
 """Real-board acceptance test for the esp32p4-generic target.
 
 Everything here needs the chip: PMP fault isolation, the flash block device,
-preemption, the console line hand-over, the control-character signals and the
-on-board toolchain.  QEMU covers the same kernel paths, but the P4 is where
-the flash, PMP, USB-Serial/JTAG and clock paths differ.
+preemption, the console line hand-over and the control-character signals.
+QEMU covers the same kernel paths, but the P4 is where the flash, PMP,
+USB-Serial/JTAG and clock paths differ.
 
     scripts/esp32p4/accept.py -p COM9            # reboot the board, then check
     scripts/esp32p4/accept.py -p COM9 --no-reset # talk to a board already up
@@ -23,7 +23,7 @@ Not covered yet, and why:
 - LED/key/ADC/SPI/I2C/PWM: the P4 board has no device table yet, so there are
   no /dev nodes to exercise.  Add the table from the devkit schematic first.
 - csc/rvm/rcc: this target does not build the on-board script toolchain
-  (	ools lists only the core applets), so the C3 suite's toolchain block
+  (`tools` lists only the core applets), so the C3 suite's toolchain block
   does not apply here.
 """
 
@@ -117,6 +117,12 @@ def main():
         ("mem reports", "mem", ()),
         ("uptime reports", "uptime", ("uptime:", "pid=")),
         ("ps has a cpu-time column", "ps", ("cpu", "sh")),
+        ("prot rodata: read-only band is not writable", "prot rodata",
+         ("store access fault",)),
+        ("prot heap: past the break is unclaimed", "prot heap",
+         ("store access fault",)),
+        ("prot stack: under the stack is the guard hole", "prot stack",
+         ("store access fault",)),
         ("prot null: address zero is unmapped", "prot null",
          ("load access fault",)),
         ("crash: an illegal instruction only kills its task", "crash",
@@ -151,17 +157,6 @@ def main():
           want=("sh: cannot open nosuch",))
     check(results, "the boot script parses", b.cmd("run sh etc/rc"),
           want=("tos>",))
-
-    # The three region checks are NOT RUN, not PASS: plat_board_task_protect()
-    # still maps the whole window with one RWX TOR entry.  The P4's PMP
-    # granularity is G=5 (128 bytes) and the loader packs the segments
-    # contiguously, so a 32-byte .rodata cannot get its own R-only range yet;
-    # splitting them needs 128-byte-aligned segment placement (or NAPOT).
-    skipped = [
-        "prot rodata (PMP split not implemented on this port)",
-        "prot heap (PMP split not implemented on this port)",
-        "prot stack (PMP split not implemented on this port)",
-    ]
 
     # ^C must reach the task blocked on the console.
     b.s.write(b"cat\r\n")
@@ -200,8 +195,6 @@ def main():
             for line in text.splitlines()[-12:]:
                 print("        " + line)
     print(f"\n{len(results) - failed}/{len(results)} passed")
-    for name in skipped:
-        print(f"NOT RUN  {name}")
     return 0 if failed == 0 else 1
 
 

@@ -3726,3 +3726,21 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   不构建脚本工具链）。
 - 实测：`python scripts/esp32p4/accept.py -p COM9` → **24/24 passed**，
   3 项 NOT RUN。
+
+
+### 2026-12-07（PMP split）：`prot rodata/heap/stack` 全部 trap
+
+- 粒度实测是 **G=5（128 B）**，不是原先假设的 4 KiB：`pmpaddr` 低 5 位
+  读回 0，TOR 边界必须 128 B 对齐。
+- `user/user.ld` 的可写段切分由 `ALIGN(32)` 改为 `ALIGN(128)`（128 是
+  32 的倍数，ARM MPU 仍满足）；否则 `wx` 只保证 32 对齐，TOR 向下取整
+  会把代码段尾部切掉（旧 FS 的 `reboot` 在 `0x4ff0407e` 取指故障）。
+- 失败配置（128 对齐 + 通用 entry 0..4）：`prot rodata` 通过，但
+  `pmpcfg0=0x20800d00`（byte 2/3 被 ROM 锁成 `0x80`/`0x20`）、
+  `pmpaddr2=pmpaddr3=0`，entry 4（栈 RW）的 TOR 下界是 0 → 栈以下整段
+  RW，`prot heap`/`prot stack` 存活（25/27）。
+- 复现对照：把同样的五条 TOR 规则搬到 entry 6..10（entry 5 保持 trap
+  vector，2/3 不动；`pmpcfg1` 只改 byte 2/3，`pmpcfg2` 只改 byte 0..2），
+  三条 `prot` 全部 `store access fault`，`accept.py` **27/27**。
+- 段布局：entry 6 下界（OFF）/7 code RX/8 data RW/9 空洞（OFF）/
+  10 stack RW。
