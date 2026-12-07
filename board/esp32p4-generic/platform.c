@@ -675,10 +675,9 @@ void plat_console_irq_enable(void) { }
 /* mtime ticks at the core clock.  Measured on this part (2026-12-06): a
  * reload of 200000 for a 1 kHz tick produced 801 Hz, i.e. mtime runs at
  * 160.2 MHz, not the 200 MHz this constant used to assume (the 200 was
- * plat_cpu_hz()'s label, never a measurement).  160 MHz is the ROM's default
- * core clock here; if a bootloader ever raises it, this and plat_cpu_hz()
- * must follow the new rate. */
-#define P4_TIMER_HZ      320000000u
+ * plat_cpu_hz()'s label, never a measurement).  The ROM hands off at 200 MHz;
+ * p4_cpu_to_400() moves the CPLL to 400 and this constant follows it. */
+#define P4_TIMER_HZ      400000000u
 
 static uint64_t mtime_read(void)
 {
@@ -714,16 +713,14 @@ static void mtimecmp_write(uint64_t v)
 
 #define HP_SYS_CLKRST_BASE 0x500E6000u
 
-/* CPLL is 320 MHz at reset and the CPU divider is 2 (160 MHz).  CPLL/1 is a
- * pure digital change (no analog PLL re-calibration): set the bus dividers
- * first (MEM <= 200 MHz, APB <= 100 MHz), then the CPU divider, then pulse
- * reg_soc_clk_div_update.  Registers read on this part before the change:
- *   hp_clk_ctrl = 0x1ffffffd  (source = CPLL)
- *   root0 = 0x20 (cpu div 2), root1 = 0 (mem div 1), root2 = 0x10000
- *   (apb div 2)
- * After it: CPU 320, MEM 160, APB 80.  mtime follows the CPU clock, so
- * P4_TIMER_HZ above is 320 MHz and the reload keeps the tick at 1 kHz. */
-static void p4_cpu_to_320(void)
+static void p4_cpll_400(void);
+
+/* CPLL is 320 MHz at reset and the CPU divider is 2 (160 MHz).  Set the bus
+ * dividers first (MEM <= 200 MHz, APB <= 100 MHz), then the CPU divider,
+ * then pulse reg_soc_clk_div_update; finally move the CPLL itself to 400.
+ * After it: CPU 400, MEM 200, APB 100.  mtime follows the CPU clock, so
+ * P4_TIMER_HZ above is 400 MHz and the reload keeps the tick at 1 kHz. */
+static void p4_cpu_to_400(void)
 {
     u32 c1 = *reg(HP_SYS_CLKRST_BASE + 0x08u);
     u32 c2 = *reg(HP_SYS_CLKRST_BASE + 0x0Cu);
@@ -741,6 +738,8 @@ static void p4_cpu_to_320(void)
      * after a SYS_SW_RST boot the field already read 0 while the core stayed
      * at 160 MHz (CPLL/2), so uptime ran at 0.5x.  Two stores fix it. */
     *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0 | (1u << 4);
+
+    p4_cpll_400();
 }
 
 /* Read bandwidth over a working set larger than the L1 D-cache (64 KiB)
@@ -778,12 +777,58 @@ static uint32_t sram_read_mbs(uint8_t *base, uint32_t bytes, int reps)
                       ((t1 - t0) * 1000000ull));
 }
 
+/* ---- CPLL (CPU PLL) ----------------------------------------------------
+ * The CPU source is the CPLL: 320 MHz at reset with the CPU divider 2
+ * (160 MHz).  CPLL/1 and CPLL=400 are digital except for the 400 MHz step,
+ * which needs three analog registers through the LP I2C "ANA MST" bus
+ * (block 0x67).  Values from esp-idf clk_ll_cpll_set_config() for rev >= 2:
+ * div7_0 = 10, div_ref = 0, dchgp = 5, dcur = 3, calib enabled.
+ *
+ * The ana I2C read path is validated on this part: OC_REF_DIV reads 0x50,
+ * OC_DIV_7_0 reads 8 at 320 and OR_LOCK bit 7 is set.  After the write the
+ * same read returns 0x0a and the machine timer measures 400 MHz (uptime ran
+ * at 1.25x with the old constant).  The flash/littlefs still works: the
+ * MSPI clock does not follow the CPLL here. */
+#define MST_BASE 0x50124000u
+#define LPP_BASE 0x50120000u
+
+static int p4_ana_wait_idle(void)
+{
+    for (uint32_t i = 0; i < 200000u; i++) {
+        if (!(*reg(MST_BASE) & (1u << 25)))
+            return 0;
+    }
+    return -1;
+}
+
+static int p4_ana_write(uint32_t block, uint32_t addr, uint32_t data)
+{
+    if (p4_ana_wait_idle() < 0)
+        return -1;
+    *reg(MST_BASE) = (block & 0xFFu) | ((addr & 0xFFu) << 8) |
+                     (1u << 24) | ((data & 0xFFu) << 16);
+    return p4_ana_wait_idle();
+}
+
+static void p4_cpll_400(void)
+{
+    *reg(LPP_BASE) |= 1u << 27;              /* LP I2C MST clock        */
+    *reg(MST_BASE + 0x34u) |= 1u;            /* clk160m select          */
+    *reg(MST_BASE + 0x1Cu) = 0;              /* ana_conf1               */
+    *reg(MST_BASE + 0x20u) = 0;              /* ana_conf2               */
+    *reg(MST_BASE + 0x20u) = 1u << 11;       /* select CPU_PLL (0x67)   */
+
+    p4_ana_write(0x67u, 2u, 0x50u);          /* ref div 0, dchgp 5      */
+    p4_ana_write(0x67u, 3u, 10u);            /* div7_0 = 10 -> 400 MHz  */
+    p4_ana_write(0x67u, 6u, 0x73u);          /* dcur / ref sel          */
+}
+
 void plat_timer_init(uint32_t hz)
 {
     uint8_t *bench = (uint8_t *)0x4FF20000u;   /* SRAM above the L2 cache */
     uint32_t off;
 
-    p4_cpu_to_320();
+    p4_cpu_to_400();
 
     tick_hz = hz ? hz : 1000u;
     tick_reload = P4_TIMER_HZ / tick_hz;
@@ -1178,7 +1223,7 @@ void plat_reboot(void)
 
 const char *plat_cpu_model(void) { return "ESP32-P4"; }
 
-uint32_t plat_cpu_hz(void) { return 320000000u; }
+uint32_t plat_cpu_hz(void) { return 400000000u; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }

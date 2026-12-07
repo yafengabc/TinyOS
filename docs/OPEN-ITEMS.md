@@ -3677,3 +3677,25 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
 - 之前卡片上的 1x 读数是 POR 启动（分频字段是 2，字段变化 + 同一次 store
   恰好生效）；flash 复位（`SYS_SW_RST`）之后的启动是 0.5x。两条路径现在
   都走两步写。
+
+
+### 2026-12-07（400 MHz）：CPLL 从 320 提到 400——先打通 ana-I2C 读，再写模拟寄存器
+
+- 320 是 CPLL 的复位值；400 需要改 CPLL 的模拟分频（IDF
+  `clk_ll_cpll_set_config`，rev >= 2：`div7_0 = 10`、`div_ref = 0`、
+  `dchgp = 5`、`dcur = 3`），经 LP I2C "ANA MST"（block `0x67`，
+  sub-address 2/3/6）。
+- 先验证**只读**路径（在内核里，不在 OpenOCD 里）：按 IDF `regi2c_impl.c`
+  的序列（`LPPERI.clk_en` bit27、`clk160m = 1`、`ANA_CONF2` bit11 选块、
+  写 `I2C0_CTRL` 后读 data 域），读到 `OC_REF_DIV = 0x50`、
+  `OC_DIV_7_0 = 0x08`、`OR_LOCK = 0xc7`（bit7 = 1）。用 OpenOCD 在
+  halt 状态下做同样的寄存器操作读回 0xff——这条总线要由运行中的内核来
+  访问。
+- 写入后读回 `OC_DIV_7_0 = 0x0a`，mtime 实测 400 MHz（旧常数下 uptime
+  1.25x）。改 `P4_TIMER_HZ = 400 MHz` 后：rate 1.00x、`sleep 1000`
+  1.24 s（含命令往返）、`help` 1962 B、`dd` 128 KiB 写读校验一致、
+  `ls` 正常。flash/MSPI 时钟不跟随 CPLL。
+- `USJ_WAIT_SPINS` 16000 -> 20000（同样的约 8 ms 墙钟窗口）。
+- 风险：模拟写失败会挂死，需要拔插；这次一次成功。`OR_LOCK` 在写完瞬间
+  读到 0，但 mtime 已经按 400 跑，说明锁位不是可靠的判据，频率以 mtime
+  实测为准。
