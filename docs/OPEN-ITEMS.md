@@ -3464,3 +3464,39 @@ smp -s 2 1          停在 "worker 0: cpu 0"
 **回退理由**：IDF 模型对这个停住没有改善（且在 `in_waiting` 读法下反而更容易复现），
 旧驱动结构更简单、`help` 等长输出也正常，所以未保留。下一步需要能看到
 USB 总线的手段（分析仪或 Linux 主机），判断停住时 IN 包到底有没有离开设备。
+
+### 2026-12-07（再续）：ETW + JTAG 定位——**OUT 通，IN 不通**；回车到了设备，回复丢在 IN 路径
+
+用管理员权限开了 Windows 自带的 ETW（`Microsoft-Windows-USB-USBXHCI`
+level 5，`logman` + `tracerpt`），同时 JTAG 读设备计数器。复现序列：
+`help`（正常）→ `smp -s 2 1`（停在 worker 0）→ 发一个 CR → 发 `echo back\r`。
+
+ETW（xHCI 提交的 OUT 传输）：
+
+```text
+07:56:15.524  bytes 5   -> help\r
+07:56:18.558  bytes 11  -> smp -s 2 1\r
+07:56:22.575  bytes 1   -> CR
+07:56:24.618  bytes 10  -> echo back\r
+```
+
+设备侧（JTAG）：
+
+```text
+g_usj_rx (收到的主机字节)   11 -> 12 (CR) -> 22 (echo)
+g_usj_wr (内核产生的输出)   768 -> 926 (+158) -> 948 (+22)
+```
+
+即：**CR 确实到了设备**，内核回显了它、并且把挂起的
+worker 行 + result + `tos> ` 推进了 TX（+158 字节）；但主机一个字也没收到。
+TX ring 空、`EP1_CONF` IN_DATA_FREE=1、INT_RAW 里有 IN_TOKEN（主机还在 poll IN）。
+
+**结论**：停住的是 **IN 方向**（设备→主机）；OUT（主机→设备）一直工作。
+所以回车**能让 shell 回到提示符**，但那个提示符永远到不了主机。
+这也解释了为什么主机 `write()` 会超时：数据已经到设备，是 host 侧在等
+一个和 IN 相关的完成。
+
+设备侧已没有可再做的事（已经把所有字节交给 IN 端点，且 EP1_CONF 没有
+中断点 reset 位）。下一步只能看总线：USBPcap（需重启）或 Linux 主机，
+重点看 IN 包的 DATA0/DATA1 toggle 和 host 是否 ACK。ETW 原始文件在
+`%TEMP%\p4-usb.etl` / `p4-usb.xml`。
