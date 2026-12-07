@@ -17,9 +17,11 @@ a wedged console is recovered with scripts/esp32p4/rescue.py or a reflash.
 
 Not covered yet, and why:
 
-- `piperace` / `smp -s` (concurrent exec): the IN endpoint stops delivering
-  after the second exec (OPEN-ITEMS section 40).  The kernel keeps running and
-  the 0x1C rescue recovers it, but the workload is not an acceptance gate yet.
+- `piperace` / `smp -s` (concurrent exec): 1 and 2 pairs pass, 3 pairs stop
+  the CDC IN endpoint (OPEN-ITEMS section 40): the device still sees SOFs,
+  but no more IN tokens, and only a re-enumeration (scripts/esp32p4/
+  rescue.py) clears it.  The kernel keeps running, but the workload is not
+  an acceptance gate until the host side is understood.
 - LED/key/ADC/SPI/I2C/PWM: the P4 board has no device table yet, so there are
   no /dev nodes to exercise.  Add the table from the devkit schematic first.
 - csc/rvm/rcc: this target does not build the on-board script toolchain
@@ -41,10 +43,16 @@ BAD = ("KERNEL PANIC", "System halted")
 
 class Board:
     def __init__(self, port, baud=115200):
-        self.s = serial.Serial(port, baud, timeout=0.05)
+        # write_timeout matters: when the CDC IN endpoint stops delivering the
+        # console also stops draining OUT, and an unbounded write then blocks
+        # the whole suite instead of failing the check (seen on 2026-12-07).
+        self.s = serial.Serial(port, baud, timeout=0.05, write_timeout=2.0)
 
     def reboot(self, timeout=30.0):
-        self.s.write(b"reboot\r\n")
+        try:
+            self.s.write(b"reboot\r\n")
+        except serial.SerialTimeoutException:
+            return "console write timed out (IN endpoint stalled? rescue.py)"
         return self.read_until_prompt(timeout)
 
     def close(self):
@@ -54,7 +62,10 @@ class Board:
         buf = bytearray()
         end = time.time() + timeout
         while time.time() < end:
-            chunk = self.s.read(512)
+            try:
+                chunk = self.s.read(512)
+            except serial.SerialException:
+                break
             if chunk:
                 buf += chunk
                 if buf.endswith(MARK):
@@ -65,11 +76,17 @@ class Board:
         return self.reboot(timeout)
 
     def cmd(self, line, timeout=15.0):
-        self.s.write(line.encode() + b"\r\n")
+        try:
+            self.s.write(line.encode() + b"\r\n")
+        except serial.SerialTimeoutException:
+            return "console write timed out (IN endpoint stalled? rescue.py)"
         return self.read_until_prompt(timeout)
 
     def ctrl(self, ch, timeout=4.0):
-        self.s.write(bytes([ch]))
+        try:
+            self.s.write(bytes([ch]))
+        except serial.SerialTimeoutException:
+            return "console write timed out (IN endpoint stalled? rescue.py)"
         return self.read_until_prompt(timeout)
 
 
@@ -139,6 +156,16 @@ def main():
     check(results, "cat reads it back", b.cmd("cat accept.txt"),
           want=("abracadabra",))
 
+    # The block device under the filesystem: 64 KiB through the dd pattern
+    # generator, read back and compared byte for byte, then the same read
+    # after a reset (which is the littlefs-on-flash part).
+    check(results, "dd writes 64 KiB",
+          b.cmd("dd of=/dd.bin bs=4096 count=16", timeout=60.0),
+          want=("dd: wrote 65536 bytes to /dd.bin",))
+    check(results, "dd verifies the pattern",
+          b.cmd("dd if=/dd.bin bs=4096 count=16", timeout=60.0),
+          want=("pattern verified",))
+
     # exec() path rules: a name with a slash is resolved against the cwd, and a
     # bare name looks in the cwd first, then /bin.
     b.cmd("cat /bin/hello > acc_h")
@@ -159,7 +186,10 @@ def main():
           want=("tos>",))
 
     # ^C must reach the task blocked on the console.
-    b.s.write(b"cat\r\n")
+    try:
+        b.s.write(b"cat\r\n")
+    except serial.SerialTimeoutException:
+        pass
     time.sleep(0.6)
     out = b.ctrl(0x03)
     check(results, "^C kills the task blocked on the console", out, want=("tos>",))
@@ -169,6 +199,11 @@ def main():
           want=("TinyOS shell",))
     check(results, "the file is still there after a reset", b.cmd("cat accept.txt"),
           want=("abracadabra",))
+    check(results, "the dd image survived a reset",
+          b.cmd("dd if=/dd.bin bs=4096 count=16", timeout=60.0),
+          want=("pattern verified",))
+    check(results, "the dd image can be removed", b.cmd("rm /dd.bin"),
+          want=("tos>",))
 
     # `reboot` resets the chip itself; the proof is the ROM's reset-cause line.
     out = b.cmd("reboot", timeout=25.0)

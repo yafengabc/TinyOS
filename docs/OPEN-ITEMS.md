@@ -3744,3 +3744,31 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   三条 `prot` 全部 `store access fault`，`accept.py` **27/27**。
 - 段布局：entry 6 下界（OFF）/7 code RX/8 data RW/9 空洞（OFF）/
   10 stack RW。
+
+
+### 2026-12-07（控制台停顿）：3 对 piperace 稳定复现，设备端只有重枚举能清
+
+- 复现：`piperace 1 1`、`piperace 2 1` 完整通过；`piperace 3 1`
+  （6 个子进程 + 父进程 + shell）在父进程打印第一对结果时稳定截断，
+  之后 IN 不再送达。同样的数据量（`piperace -w 40`，40 KiB）没有停顿，
+  所以不是输出总量或包长问题，是**并发/任务切换**下的端点状态失步。
+- 停顿后的设备侧（OpenOCD halt 实测）：
+  - `EP1_CONF = 0`（`SERIAL_IN_EP_DATA_FREE = 0`，`DATA_AVAIL = 0`），
+    `IN_EP1_ST = 2`；INT_RAW 只有 SOF / JTAG flush，**没有
+    `IN_TOKEN_REC_IN_EP1`**——主机不再对 IN 端点发 token，但 SOF 还在。
+  - 发送环里还剩 85 字节，`g_usj_free_seen`/`g_usj_flush` 停止增长；
+    `g_usj_recover` 每秒 +1（看门狗在跑），但重写 `WR_DONE` **清不掉**。
+  - 试过 `SER_AFIFO_CONFIG` 的 IN 异步 FIFO 复位（位 0/1）＋ WR_DONE：
+    状态仍是 `EP1_CONF=0`、`IN_EP1_ST=2`。
+- 只有重枚举能恢复：`scripts/esp32p4/rescue.py -p COM9`（0x1C，D+ 拉低
+  50 ms）一次成功，芯片没复位，任务和 uptime 都在；`^C` 之后 shell 正常。
+  主机侧看不到丢的那一段输出（复位时 `usj_tx_tail = usj_tx_head`）。
+- 结论：和 §40 原来的观察一致——设备侧寄存器在停顿前后没有可判据，
+  且 `WR_DONE`/AFIFO 复位都无效，只有 USB 重枚举重建 data toggle。
+  目前把它记为**已知限制**：验收不跑 `piperace`/`smp -s`；需要时用
+  `rescue.py` 恢复。要彻底修，得在“主机为什么不发 IN token”上做
+  USB 层抓包（这台板子走远程 USB 链路，优先怀疑链路/主机驱动丢 ACK）。
+- 现场恢复的两种办法（都不丢 flash/文件系统）：
+  1. `scripts/esp32p4/rescue.py`（0x1C，最轻，芯片不复位）；
+  2. OpenOCD `reset` + `resume`（整芯片复位，core1 还在 ROM 的复位里，
+     `reset` 会报 “Hart didn't leave reset”，core0 正常启动）。
