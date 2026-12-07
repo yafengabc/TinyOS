@@ -51,6 +51,7 @@ typedef unsigned int u32;
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
+#define USJ_PAD_OVERRIDE (1u << 8)
 #define USJ_CHIP_RST    0x4Cu
 #define USJ_CHIP_RST_DIS (1u << 2)
 #define USJ_CFG_UPDATE  0x60u
@@ -178,6 +179,13 @@ volatile uint32_t g_usj_timeout;     /* full fifo right after a flush */
 volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first drop */
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
+
+/* Console rescue state: see usj_rescue_start() below.  Declared here because
+ * plat_console_stats() reports the count. */
+static int g_usj_rescue;
+static uint32_t g_usj_rescue_tick;
+static uint32_t g_usj_rescue_conf;
+static uint32_t g_usj_rescue_n;
 
 static void mbox_update(void)
 {
@@ -462,10 +470,10 @@ volatile uint32_t g_room_n;
 
 /* Snapshot for /proc/console: tick, last_nr, ps_n, wr, flush, drop, busy,
  * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st,
- * then the interrupted-level histogram {0, 31, other}, dt, dt_max, and the
- * per-hart SMP view (ticks, line-7 word, MPIL) plus the core-1 launch
- * state. */
-static uint32_t console_stats[33];
+ * then the interrupted-level histogram {0, 31, other}, dt, dt_max, the
+ * per-hart SMP view (ticks, line-7 word, MPIL), the core-1 launch state, the
+ * exec cache-sync numbers and the console-rescue count. */
+static uint32_t console_stats[34];
 
 const uint32_t *plat_console_stats(void)
 {
@@ -502,6 +510,7 @@ const uint32_t *plat_console_stats(void)
     console_stats[30] = g_sync_inv_dt;
     console_stats[31] = g_sync_wb_max;
     console_stats[32] = g_sync_inv_max;
+    console_stats[33] = g_usj_rescue_n;
     return console_stats;
 }
 
@@ -564,6 +573,71 @@ static void usj_enter_download(void)
         ;
 }
 
+/* ---- console rescue ----------------------------------------------------
+ * The IN endpoint can stop delivering while the host still ACKs it, and the
+ * USJ registers then look identical to a healthy idle port (OPEN-ITEMS
+ * section 40), so the device cannot detect it.  The OUT path keeps working,
+ * so the host asks instead: 0x1C (Ctrl-\) drops D+ for 50 ms and the host
+ * reloads the CDC interface, which resets the endpoint state.  The kernel
+ * keeps running; only the serial connection blinks.  The USB-JTAG bridge
+ * shares the PHY, so an active debug session dies with it - that is why the
+ * toggle must live here and not in a debugger session. */
+/* 0 idle, 1 waiting for the host to close, 2 grace after the close,
+ * 3 D+ is low, 4 done.  The host must let go of the port before the device
+ * disappears: a removal with an open handle leaves the Windows serial
+ * driver wedged, and a reopen then blocks until the device is restarted. */
+static void usj_rescue_start(void)
+{
+    if (g_usj_rescue)
+        return;
+    g_usj_rescue_conf = *reg(USJ_BASE + USJ_CONF0);
+    g_usj_rescue = 1;
+    g_usj_rescue_tick = tick_count;
+    g_usj_rescue_n = g_usj_rescue_n + 1u;
+}
+
+static void usj_rescue_drop(void)
+{
+    *reg(USJ_BASE + USJ_CONF0) =
+            (g_usj_rescue_conf | USJ_PAD_OVERRIDE) & ~USJ_DP_PULLUP;
+    *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
+    g_usj_rescue = 3;
+    g_usj_rescue_tick = tick_count;
+}
+
+/* Tick, CPU 0.  A terminal close lowers DTR; give the host 100 ms after that
+ * before pulling D+ (and 3 s in total if it never lets go). */
+static void usj_rescue_poll(void)
+{
+    uint32_t dt = (uint32_t)tick_count - g_usj_rescue_tick;
+
+    if (!g_usj_rescue)
+        return;
+    if (g_usj_rescue == 1) {
+        if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL) || dt >= 3000u) {
+            g_usj_rescue = 2;
+            g_usj_rescue_tick = tick_count;
+        }
+        return;
+    }
+    if (g_usj_rescue == 2) {
+        if (dt >= 100u)
+            usj_rescue_drop();
+        return;
+    }
+    if (g_usj_rescue == 3) {
+        if (dt < 50u)
+            return;
+        *reg(USJ_BASE + USJ_CONF0) = g_usj_rescue_conf;
+        *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+        *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
+        usj_tx_tail = usj_tx_head;      /* the old connection's packet died */
+        *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+        g_usj_rescue = 0;
+    }
+}
+
 int plat_console_getchar(void)
 {
     if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
@@ -572,6 +646,10 @@ int plat_console_getchar(void)
     {
         uint32_t c = *reg(USJ_BASE + USJ_EP1) & 0xFFu;
 
+        if (c == 0x1Cu) {                   /* Ctrl-\: rescue the console */
+            usj_rescue_start();
+            return -1;
+        }
         if (c == 0xC0u && g_usj_dtr_low_seen &&
             (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
             usj_enter_download();
@@ -825,6 +903,9 @@ void plat_timer_tick(void)
     mtimecmp_write(now + tick_reload);
     g_tick_arm = (uint32_t)(*reg(mtimecmp_addr()) - (uint32_t)now);
     mbox_update();
+    /* A pending console rescue is the one peripheral access this handler
+     * makes; it is a branch when no rescue is in progress. */
+    usj_rescue_poll();
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry

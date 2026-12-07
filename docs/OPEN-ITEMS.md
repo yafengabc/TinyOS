@@ -3628,3 +3628,35 @@ bootloader 里清的）。脚本里清位之后再关串口，ROM 下载模式�
 的位置不同（C3/C6 在 `RTC_CNTL_OPTION1`，P4 在 `LP_SYS+0x08` bit2），
 系统复位寄存器也不同。检测逻辑（DTR 下降 + 5 s 内 0xC0）可以直接复用，
 只要把“置位 + 复位”做成板级的一个函数。
+
+
+### 2026-12-07（续）：控制台救援——设备无法自检，宿主发 0x1C
+
+停顿状态在设备侧不可判：主机在发 IN token（`INT_RAW` bit8
+`IN_TOKEN_REC_IN_EP1`）、`SERIAL_IN_EMPTY` 也是置位，USJ 寄存器与健康时
+逐字相同；主机 ACK 了被丢弃的数据（DATA toggle 失步），所以“是否真的
+送达”设备看不到。检测只能由宿主做。
+
+恢复：宿主发 `0x1C`（Ctrl-\，OUT 通道一直是好的）。内核等 DTR 变低
+（宿主先关端口，最多 3 s），100 ms 后用 `PAD_PULL_OVERRIDE` 拉低 D+ 50 ms
+再恢复，重新枚举；同时重新置 `USB_UART_CHIP_RST_DIS`、清掉旧连接的 TX
+包。内核和任务不动。
+
+实测（健康控制台）：u1 383.453 → 0x1C → u2 393.619，`rescue 1`，串口
+约 8 s 回来，芯片没有复位。
+
+**Windows 限制**：从*停顿*状态触发时，设备能重新枚举（`INT_RAW` 的
+BUS_RESET + GET/SET_LINE_CODE 都能看到），但 usbser 会卡住（写超时）；
+重开端口没用，要重启“USB 串行设备 (COM9)”（设备管理器或
+`pnputil /restart-device`，管理员）。重启设备本身不复位芯片（实测
+uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
+`scripts/esp32p4/rescue.py`。
+
+### 2026-12-07（观察）：flash 复位后的启动时钟是 0.5x
+
+`/proc/uptime` 在最近几次 flash 后的启动里以 0.5x 走（10.3 s 墙钟只加
+5.15 s），`tick_dt` 仍是 320250，说明 mtime 在 ~160 MHz 而代码按 320 MHz
+算；`HP_SYS_CLKRST.CPU_SRC_FREQ0`（`0x500E60DC`）读回 `0x640`（200 MHz）。
+这和本次救援改动无关，是 flash 的 `SYS_SW_RST` 启动路径上的时钟交接
+问题，单独跟踪；此前卡片上的 1x 读数是 POR 启动。救援的 uptime 连续性
+结论不受影响（比较的是同一个时钟）。
