@@ -48,6 +48,9 @@ typedef unsigned int u32;
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
+#define USJ_CHIP_RST    0x4Cu
+#define USJ_CHIP_RST_DIS (1u << 2)
+#define USJ_CFG_UPDATE  0x60u
 
 #define TIMG0_BASE        0x500C2000u
 #define TIMG_WDTCONFIG0   0x48u
@@ -946,6 +949,20 @@ void plat_board_early(void)
     wdt_flashboot_off();
     usj_pad_on();
     usj_unwedge();
+
+    /* CDC-ACM chip-reset control (USJ + 0x4c, bit2).  It is enabled by
+     * default on this part: a DTR/RTS transition on the USB serial channel
+     * resets the whole chip (rst:0x17 CHIP_USB_UART_RESET), so closing a
+     * terminal reboots the board and drops every task.  A console must not
+     * own the machine's power state.
+     *
+     * The control registers live in the APB clock domain; the 48 MHz USB
+     * domain keeps its own copy until CONFIG_UPDATE (USJ + 0x60) is written.
+     * Setting bit2 alone reads back as 1 over APB and changes nothing: that
+     * is why the first attempt still reset.  Commit the value, otherwise the
+     * reset detector never sees it. */
+    *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+    *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
 
     /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and routes
      * them through INTMTX/CLIC.  There is no ack handler for them here, so

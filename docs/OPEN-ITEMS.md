@@ -3560,3 +3560,29 @@ C）带着 DTR/RTS 仍为高电平直接 close（PuTTY 的行为）
 刚重启的 shell（会话丢失）；而不复位的重开（例如先 RTS 后 DTR）并不会恢复
 IN 端点的假死，因为没有复位也没有 USB 重新枚举。之前文档里写的
 “Opening or closing COM9 resets the chip” 应看作“closing with DTR/RTS asserted resets”。
+
+
+### 2026-12-07（根因与修复）：关终端复位是 CDC-ACM 芯片复位，且必须 CONFIG_UPDATE
+
+- 寄存器：`USB_SERIAL_JTAG_CHIP_RST_REG`（USJ+0x4c）。bit2
+  `USB_UART_CHIP_RST_DIS` 默认 0，即允许 CDC-ACM 的 DTR/RTS 复位整芯片
+  （`rst:0x17 CHIP_USB_UART_RESET`）；bit0/bit1 是两条线“检测到复位”的记录。
+- 第一次只写 bit2：APB 读回 `0x4`（位确实置上了），可 DTR 脉冲仍然复位。
+  原因是这些控制寄存器在 APB 时钟域，48 MHz 的 USB 域有自己的副本，必须
+  再写 `USB_SERIAL_JTAG_CONFIG_UPDATE_REG`（USJ+0x60 的 bit0）才会提交。
+- OpenOCD 实测（同一块板、同一个固件）：`0x4c=0x4`、`0x60=1` 之后，
+  `DTR` 拉低不再复位；随后 uptime 3.69 s → 带 DTR/RTS 关闭 → 重开
+  6.76 s，连续、不复位。
+- 已经落到 `plat_board_early`：置 bit2 后立即 `CONFIG_UPDATE=1`。
+  这条路径关闭的是 USB 串口通道；调试器/JTAG 不受影响。
+- **副作用：esptool 的自动复位失效。** `esptool write-flash` 直接报
+  `Invalid head of packet (0x08)`（它等不到 ROM）。替代烧写路径：
+  `FORCE_DOWNLOAD_BOOT`（LP_SYS `0x50110008` bit2）+ `SYS_SW_RST`
+  （bit1）进 ROM 下载模式，`esptool --before no-reset` 写镜像，然后清
+  bit2、清 `USB_UART_CHIP_RST_DIS` 并提交，再用一次“正常启动”脉冲
+  （打开再关闭串口）。脚本：`scripts/esp32p4/flash.py`。
+- **坑：`FORCE_DOWNLOAD_BOOT` 在 always-on 域，跨芯片复位仍然是 1。**
+  实测 `esptool --after hard-reset` 之后芯片仍在 stub 里；必须先清 bit2，
+  否则下一次复位又进下载模式。
+- C3（COM4）关终端不复位：用户实测；差异就在 P4 这条默认开启的
+  DTR/RTS 到芯片复位路径上。P4 侧的行为与寄存器描述一致。

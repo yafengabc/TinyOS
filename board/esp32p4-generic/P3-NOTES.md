@@ -9,12 +9,18 @@ programs (ls/cat/help/sleep) run in real U-mode.
 
 ```
 go run ./cmd/tos build -target esp32p4-generic
-esptool --port COM9 --before default-reset --after hard-reset write-flash \
-  0x2000 build/tinyos-esp32p4-generic.bin
-esptool --port COM9 --before default-reset --after no-reset write-flash \
-  0x80000 build/tinyos-ramdisk-esp32p4-generic.bin
+python scripts/esp32p4/flash.py -p COM9 --target esp32p4-generic
 python board/esp32p4-generic/probe/read.py COM9 5
 ```
+
+**Do not use `esptool write-flash` directly.**  The kernel disables the
+USB-Serial/JTAG chip reset at boot (a terminal close must not reboot the
+board), and esptool's automatic reset uses the same DTR/RTS pulse, so plain
+esptool stops at `Invalid head of packet`.  `scripts/esp32p4/flash.py` enters
+the ROM download mode through `FORCE_DOWNLOAD_BOOT` over OpenOCD instead and
+returns the chip to the application afterwards.  Pass `--fs` to rewrite the
+filesystem image at 0x80000 as well (that replaces whatever the board has
+stored).  See `docs/PORT-ESP32P4-2026-12-05.md` §7.
 
 ```
 p4 timer: mtime=... reload=200000 clic7=1fc00100

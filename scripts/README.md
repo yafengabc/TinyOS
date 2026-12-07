@@ -8,10 +8,14 @@ The emulator / QEMU test harness lives in `cmd/tostest` (Go), not here:
     tostest emutest  full functional pass on RV32EMU-C (was scripts/esp-c3/emutest.py)
     tostest bench    guest bench timing on RV32EMU-C / QEMU (was scripts/bench.py + benchtime.py)
 
-Only `esp-c3/` remains here: **real-hardware** bring-up and acceptance for the
-ESP32-C3 board.  It stays in Python (plus the small probe shells in the same
-directory) on purpose — esptool and pyserial are the ESP ecosystem standard,
-the chip can only be flashed through esptool's download-mode protocol, and
-there is no Go equivalent worth depending on.
+Only `esp-c3/` and `esp32p4/` remain here: **real-hardware** bring-up and
+acceptance for the ESP32-C3 and ESP32-P4 boards.  They stay in Python (plus
+the small probe shells in the same directory) on purpose — esptool and
+pyserial are the ESP ecosystem standard, the chips can only be flashed through
+the download-mode protocol, and there is no Go equivalent worth depending on.
+`esp32p4/flash.py` is the P4 flash path: the kernel disables the USB-Serial/
+JTAG chip reset so that closing a terminal cannot reboot the board, which also
+defeats esptool's DTR/RTS reset, so the script enters the ROM download mode
+through `FORCE_DOWNLOAD_BOOT` over OpenOCD instead.
 Everything a porter needs for build and CI is Go + a C toolchain; the board
 scripts are the one documented exception (see README.md "环境准备").
