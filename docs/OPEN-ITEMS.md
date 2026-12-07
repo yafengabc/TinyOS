@@ -3710,3 +3710,19 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
   这行仍可能被截断（控制台按字节成包、主机读得慢），但复位本身以
   `rst:0x3` 和新的 uptime 为准；重启后 `cat /proc/uptime`、
   `/proc/cpuinfo`（400 MHz）都正常。
+
+
+### 2026-12-07（accept.py）：P4 验收脚本，24/24 + 3 项 NOT RUN
+
+- 新增 `scripts/esp32p4/accept.py`（从 C3 套件移植）：复位走 `reboot`
+  （主机侧没有 DTR 复位），覆盖 boot/FS/exec/source/^C/reboot 持久化/
+  `prot null`/`crash` 等 24 项。
+- 3 项 **NOT RUN**：`prot rodata/heap/stack`。`plat_board_task_protect()`
+  还是 bring-up 的桩（整个用户区一条 RWX TOR）。P4 的 PMP 粒度是 G=5
+  （128 B），loader 又按实际大小紧排段，32 B 的 .rodata 拿不到独立的
+  R-only 区间；需要把段按 128 B 对齐，或者改用 NAPOT。
+- 从 C3 套件里去掉的：`piperace`/`smp -s`（IN 端点假死，§40）、
+  LED/key/ADC/SPI/I2C/PWM（板级设备表未做）、csc/rvm/rcc（这个 target
+  不构建脚本工具链）。
+- 实测：`python scripts/esp32p4/accept.py -p COM9` → **24/24 passed**，
+  3 项 NOT RUN。
