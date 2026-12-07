@@ -734,8 +734,13 @@ static void p4_cpu_to_320(void)
     c2 = (c2 & ~(0xFFu << 16)) | (1u << 16);       /* apb divider 2 */
     *reg(HP_SYS_CLKRST_BASE + 0x0Cu) = c2;
     c0 = (c0 & ~(0xFFu << 5)) | (0u << 5);         /* cpu divider 1 */
-    c0 |= (1u << 4);                               /* apply dividers */
     *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0;
+    /* The dividers only reach the clock tree when reg_soc_clk_div_update
+     * (bit4) is pulsed *after* they are visible.  Writing the pulse in the
+     * same store as the divider change leaves the old divider in effect:
+     * after a SYS_SW_RST boot the field already read 0 while the core stayed
+     * at 160 MHz (CPLL/2), so uptime ran at 0.5x.  Two stores fix it. */
+    *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0 | (1u << 4);
 }
 
 /* Read bandwidth over a working set larger than the L1 D-cache (64 KiB)
