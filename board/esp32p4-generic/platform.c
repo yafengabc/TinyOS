@@ -1215,8 +1215,20 @@ void plat_shutdown(void)
         ;
 }
 
+/* A real reboot: pulse SYS_SW_RST in the always-on system control register.
+ * The ROM then boots the image again.  Wait for the console ring to drain
+ * first (bounded): "reboot: resetting the machine" is only useful if the
+ * host sees it, and the reset tears the USB side down. */
 void plat_reboot(void)
 {
+    uint64_t t0;
+
+    usj_flush();
+    t0 = mtime_read();
+    while ((uint32_t)(mtime_read() - t0) < 200u * (P4_TIMER_HZ / 1000u))
+        ;
+    *reg(LP_SYS_SYS_CTRL) =
+            (*reg(LP_SYS_SYS_CTRL) & ~LP_SYS_SW_RST) | LP_SYS_SW_RST;
     for (;;)
         ;
 }

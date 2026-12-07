@@ -3699,3 +3699,14 @@ uptime 连续）。健康状态下 0x1C 的重新枚举是干净的。工具：
 - 风险：模拟写失败会挂死，需要拔插；这次一次成功。`OR_LOCK` 在写完瞬间
   读到 0，但 mtime 已经按 400 跑，说明锁位不是可靠的判据，频率以 mtime
   实测为准。
+
+
+### 2026-12-07（reboot）：P4 的 `reboot` 真正复位
+
+- `plat_reboot()` 原来是 `for(;;)`，`reboot` 命令会挂住。现在写
+  `LP_SYS+0x08` 的 `SYS_SW_RST`（bit1），ROM 重新引导
+  （`rst:0x3 (SW_SYS_RESET)`），uptime 归零、文件系统保留。
+- 复位前最多等 200 ms，让控制台把 "reboot: resetting..." 推出去。实测
+  这行仍可能被截断（控制台按字节成包、主机读得慢），但复位本身以
+  `rst:0x3` 和新的 uptime 为准；重启后 `cat /proc/uptime`、
+  `/proc/cpuinfo`（400 MHz）都正常。
