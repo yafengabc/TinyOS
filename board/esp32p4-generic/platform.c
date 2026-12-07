@@ -224,6 +224,76 @@ static void mbox_update(void)
 #define CLINT_MTIMECMP   0x20004000u
 #define CLINT_MTIME      0x2000BFF8u
 
+/* SYSTIMER (0x500E2000).  The machine timer has been the one peripheral
+ * that keeps stopping on this part (§39/§40 and the piperace stall), and its
+ * interrupt rides the CLIC machine-timer path.  The system timer is a plain
+ * peripheral on XTAL with its own compare/interrupt registers, which is what
+ * IDF itself uses on the P4; the tick moves here and mtime stays only as a
+ * timebase for delays and diagnostics.  Unit0 is the 52-bit up counter,
+ * TARGET0/TARGET1 are the two comparators (one per HP hart). */
+#define SYST_BASE        0x500E2000u
+#define SYST_CONF        (SYST_BASE + 0x00u)
+#define SYST_UNIT0_OP    (SYST_BASE + 0x04u)
+#define SYST_TARGET0_HI  (SYST_BASE + 0x1Cu)
+#define SYST_TARGET0_LO  (SYST_BASE + 0x20u)
+#define SYST_TARGET1_HI  (SYST_BASE + 0x24u)
+#define SYST_TARGET1_LO  (SYST_BASE + 0x28u)
+#define SYST_UNIT0_HI    (SYST_BASE + 0x40u)
+#define SYST_UNIT0_LO    (SYST_BASE + 0x44u)
+#define SYST_INT_ENA     (SYST_BASE + 0x64u)
+#define SYST_INT_RAW     (SYST_BASE + 0x68u)
+#define SYST_INT_CLR     (SYST_BASE + 0x6Cu)
+#define SYST_COMP0_LOAD  (SYST_BASE + 0x50u)
+#define SYST_COMP1_LOAD  (SYST_BASE + 0x54u)
+#define SYST_UNIT0_UPDATE (1u << 30)
+#define SYST_UNIT0_VALID  (1u << 29)
+#define SYST_CLK_EN      (1u << 31)
+#define SYST_UNIT0_EN    (1u << 30)
+#define SYST_TARGET1_EN  (1u << 23)
+#define SYST_TARGET0_EN  (1u << 24)
+#define SYST_SRC0        53u    /* ETS_SYSTIMER_TARGET0_INTR_SOURCE */
+#define SYST_SRC1        54u    /* ETS_SYSTIMER_TARGET1_INTR_SOURCE */
+/* The tick line.  Line 7 is the machine timer's own cause and an external
+ * source mapped there is not delivered on this CLIC, so the systimer gets a
+ * plain peripheral line instead; the trap handler treats it as the tick. */
+#define SYST_LINE        22u
+#define INTMTX_CORE1     (INTMTX_BASE + 0x800u)
+
+/* Systimer counts per tick and its measured clock.  0 until plat_timer_init
+ * has calibrated it. */
+static uint32_t syst_reload;
+static uint32_t syst_hz;
+
+/* The value registers are a snapshot, not a live read: write UPDATE and wait
+ * for VALUE_VALID, or they stay at their reset value (0).  The first version
+ * of this read polled the snapshot registers and measured a clock of 0 Hz. */
+static uint64_t syst_read64(void)
+{
+    uint32_t spin = 1000u;
+
+    *reg(SYST_UNIT0_OP) = SYST_UNIT0_UPDATE;
+    while ((*reg(SYST_UNIT0_OP) & SYST_UNIT0_VALID) == 0 && --spin)
+        ;
+    return ((uint64_t)(*reg(SYST_UNIT0_HI) & 0xFFFFFu) << 32) |
+           *reg(SYST_UNIT0_LO);
+}
+
+static void syst_target_write(int t, uint64_t v)
+{
+    uint32_t lo = (uint32_t)v;
+    uint32_t hi = (uint32_t)(v >> 32) & 0xFFFFFu;
+
+    if (t == 0) {
+        *reg(SYST_TARGET0_HI) = hi;
+        *reg(SYST_TARGET0_LO) = lo;
+        *reg(SYST_COMP0_LOAD) = 1u;     /* sync the comparator, or it never fires */
+    } else {
+        *reg(SYST_TARGET1_HI) = hi;
+        *reg(SYST_TARGET1_LO) = lo;
+        *reg(SYST_COMP1_LOAD) = 1u;
+    }
+}
+
 static uint64_t mtime_read(void);
 
 extern uint8_t __app_base[];        /* the user window (linker script)    */
@@ -270,7 +340,7 @@ volatile uint32_t g_sync_wb_max, g_sync_inv_max;
 
 static uint32_t clic7_read(void)
 {
-    return *reg(CLIC_LINE(CLIC_TIMER_LINE));
+    return *reg(CLIC_LINE(SYST_LINE));
 }
 
 void plat_note_trap(uint32_t cause, uint32_t mepc)
@@ -700,16 +770,6 @@ static u32 mtimecmp_addr(void)
     return CLINT_MTIMECMP;
 }
 
-static void mtimecmp_write(uint64_t v)
-{
-    volatile u32 *cmp = reg(mtimecmp_addr());
-
-    /* Park the high word at all ones first so the comparator cannot fire on
-     * a half-updated value. */
-    cmp[1] = 0xFFFFFFFFu;
-    cmp[0] = (u32)v;
-    cmp[1] = (u32)(v >> 32);
-}
 
 #define HP_SYS_CLKRST_BASE 0x500E6000u
 
@@ -835,7 +895,41 @@ void plat_timer_init(uint32_t hz)
     tick_count = 0;
     g_tick_dt_max = 0;
     g_tick_last = mtime_read();
-    mtimecmp_write(g_tick_last + tick_reload);
+
+    /* Start the system timer on XTAL and measure its clock against mtime
+     * (400 MHz per P4_TIMER_HZ): 1 ms of mtime is 400000 counts, and the
+     * systimer delta over the same window gives its real rate without
+     * hard-coding a value this port has no way to verify. */
+    *reg(SYST_CONF) |= SYST_CLK_EN | SYST_UNIT0_EN | SYST_TARGET0_EN;
+    {
+        uint64_t m0 = mtime_read();
+        uint32_t s0 = (uint32_t)syst_read64();
+        uint64_t m1;
+
+        do {
+            m1 = mtime_read();
+        } while ((uint32_t)(m1 - m0) < 400000u);
+        syst_hz = ((uint32_t)syst_read64() - s0) * 1000u;
+    }
+    if (syst_hz < 100000u)
+        syst_hz = 16000000u;        /* clock gate stayed shut: common rate */
+    syst_reload = syst_hz / tick_hz;
+    if (!syst_reload)
+        syst_reload = 1u;
+
+    *reg(SYST_INT_CLR) = 0x7u;
+    *reg(SYST_INT_ENA) = 1u;        /* target0 */
+    syst_target_write(0, syst_read64() + syst_reload);
+
+    /* The machine timer stays off.  Its MTIP is a second source of the same
+     * cause 7, so leaving it armed would double-tick, and it is the thing
+     * that keeps stopping after a ROM call.  mtime remains the timebase. */
+    {
+        volatile u32 *cmp = reg(mtimecmp_addr());
+
+        cmp[1] = 0xFFFFFFFFu;
+        cmp[0] = 0xFFFFFFFFu;
+    }
 
     /* No `mie` write: on this core mie reads constant 0 and writes do not
      * stick, so a read-modify-write would hand a fake old value back.  The
@@ -846,6 +940,11 @@ void plat_timer_init(uint32_t hz)
      * ip | ie<<8 | attr<<16 | ctl<<24. */
     __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
     *reg(CLIC_BASE + 0x1000u + 4u * 7u) = 0x01C00100u;
+
+    /* Systimer target0 is what now raises the tick line (the machine timer
+     * above does not).  Source 53 -> SYST_LINE. */
+    *reg(INTMTX_BASE + 4u * SYST_SRC0) = SYST_LINE;
+    *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
 
     /* USB-Serial/JTAG: source 22 -> CPU line 21, enabled like the timer.
      * RX and the IN_EMPTY drain both run from this line; the generic
@@ -867,9 +966,10 @@ void plat_timer_init(uint32_t hz)
     kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
             (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
             (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
-    kprintf("p4 timer: mtime=%u reload=%u clic7=%08x\n",
+    kprintf("p4 timer: mtime=%u reload=%u syst=%u Hz/%u clic7=%08x\n",
             (unsigned)mtime_read(), (unsigned)tick_reload,
-            (unsigned)*reg(CLIC_LINE(CLIC_TIMER_LINE)));
+            (unsigned)syst_hz, (unsigned)syst_reload,
+            (unsigned)*reg(CLIC_LINE(SYST_LINE)));
     /* What the ROM left for core 1, sampled before cpu_init kicks it: the
      * boot register is in the always-on domain, so a value from the previous
      * boot can survive a chip reset and send the hart into a half-loaded
@@ -886,16 +986,27 @@ void plat_timer_init(uint32_t hz)
     plat_irq_enable();
 }
 
-/* Called on a secondary hart after it has joined.  The machine-timer
- * comparator and the CLIC line words are both core-local, so this hart just
- * arms the same addresses hart 0 uses; there is no per-hart offset. */
+/* Called on a secondary hart after it has joined.  Each hart has its own
+ * systimer target (target0 for hart 0, target1 for hart 1) and its own
+ * interrupt matrix, so both raise line 7 on the hart that owns them. */
 void plat_timer_start_cpu(void)
 {
+    uint32_t h = (uint32_t)plat_cpu_id() & 1u;
+    uint32_t mtx = h ? INTMTX_CORE1 : INTMTX_BASE;
+
     if (!tick_reload)
         return;
     __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
-    *reg(CLIC_LINE(CLIC_TIMER_LINE)) = 0x01C00100u;
-    mtimecmp_write(mtime_read() + tick_reload);
+    *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
+    if (h) {
+        *reg(SYST_CONF) |= SYST_TARGET1_EN;
+        *reg(SYST_INT_CLR) = 2u;
+        *reg(SYST_INT_ENA) |= 2u;
+        *reg(mtx + 4u * SYST_SRC1) = SYST_LINE;
+        syst_target_write(1, syst_read64() + syst_reload);
+    } else {
+        syst_target_write(0, syst_read64() + syst_reload);
+    }
 }
 
 void plat_timer_tick(void)
@@ -909,13 +1020,14 @@ void plat_timer_tick(void)
     __asm__ volatile("csrr %0, mcause" : "=r"(cause));
     g_p4_hart_ticks[h] = g_p4_hart_ticks[h] + 1u;
     g_p4_hart_mpil[h] = (cause >> 16) & 0xFFu;
-    g_p4_hart_clic[h] = *reg(CLIC_LINE(CLIC_TIMER_LINE));
+    g_p4_hart_clic[h] = *reg(CLIC_LINE(SYST_LINE));
 
     if (h != 0u) {
-        /* Secondary hart: re-arm its own (core-local) comparator and leave.
-         * The wall clock and the tick counters belong to hart 0; this
-         * handler exists to preempt whatever this hart is running. */
-        mtimecmp_write(mtime_read() + tick_reload);
+        /* Secondary hart: re-arm its own systimer target and leave.  The
+         * wall clock and the tick counters belong to hart 0; this handler
+         * exists to preempt whatever this hart is running. */
+        syst_target_write(1, syst_read64() + syst_reload);
+        *reg(SYST_INT_CLR) = 2u;
         return;
     }
 
@@ -950,8 +1062,9 @@ void plat_timer_tick(void)
      * this handler was the one change that correlated with the clock
      * stopping (§40) and has no place in a timer handler anyway: the byte
      * path flushes itself. */
-    mtimecmp_write(now + tick_reload);
-    g_tick_arm = (uint32_t)(*reg(mtimecmp_addr()) - (uint32_t)now);
+    syst_target_write(0, syst_read64() + syst_reload);
+    *reg(SYST_INT_CLR) = 1u;
+    g_tick_arm = syst_reload;
     mbox_update();
     /* A pending console rescue is the one peripheral access this handler
      * makes; it is a branch when no rescue is in progress. */
@@ -972,14 +1085,20 @@ static void p4_timer_reready(void)
      * there is a tick storm, so leave the timer alone until it exists. */
     if (!tick_reload)
         return;
-    /* Re-arm the source as well as the comparator.  §38 recorded the tick
-     * stopping after an exec and only the comparator was being restored; the
-     * line word is idempotent, so writing it costs one store per re-arm.
-     * (Whether that was ever the whole story is open: see §40 - the "tick
-     * frozen at 0.4 s" readings were uptime right after a reset, not a
-     * stopped clock.) */
-    *reg(CLIC_LINE(CLIC_TIMER_LINE)) = 0x01C00100u;
-    mtimecmp_write(mtime_read() + tick_reload);
+    /* Re-arm the sources as well as the compare.  Every ROM flash/cache entry
+     * point runs with interrupts masked and can leave the CLIC line words
+     * cleared; the systimer target lives in the peripheral domain and normally
+     * survives, but re-arming it costs one compare write and makes the
+     * recovery unconditional. */
+    *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
+    *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
+    if (plat_cpu_id() & 1u) {
+        syst_target_write(1, syst_read64() + syst_reload);
+        *reg(SYST_INT_CLR) = 2u;
+    } else {
+        syst_target_write(0, syst_read64() + syst_reload);
+        *reg(SYST_INT_CLR) = 1u;
+    }
 }
 
 
@@ -1047,7 +1166,7 @@ int plat_start_cpu(int id)
     return 1;
 }
 
-int plat_irq_is_tick(uint32_t line) { return line == 7u; }
+int plat_irq_is_tick(uint32_t line) { return line == SYST_LINE; }
 
 int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
 

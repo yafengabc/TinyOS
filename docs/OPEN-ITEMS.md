@@ -3873,3 +3873,36 @@ SYSTIMER 计数）来判定。
    现成的 mtime/mtimecmp/CLIC 采样数组），先确定 tick 到底停在哪一步。
 
 在此之前，`piperace` 仍不进验收；现场恢复用 JTAG `reset` + `resume`。
+
+
+### 2026-12-08（tick 换到 SYSTIMER）：时间基准不再依赖 machine timer
+
+- 背景：machine timer（CLINT/mtime）在 §39/§40 和 `piperace 3 1` 的停顿里
+  反复停止，`mtimecmp` 的各种重武装都没救回来。P4 上 IDF 用的是
+  **SYSTIMER**（XTAL 时钟、独立比较器和中断），本轮把 tick 换过去。
+- 实现（`board/esp32p4-generic/platform.c`）：
+  - `SYST_BASE=0x500E2000`，unit0 52 位计数；target0/1 两个比较器；
+    `SYST_CONF` 打开 CLK_EN/UNIT0/TARGET0。
+  - 两个必须的硬件细节：`UNIT0_VALUE` 是**快照**，读之前要写
+    `UNIT0_OP.UPDATE`(bit30) 并等 `VALUE_VALID`(bit29)，否则永远读 0；
+    写完 target 必须写 `COMP0_LOAD`/`COMP1_LOAD`，否则比较器永不触发。
+  - 时钟不写死：用 mtime（400 MHz，1 ms = 400000）校准 1 ms 内的
+    systimer 增量，实测 **40 MHz**，`tick_reload = hz/1000 = 40000`。
+  - 中断源：target0=源 53、target1=源 54；映射到 **line 22**（外部源映射
+    到 line 7 在本 CLIC 上不投递），`plat_irq_is_tick()` 认 22。
+  - SMP：hart0 用 target0/源 53，hart1 用 target1/源 54 + core1 的 INTMTX
+    （`0x500D6800`）。
+  - 停掉 machine timer：`mtimecmp` 写成全 1，避免同一个 cause 7 双源。
+  - `p4_timer_reready()` 改成重写 line 22 + USB line 21 + 重装 target；
+    mtime 只留作延时/诊断的时间基准。
+- 实测（P4，COM9）：
+  - `sleep 1000` = **1.021 s** 墙钟（旧 machine timer 也准，但会停）。
+  - `accept.py` **34/34**，单核与 SMP 镜像都过；`smp` 两 worker 各
+    ~53k blocks/800 ms；`reboot` 后 core1 正常。
+- `piperace 3 1` **仍然停顿**，但现在能定性：停顿后 SYSTIMER 的
+  `INT_RAW` 对应位是 **1（pending）**，hart 在 idle、`mstatus.MIE=1`，
+  却再也不进陷阱。也就是说**定时源和计数都正常，丢的是 CLIC 的投递**。
+  在 idle 里重写 line（`plat_flash_park_poll`）无效、只失效 ICACHE_0
+  也无效，两者已回退。
+- 下一步：查 CLIC 的 line 使能在 exec 负载下为什么丢失/不投递（与
+  ROM cache/flash 路径相关），而不是继续换定时源。
