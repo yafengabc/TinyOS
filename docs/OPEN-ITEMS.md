@@ -3906,3 +3906,38 @@ SYSTIMER 计数）来判定。
   也无效，两者已回退。
 - 下一步：查 CLIC 的 line 使能在 exec 负载下为什么丢失/不投递（与
   ROM cache/flash 路径相关），而不是继续换定时源。
+
+
+### 2026-12-08（CLIC 排查，续）：阈值正常、CPU 看不到 pending、tick 并非总是死的
+
+这一轮把 `piperace 3 1` 停顿继续往下拆，结论和新的证据：
+
+- **mintthresh=15 是正常值**，不是停顿的原因：健康时内核自己的 tick handler
+  读到的就是 15（曾经怀疑是 ROM 抬高了阈值）。写 `csrw 0x347,0` 后样本仍
+  是 15（写不生效或被立刻恢复），相关改动已回退。
+- 在 idle 循环里临时做采样（并临时去掉 `wfi` 让它连续跑）：
+  - 停顿后内核读到的 line word = `0x1fc00100`（ie=1，ip=0）；
+  - 内核读到的 `SYSTIMER INT_RAW` = **0**，而 JTAG 读同一地址 = **1**，
+    且 target（`0x05A6A801`）早已在 counter（`0x33F1…`）之后；
+  - 用“raw=1 时把 `0xDEAD0001` 写进 TARGET0_LO”的探针验证：idle 里从未
+    触发——CPU 侧确实一直没看到 pending。
+  - 也就是说 pending 在硬件侧存在，但 CPU 的 MMIO 视图看不到/收不到；这
+    可能是该外设窗口的 cache/PMA 属性，或 CLIC 的输入没有反映到 CPU。
+- 另一次停顿的 PC 落在 `plat_console_tx_room`（tick 的 echo 路径）且
+  `mstatus.MIE=0`，说明**tick 并非每次都被停掉**；有一类停顿是 tick 还在
+  跑、死的是 USB 那条线（控制台）。之前“tick 全死”的判断不能一概而论。
+- 以下都试过、都无效，已回退：line word 读-改-写保留 ip、line 改电平触发
+  （attr 0x80）、idle 里重写 line、只失效 ICACHE_0、清 mintthresh、
+  machine timer 与 SYSTIMER 互换。
+- 共同点：某个 pending 源没有被投递到 CPU（CLIC 或其 MMIO 视图），USB 线
+  和控制台随之一起停。继续追这条硬件路径的收益在变低。
+
+下一步（不依赖这条投递）：
+
+1. **控制台 TX 改为 tick 里轮询**：SYSTIMER handler 里调用 `usj_tx_drain()`，
+   USB line 死了也能把 TX 环排空（旧 machine timer 时代不敢在 tick 里碰
+   fifo，SYSTIMER 没有这个问题）。
+2. **轮询兜底 tick**：在 idle 和 trap 边界检查 SYSTIMER target 是否已过，
+   过了就手工跑一次 tick 记账（`tick_count`、`process_tick`）。这样即使
+   CLIC 投递丢失，时间、sleep 唤醒和控制台仍然活着，丢失的只是抢占延迟。
+3. 之后再回头查 cache/PMA 对该外设窗口的属性（为什么 CPU 读 raw 是 0）。
