@@ -1058,10 +1058,16 @@ void plat_timer_tick(void)
      * shared counter is a wall clock: incrementing it on both harts makes
      * time run at 2x.  Only the boot CPU counts, as on qemu-virt. */
     tick_count += periods;
-    /* Nothing else here touches a peripheral.  Draining the USB fifo from
-     * this handler was the one change that correlated with the clock
-     * stopping (§40) and has no place in a timer handler anyway: the byte
-     * path flushes itself. */
+    /* The USB IN_EMPTY interrupt normally pushes the TX ring into the fifo.
+     * When that line stops being delivered the ring fills and the console
+     * goes silent while the machine is fine; the idle hook only helps when
+     * every task is blocked, so a long-running task would keep it starved.
+     * The timer tick preempts whatever is running, so draining one packet
+     * here keeps the console moving in that case too.  The old warning about
+     * this (OPEN-ITEMS 40) was for the machine timer, where the drain
+     * correlated with the clock stopping; the systimer is a plain peripheral
+     * on XTAL and is unaffected (measured: sleep 1000 stays at 1.065 s). */
+    usj_tx_drain();
     syst_target_write(0, syst_read64() + syst_reload);
     *reg(SYST_INT_CLR) = 1u;
     g_tick_arm = syst_reload;
