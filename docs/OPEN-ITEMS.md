@@ -3971,3 +3971,23 @@ SYSTIMER 计数）来判定。
   本身打印 `SMOKE TEST OK`，失败在“命令没回提示符/free 报告解析”。把
   本改动 stash 掉、用基线重跑 rv32 soak，结果**完全相同**，与本改动无关，
   按规则记在这里而不是隐藏。
+
+
+### 2026-12-08（USJ 端点卡死）：寄存器级复位全部无效，只能重枚举
+
+在 `piperace 3 1` 的停顿状态下（`EP1_CONF=0`、`SERIAL_IN_EP_DATA_FREE=0`、
+`IN_EP1_STATE=2`），用 JTAG 逐个试了设备侧的复位/电源位，**全部无效**：
+
+- `MEM_CONF`：`USB_MEM_PD=1` 掉电、再 `USB_MEM_CLK_EN=1` 上电 ——
+  `EP1_CONF` 仍是 0；
+- `SER_AFIFO_CONFIG` 的 IN 异步 FIFO 复位（WR/RD，位 0/1）—— 仍是 0；
+- `INT_CLR` 全清 + `WR_DONE` —— 仍是 0（状态从 1 变成 2）；
+- 之前还试过：写一个字节再 `WR_DONE`、AFIFO 0xF、清 `INT_RAW` —— 均无效。
+
+结论：USJ 的 IN 端点状态机/data toggle 只能由 **USB 重枚举**（D+ 断开再
+恢复）或主机发 ClearFeature 复位；设备侧没有寄存器能解开。软件能做的只有
+重枚举，主机侧必须重开端口（Windows 有时还要重启 USB 串行设备或拔插）。
+最可靠的现场恢复仍是 JTAG `reset` + `resume`（或拔插）。
+
+这条与“CPU 看不到 pending”是同一层：USB 设备核在停顿后进入主机不再轮询
+的状态，设备侧无法自愈，只能重建连接。
