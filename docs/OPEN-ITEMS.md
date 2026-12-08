@@ -4009,3 +4009,18 @@ SYSTIMER 计数）来判定。
   板子**——它会用 JTAG 写镜像并 reset/resume。这次就是靠它把已提交镜像
   写回、板子恢复；随后 `accept.py` **34/34**。
 - 实验改动已回退，HEAD 仍是 `509214e`（SYSTIMER tick + tick 排 TX）。
+
+
+### 2026-12-08（TIMG0 周期模式复测）：仍然停顿，定时源不是决定因素
+
+- 按 C3 的写法（APB/div、周期模式：alarm=reload、`T0LOAD=1`、用 mtime
+  校准 reload）重做 TIMG0 T0：`sleep 1000` = 1.437 s（`/proc/uptime`
+  rate 0.80×），`piperace 3 1` **第一次就停顿**。
+- 之前未校准版（alarm=1000，~700 Hz）连过两次，现在看是**时序运气**：
+  周期模式同样会停，所以“换 TIMG0 就解决”不成立。
+- C3 的对照也要注意：C3 的验收控制台是 **UART0（CH343）**，它的
+  USB-Serial/JTAG 并没有被 piperace 覆盖；C3 用 TIMG0 且 piperace 通过，
+  只能说明 UART0 + TIMG0 的组合没问题，不能说明 USJ 没问题。
+- 已恢复 HEAD（`509214e`，SYSTIMER tick + tick 排 TX），实测 uptime
+  rate 0.99×。
+
