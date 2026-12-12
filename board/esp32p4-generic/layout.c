@@ -25,7 +25,9 @@
 
 /* Mirrors __kernel_base in kernel.ld (the image starts there); the linker
  * ASSERT fails the build if the kernel no longer fits below the ROM. */
-const uint32_t PLAT_KERNEL_BASE = 0x4FF98000;
+/* Kernel image base: 32 KiB below the old 0x4FF98000, so the image has
+ * headroom under the ROM stacks even for the SMP build with board drivers. */
+const uint32_t PLAT_KERNEL_BASE = 0x4FF90000;
 const uint32_t PLAT_RAM_BASE    = 0x4FF00000;
 const uint32_t PLAT_RAM_TOP     = 0x4FFBC000;
 
@@ -35,7 +37,7 @@ const uint32_t PLAT_RAM_TOP     = 0x4FFBC000;
 /* The task area ends at the kernel image: HIMEM puts the kernel at the top,
  * so [0x4FF00000, __kernel_base) is one contiguous span (576 KiB with the
  * L2 cache off). */
-const uint32_t PLAT_APP_MAX     = 0x4FF98000;
+const uint32_t PLAT_APP_MAX     = 0x4FF90000;
 const uint32_t PLAT_APP_GRAIN   = 0x00004000;   /* 16 KiB: multiple of the 8 KiB stack */
 
 /* P4 PMP supports exact ranges (TOR/NAPOT); the window base does not have
@@ -46,7 +48,7 @@ const uint32_t PLAT_STACK_BYTES = 8u * 1024u;
 const uint32_t PLAT_HEAP_GUARD  = 4u * 1024u;
 
 /* 16 KiB initial stack area, growing in 16 KiB steps.  PLAT_APP_MAX is
- * 16 KiB aligned (0x4FFBC000) as layout_check() requires. */
+ * 16 KiB aligned (0x4FF90000) as layout_check() requires. */
 const uint32_t PLAT_STACK_AREA = 16u * 1024u;
 
 /* littlefs geometry.  P3a boots with the filesystem linked into the image
