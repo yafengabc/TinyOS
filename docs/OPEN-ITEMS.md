@@ -4745,7 +4745,10 @@ escue 2，
 `drivers/serial/esp32c3` 已删除）。**未上板验证**，按笔记 §5 的清单复测后
 才算修复。
 
-## 48. P4 CPU 实际 40 MHz 的定位（2026-12-13，静态，待上板）
+## 48. P4 CPU 实际 40 MHz 的定位（2026-12-13）→ 320 MHz 已修复（2026-12-14）
+
+**状态：已修复**。0.9.0 的 P4 以 **320 MHz** 发布，下面保留定位过程与
+上板结论。
 
 `/proc/cpuinfo` 标 400 MHz，但 `coremark` 126、`smpbench` 887 ms、mtime 实测
 40 MHz。把历史卡片对了一下：12-06 的 `hp_clk_ctrl = 0x1ffffffd`（CPU 源 =
@@ -4760,3 +4763,88 @@ USB 复位，于是从 400 悄悄退回 40；12-07 的 400 MHz 证据是 POR 路
 fallback，`plat_cpu_hz()` 返回测量值；启动打印
 `p4 cpu: N MHz (mtime/systimer), hp=...`。完整分析、风险和验证清单见
 [`docs/P4-CPU-CLOCK-NOTES.md`](P4-CPU-CLOCK-NOTES.md)。
+
+**2026-12-14 上板结果**：写 `0x50111040` bit0 的镜像进入
+`rst:0x7 (HP_SYS_HP_WDT_RESET)` 循环，卡在 `load:` 之后——该位不能这样
+写（只读状态位，或需要 IDF 的切源序列），已从启动路径删除；保留测量后
+启动稳定：`p4 cpu: 40 MHz (mtime/systimer), hp=1ffffffc`，
+`/proc/cpuinfo` 报 40.000 MHz，`sleep 1000` = 1.21 s，`coremark` 127，
+`smpbench` single 977 ms / speedup 1.95x。**0.9.0 按 40 MHz 发布**（release
+note 写真实值）；CPLL 切源作为独立后续项，启动测量保证以后一眼可见。
+
+**2026-12-14 当天修复：320 MHz**。根因有三条，都在 IDF
+`rtc_clk_cpu_freq_set_config()` 的顺序里：
+
+1. `0x50111040` 就是 `LP_CLKRST.hp_clk_ctrl`（base + 0x40），bits[1:0] 是
+   源选择；读成 `0x1ffffffc/d` 只是因为同寄存器其它 enable 位默认 1。
+2. 切源前 CPLL 必须上电并完成自校准：`PMU_IMM_HP_CK_POWER` 的 tie-high
+   （XPD/​XPD_I2C/​GLOBAL_ICG）+ `ANA_PLL_CTRL0` 的 `cal_stop=0` → 写模拟
+   分频 → 等 `cal_end` → `cal_stop=1`。切到未锁定 PLL 就是 `rst:0x7`。
+3. 上变频时分频器按 APB → SYS → MEM → CPU 逐个写，每次脉冲
+   `reg_soc_clk_div_update` 并等自清。
+
+目标取 CPLL 的复位值 **320 MHz**（`div7_0=8`，`f = 40 × div7_0`；
+400 需要 `div7_0=10`）：CPU /1、MEM /2 = 160、SYS /1 = 160、APB /2 = 80。
+`cal_end` 查不到就不切源；切源前在常电域 `LP_SYS.lp_store0` 写标记，横幅
+输出后才清，所以一次失败只花一次复位、下次启动自动留在 XTAL 并打印
+`cpll: skipped`。
+
+上板：`p4 cpu: 320 MHz (mtime), 320 MHz (mcycle), hp=1ffffffd`，
+`/proc/cpuinfo` 320.000 MHz ×2，`sleep 1000` = 1.048 s，`smpbench` single
+108 ms（977 → 108），`accept.py` UART0/USJ 各 34/34。10 分钟 USJ soak 跑了
+1272 条命令，末尾 1 次 `smpbench` 卡住、`^C` 后恢复（无 trap/panic），
+按 §39/§40 的既有 exec/console 卡死对待并单独跟踪，不计为"0 失败"。详见
+[`docs/P4-CPU-CLOCK-NOTES.md`](P4-CPU-CLOCK-NOTES.md) §8 与
+`docs/acceptance/2026-12-14-p4-cpll-320-esp32p4smp-*.md`。400 MHz 仍是
+可选项（只改 `p4_cpll_cfg(10)`），不在 0.9.0 里做。
+
+## 49. P4 USJ：没人读端口时每 15 s 假重连一次（2026-12-14，已定位，未改）
+
+- **现象**：只接 UART0、没人打开/读取 COM35 时，主机每 ~15 s 响一次
+  "设备插拔"音（用户掐表确认 15 s）；15 s 内采样能看到 COM35 消失约
+  0.5 s 又回来，COM19 不动，系统不复位（UART0 上的 soak 全程正常）。
+- **原因**：`board/esp32p4-generic/platform.c` 的 tick 轮询里有一个 IN
+  端点看门狗——`!usj_free()` 持续 15 s 就把 `USJ_CONF0` 的 D+ 上拉临时
+  拉低 50 ms 再放开，让主机重新枚举（为 §40 的"IN 端点卡死、寄存器看着
+  正常"设计的自恢复）。没人打开 CDC 口时 IN 包永远没人取走，
+  `usj_free()` 一直是假，于是每 15 s 触发一次。代码注释里写明原来是
+  2 s，因为 soak 中间反复重连才放宽到 15 s。
+- **影响**：功能上是自恢复，不是死机；但"只接 UART0 的板子每 15 s 假
+  重连"是噪声，也可能让正在攒数据的主机看到端口消失（第一轮 USJ soak
+  的 Port error 是否与此有关，**未证实**）。
+- **候选改法（未实施）**：救援条件加一条"主机把 DTR 拉高"（只有真正
+  打开端口的主机才会拉），或只在 USJ 是当前活动控制台时救援。任何改法
+  都需要单独一次 accept：没人读 60 s 不重连 + 有人读时 USJ accept
+  34/34 + 断线救援仍然生效。
+- **不是 320 MHz 引入的**：这段代码自 `165d3e2` 起就在，本次只改了时钟。
+
+## 50. P4：`smpbench` 混合负载下会卡死（40 MHz 与 320 MHz 都有），2026-12-14
+
+**状态：既有问题，未修**。这条直接挡住 0.9.0 的 P4 T4 门槛，必须先定性再决定。
+
+- **现象**：混合 soak（`smpbench` + 64 KiB `dd` 写/读 + `rm` + `ls/free/ps/uptime`）
+  里，`smpbench` 偶尔在打印 `smpbench: 5000000 iterations per worker,
+  best of 2` 之后不再返回。多数情况 `^C` 还能打出 `[pid N] killed` 并回到
+  prompt（tty 回显正常 → 内核活着）；少数情况 `^C` 也无效、shell 不再响应。
+- **上板复现（同一晚，同一棵树）**：
+  - 320 MHz / UART0：第 63 轮 `dd if=/soak.bin` 卡住，`^C` 无效（shell 死）；
+    另一轮第 159 轮 `smpbench` 卡住，`^C` 恢复。
+  - 320 MHz / USJ：第 63 轮（约 500 条命令）`smpbench` 卡住，`^C` 恢复
+    （就是 10 分钟 soak 里的那一次）。
+  - **40 MHz 对照**（同一棵树，只把 CPU 源强制回 XTAL，实测 40 MHz）：
+    第 59 轮 `smpbench` 卡住，`^C` 恢复；随后在 200 轮纯 `dd` 之后再跑一次
+    `smpbench`，**第 1 次调用就卡死且 `^C` 无效**。
+- **排除项**：
+  - 200 轮 `dd of=` + `dd if=` + `rm`（12.5 MiB 写入/删除）在 40 MHz 下
+    0 次卡死，`free` 的 kernel heap 全程 2080 B、SRAM 770048 B 不变 →
+    不是 littlefs/GC/内存泄漏。
+  - `smpbench` 单独连跑 150 次（320 MHz、UART0）0 次卡死 →
+    不是"第 N 次必挂"，需要混合负载/时序。
+- **结论**：**既有问题**，40 MHz 就有，不在 320 MHz 改动的作用域内；症状上
+  属于 §39/§40 的 exec/pipe 家族，但这次有可重复的触发器。
+- **影响**：现在的 P4 T4 脚本（含 `smpbench`）过不了"10 分钟 0 失败"。
+  **不能把 `smpbench` 从 soak 里删掉来变绿**；要么修掉卡死，要么在发布卡里
+  显式记录"T4 含已知 smpbench 卡死"并由发布决定承担。
+- **下一步（未做）**：可恢复那几次说明内核还活着、只是某个任务卡住。建议
+  加一个诊断钩子：tick 侧发现 shell 5 s 没进展时，打印全部任务的
+  pc/state/wchan，再按 pc 定位；或者在 `exec`/pipe 路径加断言。

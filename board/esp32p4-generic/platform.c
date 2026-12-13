@@ -810,14 +810,12 @@ int plat_console_set_baud(uint32_t baud)
 
 void plat_console_irq_enable(void) { }
 
-/* mtime rate.  It is clocked from the CPU domain (the B-5a probe measured
- * mtime and mcycle 1:1 at the 200 MHz handoff, and a 40000-count CLINT
- * reload timed at ~1.1 s here), so this is CPU/10 = 40 MHz after
- * p4_cpu_to_400(): a fixed 400 M assumption made the systimer calibration
- * 10x high and the tick 10x slow.  The tick itself is the SYSTIMER (XTAL),
- * so this constant only serves the mtime timebase and diagnostics.  TIMG0
- * never counted on this chip (its gates and reset read back as programmed,
- * but T0 stayed 0), which is why the tick never used it. */
+/* mtime rate.  mtime is 1:1 with mcycle on this part (the B-5a probe and the
+ * mtime/mcycle pair printed at boot), so this is the CPU clock: 40 MHz on
+ * XTAL, 320 MHz after p4_cpu_to_cpll().  The tick itself is the SYSTIMER
+ * (XTAL), so this constant only serves the mtime timebase and diagnostics.
+ * TIMG0 never counted on this chip (its gates and reset read back as
+ * programmed, but T0 stayed 0), which is why the tick never used it. */
 #define P4_TIMER_HZ      40000000u
 
 /* The measured mtime rate: P4_TIMER_HZ is only the fallback for a boot where
@@ -838,6 +836,16 @@ static uint64_t mtime_read(void)
     return ((uint64_t)hi1 << 32) | lo;
 }
 
+/* The cycle counter is the CPU clock, independent of mtime's wiring, and is
+ * what proves the switch actually moved the core. */
+static u32 mcycle_read(void)
+{
+    u32 v;
+
+    __asm__ volatile("csrr %0, 0xB00" : "=r"(v));
+    return v;
+}
+
 /* CLINT mtimecmp: the ESP32-P4 maps the machine timer core-locally, so each
  * hart sees its own comparator at the same address (writing hart 1's at
  * 0x20004008 read back on hart 1 but stayed 0 for hart 0, and never fired).
@@ -850,93 +858,201 @@ static u32 mtimecmp_addr(void)
 
 #define HP_SYS_CLKRST_BASE 0x500E6000u
 
-static void p4_cpll_400(void);
+static void p4_cpll_cfg(u32 div7_0);
 
-/* CPLL is 320 MHz at reset and the CPU divider is 2 (160 MHz).  Set the bus
- * dividers first (MEM <= 200 MHz, APB <= 100 MHz), then the CPU divider,
- * then pulse reg_soc_clk_div_update; finally move the CPLL itself to 400.
- * After it: CPU 400, MEM 200, APB 100.  mtime follows the CPU domain (and
- * measures 40 MHz here, i.e. CPU/10), which is why the tick is on the
- * systimer and only the diagnostics use P4_TIMER_HZ. */
-static void p4_cpu_to_400(void)
+/* LP_AON_CLKRST.hp_clk_ctrl (0x50111040) = LP_CLKRST base + 0x40.
+ * hp_root_clk_src_sel bits[1:0]: 0 = XTAL, 1 = CPLL, 2 = FOSC.  The field
+ * reads back as 0x1ffffffc/0x1ffffffd because the other enables in that
+ * register default to 1, not because the address is wrong.  IDF:
+ * clk_ll_cpu_set_src(). */
+#define LP_AON_HP_CLK_CTRL 0x50111040u
+#define HP_ROOT_SEL_MASK   0x3u
+#define HP_ROOT_SEL_CPLL   1u
+
+/* PMU_IMM_HP_CK_POWER (+0xCC): tie-high bits for the CPLL supply and its
+ * I2C block.  IDF: clk_ll_cpll_enable(), also a read-modify-write. */
+#define PMU_IMM_HP_CK_POWER 0x501150CCu
+#define PMU_CPLL_XPD        (1u << 27)
+#define PMU_CPLL_XPD_I2C    (1u << 23)
+#define PMU_CPLL_GLOBAL_ICG (1u << 17)
+
+/* HP_SYS_CLKRST_ANA_PLL_CTRL0 (+0xBC): CPLL self-calibration. */
+#define HP_ANA_PLL_CTRL0   (HP_SYS_CLKRST_BASE + 0xBCu)
+#define PLL_CAL_END        (1u << 2)
+#define PLL_CAL_STOP       (1u << 3)
+
+/* HP_SYS_CLKRST root dividers: [div-1] fields, and the update trigger that
+ * makes a written divider visible. */
+#define HP_ROOT_CLK_CTRL0  (HP_SYS_CLKRST_BASE + 0x04u)
+#define HP_ROOT_CLK_CTRL1  (HP_SYS_CLKRST_BASE + 0x08u)
+#define HP_ROOT_CLK_CTRL2  (HP_SYS_CLKRST_BASE + 0x0Cu)
+#define CPU_DIV_SHIFT      5u      /* root_clk_ctrl0 [12:5]  */
+#define MEM_DIV_SHIFT      0u      /* root_clk_ctrl1 [7:0]   */
+#define SYS_DIV_SHIFT      24u     /* root_clk_ctrl1 [31:24] */
+#define APB_DIV_SHIFT      16u     /* root_clk_ctrl2 [23:16] */
+#define SOC_DIV_UPDATE     (1u << 4)
+
+/* LP_SYS lp_store0 (always-on): the "an attempt is in flight" marker.  A HP
+ * watchdog reset keeps the LP domain, so a boot that dies between setting
+ * the marker and printing the result is not repeated. */
+#define LP_STORE0          0x5011002Cu
+#define P4_CPLL_TRY        0x50344C31u
+
+/* ------------------------------------------------ CPU clock (CPLL) -----
+ * After a USB-serial/JTAG reset (what the flasher and `reboot` use) the ROM
+ * leaves the HP root mux on XTAL and the core runs at 40 MHz; a power-on
+ * reset leaves it on the CPLL (hp reads 0x1ffffffd) at 320/2 = 160 MHz.  The
+ * port therefore raises the core itself, once, in IDF's order:
+ *
+ *   power up CPLL -> start self-calibration -> program the analog divider
+ *   -> wait for cal_end -> stop calibration -> APB/SYS/MEM/CPU dividers
+ *   (upscale order, each with its own bus update) -> select CPLL last.
+ *
+ * The target is 320 MHz, the CPLL's reset value (div7_0 = 8, 40 MHz x 8):
+ * CPU /1 = 320, MEM /2 = 160, SYS /1 = 160, APB /2 = 80.  The analog
+ * registers are written explicitly so the rate does not depend on what a
+ * previous boot left there (div7_0 = 10 would be 400 MHz).
+ *
+ * Calibration is *checked* before the mux moves: switching to an unlocked
+ * PLL is exactly the HP watchdog reset loop of 2026-12-14 (rst:0x7).  And
+ * the LP_STORE0 marker makes a hang cost one reboot, not a dead image: on
+ * the next boot the attempt is skipped and logged.
+ */
+
+/* reg_soc_clk_div_update is a write trigger that self-clears.  IDF waits for
+ * it after every divider because an intermediate state where APB/MEM are
+ * faster than their limit can wedge a peripheral access. */
+static void p4_bus_update(void)
 {
-    u32 c1 = *reg(HP_SYS_CLKRST_BASE + 0x08u);
-    u32 c2 = *reg(HP_SYS_CLKRST_BASE + 0x0Cu);
-    u32 c0 = *reg(HP_SYS_CLKRST_BASE + 0x04u);
+    u32 spins = 0;
 
-    c1 = (c1 & ~0xFFu) | 1u;                       /* mem divider 2 */
-    *reg(HP_SYS_CLKRST_BASE + 0x08u) = c1;
-    c2 = (c2 & ~(0xFFu << 16)) | (1u << 16);       /* apb divider 2 */
-    *reg(HP_SYS_CLKRST_BASE + 0x0Cu) = c2;
-    c0 = (c0 & ~(0xFFu << 5)) | (0u << 5);         /* cpu divider 1 */
-    *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0;
-    /* The dividers only reach the clock tree when reg_soc_clk_div_update
-     * (bit4) is pulsed *after* they are visible.  Writing the pulse in the
-     * same store as the divider change leaves the old divider in effect:
-     * after a SYS_SW_RST boot the field already read 0 while the core stayed
-     * at 160 MHz (CPLL/2), so uptime ran at 0.5x.  Two stores fix it. */
-    *reg(HP_SYS_CLKRST_BASE + 0x04u) = c0 | (1u << 4);
-
-    p4_cpll_400();
+    *reg(HP_ROOT_CLK_CTRL0) = *reg(HP_ROOT_CLK_CTRL0) | SOC_DIV_UPDATE;
+    while ((*reg(HP_ROOT_CLK_CTRL0) & SOC_DIV_UPDATE) && spins++ < 100000u)
+        ;
 }
 
-/* Measure mtime against the systimer's fixed clock (SYST_HZ, 16 MHz): a
- * 10 ms window is 160000 systimer counts, and mtime is CPU-clocked, so
- * counts/10000 is the CPU frequency in MHz.  A bounded fallback on mtime
- * keeps a dead systimer from spinning here for ever.
- *
- * This is the only place the CPU frequency is decided: the ROM leaves the
- * CPU source on XTAL after a USB-UART / software reset (measured 40 MHz;
- * POR leaves it on the CPLL, 320/400), and p4_cpu_to_400() only programs the
- * dividers and the PLL.  The measurement makes that visible and lets
- * p4_clock_init() switch the source only when it is needed. */
+static void p4_div_set(u32 root_reg, u32 shift, u32 div)
+{
+    u32 v = *reg(root_reg);
+
+    v = (v & ~(0xFFu << shift)) | ((div - 1u) << shift);
+    *reg(root_reg) = v;
+    p4_bus_update();
+}
+
+/* Power up the CPLL and run its self-calibration.  Returns 1 only when the
+ * hardware reports cal_end.  The analog divider is programmed *during* the
+ * calibration, matching clk_ll_cpll_calibration_start() followed by
+ * clk_ll_cpll_set_config() in IDF. */
+static int p4_cpll_lock(void)
+{
+    u32 spins = 0;
+    int done;
+
+    *reg(PMU_IMM_HP_CK_POWER) |= PMU_CPLL_XPD | PMU_CPLL_XPD_I2C |
+                                 PMU_CPLL_GLOBAL_ICG;
+    *reg(HP_ANA_PLL_CTRL0) &= ~PLL_CAL_STOP;     /* start */
+    p4_cpll_cfg(8u);                             /* 40 x 8 = 320 MHz */
+    while (!(*reg(HP_ANA_PLL_CTRL0) & PLL_CAL_END) && spins++ < 1000000u)
+        ;
+    done = (*reg(HP_ANA_PLL_CTRL0) & PLL_CAL_END) != 0;
+    *reg(HP_ANA_PLL_CTRL0) |= PLL_CAL_STOP;      /* stop */
+    return done;
+}
+
+/* Move the core onto the CPLL at 320 MHz.  Returns 0 without touching the
+ * mux when the CPLL did not calibrate. */
+static int p4_cpu_to_cpll(void)
+{
+    u32 sel = *reg(LP_AON_HP_CLK_CTRL) & HP_ROOT_SEL_MASK;
+
+    if (sel != HP_ROOT_SEL_CPLL && !p4_cpll_lock())
+        return 0;
+
+    /* 320 MHz: APB 80, SYS 160, MEM 160, CPU 320.  Upscaling, so the
+     * divider closest to the peripherals goes first. */
+    p4_div_set(HP_ROOT_CLK_CTRL2, APB_DIV_SHIFT, 2u);
+    p4_div_set(HP_ROOT_CLK_CTRL1, SYS_DIV_SHIFT, 1u);
+    p4_div_set(HP_ROOT_CLK_CTRL1, MEM_DIV_SHIFT, 2u);
+    p4_div_set(HP_ROOT_CLK_CTRL0, CPU_DIV_SHIFT, 1u);
+
+    if (sel != HP_ROOT_SEL_CPLL) {
+        u32 hp = *reg(LP_AON_HP_CLK_CTRL);
+
+        *reg(LP_AON_HP_CLK_CTRL) =
+                (hp & ~HP_ROOT_SEL_MASK) | HP_ROOT_SEL_CPLL;
+    }
+    return 1;
+}
+
+/* Measure mtime and mcycle against the systimer's fixed clock (SYST_HZ,
+ * 16 MHz): a 10 ms window is 160000 systimer counts, so counts/10000 is the
+ * rate in MHz.  mtime is 1:1 with mcycle on this part (B-5a probe), and both
+ * follow the CPU, so the two numbers should agree; printing both is what
+ * settles the CPU rate instead of a constant.  A bounded fallback on mtime
+ * keeps a dead systimer from spinning here for ever. */
+static u32 g_p4_cycle_hz = P4_TIMER_HZ;
+
 static u32 p4_measure_cpu_hz(void)
 {
     uint64_t m0, m1, limit;
-    uint32_t s0, s;
+    uint32_t s0, s, c0, c1;
 
     *reg(SYST_CONF) |= SYST_CLK_EN | SYST_UNIT0_EN;
     m0 = mtime_read();
+    c0 = mcycle_read();
     s0 = (uint32_t)syst_read64();
-    limit = m0 + 40000000ull;       /* 1 s at 40 MHz, 0.1 s at 400 */
+    limit = m0 + 80000000ull;       /* 200 ms at 40 MHz, 25 ms at 320 */
     do {
         s = (uint32_t)syst_read64();
         if ((uint32_t)(s - s0) >= 160000u)
             break;
     } while (mtime_read() - m0 < limit);
     m1 = mtime_read();
+    c1 = mcycle_read();
     if ((uint32_t)(s - s0) >= 160000u) {
         u32 hz = (u32)((m1 - m0) / 10000u) * 1000000u;
 
         if (hz >= 1000000u) {
             g_p4_mtime_hz = hz;
+            g_p4_cycle_hz = (u32)((c1 - c0) / 10000u) * 1000000u;
             return hz;
         }
     }
     return g_p4_mtime_hz;           /* keep the previous value */
 }
 
-/* Dividers + CPLL, then (if the CPU is still on XTAL) select the CPLL.  The
- * ROM's USB-reset path leaves hp_clk_ctrl bit0 = 0; POR leaves it at 1. */
+/* Raise the core once per power cycle, with a one-shot fallback: the marker
+ * is set before the mux can hang and cleared only after the post-switch
+ * banner is on the wire. */
 static void p4_cpu_clock_init(void)
 {
-    u32 hp;
+    u32 mark = *reg(LP_STORE0);
+    int up = 0;
 
-    p4_cpu_to_400();
-    (void)p4_measure_cpu_hz();
-
-    if (g_p4_mtime_hz < 200000000u) {
-        hp = *reg(0x50111040u);
-        kprintf("p4 cpu: %u MHz before source select (hp=%08x)\n",
-                (unsigned)(g_p4_mtime_hz / 1000000u), (unsigned)hp);
-        if (!(hp & 1u)) {
-            *reg(0x50111040u) = hp | 1u;    /* CPU source = CPLL */
-            (void)p4_measure_cpu_hz();
-        }
+    if (mark == P4_CPLL_TRY) {
+        /* Last boot died between the marker and the banner: keep XTAL. */
+        *reg(LP_STORE0) = 0;
+        (void)p4_measure_cpu_hz();
+        kprintf("p4 cpu: %u MHz (mtime), %u MHz (mcycle), hp=%08x "
+                "(cpll: skipped, previous attempt did not return)\n",
+                (unsigned)(g_p4_mtime_hz / 1000000u),
+                (unsigned)(g_p4_cycle_hz / 1000000u),
+                (unsigned)*reg(LP_AON_HP_CLK_CTRL));
+        return;
     }
-    kprintf("p4 cpu: %u MHz (mtime/systimer), hp=%08x\n",
+
+    *reg(LP_STORE0) = P4_CPLL_TRY;
+    up = p4_cpu_to_cpll();
+    (void)p4_measure_cpu_hz();
+    kprintf("p4 cpu: %u MHz (mtime), %u MHz (mcycle), hp=%08x c0=%08x%s\n",
             (unsigned)(g_p4_mtime_hz / 1000000u),
-            (unsigned)*reg(0x50111040u));
+            (unsigned)(g_p4_cycle_hz / 1000000u),
+            (unsigned)*reg(LP_AON_HP_CLK_CTRL),
+            (unsigned)*reg(HP_ROOT_CLK_CTRL0),
+            up ? "" : " (cpll: no cal_end, staying on XTAL)");
+    plat_console_flush();
+    *reg(LP_STORE0) = 0;
 }
 
 /* Read bandwidth over a working set larger than the L1 D-cache (64 KiB)
@@ -974,18 +1090,21 @@ static uint32_t sram_read_mbs(uint8_t *base, uint32_t bytes, int reps)
                       ((t1 - t0) * 1000000ull));
 }
 
-/* ---- CPLL (CPU PLL) ----------------------------------------------------
- * The CPU source is the CPLL: 320 MHz at reset with the CPU divider 2
- * (160 MHz).  CPLL/1 and CPLL=400 are digital except for the 400 MHz step,
- * which needs three analog registers through the LP I2C "ANA MST" bus
- * (block 0x67).  Values from esp-idf clk_ll_cpll_set_config() for rev >= 2:
- * div7_0 = 10, div_ref = 0, dchgp = 5, dcur = 3, calib enabled.
+/* ---- CPLL (CPU PLL) analog config --------------------------------------
+ * The CPLL frequency is set only through the analog block: the digital
+ * clk_ll_cpll_set_freq_mhz() is a no-op on this chip.  Three registers of
+ * block 0x67 over the LP I2C "ANA MST" bus (values from esp-idf
+ * clk_ll_cpll_set_config(), rev > 1):
  *
- * The ana I2C read path is validated on this part: OC_REF_DIV reads 0x50,
- * OC_DIV_7_0 reads 8 at 320 and OR_LOCK bit 7 is set.  After the write the
- * same read returns 0x0a and the machine timer measures 400 MHz (uptime ran
- * at 1.25x with the old constant).  The flash/littlefs still works: the
- * MSPI clock does not follow the CPLL here. */
+ *   OC_REF_DIV   = (dchgp << 4) | div_ref   = 0x50
+ *   OC_DIV_7_0   = div7_0                   = 8 at 320 MHz (f = 40 x div7_0)
+ *   OC_DCUR      = 0x73
+ *
+ * div7_0 is 8 at reset, so 320 MHz needs no analog write at all; it is
+ * written anyway to overwrite whatever a previous boot left (10 = 400).
+ * The read path is validated on this part: OC_REF_DIV reads 0x50 and
+ * OC_DIV_7_0 reads 8 at reset.  The MSPI clock does not follow the CPLL, so
+ * flash and littlefs keep working across the switch. */
 #define MST_BASE 0x50124000u
 #define LPP_BASE 0x50120000u
 
@@ -1007,7 +1126,7 @@ static int p4_ana_write(uint32_t block, uint32_t addr, uint32_t data)
     return p4_ana_wait_idle();
 }
 
-static void p4_cpll_400(void)
+static void p4_cpll_cfg(u32 div7_0)
 {
     *reg(LPP_BASE) |= 1u << 27;              /* LP I2C MST clock        */
     *reg(MST_BASE + 0x34u) |= 1u;            /* clk160m select          */
@@ -1016,7 +1135,7 @@ static void p4_cpll_400(void)
     *reg(MST_BASE + 0x20u) = 1u << 11;       /* select CPU_PLL (0x67)   */
 
     p4_ana_write(0x67u, 2u, 0x50u);          /* ref div 0, dchgp 5      */
-    p4_ana_write(0x67u, 3u, 10u);            /* div7_0 = 10 -> 400 MHz  */
+    p4_ana_write(0x67u, 3u, div7_0);         /* 40 MHz x div7_0         */
     p4_ana_write(0x67u, 6u, 0x73u);          /* dcur / ref sel          */
 }
 
@@ -1099,9 +1218,11 @@ void plat_timer_init(uint32_t hz)
             (unsigned)*(volatile uint32_t *)0x4FF00000u,
             (unsigned)*(volatile uint32_t *)0x4FF1FFF8u,
             (unsigned)*reg(P4_CACHE_L1_DCACHE_CTRL));
-    kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
+    kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x stat=%08x freq=%u\n",
             (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
-            (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
+            (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu),
+            (unsigned)*reg(HP_SYS_CLKRST_BASE + 0xE0u),
+            (unsigned)*reg(HP_SYS_CLKRST_BASE + 0xDCu));
     kprintf("p4 timer: mtime=%u reload=%u syst=%u Hz/%u clic7=%08x\n",
             (unsigned)mtime_read(), (unsigned)tick_reload,
             (unsigned)syst_hz, (unsigned)syst_reload,
@@ -1603,7 +1724,9 @@ void plat_reboot(void)
 
     plat_console_flush();
     t0 = mtime_read();
-    while ((uint32_t)(mtime_read() - t0) < 200u * (P4_TIMER_HZ / 1000u))
+    /* 200 ms at whatever the core actually runs at; the old fixed 40 MHz
+     * constant became 25 ms once the CPLL was selected. */
+    while ((uint32_t)(mtime_read() - t0) < 200u * (g_p4_mtime_hz / 1000u))
         ;
     *reg(LP_SYS_SYS_CTRL) =
             (*reg(LP_SYS_SYS_CTRL) & ~LP_SYS_SW_RST) | LP_SYS_SW_RST;
