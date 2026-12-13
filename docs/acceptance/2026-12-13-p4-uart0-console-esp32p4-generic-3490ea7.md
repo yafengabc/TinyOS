@@ -111,6 +111,19 @@ python scripts/esp32p4/accept.py
 端口自动识别：刷机 = USJ `303A:1001`，accept = UART0 `1A86:55D3`；`-p` /
 `--console-port` 仍可覆盖。
 
+### `max_procs` 8 → 16（16 进程 / 32 线程）
+
+`piperace 4 64` 之前报 `exec: process or thread table full`：4 对需要 8 个子
+进程 + shell，第 9 个 exec 失败。P4 任务区 448 KiB，16 进程/32 线程只多占约
+16 KiB。改后：
+
+```
+piperace 4 64  ->  piperace: ok（2/2）
+accept.py      ->  34/34 passed
+```
+
+`piperace 8 64` 需要 17 个进程，仍超过 16；这是表大小而不是 UART0/pipe 的问题。
+
 ## 刷机路径（不按键）
 
 1. openocd（**必须** `-c "set _ONLYCPU 0x1"`）：读 `0x50110008` = `0x1ffbc7f8`，
