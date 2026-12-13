@@ -35,6 +35,7 @@ import re
 import sys
 import time
 
+import ports
 import serial
 
 MARK = b"tos> "
@@ -114,10 +115,12 @@ def output_lines(text, echo):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-p", "--port", default="COM9")
+    ap.add_argument("-p", "--port", default=None,
+                    help=ports.HELP % ports.IDS["uart0"])
     ap.add_argument("--no-reset", action="store_true")
     ap.add_argument("--baud", type=int, default=115200)
     args = ap.parse_args()
+    args.port = ports.resolve(args.port, "uart0")
 
     b = Board(args.port, baud=args.baud)
     results = []

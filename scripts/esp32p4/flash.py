@@ -45,6 +45,7 @@ import sys
 import time
 from pathlib import Path
 
+import ports
 import serial
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -199,7 +200,8 @@ def wait_prompt(port, timeout):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-p", "--port", default="COM9")
+    ap.add_argument("-p", "--port", default=None,
+                    help=ports.HELP % ports.IDS["usj"])
     ap.add_argument("--target", default="esp32p4-generic",
                     help="esp32p4-generic or esp32p4-smp (picks the image)")
     ap.add_argument("--image", help="override the image path")
@@ -213,6 +215,7 @@ def main():
     ap.add_argument("--wait", type=float, default=25.0,
                     help="seconds to wait for the shell prompt")
     args = ap.parse_args()
+    args.port = ports.resolve(args.port, "usj")
 
     image = Path(args.image) if args.image else \
         ROOT / "build" / ("tinyos-%s.bin" % args.target)

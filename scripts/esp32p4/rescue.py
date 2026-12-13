@@ -22,6 +22,7 @@ import re
 import sys
 import time
 
+import ports
 import serial
 
 
@@ -47,10 +48,12 @@ def read_for(s, sec):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-p", "--port", default="COM9")
+    ap.add_argument("-p", "--port", default=None,
+                    help=ports.HELP % ports.IDS["usj"])
     ap.add_argument("--wait", type=float, default=90.0,
                     help="seconds to wait for the prompt to come back")
     args = ap.parse_args()
+    args.port = ports.resolve(args.port, "usj")
 
     s = try_open(args.port, 1.0)
     if not s:
