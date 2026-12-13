@@ -1370,9 +1370,12 @@ static void p4_timer_reready(void)
 extern void process_console_kick(void);
 
 /* When the idle poll first saw the IN fifo stuck with bytes still queued, in
- * systimer counts; 0 when it is moving. */
+ * systimer counts; 0 when it is moving.  g_usj_in_taken is set once the host
+ * has taken a packet since the last rescue: with no reader the fifo is busy
+ * from the first flush for ever, and that is not a wedge. */
 #if P4_CONSOLE_USJ
 static uint32_t g_poll_stuck_at;
+static uint32_t g_usj_in_taken;
 #endif
 
 void plat_flash_park_poll(void)
@@ -1394,11 +1397,18 @@ void plat_flash_park_poll(void)
      * re-enumeration does.  The idle poll is the one context that still runs
      * when the interrupts are gone, so do the D+ drop here: the host sees a
      * disconnect/reconnect and reopens, instead of the board staying dead
-     * until somebody runs rescue.py.  The window must be longer than a
-     * legitimate flash write: on this part (HP core measured ~40 MHz) a
-     * 64 KiB dd masks interrupts for 8.6 s, and the old 2 s window
-     * re-enumerated the console in the middle of the soak ("rescue 2"). */
-    if (!usj_free() && syst_reload) {
+     * until somebody runs rescue.py.
+     *
+     * It must not fire when nobody is reading: a busy IN fifo is then the
+     * normal state, and dropping D+ every window made a board with only the
+     * wired console re-enumerate every 15 s (OPEN-ITEMS 49).  So the rescue
+     * needs a host that is engaged - DTR asserted (the port is open) - and a
+     * fifo that was actually taken at least once since the last rescue.  The
+     * window is still counted from the first stuck poll, and it is longer
+     * than a legitimate flash write (a 64 KiB dd masks interrupts for ~8.6 s
+     * at 40 MHz, ~1 s at 320). */
+    if (!usj_free() && syst_reload && g_usj_in_taken &&
+        (*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
         now = (uint32_t)syst_read64();
         if (!g_poll_stuck_at)
             g_poll_stuck_at = now ? now : 1u;
@@ -1408,6 +1418,7 @@ void plat_flash_park_poll(void)
             uint32_t t0;
 
             g_poll_stuck_at = 0;
+            g_usj_in_taken = 0;
             *reg(USJ_BASE + USJ_CONF0) =
                 (conf | USJ_PAD_OVERRIDE) & ~USJ_DP_PULLUP;
             *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
@@ -1425,6 +1436,8 @@ void plat_flash_park_poll(void)
         }
     } else {
         g_poll_stuck_at = 0;
+        if (usj_free())
+            g_usj_in_taken = 1;
     }
 #else
     /* Wired console: there is no endpoint to poll and no fifo to unwedge.
