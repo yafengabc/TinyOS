@@ -4723,3 +4723,20 @@ escue 2，
 `/proc/cpuinfo` 标的 400 MHz；`p4_cpu_to_400()` 的 CPLL/分频是否真正生效
 需要单独查（与本次 SMP/控制台/时基修复无关，所有旧“ms”数据都要按 10x
 重新理解）。
+
+## 47. P4 USJ 控制台静态审阅（2026-12-13，无板，待上板复测）
+
+板子暂不在手边，按代码把 USJ 路径核对了一遍，结论与上板复测清单写在
+[`docs/P4-USJ-NOTES.md`](P4-USJ-NOTES.md)。两点值得先处理：
+
+1. **TX ring 只有 hart0 排空**（`usj_tx_drain()` 的 `cpu != 0` 早退，为旧
+   的 IN_EMPTY 中断并发而设）。现在中断已关，生产者（可能是 hart1 上的
+   任务）在 hart0 长时间不 idle 时会把 1 KiB ring 写满并丢字节。建议用
+   一把 `usj_tx_lock` 保护 drain，允许两个 hart 都推包。
+2. **`mbox_flash_save()` 在 `plat_note_syscall()` 里做 ROM flash
+   erase+write**：任意 hart 的 trap、和 littlefs 共用 flash 控制器、40 MHz
+   下 100 ms~1 s。它是 bring-up 取证，建议删除或限制到 hart0 的 idle
+   上下文并拿 `fs_lock`。
+
+另有两项 P2（自旋预算按 400 MHz 写、wedge 15 s 仍可能误触发）记录在
+笔记里。以上都**未改代码**：需要上板按清单验证后再动。
