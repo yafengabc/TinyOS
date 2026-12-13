@@ -94,6 +94,23 @@ rounds_ok=5/5
 
 `rst:0x17 (CHIP_USB_UART_RESET)` 同时证明 `CHIP_RST_DIS` 清零后 DTR 复位可用。
 
+## 复测（2026-12-13，官方复位 + UART0 提示符）
+
+`flash.py` 现在走官方 DTR 复位（`--before default-reset --after no-reset`，
+写完清 `FORCE_DOWNLOAD_BOOT` 后 `hard-reset`），不再需要内核的 0xC0 握手；
+刷机口是 USJ（COM35），**提示符等待改到 UART0（COM19）**，否则会误报
+“刷完没回来”。实测：
+
+```
+python scripts/esp32p4/flash.py --fs
+  -> flash ok, shell is up on COM19
+python scripts/esp32p4/accept.py
+  -> 34/34 passed
+```
+
+端口自动识别：刷机 = USJ `303A:1001`，accept = UART0 `1A86:55D3`；`-p` /
+`--console-port` 仍可覆盖。
+
 ## 刷机路径（不按键）
 
 1. openocd（**必须** `-c "set _ONLYCPU 0x1"`）：读 `0x50110008` = `0x1ffbc7f8`，

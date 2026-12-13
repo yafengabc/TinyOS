@@ -4,29 +4,26 @@
 Why this is not plain ``esptool write-flash``
 ---------------------------------------------
 The P4's USB-Serial/JTAG resets the whole SoC when the host drops DTR while
-RTS is high (``rst:0x17 CHIP_USB_UART_RESET``).  esptool uses exactly that
-pulse to enter the ROM download mode - and every terminal produces the same
-pulse when it closes the port, which used to reboot the board and drop every
-task.  The kernel therefore disables the path at boot
-(``USB_UART_CHIP_RST_DIS``, see ``board/esp32p4-generic/platform.c``).
+RTS is high (``rst:0x17 CHIP_USB_UART_RESET``).  The kernel leaves that path
+enabled (``USB_UART_CHIP_RST_DIS`` cleared, see
+``board/esp32p4-generic/platform.c``), so the official reset behaves the
+official way and this script does not need the kernel's cooperation at all:
 
-The kernel still understands the download request: it remembers a DTR falling
-edge and treats a ``0xC0`` (the first byte of esptool's SYNC frame) that
-follows within five seconds as "the host wants the ROM", then enters download
-mode itself.  A terminal close never sends the byte, so it stays harmless.
-This script drives that handshake:
-
-  1. DTR low (RTS high), then 0xC0: the kernel sets FORCE_DOWNLOAD_BOOT
-     (LP_SYS + 0x08, bit 2) and SYS_SW_RST (bit 1); the ROM takes over.
-  2. esptool writes the image with ``--before no-reset`` (``--fs`` adds the
+  1. ``--before default-reset`` resets the chip into the ROM download mode.
+     esptool does that by setting FORCE_DOWNLOAD_BOOT (LP_SYS + 0x08, bit 2)
+     and then resetting; the chip comes up reporting ``boot:0x7``.
+  2. esptool writes the image with ``--after no-reset`` (``--fs`` adds the
      filesystem image at 0x80000).
-  3. one ``write-mem`` clears FORCE_DOWNLOAD_BOOT.  The ROM download mode
-     leaves the USB chip reset enabled, so the reset that ends the esptool
-     session boots the application again.  The bit lives in the always-on
-     domain and survives a chip reset, which is why it must be cleared.
+  3. one ``write-mem`` clears FORCE_DOWNLOAD_BOOT and lets esptool's
+     ``--after hard-reset`` reset the chip with BOOT released, so the ROM
+     boots the fresh image (``boot:0xb SPI_FAST_FLASH_BOOT``).
+
+Do not end the session with only a clear and no reset: the bit lives in the
+always-on domain, and a chip that resets while it is set comes back in
+download mode and never runs the application.
 
 No OpenOCD is needed.  ``--openocd PATH`` selects the JTAG-based path instead,
-for a board whose application cannot run the detector (hung kernel, wrong
+for a board whose application cannot even talk over USB (hung kernel, wrong
 image); that path also uses FORCE_DOWNLOAD_BOOT, but writes it over the debug
 port and clears it atomically afterwards.
 
@@ -61,7 +58,6 @@ USJ_CHIP_RST_DIS = 1 << 2
 USJ_CFG_UPDATE = 0x500D2060
 
 BOARD_CFG = "board/esp32p4-builtin.cfg"
-SYNC_BYTE = b"\xc0"          # first wire byte of esptool's SYNC frame
 
 
 def find_openocd(explicit):
@@ -84,8 +80,10 @@ def find_openocd(explicit):
 def openocd(ocd, cmds, check=True):
     exe = Path(ocd)
     scripts = exe.resolve().parent.parent / "share" / "openocd" / "scripts"
-    cmd = [str(exe), "-s", str(scripts), "-f", BOARD_CFG] + sum(
-        [["-c", c] for c in cmds], [])
+    # _ONLYCPU 0x1 must come before -f: the stock cfg also probes hp.cpu1,
+    # whose examination fails on this part and aborts the whole session.
+    cmd = [str(exe), "-s", str(scripts), "-c", "set _ONLYCPU 0x1",
+           "-f", BOARD_CFG] + sum([["-c", c] for c in cmds], [])
     print("+ openocd " + " ".join(cmds), flush=True)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     out = (p.stdout or "") + (p.stderr or "")
@@ -112,26 +110,6 @@ def read_regs(ocd, addrs):
 
 def read_word(ocd, addr):
     return read_regs(ocd, [addr])[0]
-
-
-def enter_download_usb(port):
-    s = serial.Serial(port, 115200, timeout=0.2)
-    try:
-        time.sleep(0.2)
-        s.rts = True
-        s.dtr = False                 # DTR low, RTS high: esptool's phase 1
-        time.sleep(0.15)
-        s.dtr = True
-        time.sleep(0.1)
-        s.write(SYNC_BYTE)            # the second half of the handshake
-        s.flush()
-        time.sleep(0.3)
-    finally:
-        try:
-            s.close()
-        except serial.SerialException:
-            pass
-    time.sleep(2.0)
 
 
 def enter_download_jtag(ocd):
@@ -168,7 +146,10 @@ def leave_download_jtag(ocd):
 
 
 def esptool(port, *args):
-    cmd = [sys.executable, "-m", "esptool", "-p", port, *args]
+    # --no-stub: the stub flasher this esptool build ships stalls at
+    # "Running stub flasher..." on the P4's USB-Serial/JTAG, while the ROM
+    # loader writes the same image fine (slower, ~670 kbit/s).
+    cmd = [sys.executable, "-m", "esptool", "-p", port, "--no-stub", *args]
     print("+ " + " ".join(cmd[3:]), flush=True)
     return subprocess.run(cmd).returncode
 
@@ -202,6 +183,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--port", default=None,
                     help=ports.HELP % ports.IDS["usj"])
+    ap.add_argument("--console-port", default=None,
+                    help="UART0 console for the prompt wait ("
+                         + ports.HELP % ports.IDS["uart0"] + ")")
     ap.add_argument("--target", default="esp32p4-generic",
                     help="esp32p4-generic or esp32p4-smp (picks the image)")
     ap.add_argument("--image", help="override the image path")
@@ -216,6 +200,7 @@ def main():
                     help="seconds to wait for the shell prompt")
     args = ap.parse_args()
     args.port = ports.resolve(args.port, "usj")
+    console = ports.resolve(args.console_port, "uart0")
 
     image = Path(args.image) if args.image else \
         ROOT / "build" / ("tinyos-%s.bin" % args.target)
@@ -233,11 +218,14 @@ def main():
 
     if ocd:
         enter_download_jtag(ocd)
+        before = "no-reset"
     else:
-        enter_download_usb(args.port)
+        # esptool's own reset into the ROM: it sets FORCE_DOWNLOAD_BOOT and
+        # pulses the chip, no kernel cooperation required.
+        before = "default-reset"
     time.sleep(0.5)
 
-    rc = esptool(args.port, "--before", "no-reset", "--after", "no-reset",
+    rc = esptool(args.port, "--before", before, "--after", "no-reset",
                  "write-flash", *writes)
     if rc != 0:
         raise SystemExit("esptool write-flash failed (if the application is "
@@ -245,17 +233,19 @@ def main():
 
     if ocd:
         leave_download_jtag(ocd)
-    else:
-        # Clear FORCE_DOWNLOAD_BOOT and let the reset that ends this session
-        # boot the application (the ROM leaves the USB chip reset enabled).
-        rc = esptool(args.port, "--before", "no-reset", "--after", "no-reset",
-                     "write-mem", "0x%x" % LP_SYS_SYS_CTRL, "0x0",
-                     "0x%x" % FORCE_DOWNLOAD_BOOT)
-        if rc != 0:
-            raise SystemExit("could not clear FORCE_DOWNLOAD_BOOT")
 
-    if wait_prompt(args.port, args.wait):
-        print("flash ok, shell is up", flush=True)
+    # Both paths end the same way: clear FORCE_DOWNLOAD_BOOT and let the hard
+    # reset that finishes this call boot the new image with BOOT released.
+    # Without the reset the chip would sit in download mode forever; a reset
+    # that does not release BOOT (SYS_SW_RST alone) comes back as boot:0x7.
+    rc = esptool(args.port, "--before", "no-reset", "--after", "hard-reset",
+                 "write-mem", "0x%x" % LP_SYS_SYS_CTRL, "0x0",
+                 "0x%x" % FORCE_DOWNLOAD_BOOT)
+    if rc != 0:
+        raise SystemExit("could not clear FORCE_DOWNLOAD_BOOT")
+
+    if wait_prompt(console, args.wait):
+        print("flash ok, shell is up on %s" % console, flush=True)
         return 0
     raise SystemExit("image written, but the shell did not come back")
 
