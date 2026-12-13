@@ -12,6 +12,7 @@
 #include "board_config.h"
 #include "board.h"
 #include "console.h"
+#include "console_sink.h"
 #include "string.h"
 
 extern void process_snapshot(void);
@@ -69,6 +70,47 @@ typedef unsigned int u32;
 
 static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
 
+/* ---- console transport: UART0, polled ----------------------------------
+ * Bring-up runs one console and it is the wired one.  The ROM leaves UART0
+ * at 115200 8N1 on GPIO37/38 (it prints its own banner there), so nothing
+ * has to be programmed - only the 128-byte TX FIFO written and its fill
+ * polled.  A polled transmitter cannot starve the machine: the wait here is
+ * bounded and a byte that does not fit is dropped, which is diagnosable,
+ * where a silent board is not.
+ *
+ * The USB-Serial/JTAG console stays compiled but is not wired in
+ * (P4_CONSOLE_USJ 0).  OPEN-ITEMS §44: plat_timer_tick() drained the USJ
+ * ring *before* re-arming the systimer target, so with no host reading the
+ * fifo the level-triggered tick re-entered for ever - mcause 22, MIE off,
+ * console silent.  The coupling, not the timer, was the fault, and this
+ * switch is what removes it.  Flip to 1 to get the USB tap back once the
+ * wired console is trusted. */
+#define P4_CONSOLE_USJ   0
+
+#define UART0_BASE        0x500CA000u   /* HP_UART0 (esptool: DATE at +0x8C) */
+#define UART_FIFO_REG     0x00u
+#define UART_STATUS_REG   0x1Cu
+#define UART_TXFIFO_CNT_S 16
+#define UART_TXFIFO_CNT_V 0x3FFu
+#define UART_RXFIFO_CNT_S 0
+#define UART_RXFIFO_CNT_V 0x3FFu
+/* Fill the transmitter to 100 of 128: the remaining 28 bytes cover the
+ * CRLF pairs console.c emits, so a full fifo is never written past its
+ * depth (a write there would be silently lost, not blocked). */
+#define UART_TX_KEEP      100u
+
+static int uart0_tx_count(void)
+{
+    return (int)((*reg(UART0_BASE + UART_STATUS_REG) >> UART_TXFIFO_CNT_S)
+                 & UART_TXFIFO_CNT_V);
+}
+
+static int uart0_rx_count(void)
+{
+    return (int)((*reg(UART0_BASE + UART_STATUS_REG) >> UART_RXFIFO_CNT_S)
+                 & UART_RXFIFO_CNT_V);
+}
+
 static u32 tick_hz = 1000u;
 static u32 tick_count;
 /* Host-readable liveness: if this advances, the kernel is running and ticking
@@ -107,10 +149,12 @@ static void wdt_flashboot_off(void)
     *reg(LP_WDT_BASE + LP_WDT_SWD_WPROT) = 0;
 }
 
+#if P4_CONSOLE_USJ
 static void usj_pad_on(void)
 {
     *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
 }
+#endif
 
 /* The CDC IN endpoint can come out of a reset with IN_DATA_FREE stuck at 0
  * and an empty fifo, and it then NAKs every IN token for ever (ESP-IDF
@@ -182,10 +226,12 @@ volatile uint32_t g_last_nr;
 
 /* Console rescue state: see usj_rescue_start() below.  Declared here because
  * plat_console_stats() reports the count. */
+static uint32_t g_usj_rescue_n;
+#if P4_CONSOLE_USJ
 static int g_usj_rescue;
 static uint32_t g_usj_rescue_tick;
 static uint32_t g_usj_rescue_conf;
-static uint32_t g_usj_rescue_n;
+#endif
 
 static void mbox_update(void)
 {
@@ -267,15 +313,29 @@ static uint32_t syst_hz;
 /* The value registers are a snapshot, not a live read: write UPDATE and wait
  * for VALUE_VALID, or they stay at their reset value (0).  The first version
  * of this read polled the snapshot registers and measured a clock of 0 Hz. */
+/* Last counter value the handshake actually delivered, and how often it
+ * failed.  A failed handshake used to return whatever the snapshot
+ * registers held (0 out of reset), and a target computed from 0 is a target
+ * in the past - which is the storm, not a bad tick. */
+static uint64_t g_syst_last;
+static uint32_t g_syst_bad;
+
 static uint64_t syst_read64(void)
 {
     uint32_t spin = 1000u;
+    uint64_t v;
 
     *reg(SYST_UNIT0_OP) = SYST_UNIT0_UPDATE;
     while ((*reg(SYST_UNIT0_OP) & SYST_UNIT0_VALID) == 0 && --spin)
         ;
-    return ((uint64_t)(*reg(SYST_UNIT0_HI) & 0xFFFFFu) << 32) |
-           *reg(SYST_UNIT0_LO);
+    if (spin == 0u) {
+        g_syst_bad = g_syst_bad + 1u;
+        return g_syst_last;             /* never report a jump back to 0 */
+    }
+    v = ((uint64_t)(*reg(SYST_UNIT0_HI) & 0xFFFFFu) << 32) |
+        *reg(SYST_UNIT0_LO);
+    g_syst_last = v;
+    return v;
 }
 
 static void syst_target_write(int t, uint64_t v)
@@ -295,6 +355,31 @@ static void syst_target_write(int t, uint64_t v)
 }
 
 static uint64_t mtime_read(void);
+
+/* Hand a systimer comparator a target that is strictly in the future.
+ *
+ * The comparator is level-triggered: RAW stays up until the target is moved
+ * past the counter, so a target computed from a stale or lost reading
+ * re-fires the instant mret restores MIE - an endless trap loop, not a slow
+ * handler (OPEN-ITEMS §44: mcause 22, SYST_INT_RAW=1, MIE 0, no console).
+ * Two defences: the counter read never goes backwards (syst_read64 above),
+ * and the target comes from a high-water mark per comparator, so even a
+ * value that somehow lagged cannot land behind what is already programmed. */
+static uint64_t s_tgt_floor[2];
+
+static void syst_rearm(int t)
+{
+    uint64_t now;
+    uint64_t tgt;
+
+    t &= 1;
+    now = syst_read64();
+    if ((int64_t)(now - s_tgt_floor[t]) < 0)
+        now = s_tgt_floor[t];
+    tgt = now + (syst_reload ? syst_reload : 1u);
+    s_tgt_floor[t] = tgt;
+    syst_target_write(t, tgt);
+}
 
 extern uint8_t __app_base[];        /* the user window (linker script)    */
 
@@ -405,8 +490,10 @@ volatile uint32_t g_usj_busy;
 #define USJ_TXQ_MASK (USJ_TXQ - 1u)
 static char usj_txq[USJ_TXQ];
 static volatile unsigned usj_tx_head, usj_tx_tail;
+#if P4_CONSOLE_USJ
 static volatile uint32_t g_last_unwedge;
 static volatile uint32_t g_last_flush_seen;
+#endif
 
 static unsigned usj_tx_used(void)
 {
@@ -463,13 +550,9 @@ static void usj_tx_kick(void)
             USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
 }
 
-static void usj_flush(void)
-{
-    usj_tx_drain();
-}
-
 /* Watchdog recommit for a stalled IN fifo.  Unlike usj_unwedge(), this does
  * not clear the RX latch: a pending OUT packet belongs to tty_poll(). */
+#if P4_CONSOLE_USJ
 static void usj_recommit(void)
 {
     if (plat_cpu_id() != 0)
@@ -479,6 +562,7 @@ static void usj_recommit(void)
     *reg(USJ_BASE + USJ_INT_ENA) =
             USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
 }
+#endif
 
 static void usj_ctx_timeout(void)
 {
@@ -523,17 +607,50 @@ static void usj_putc(char c)
 
 void plat_console_primary_putc(char c)
 {
-    usj_putc(c);
+    uint32_t spins;
+
+    /* Bounded on purpose: TX_COUNT is a hardware counter that a gated clock or
+     * a dead pad can hold at its limit, and this runs with the console lock
+     * held.  The bound is not a guess: 28 free slots (128-deep fifo, KEEP
+     * headroom) at 115200 is 2.4 ms, measured as ~3 cycles per spin on the
+     * 400 MHz HP core, so 2e6 spins is ~15 ms - five times the worst real
+     * wait.  Anything beyond that means the transmitter is gone and the byte
+     * is dropped rather than the console being held. */
+    for (spins = 0; spins < 2000000u; spins++) {
+        if (uart0_tx_count() < (int)UART_TX_KEEP)
+            break;
+    }
+    if (spins < 2000000u)
+        *reg(UART0_BASE + UART_FIFO_REG) = (u32)(unsigned char)c;
 }
 
 void plat_console_primary_tryc(char c)
 {
-    usj_putc(c);                        /* the ring never waits */
+    if (uart0_tx_count() < (int)UART_TX_KEEP)
+        *reg(UART0_BASE + UART_FIFO_REG) = (u32)(unsigned char)c;
 }
 
-void plat_console_putc(char c) { usj_putc(c); }
+/* The USB-Serial/JTAG sink.  Never ready while P4_CONSOLE_USJ is 0: the
+ * policy layer then skips it entirely (console_sink.c), and the code stays
+ * linked and referenced instead of rotting behind an #if. */
+void plat_console_secondary_putc(char c) { usj_putc(c); }
+int  plat_console_secondary_ready(void) { return P4_CONSOLE_USJ; }
+int  plat_console_secondary_room(void) { return (int)usj_tx_room(); }
 
-void plat_console_flush(void) { usj_flush(); }
+void plat_console_putc(char c) { console_sink_putc(c); }
+
+void plat_console_flush(void)
+{
+    uint32_t spins;
+
+    /* Same arithmetic as the putc bound, for a full fifo: 128 bytes at
+     * 115200 is 11 ms, so ~3e6 spins is a 2x margin.  Used by /proc dumps and
+     * by plat_reboot(); a shorter bound truncated the tail of both. */
+    for (spins = 0; spins < 6000000u; spins++) {
+        if (uart0_tx_count() == 0)
+            break;
+    }
+}
 
 volatile uint32_t g_room_ep1_conf;
 volatile uint32_t g_room_n;
@@ -586,15 +703,18 @@ const uint32_t *plat_console_stats(void)
 
 int plat_console_tx_room(void)
 {
-    uint32_t v = *reg(USJ_BASE + USJ_EP1_CONF);
+    int n = uart0_tx_count();
+    int room = (int)UART_TX_KEEP - n;
 
-    g_room_ep1_conf = v;
+    g_room_ep1_conf = *reg(UART0_BASE + UART_STATUS_REG);
     g_room_n = g_room_n + 1u;
-    mbox_update();
-
-    /* Slow recovery for a fifo that stops reporting room: the ring would
-     * otherwise fill and never drain because no IN_EMPTY interrupt comes.
-     * One recommit per second is enough; the normal path never gets here. */
+    /* Pacing comes from the UART's own fill level (128 bytes at 115200 is
+     * ~11 ms of wire), not from the USB endpoint.  Under the old primary the
+     * fifo that stalled was the USJ one and this reported its EP1_CONF; with
+     * the wired console there is nothing to unrecover - a byte that does not
+     * fit is dropped, and the count says so. */
+#if P4_CONSOLE_USJ
+    /* Secondary sink active: keep the IN endpoint's slow recovery. */
     if (usj_tx_tail != usj_tx_head && !usj_free() &&
         g_usj_flush == g_last_flush_seen &&
         (uint32_t)(tick_count - g_last_unwedge) >= 1000u) {
@@ -602,20 +722,19 @@ int plat_console_tx_room(void)
         usj_recommit();
     }
     g_last_flush_seen = g_usj_flush;
-    return (int)usj_tx_room();
+#endif
+    return room > 0 ? room : 0;
 }
 
-/* Pacing is the ring, not the fifo: a short count makes write_all() yield
- * and the IN_EMPTY interrupt drains the ring in the meantime.  With the
- * interrupt enabled that is a real handover, not the old livelock where the
- * only drainer was the deferred pump and the fifo could stay "full" for
- * good.  console_write_some()'s quarter-second cut-off still bounds a host
- * that never reads, and a full ring drops (counted) after that. */
+/* The UART paces itself in plat_console_primary_putc() (bounded wait, then
+ * drop), so a full transmitter must read as "can take" here.  The alternative
+ * turns a slow line into a stalled writer, and console_write_some()'s
+ * quarter-second cut-off then reports a whole-block failure for what is
+ * merely back-pressure. */
 int plat_console_can_take(int need)
 {
-    if (need < 1)
-        need = 1;
-    return usj_tx_room() >= (unsigned)need;
+    (void)need;
+    return 1;
 }
 
 /* The host asks for the ROM download mode with esptool's reset sequence: DTR
@@ -630,6 +749,7 @@ int plat_console_can_take(int need)
 #define LP_SYS_SW_RST    (1u << 1)
 #define LP_SYS_FORCE_DL  (1u << 2)
 
+#if P4_CONSOLE_USJ
 static volatile uint32_t g_usj_dtr_low_tick;
 static volatile int g_usj_dtr_low_seen;
 
@@ -642,6 +762,7 @@ static void usj_enter_download(void)
     for (;;)
         ;
 }
+#endif
 
 /* ---- console rescue ----------------------------------------------------
  * The IN endpoint can stop delivering while the host still ACKs it, and the
@@ -656,6 +777,7 @@ static void usj_enter_download(void)
  * 3 D+ is low, 4 done.  The host must let go of the port before the device
  * disappears: a removal with an open handle leaves the Windows serial
  * driver wedged, and a reopen then blocks until the device is restarted. */
+#if P4_CONSOLE_USJ
 static void usj_rescue_start(void)
 {
     if (g_usj_rescue)
@@ -699,7 +821,7 @@ static void usj_rescue_poll(void)
         if (dt < 50u)
             return;
         *reg(USJ_BASE + USJ_CONF0) = g_usj_rescue_conf;
-        *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+        *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
         *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
         usj_tx_tail = usj_tx_head;      /* the old connection's packet died */
         *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
@@ -707,9 +829,11 @@ static void usj_rescue_poll(void)
         g_usj_rescue = 0;
     }
 }
+#endif  /* P4_CONSOLE_USJ */
 
 int plat_console_getchar(void)
 {
+#if P4_CONSOLE_USJ
     if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
         return -1;
     g_usj_rx = g_usj_rx + 1u;
@@ -725,6 +849,16 @@ int plat_console_getchar(void)
             usj_enter_download();
         return (int)c;
     }
+#else
+    /* Polled RX.  tty_poll() runs off the tick, so input is served once a
+     * millisecond; the 128-byte fifo is 11 ms of wire at 115200, which
+     * covers that without an RX interrupt.  No DTR, so no software download
+     * request: flashing goes through the ROM (BOOT held at power-on). */
+    if (uart0_rx_count() <= 0)
+        return -1;
+    g_usj_rx = g_usj_rx + 1u;               /* the "bytes from host" counter */
+    return (int)(*reg(UART0_BASE + UART_FIFO_REG) & 0xFFu);
+#endif
 }
 
 int plat_console_set_baud(uint32_t baud)
@@ -948,11 +1082,20 @@ void plat_timer_init(uint32_t hz)
 
     /* USB-Serial/JTAG: source 22 -> CPU line 21, enabled like the timer.
      * RX and the IN_EMPTY drain both run from this line; the generic
-     * foreign-line path drains RX first, then plat_irq_service(). */
+     * foreign-line path drains RX first, then plat_irq_service().
+     *
+     * With the wired console this line stays masked: it is a second
+     * interrupt source that can only fire for a sink nobody drains, and a
+     * stray latch out of the ROM would be an endless foreign-line trap. */
+#if P4_CONSOLE_USJ
     *reg(INTMTX_BASE + 4u * USJ_SRC) = USJ_LINE;
     *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
     *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+#else
+    *reg(USJ_BASE + USJ_INT_ENA) = 0;
+    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+#endif
 
     *(volatile uint32_t *)0x4FF00000u = 0x5A5AA5A5u;
     *(volatile uint32_t *)0x4FF1FFF8u = 0xC3C33C3Cu;
@@ -1003,9 +1146,9 @@ void plat_timer_start_cpu(void)
         *reg(SYST_INT_CLR) = 2u;
         *reg(SYST_INT_ENA) |= 2u;
         *reg(mtx + 4u * SYST_SRC1) = SYST_LINE;
-        syst_target_write(1, syst_read64() + syst_reload);
+        syst_rearm(1);
     } else {
-        syst_target_write(0, syst_read64() + syst_reload);
+        syst_rearm(0);
     }
 }
 
@@ -1026,7 +1169,7 @@ void plat_timer_tick(void)
         /* Secondary hart: re-arm its own systimer target and leave.  The
          * wall clock and the tick counters belong to hart 0; this handler
          * exists to preempt whatever this hart is running. */
-        syst_target_write(1, syst_read64() + syst_reload);
+        syst_rearm(1);
         *reg(SYST_INT_CLR) = 2u;
         return;
     }
@@ -1058,23 +1201,25 @@ void plat_timer_tick(void)
      * shared counter is a wall clock: incrementing it on both harts makes
      * time run at 2x.  Only the boot CPU counts, as on qemu-virt. */
     tick_count += periods;
-    /* The USB IN_EMPTY interrupt normally pushes the TX ring into the fifo.
-     * When that line stops being delivered the ring fills and the console
-     * goes silent while the machine is fine; the idle hook only helps when
-     * every task is blocked, so a long-running task would keep it starved.
-     * The timer tick preempts whatever is running, so draining one packet
-     * here keeps the console moving in that case too.  The old warning about
-     * this (OPEN-ITEMS 40) was for the machine timer, where the drain
-     * correlated with the clock stopping; the systimer is a plain peripheral
-     * on XTAL and is unaffected (measured: sleep 1000 stays at 1.065 s). */
-    usj_tx_drain();
-    syst_target_write(0, syst_read64() + syst_reload);
+    /* Rearm first, acknowledge second, and drain nothing.
+     *
+     * The old order was: drain the USB ring, then move the comparator, then
+     * clear.  With no host reading the CDC fifo the drain never finished,
+     * the comparator stayed in the past, and the level-triggered line
+     * re-entered on every mret - the console could not report it because the
+     * console was the thing being drained.  The wired console has no ring;
+     * the USB tap, when it is switched on, is drained from its own write
+     * path and from the idle poll, never from here. */
+    syst_rearm(0);
     *reg(SYST_INT_CLR) = 1u;
     g_tick_arm = syst_reload;
     mbox_update();
+#if P4_CONSOLE_USJ
     /* A pending console rescue is the one peripheral access this handler
-     * makes; it is a branch when no rescue is in progress. */
+     * makes; it is a branch when no rescue is in progress.  It sits after
+     * the ack so it cannot delay the rearm. */
     usj_rescue_poll();
+#endif
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry
@@ -1097,12 +1242,14 @@ static void p4_timer_reready(void)
      * survives, but re-arming it costs one compare write and makes the
      * recovery unconditional. */
     *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
+#if P4_CONSOLE_USJ
     *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
+#endif
     if (plat_cpu_id() & 1u) {
-        syst_target_write(1, syst_read64() + syst_reload);
+        syst_rearm(1);
         *reg(SYST_INT_CLR) = 2u;
     } else {
-        syst_target_write(0, syst_read64() + syst_reload);
+        syst_rearm(0);
         *reg(SYST_INT_CLR) = 1u;
     }
 }
@@ -1118,10 +1265,13 @@ extern void process_console_kick(void);
 
 /* When the idle poll first saw the IN fifo stuck with bytes still queued, in
  * systimer counts; 0 when it is moving. */
+#if P4_CONSOLE_USJ
 static uint32_t g_poll_stuck_at;
+#endif
 
 void plat_flash_park_poll(void)
 {
+#if P4_CONSOLE_USJ
     uint32_t raw;
     uint32_t now;
 
@@ -1161,7 +1311,7 @@ void plat_flash_park_poll(void)
                    50u * (uint32_t)syst_reload)
                 ;
             *reg(USJ_BASE + USJ_CONF0) = conf;
-            *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+            *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
             *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
             usj_tx_tail = usj_tx_head;
             *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
@@ -1172,6 +1322,13 @@ void plat_flash_park_poll(void)
     } else {
         g_poll_stuck_at = 0;
     }
+#else
+    /* Wired console: there is no endpoint to poll and no fifo to unwedge.
+     * The kick still runs - it is what wakes a reader blocked in read(). */
+    if (plat_cpu_id() != 0)
+        return;
+    process_console_kick();
+#endif
 }
 
 int plat_idle_spin(void) { return 1; }
@@ -1249,23 +1406,28 @@ int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
  * may survive a soft reboot); clear its latches unconditionally so a stray
  * packet cannot turn into an interrupt storm. */
 /* Timer state taken from a context that still runs when the tick does not:
- * the USJ receive interrupt.  {mtime lo, mtimecmp lo, mtime - mtimecmp,
- * CLIC line 7 word, tick_count at the sample, samples}.  A negative
- * mtime-mtimecmp with IE=1 and no tick means the interrupt is not being
- * delivered; a comparator far in the future means the wrong value was
- * armed. */
+ * the USJ receive interrupt.  {mtime lo, systimer target0 lo, systimer
+ * counter - target0, CLIC line 22 word, tick_count at the sample, samples}.
+ * A negative systimer-target difference means the comparator is still in the
+ * future; a comparator far in the past with the line enabled and no tick
+ * means the interrupt is not being delivered.
+ *
+ * This used to read the CLINT comparator.  Since the tick moved to the
+ * systimer, plat_timer_init() parks that comparator at 0xFFFFFFFF, so the
+ * difference was a constant and the read cost a bus access per interrupt for
+ * a number that could not change. */
 volatile uint32_t g_diag[8];
 volatile uint32_t g_diag_n;
 
 void plat_irq_service(uint32_t line)
 {
     uint32_t now = (uint32_t)mtime_read();
-    uint32_t cmp = *reg(mtimecmp_addr());
+    uint32_t tgt = *reg(SYST_TARGET0_LO);
 
     (void)line;
     g_diag[0] = now;
-    g_diag[1] = cmp;
-    g_diag[2] = now - cmp;
+    g_diag[1] = tgt;
+    g_diag[2] = (uint32_t)syst_read64() - tgt;
     g_diag[3] = clic7_read();
     g_diag[4] = tick_count;
     g_diag_n = g_diag_n + 1u;
@@ -1274,6 +1436,7 @@ void plat_irq_service(uint32_t line)
      * that first).  Push the next packet out of the TX ring and ack both
      * sources.  When the ring is empty, stop asking for IN_EMPTY: leaving
      * the bit on re-enters for every idle USB frame. */
+#if P4_CONSOLE_USJ
     usj_tx_drain();
     if (usj_tx_tail == usj_tx_head)
         *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
@@ -1286,6 +1449,11 @@ void plat_irq_service(uint32_t line)
         g_usj_dtr_low_tick = tick_count;
     }
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+#else
+    /* Nothing else raises a foreign line while the wired console is the only
+     * sink; the counters above are still worth keeping for /proc/console. */
+    (void)g_diag_n;
+#endif
 }
 
 #if TOS_HAS_FLASH
@@ -1316,21 +1484,29 @@ void plat_board_early(void)
     *reg(0x3FF10278u) = 0;
 
     wdt_flashboot_off();
+#if P4_CONSOLE_USJ
     usj_pad_on();
     usj_unwedge();
+#endif
 
     /* CDC-ACM chip-reset control (USJ + 0x4c, bit2).  It is enabled by
      * default on this part: a DTR/RTS transition on the USB serial channel
-     * resets the whole chip (rst:0x17 CHIP_USB_UART_RESET), so closing a
-     * terminal reboots the board and drops every task.  A console must not
-     * own the machine's power state.
+     * resets the whole chip (rst:0x17 CHIP_USB_UART_RESET).
+     *
+     * v1 cleared this bit so that closing a terminal would not reboot the
+     * board.  That also removed the only reset the host can pull without a
+     * body in front of the board: with bit2 set, esptool's DTR/RTS sequence
+     * cannot get the chip into ROM download mode, and the board had to be
+     * unplugged and re-plugged with BOOT held.  The official behaviour is
+     * worth more than the convenience - keep the bit clear, so
+     * `esptool --before default_reset` (and therefore flash.py without
+     * --openocd, and any IDE) works the way it does on every other part.
      *
      * The control registers live in the APB clock domain; the 48 MHz USB
      * domain keeps its own copy until CONFIG_UPDATE (USJ + 0x60) is written.
-     * Setting bit2 alone reads back as 1 over APB and changes nothing: that
-     * is why the first attempt still reset.  Commit the value, otherwise the
-     * reset detector never sees it. */
-    *reg(USJ_BASE + USJ_CHIP_RST) |= USJ_CHIP_RST_DIS;
+     * Writing bit2 alone reads back changed over APB and changes nothing, so
+     * the commit below is not optional. */
+    *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;
     *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
 
     /* The ROM leaves the USB-Serial/JTAG packet interrupts enabled and routes
@@ -1416,7 +1592,7 @@ void plat_reboot(void)
 {
     uint64_t t0;
 
-    usj_flush();
+    plat_console_flush();
     t0 = mtime_read();
     while ((uint32_t)(mtime_read() - t0) < 200u * (P4_TIMER_HZ / 1000u))
         ;
