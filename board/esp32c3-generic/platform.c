@@ -4,6 +4,7 @@
 #include "console.h"
 #include "console_sink.h"
 #include "uart_rx_ring.h"
+#include "usj.h"
 
 /* Board: ESP32-C3.
  *
@@ -69,19 +70,18 @@ static void uart0_rx_drain(void)
  * the USB port is being exercised.  The USJ path drops bytes when no host is
  * reading; the UART keeps everything. */
 
-void usj_init(void);
-void usj_putc(char c);
-int  usj_getchar(void);
-int  usj_tx_room(void);
-void usj_irq_init(void);
-void usj_irq_service(void);
-void usj_flush(void);
+/* Shared USB-Serial/JTAG driver: see drivers/serial/usj/usj.h. */
+static const usj_cfg_t c3_usj_cfg = {
+    0x60043000u,                            /* USB_SERIAL_JTAG base */
+    USJ_CFG_DP_PULLUP | USJ_CFG_PAD_ENABLE,
+    1,                                      /* interrupt driven */
+};
 
 void plat_console_init(void)
 {
     console_sink_reset();
     /* The ROM already left UART0 up; just bring up the USB CDC pads. */
-    usj_init();
+    usj_init(&c3_usj_cfg);
 }
 
 /* Two consoles: UART0 (115200, 128-byte FIFO) and the native USB-Serial/JTAG
@@ -425,7 +425,7 @@ void plat_timer_init(uint32_t hz)
     mmio_write32(INTMTX_BASE + 4 * USJ_SRC, CPU_LINE_USJ);
     mmio_write32(INT_PRI_REG(CPU_LINE_USJ), 1);
     mmio_write32(INT_ENABLE_REG, mmio_read32(INT_ENABLE_REG) | (1u << CPU_LINE_USJ));
-    usj_irq_init();               /* route first, then enable the source */
+    usj_irq_enable();             /* route first, then enable the source */
 
     mmio_write32(UART_CONF1_REG,
                  (mmio_read32(UART_CONF1_REG) & ~0x1FFu) | UART_RX_FULL_THRHD);

@@ -4740,8 +4740,10 @@ escue 2，
 
 另有两项 P2（自旋预算按 400 MHz 写、wedge 15 s 仍可能误触发）记录在
 笔记里。**2026-12-13 晚已落代码**：`usj_tx_lock` 允许两个 hart 排空
-（P1-a），mailbox flash 写只在 `cpu_count <= 1` 时执行（P1-b）；**未上板
-验证**，按笔记 §5 的清单复测后才算修复。
+（P1-a），mailbox flash 写只在 `cpu_count <= 1` 时执行（P1-b）；数据路径
+同时抽成共享驱动 `drivers/serial/usj/`，C3 与 P4 共用（C3 旧的
+`drivers/serial/esp32c3` 已删除）。**未上板验证**，按笔记 §5 的清单复测后
+才算修复。
 
 ## 48. P4 CPU 实际 40 MHz 的定位（2026-12-13，静态，待上板）
 

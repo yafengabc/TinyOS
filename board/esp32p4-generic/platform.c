@@ -15,6 +15,7 @@
 #include "console_sink.h"
 #include "cpu.h"
 #include "string.h"
+#include "usj.h"
 
 extern void process_snapshot(void);
 extern volatile uint32_t g_ps_n;
@@ -31,13 +32,10 @@ extern uint8_t __ramdisk_end[];
 typedef unsigned int u32;
 
 #define USJ_BASE        0x500D2000u
-#define USJ_EP1         0x00u
 #define USJ_EP1_CONF    0x04u
 #define USJ_IN_DATA_FREE (1u << 1)
-#define USJ_WR_DONE      (1u << 0)
 #define USJ_INT_ENA     0x10u
 #define USJ_INT_CLR     0x14u
-#define USJ_INT_IN_EMPTY (1u << 3)
 #define USJ_DTR_LEVEL    (1u << 1)
 
 /* Interrupt matrix: one 32-bit map register per source.  The USB-Serial/JTAG
@@ -178,10 +176,14 @@ static void wdt_flashboot_off(void)
 }
 
 #if P4_CONSOLE_USJ
-static void usj_pad_on(void)
-{
-    *reg(USJ_BASE + USJ_CONF0) |= USJ_DP_PULLUP | USJ_USB_PAD_EN;
-}
+/* Shared USB-Serial/JTAG driver (drivers/serial/usj).  The P4 polls it: its
+ * interrupt line latches IN_TOKEN/SOF even when masked (OPEN-ITEMS §46.1),
+ * so irq_mode stays 0.  USJ_DP_PULLUP/USJ_USB_PAD_EN are the CONF0 bits. */
+static const usj_cfg_t p4_usj_cfg = {
+    USJ_BASE,
+    USJ_DP_PULLUP | USJ_USB_PAD_EN,
+    0,                                      /* polled */
+};
 #endif
 
 /* The CDC IN endpoint can come out of a reset with IN_DATA_FREE stuck at 0
@@ -219,17 +221,13 @@ static int usj_free(void)
 
 static void usj_unwedge(void)
 {
-    /* Device-level recovery is CPU 0's job, like the drain it unblocks. */
-    if (plat_cpu_id() != 0)
-        return;
+    /* Device-level recovery is available from either hart; the driver's
+     * latch clear and WR_DONE recommit are what release a stranded IN
+     * fifo (IDF GH #19509: EP1_CONF reads 0). */
     if (usj_free())
         return;
-    /* The wedged state also has stale latched interrupts (IDF GH #19509
-     * reports INT_RAW = 0xb103 with EP1_CONF = 0).  Drop them first: the
-     * IN-done latch is what the peripheral is waiting to see cleared
-     * before it will own the fifo again. */
-    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
+    usj_clear_latches();
+    usj_recommit();
     g_usj_recover = g_usj_recover + 1u;
 }
 
@@ -242,12 +240,7 @@ static void usj_unwedge(void)
  *
  * g_usj_* are permanent diagnostics: the console cannot be its own judge, so
  * these plus g_alive_mtime answer "is the host reading" over JTAG. */
-volatile uint32_t g_usj_wr;          /* bytes offered */
 volatile uint32_t g_usj_rx;          /* bytes received from the host */
-volatile uint32_t g_usj_free_seen;   /* bytes accepted straight away */
-volatile uint32_t g_usj_flush;       /* packets sent */
-volatile uint32_t g_usj_dropped;     /* bytes that did not fit */
-volatile uint32_t g_usj_timeout;     /* full fifo right after a flush */
 volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first drop */
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
@@ -269,9 +262,9 @@ static void mbox_update(void)
     g_mbox[3] = *reg(USJ_BASE + USJ_EP1_CONF);
     g_mbox[4] = *reg(USJ_BASE + USJ_INT_ENA - 8u);   /* INT_RAW  (0x08)   */
     g_mbox[5] = *reg(USJ_BASE + USJ_INT_ENA - 4u);   /* INT_ST   (0x0c)   */
-    g_mbox[6] = g_usj_wr;
-    g_mbox[7] = g_usj_flush;
-    g_mbox[8] = g_usj_dropped;
+    g_mbox[6] = usj_written();
+    g_mbox[7] = usj_packets();
+    g_mbox[8] = usj_dropped();
     g_mbox[9] = g_usj_busy;
     g_mbox[10] = g_usj_recover;
     g_mbox[11] = g_usj_recover_ok;
@@ -508,87 +501,12 @@ void plat_note_syscall(uint32_t nr)
     process_snapshot();
 }
 
-/* One byte per packet, written only when the IN endpoint is free.  Measured
- * on this part: with several bytes per packet the host saw far fewer than
- * were offered (429 offered, 13 packets, zero drops, a handful of
- * characters).  When the endpoint is busy, wait a bounded moment and then
- * drop the byte with a counter - never spin without a bound (OPEN-ITEMS §40).
- */
+/* A dropped output byte: count it, snapshot the first one, and try to
+ * release the endpoint.  Called from the shared driver's usj_putc(). */
 volatile uint32_t g_usj_busy;
-
-/* TX ring: task/echo context only enqueues; the SERIAL_IN_EMPTY interrupt
- * moves packets into the 64-byte IN fifo.  The generic console serialises
- * every writer with out_lock, so there is one producer at a time and the
- * consumer only advances tail.  A full ring drops the newest byte and
- * counts it - the same trade a UART makes when its transmitter is full. */
-#define USJ_TXQ 1024u
-#define USJ_TXQ_MASK (USJ_TXQ - 1u)
-static char usj_txq[USJ_TXQ];
-static volatile unsigned usj_tx_head, usj_tx_tail;
 #if P4_CONSOLE_USJ
 static volatile uint32_t g_last_unwedge;
 static volatile uint32_t g_last_flush_seen;
-#endif
-
-static unsigned usj_tx_used(void)
-{
-    return (usj_tx_head - usj_tx_tail) & USJ_TXQ_MASK;
-}
-
-static unsigned usj_tx_room(void)
-{
-    return USJ_TXQ - 1u - usj_tx_used();
-}
-
-/* Move up to one packet from the ring into the fifo.  Called from task
- * context (putc) and from the IN_EMPTY interrupt, so tail is advanced with
- * interrupts masked: the interrupt can land between the fifo write and the
- * tail update, and both would otherwise advance the same index. */
-/* One lock for the IN fifo: either hart may produce console output (a task on
- * hart 1 writes through the same console layer), and with the console polled
- * either hart may drain.  The old "boot CPU only" rule existed because the
- * IN_EMPTY interrupt could race the task path; there is no USJ interrupt any
- * more, so a short lock replaces it. */
-static spin_t usj_tx_lock = SPIN_INIT;
-
-static unsigned usj_tx_drain(void)
-{
-    uint32_t irq;
-    unsigned n = 0;
-
-    irq = plat_spin_lock_irqsave(&usj_tx_lock);
-
-    /* 63, not 64: a full 64-byte packet is an unfinished USB transfer and
-     * the host buffers it until a short packet arrives, which showed up as
-     * an 8 s stall in the middle of a 2 KB help (2026-12-06).  Every
-     * packet being short makes the host release each one immediately. */
-    while (usj_tx_tail != usj_tx_head && n < 63u && usj_free()) {
-        *reg(USJ_BASE + USJ_EP1) = (u32)(unsigned char)usj_txq[usj_tx_tail];
-        usj_tx_tail = (usj_tx_tail + 1u) & USJ_TXQ_MASK;
-        n++;
-    }
-    if (n) {
-        *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
-        g_usj_flush = g_usj_flush + 1u;         /* one packet */
-        g_usj_free_seen = g_usj_free_seen + n;  /* bytes moved */
-    }
-    plat_spin_unlock_irqrestore(&usj_tx_lock, irq);
-    return n;
-}
-
-/* No USJ interrupt: the ring is drained from the write path, the idle poll
- * and the wedge check.  See the console note in plat_timer_init(). */
-
-/* Watchdog recommit for a stalled IN fifo.  Unlike usj_unwedge(), this does
- * not clear the RX latch: a pending OUT packet belongs to tty_poll(). */
-#if P4_CONSOLE_USJ
-static void usj_recommit(void)
-{
-    if (plat_cpu_id() != 0)
-        return;
-    *reg(USJ_BASE + USJ_INT_CLR) = USJ_INT_IN_EMPTY;
-    *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
-}
 #endif
 
 static void usj_ctx_timeout(void)
@@ -602,30 +520,16 @@ static void usj_ctx_timeout(void)
     g_usj_ctx[1] = g_last_nr;
     g_usj_ctx[2] = (uint32_t)process_current_pid();
     g_usj_ctx[3] = tick_count;
-    g_usj_ctx[4] = g_usj_wr;
+    g_usj_ctx[4] = usj_written();
 }
 
-static void usj_putc(char c)
+void usj_on_drop(void)
 {
-    unsigned next = (usj_tx_head + 1u) & USJ_TXQ_MASK;
-
-    g_usj_wr = g_usj_wr + 1u;
-
-    if (next == usj_tx_tail) {
-        /* Nobody is draining (no host, or the fifo stopped reporting room):
-         * drop the newest byte, count it, and try a recommit once. */
-        g_usj_busy = g_usj_busy + 1u;
-        g_usj_dropped = g_usj_dropped + 1u;
-        usj_ctx_timeout();
-        usj_unwedge();
-        return;
-    }
-    usj_txq[usj_tx_head] = c;
-    __sync_synchronize();               /* byte visible before the index */
-    usj_tx_head = next;
-
-    usj_tx_drain();                     /* push the first packet now */
+    g_usj_busy = g_usj_busy + 1u;
+    usj_ctx_timeout();
+    usj_unwedge();
 }
+
 
 
 
@@ -692,9 +596,9 @@ const uint32_t *plat_console_stats(void)
     console_stats[0] = tick_count;
     console_stats[1] = g_last_nr;
     console_stats[2] = g_ps_n;
-    console_stats[3] = g_usj_wr;
-    console_stats[4] = g_usj_flush;
-    console_stats[5] = g_usj_dropped;
+    console_stats[3] = usj_written();
+    console_stats[4] = usj_packets();
+    console_stats[5] = usj_dropped();
     console_stats[6] = g_usj_busy;
     console_stats[7] = g_usj_recover;
     console_stats[8] = g_usj_recover_ok;
@@ -740,13 +644,13 @@ int plat_console_tx_room(void)
      * fit is dropped, and the count says so. */
 #if P4_CONSOLE_USJ
     /* Secondary sink active: keep the IN endpoint's slow recovery. */
-    if (usj_tx_tail != usj_tx_head && !usj_free() &&
-        g_usj_flush == g_last_flush_seen &&
+    if (usj_tx_pending() && !usj_free() &&
+        usj_packets() == g_last_flush_seen &&
         (uint32_t)(tick_count - g_last_unwedge) >= 1000u) {
         g_last_unwedge = tick_count;
         usj_recommit();
     }
-    g_last_flush_seen = g_usj_flush;
+    g_last_flush_seen = usj_packets();
 #endif
     return room > 0 ? room : 0;
 }
@@ -848,7 +752,7 @@ static void usj_rescue_poll(void)
         *reg(USJ_BASE + USJ_CONF0) = g_usj_rescue_conf;
         *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
         *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-        usj_tx_tail = usj_tx_head;      /* the old connection's packet died */
+        usj_drop_queued();              /* the old connection's packet died */
         *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
         *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console: no interrupts */
         g_usj_rescue = 0;
@@ -863,27 +767,28 @@ int plat_console_getchar(void)
      * USB is the reader), then the wired UART as a fallback.  Note which
      * sink the keystroke came from: console_sink_note() is what makes the
      * active console the one somebody is actually using. */
-    if (*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)) {     /* OUT_DATA_AVAIL */
-        uint32_t c;
+    {
+        int c = usj_getchar();
 
-        g_usj_rx = g_usj_rx + 1u;
-        c = *reg(USJ_BASE + USJ_EP1) & 0xFFu;
-        /* No DTR_CHG interrupt (the console is polled): read the level.
-         * A SYNC byte right after the host lowered DTR is esptool asking
-         * for download mode; a terminal close never sends one. */
-        if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
-            g_usj_dtr_low_seen = 1;
-            g_usj_dtr_low_tick = tick_count;
+        if (c >= 0) {
+            g_usj_rx = g_usj_rx + 1u;
+            /* No DTR_CHG interrupt (the console is polled): read the level.
+             * A SYNC byte right after the host lowered DTR is esptool asking
+             * for download mode; a terminal close never sends one. */
+            if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
+                g_usj_dtr_low_seen = 1;
+                g_usj_dtr_low_tick = tick_count;
+            }
+            if (c == 0x1Cu) {               /* Ctrl-\: rescue the console */
+                usj_rescue_start();
+                return -1;
+            }
+            if (c == 0xC0u && g_usj_dtr_low_seen &&
+                (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
+                usj_enter_download();
+            console_sink_note(1);           /* the host on USB is the reader */
+            return c;
         }
-        if (c == 0x1Cu) {                   /* Ctrl-\: rescue the console */
-            usj_rescue_start();
-            return -1;
-        }
-        if (c == 0xC0u && g_usj_dtr_low_seen &&
-            (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
-            usj_enter_download();
-        console_sink_note(1);               /* the host on USB is the reader */
-        return (int)c;
     }
 #endif
     /* Polled RX.  tty_poll() runs off the tick, so input is served once a
@@ -1392,7 +1297,7 @@ void plat_flash_park_poll(void)
             *reg(USJ_BASE + USJ_CONF0) = conf;
             *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
             *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-            usj_tx_tail = usj_tx_head;
+            usj_drop_queued();
             *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
             *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console */
             g_usj_rescue_n = g_usj_rescue_n + 1u;
@@ -1589,7 +1494,7 @@ void plat_board_early(void)
 
     wdt_flashboot_off();
 #if P4_CONSOLE_USJ
-    usj_pad_on();
+    usj_init(&p4_usj_cfg);              /* shared driver, polled mode */
     usj_unwedge();
 #endif
 
@@ -1938,10 +1843,10 @@ static void mbox_flash_save(void)
     buf[0] = 0x50424d58u;                 /* "PBMX"                    */
     buf[1] = tick_count;
     buf[2] = g_last_nr;
-    buf[3] = g_usj_wr;
-    buf[4] = g_usj_flush;
-    buf[5] = g_usj_dropped;
-    buf[6] = g_usj_free_seen;
+    buf[3] = usj_written();
+    buf[4] = usj_packets();
+    buf[5] = usj_dropped();
+    buf[6] = usj_moved();
     buf[7] = g_usj_rx;
     buf[8] = g_ps_n;
     buf[9] = *reg(USJ_BASE + USJ_EP1_CONF);

@@ -153,9 +153,35 @@ P1-b 的 mailbox 写）仍可能超过。既然中断风暴已经不存在，这
 
 ## 6. 参考
 
-- `board/esp32p4-generic/platform.c`：L491 `plat_note_syscall`、L520 ring、
-  L543 `usj_tx_drain`、L605 `usj_putc`、L856 `plat_console_getchar`、
-  L1100 USJ 初始化、L1281 `plat_flash_park_poll`、L1855 `mbox_flash_save`。
+- `drivers/serial/usj/usj.c`、`usj.h`：数据路径、ring、计数器、中断服务。
+- `board/esp32p4-generic/platform.c`：`plat_note_syscall`、`usj_unwedge`、
+  `plat_console_getchar`、`plat_flash_park_poll`、`mbox_flash_save`、
+  DTR/下载/rescue/wedge。
+- `board/esp32c3-generic/platform.c`：只有 `c3_usj_cfg` 和 console 胶水。
 - `docs/OPEN-ITEMS.md` §40（USJ 中断/端点历史）、§42（EP1_CONF=0 是
   “主机没在读”）、§44（tick 里排空 ring 的风暴）、§46/46.1/46.2（本轮）。
 - `docs/acceptance/2026-12-13-p4-smp-usj-e24813f.md`（上板证据）。
+
+
+## 7. 共享驱动（2026-12-13，重构，无板）
+
+C3 和 P4 原来各有一份 USJ 实现（`drivers/serial/esp32c3/usj_console.c`
+和 P4 board 文件里的一份）。现在数据路径统一在
+`drivers/serial/usj/usj.c` + `usj.h`：
+
+- `usj_init(cfg)`：base、CONF0 pad 位、`irq_mode`（C3 = 1 中断驱动，
+  P4 = 0 轮询）。
+- `usj_putc`、`usj_tx_drain`（spin lock，两 hart 可调）、`usj_tx_room`、
+  `usj_tx_pending`、`usj_getchar`、`usj_flush`、`usj_irq_enable` /
+  `usj_irq_service`、`usj_recommit`、`usj_clear_latches`、`usj_drop_queued`。
+- 计数器 `usj_written/moved/dropped/packets`；`usj_on_drop()` 弱钩子
+  （P4 用来记 busy/ctx/unwedge）。
+- 板子只保留芯片特有的部分：P4 的 DTR/CHIP_RST/CFG_UPDATE、下载/rescue、
+  pad override、wedge 看门狗、`/proc/console` 统计；C3 只传一个 cfg。
+- `board.conf`：C3 和 P4 的 `drivers =` 都加 `drivers/serial/usj`；C3 旧的
+  `drivers/serial/esp32c3` 已删除。
+
+验证：`go build`/`go vet` PASS（test 仅既有 pinned）、T1 20/20、T2
+rv32/rv32smp PASS；C3 与 P4 两个 target 都编译。**行为未上板复测**：
+C3 的中断路径、P4 的轮询路径、两 hart 排空、DTR 复位/rescue 都要按 §5
+和 0.9.0 门禁各跑一次。
