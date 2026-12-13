@@ -184,8 +184,8 @@ def main():
     ap.add_argument("-p", "--port", default=None,
                     help=ports.HELP % ports.IDS["usj"])
     ap.add_argument("--console-port", default=None,
-                    help="UART0 console for the prompt wait ("
-                         + ports.HELP % ports.IDS["uart0"] + ")")
+                    help="console for the prompt wait; UART0 when its bridge "
+                         "is attached, else the USB-Serial/JTAG port")
     ap.add_argument("--target", default="esp32p4-generic",
                     help="esp32p4-generic or esp32p4-smp (picks the image)")
     ap.add_argument("--image", help="override the image path")
@@ -200,7 +200,7 @@ def main():
                     help="seconds to wait for the shell prompt")
     args = ap.parse_args()
     args.port = ports.resolve(args.port, "usj")
-    console = ports.resolve(args.console_port, "uart0")
+    console = ports.console(args.console_port)
 
     image = Path(args.image) if args.image else \
         ROOT / "build" / ("tinyos-%s.bin" % args.target)

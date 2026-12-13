@@ -5,14 +5,15 @@ machines, so the scripts identify the port by USB identity instead - the same
 approach scripts/rp2040/accept.py already uses for the Pico.
 
     usj     303A:1001  the chip's own USB-Serial/JTAG.  ROM download mode,
-                       JTAG, and the CDC channel esptool talks over.
-                       This host: COM35
-    uart0   1A86:55D3  the CH343 bridge wired to GPIO37/38.  UART0 is the
-                       board's console since P4_CONSOLE_USJ 0, so this is
-                       where the shell prompt and accept.py belong.
-                       This host: COM19
+                       JTAG, the CDC channel esptool talks over, and a full
+                       console (the kernel mirrors its output there and reads
+                       input from it).  This host: COM35
+    uart0   1A86:55D3  the CH343 bridge wired to GPIO37/38.  The kernel's
+                       primary console sink, but the bridge is often not
+                       attached (a clip lead on bring-up), so console() falls
+                       back to USJ when it is missing.  This host: COM19
 
--s / --port still overrides, which is what a second board on the same host
+-p / --port still overrides, which is what a second board on the same host
 needs.
 """
 
@@ -42,3 +43,15 @@ def resolve(explicit, kind):
         return got
     raise SystemExit("no %s port found (USB %04X:%04X); pass -p" %
                      ((kind,) + IDS[kind]))
+
+
+def console(explicit):
+    """The interactive console: UART0 when its bridge is attached, else the
+    USB-Serial/JTAG port (both carry the shell; see P4_CONSOLE_USJ)."""
+    if explicit:
+        return explicit
+    got = find("uart0") or find("usj")
+    if got:
+        return got
+    raise SystemExit("no console port found (UART0 1A86:55D3 or USJ "
+                     "303A:1001); pass -p")

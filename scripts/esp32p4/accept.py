@@ -116,11 +116,12 @@ def output_lines(text, echo):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--port", default=None,
-                    help=ports.HELP % ports.IDS["uart0"])
+                    help="console to drive; UART0 when its bridge is "
+                         "attached, else the USB-Serial/JTAG port")
     ap.add_argument("--no-reset", action="store_true")
     ap.add_argument("--baud", type=int, default=115200)
     args = ap.parse_args()
-    args.port = ports.resolve(args.port, "uart0")
+    args.port = ports.console(args.port)
 
     b = Board(args.port, baud=args.baud)
     results = []
@@ -213,12 +214,17 @@ def main():
     check(results, "the dd image can be removed", b.cmd("rm /dd.bin"),
           want=("tos>",))
 
-    # `reboot` resets the chip itself; the proof is the ROM's reset-cause line.
+    # `reboot` resets the chip itself.  On the wired console the ROM's
+    # reset-cause line is visible; on USB-Serial/JTAG the ROM prints to UART0
+    # and the kernel picks the USB console up again, so there the proof is the
+    # kernel's own cold-boot banner (printed only when the image is entered
+    # afresh) plus the new prompt.
     out = b.cmd("reboot", timeout=25.0)
-    check(results, "reboot resets the chip", out,
-          want=("rst:0x3", "SW_SYS_RESET",
-                "TinyOS - a tiny multi-platform operating system",
-                "TinyOS shell"))
+    cold_boot = ("TinyOS - a tiny multi-platform operating system" in out and
+                 "TinyOS shell" in out)
+    rom_line = "rst:0x3" in out and "SW_SYS_RESET" in out
+    check_ok(results, "reboot resets the chip", cold_boot or rom_line,
+             "" if (cold_boot or rom_line) else "no reset evidence")
     check(results, "the filesystem survives a reboot", b.cmd("cat accept.txt"),
           want=("abracadabra",))
 

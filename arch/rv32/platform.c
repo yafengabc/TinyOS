@@ -320,8 +320,8 @@ regs_t *trap_handler(regs_t *f)
 
     plat_console_mirror(0);             /* dying: primary sink only */
     kprintf("\n*** RV32 TRAP ***\n");
-    kprintf("%s: mcause=0x%x mepc=0x%x mtval=0x%x\n",
-            cause_name(cause), cause, f->mepc, f->mtval);
+    kprintf("cpu=%u %s: mcause=0x%x mepc=0x%x mtval=0x%x\n",
+            (unsigned)plat_cpu_id(), cause_name(cause), cause, f->mepc, f->mtval);
     kprintf("pid=%d ra=0x%08x sp=0x%08x s0=0x%08x s1=0x%08x a0=0x%08x a1=0x%08x\n",
             process_current_pid(), f->ra, f->sp, f->s0, f->s1, f->a0, f->a1);
     plat_panic_halt();
@@ -468,7 +468,13 @@ void plat_cpu_idle(void)
     plat_flash_park_poll();
     if (plat_idle_spin()) {
         /* Polled idle: some ports (ESP32-P4) can lose an interrupt while
-         * the hart sleeps, so they keep the poll running instead of wfi. */
+         * the hart sleeps, so they keep the poll running instead of wfi.
+         * Do not run that poll at full speed, though: the loop re-scans the
+         * shared run queue, and one hart touching the same cacheable line
+         * while the other misses is what the P4's L1 D-cache arbiter
+         * livelocks on (IDFGH-18624).  plat_idle_backoff() is a bounded
+         * pause that keeps the poll and the wake latency. */
+        plat_idle_backoff();
         __asm__ volatile("csrsi mstatus, 8");
         return;
     }

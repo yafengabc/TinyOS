@@ -4611,3 +4611,115 @@ Error: [esp32p4.hp.cpu0] Examination failed
   里 "Held at reset it enters the ROM download path" 这句注释需要实证或删除。
 - `scripts/esp32p4/flash.py`、`accept.py` 的默认端口仍是 `COM9`；本板是
   `COM35`（USJ）/ `COM19`（CH343 UART0）。
+
+## 46. P4 SMP：空闲轮询把 L1 D-cache 仲裁器活锁（2026-12-13，已修）
+
+**症状**：SMP 镜像启动到 `starting /bin/sh ...` 后停住，或报
+`cpu=1 instruction access fault mepc=0`、`cpu=0 store address misaligned`
+（mtval 落在 .text）、`exec: process or thread table full`。刷机后的第一次
+启动几乎必坏；复位后一直读串口则常常正常。同一份代码的 UP 镜像 3/3 正常。
+
+**根因**：这个端口 `plat_idle_spin()` 返回 1（P4 合上 wfi 会丢中断），所以
+两个 hart 的空闲循环都全速重扫共享运行队列（`proc_lock` + `threads[]`）。
+ESP32-P4 有已确认的 L1 D-cache 仲裁勘误（espressif/esp-idf#19369，
+IDFGH-18624）：一个 hart 持续访问同一条可缓存行、另一个 hart 发生 miss 时
+可以活锁/饿死。Espressif 的结论是 `l1_dcache_undef_op=0`；本板 ROM 留下的
+该字段实测就是 0（`p4 cache: arb=00000000->00000000`），所以剩下的触发条件
+就是“全速自旋”本身：`/bin/sh` 的 exec 在 core 0 上读 flash、建窗口时，
+core 1 每几条指令就重扫一次表，core 0 读到的帧/表变成垃圾（mepc=0、
+非对齐 AMO、表满都是它的表现）。
+
+**修法**（三处）：
+1. `plat_idle_backoff()`（`kernel/plat/tasks.h` 新钩子，弱默认空）在
+   `arch/rv32/platform.c` 的轮询空闲路径里每次空闲轮转调用一次；P4 用
+   ~4000 次寄存器循环（约 30 us；刻意不用 mtime，它在本芯片停过）。保留
+   轮询和唤醒延迟，只是不再全速打共享缓存行。
+2. `p4_cache_arbiter_fix()`：在 `plat_board_early()` 和 `plat_start_cpu()`
+   之前把 `0x3FF10004` 的 `l1_dcache_undef_op`（bits 15:8）清 0（防御；
+   ROM 已经是 0，别的 ROM/IDF 初始化可能写成 2）。
+3. `plat_irq_foreign()`：控制台/tty 归 boot CPU；hart 1 收到外来控制台
+   中断只清掉并在本 hart 关闭，不再进 `tty_poll()`（通用路径会让第二个
+   hart 并发跑单线程控制台）。
+
+**证据**（P4 rev v3.2，WT9932P4-TINY-1V2，UART0 COM19）：
+- 修前：连续 6 次刷机后启动全部停在 `starting /bin/sh`（部分带 trap）。
+- 修后：刷机后启动 6/6，再 6/6 复位+等待，`accept.py` 34/34，
+  `smpbench` 2.68x，`/proc/cpuinfo` `cpus 2`。
+- `piperace 2 64` 仍在 `spawn` 后停住：12-07 的基线同样如此（§39/§40），
+  不是 SMP 引入，T4 不用它。
+- T4 10 分钟混合负载结果见本次验收卡。
+
+### 46.1 USJ 重新接入：改成纯轮询，不走中断（2026-12-13）
+
+根因消除后把 `P4_CONSOLE_USJ` 从 0 翻回 1，启动立刻停在
+`plat_irq_enable()` 之后：USJ 中断线（INTMTX 源 22 -> CPU line 21）是
+电平馈送，而 USB-Serial/JTAG 的 IN_TOKEN(bit 8)/SOF(bit 1) 即使被
+`INT_ENA` 屏蔽也会把 `INT_RAW` 置位；实测 `INT_ST=0`、`INT_ENA=0x2004`，
+CLIC line word 却一直是 `0x1fc00101`（ip=1），trap 无限重入
+（串口上是 `S0x...s` 循环），banner 永远出不来。这跟 §44 的“tick 里排空
+USJ ring”不是同一件事，是 CLIC 侧的锁存。
+
+修法：**控制台不用 USJ 中断**。
+- `plat_timer_init()` 不映射 INTMTX 源 22，`CLIC line 21` 显式写 0，
+  `USJ_INT_ENA = 0`；`p4_timer_reready()` 不再重挂该 line。
+- RX：`plat_console_getchar()` 直接读 OUT fifo，`tty_poll()` 每 1 ms
+  排空（和 UART0 一样）；DTR 电平在 getchar 里读，esptool 的 SYNC(0xC0)
+  下载请求仍能识别。
+- TX：只保留 ring，写路径、空闲轮询和 wedge 检查负责排空；没有
+  IN_EMPTY/IN_TOKEN 中断可丢。
+- `console_sink_note()` 按输入来源切换 active sink（USB 输入后 USJ 优先，
+  UART0 变成 best-effort），UART0 仍是 primary，所以没有 USB 主机时启动、
+  复位证据和 `accept.py` 都不受影响。
+
+实测（P4 rev v3.2，COM35）：
+- `accept.py -p COM35` **34/34 PASS**（含 reboot、^C、dd、wfile）。
+- USJ 上 `cat /proc/cpuinfo` 为 `cpus 2`；`cat /proc/console`
+  `wr 1365 flush 79 drop 0 busy 0 recover 0/0`。
+- UART0（COM19）同一镜像仍 34/34；两个口都能独立驱动 shell。
+- 10 分钟 USJ 混合负载结果见验收卡。
+
+### 46.2 tick 回到固定频率的 SYSTIMER；顺带修正 10x 时基错误（2026-12-13）
+
+**CLINT 实验**：把 tick 换回标准 machine timer（`mtimecmp` + CLIC line 7）后
+实测两件事，都不利于 CLINT：
+1. **P4 的 mtime 跟 CPU 时钟走**（不是独立固定频率）：`mtime` 与 `mcycle`
+   在板上是 1:1（板级探针的原结论），CPU 改频就得重算 reload。用
+   `reload=400000` 实测 `sleep 1000` = 10.1 s、`tick_dt` = 400250 counts；
+   把 `P4_TIMER_HZ` 改成 40 MHz（`reload=40000`）后 `sleep 1000` = 1.11 s，
+   证明 mtime 实际是 **40 MHz**（旧常量 400 MHz 大 10 倍）。
+2. 即便频率对了，`smpbench` 在 CLINT 版本上仍会停在 header 后（§39/§40 的
+   机器定时器停摆类问题），而 SYSTIMER 版本不会。
+
+**结论**：tick 用 **SYSTIMER**（XTAL 固定时钟，不随 CPU PLL 变）。用户的
+偏好也是“固定的东西，不要改频就重调”。实现：
+- `SYST_HZ = 16000000`：systimer 实测 **16.0003 MHz**（用 10 ms mtime 窗口
+  量的：旧代码把窗口当 1 ms，于是量成 160 MHz，`syst_reload=160003` 把
+  1 kHz tick 变成了 100 Hz）。
+- `syst_reload = SYST_HZ / 1000 = 16000`；hart0/hart1 的 target0/1 各自
+  重装，和 12-08 的设计一致。
+- `P4_TIMER_HZ` 改为 **40 MHz**（mtime 速率，只给 `tick_dt`、SRAM 带宽和
+  诊断用）。mtime 继续作为时基和 `plat_now_ns` 的来源。
+- CLINT 的 `mtimecmp` 仍然 park 在 all-ones，不使用。
+
+**验证**（P4 rev v3.2，SYSTIMER，SMP）：
+- `sleep 1000`：**1.1 s**（修前 10.1 s）。
+- `uptime`：5.993 s → 10.792 s，跨 5 s 主机睡眠 +4.8 s。
+- `/proc/console`：`tick_dt 42484`（≈1.06 ms），`hart ticks 14564/15152`
+  （两 hart 都 ≈1 kHz）。
+- `accept.py`：UART0 **34/34**、USJ **34/34**。
+- 10 分钟 soak 见验收卡。
+
+**USJ 在慢 CPU 下的两个窗口**（时基修正后暴露）：
+- 64 KiB dd 在 ~40 MHz 上关中断 **8.6 s**（	ick_dt_max 344882528），
+  旧的 2 s USJ wedge 窗口会在 soak 中间把控制台重新枚举（
+escue 2，
+  主机句柄直接报错）。窗口改为 **15 s**。
+- tick 墙钟的 periods 上限原是 64（64 ms），8.6 s 的 flash 写会把 uptime
+  截掉 8.5 s；改为 **60000**（60 s），足够覆盖最长 flash 写。
+
+**顺带发现（未修，单列）**：时基修正后，`coremark` = 126 iterations/s、
+`smpbench` single = 887 ms，而 12-07 卡的 90 ms 是在 10x 慢的时基下测的
+（真实也是 ~900 ms）。也就是说这颗板子的 HP 核实际约 **40 MHz**，不是
+`/proc/cpuinfo` 标的 400 MHz；`p4_cpu_to_400()` 的 CPLL/分频是否真正生效
+需要单独查（与本次 SMP/控制台/时基修复无关，所有旧“ms”数据都要按 10x
+重新理解）。

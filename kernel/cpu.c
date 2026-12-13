@@ -59,6 +59,19 @@ __attribute__((weak)) void plat_wake_cpu(void)
 {
 }
 
+/* A polled idle loop is about to look for work again.  The default is to
+ * look again immediately, which is what a hart with a `wfi` idle wants.  A
+ * board whose idle is a poll (no sleep: the ESP32-P4 can lose the wake-up)
+ * needs a pause instead: re-reading the shared run queue in a tight loop is
+ * exactly the "one hart keeps touching the same cacheable line" pattern that
+ * the P4's L1 D-cache arbiter is documented to livelock on (IDFGH-18624),
+ * and the boot after a flash write is when it shows.  Measured on the P4 SMP
+ * image: exec of /bin/sh wedged or faulted with a wild kernel stack while
+ * the other hart re-scanned the table every few instructions. */
+__attribute__((weak)) void plat_idle_backoff(void)
+{
+}
+
 /* CPU description hooks.  A board that knows its core clock and model
  * overrides these; the architecture ports override the ISA string.  The
  * weak defaults keep /proc/cpuinfo usable (and every target building)
@@ -188,26 +201,17 @@ void cpu_secondary_main(void)
 
     plat_irq_enable();
 
-#if TOS_DIAG
-    /* Which of the two failure modes this is: the hart never reaches the
-     * loop, or it reaches it and sched_pick() never hands it a task.  Once
-     * per 20 000 idle rounds is enough to tell them apart without turning
-     * the console into a spin counter. */
-    kprintf("[cpu%u] secondary ready\n", (unsigned)id);
-#endif
+    /* Deliberately no kprintf() from this hart: the console session (its
+     * line buffer, echo queue and tty state) belongs to the boot CPU, and a
+     * diagnostic line from here would run that single-threaded state on the
+     * wrong core.  "This hart is up" is already visible as
+     * `[smp] N of N CPU(s) online`, printed by the boot CPU after the
+     * count-in. */
 
     for (;;) {
         struct thread *p = cpu_take_task();
 
         if (p) {
-#if TOS_DIAG
-            static uint32_t shown;
-            if (shown < 4u) {
-                kprintf("[cpu%u] took pid %d\n",
-                        (unsigned)id, process_current_pid());
-                shown++;
-            }
-#endif
             /* First task on this CPU: drop straight into user mode.  From
              * here on every entry is a trap, exactly like the boot CPU. */
             plat_enter_user(process_saved_frame(p));

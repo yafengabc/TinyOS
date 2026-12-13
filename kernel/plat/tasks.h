@@ -34,4 +34,11 @@ void plat_watchdog_feed(void);
  * Weak default 0: sleep. */
 int plat_idle_spin(void);
 
+/* Called from the polled idle path (plat_cpu_idle() when plat_idle_spin()
+ * is 1), once per idle round.  A port whose idle re-scans a shared run queue
+ * adds a bounded pause here: on the ESP32-P4 one hart touching the same
+ * cacheable line while the other misses is what the L1 D-cache arbiter
+ * livelocks on (IDFGH-18624).  Weak no-op by default. */
+void plat_idle_backoff(void);
+
 #endif /* TINYOS_PLAT_TASKS_H */

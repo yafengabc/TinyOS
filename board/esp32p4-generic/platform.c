@@ -36,19 +36,15 @@ typedef unsigned int u32;
 #define USJ_WR_DONE      (1u << 0)
 #define USJ_INT_ENA     0x10u
 #define USJ_INT_CLR     0x14u
-#define USJ_INT_RAW      0x08u
-#define USJ_INT_RECV_PKT (1u << 2)
 #define USJ_INT_IN_EMPTY (1u << 3)
-#define USJ_INT_DTR_CHG  (1u << 13)
 #define USJ_DTR_LEVEL    (1u << 1)
 
-/* Interrupt matrix: peripheral source 22 (USB-Serial/JTAG) -> CPU line 21.
- * One 32-bit map register per source; the CLIC line word is programmed like
- * the timer's line 7.  Both were verified firing on this part (the generic
- * foreign-line path drains RX and calls plat_irq_service()). */
+/* Interrupt matrix: one 32-bit map register per source.  The USB-Serial/JTAG
+ * (source 22) is deliberately NOT routed: the console polls it (see the
+ * console note below), so the CPU line has no owner.  Only the systimer
+ * (source 53 -> line 22) and the machine timer's line 7 are programmed. */
 #define INTMTX_BASE      0x500D6000u
-#define USJ_SRC          22u
-#define USJ_LINE         21u
+#define USJ_LINE         21u            /* only to keep the line disabled */
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
@@ -70,7 +66,34 @@ typedef unsigned int u32;
 
 static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
 
-/* ---- console transport: UART0, polled ----------------------------------
+/* ---- L1 D-cache arbiter workaround ----------------------------------
+ *
+ * ESP32-P4 has a documented hardware bug in the L1 data cache arbiter
+ * (Espressif IDFGH-18624, confirmed by their engineers): when
+ * l1_dcache_undef_op is 1/2/3 - i.e. "release the bus after the request is
+ * issued" or random arbitration - a hart that keeps touching the same
+ * cacheable line (a spin loop, the idle poll, a spinlock) can starve the
+ * other hart's cache misses indefinitely.  The visible result here is a
+ * load/store access fault at a valid address, or - with the ROM "All"
+ * cache maintenance running on one hart - a corrupted frame.
+ *
+ * Only the D-cache field is affected; L1 I-cache and L2 may stay at 2.
+ * Writing 0 selects round-robin holding the bus until the fetch completes,
+ * which is the reset default and the mode Espressif says to use.  It costs
+ * some preload throughput and buys a machine that cannot livelock.
+ *
+ * Must run before the second hart starts: once it is spinning, the value
+ * in the field decides whether this boot survives.  The register is in the
+ * HP CPU peripheral window and is the same from either hart. */
+#define P4_CACHE_L1_DCACHE_CTRL 0x3FF10004u
+
+static void p4_cache_arbiter_fix(void)
+{
+    /* bits [15:8] = l1_dcache_undef_op; keep the shut/clock-gate bits. */
+    *reg(P4_CACHE_L1_DCACHE_CTRL) &= ~0x0000FF00u;
+}
+
+/* ---- console transport: UART0 primary, USB-Serial/JTAG polled ----------
  * Bring-up runs one console and it is the wired one.  The ROM leaves UART0
  * at 115200 8N1 on GPIO37/38 (it prints its own banner there), so nothing
  * has to be programmed - only the 128-byte TX FIFO written and its fill
@@ -78,14 +101,18 @@ static volatile u32 *reg(u32 addr) { return (volatile u32 *)addr; }
  * bounded and a byte that does not fit is dropped, which is diagnosable,
  * where a silent board is not.
  *
- * The USB-Serial/JTAG console stays compiled but is not wired in
- * (P4_CONSOLE_USJ 0).  OPEN-ITEMS §44: plat_timer_tick() drained the USJ
- * ring *before* re-arming the systimer target, so with no host reading the
- * fifo the level-triggered tick re-entered for ever - mcause 22, MIE off,
- * console silent.  The coupling, not the timer, was the fault, and this
- * switch is what removes it.  Flip to 1 to get the USB tap back once the
- * wired console is trusted. */
-#define P4_CONSOLE_USJ   0
+ * The USB-Serial/JTAG console is the second sink (P4_CONSOLE_USJ 1) and is
+ * polled too: no INTMTX route, no CLIC line, USJ_INT_ENA = 0.  Its interrupt
+ * path was the source of §40/§44/§45: source 22 -> line 21 is level-fed, and
+ * the peripheral's token/SOF bits latch even when masked, so INT_ST reads 0
+ * while the CLIC ip stays set and the trap re-enters for ever (measured on
+ * the P4 as an infinite `S0x...s` loop right after `plat_irq_enable()`).
+ * Nothing here needs it: input is the OUT fifo read from tty_poll() at
+ * 1 kHz, and output is a ring drained by the write path, the idle poll and
+ * the wedge check - the same latency as the wired console.  The UART stays
+ * primary, so boot, reset evidence and the acceptance scripts still work
+ * with no USB host attached. */
+#define P4_CONSOLE_USJ   1
 
 #define UART0_BASE        0x500CA000u   /* HP_UART0 (esptool: DATE at +0x8C) */
 #define UART_FIFO_REG     0x00u
@@ -270,13 +297,12 @@ static void mbox_update(void)
 #define CLINT_MTIMECMP   0x20004000u
 #define CLINT_MTIME      0x2000BFF8u
 
-/* SYSTIMER (0x500E2000).  The machine timer has been the one peripheral
- * that keeps stopping on this part (§39/§40 and the piperace stall), and its
- * interrupt rides the CLIC machine-timer path.  The system timer is a plain
- * peripheral on XTAL with its own compare/interrupt registers, which is what
- * IDF itself uses on the P4; the tick moves here and mtime stays only as a
- * timebase for delays and diagnostics.  Unit0 is the 52-bit up counter,
- * TARGET0/TARGET1 are the two comparators (one per HP hart). */
+/* SYSTIMER (0x500E2000).  The tick source: unit0 is a 52-bit up counter on
+ * XTAL, independent of the CPU PLL, so its frequency does not move when the
+ * core clock is changed.  It has one target comparator per HP hart
+ * (TARGET0/TARGET1), which is exactly what an SMP tick needs; the machine
+ * timer (CLINT) is clocked from the CPU on this part (mtime follows mcycle
+ * 1:1), so it is parked and never used as the tick. */
 #define SYST_BASE        0x500E2000u
 #define SYST_CONF        (SYST_BASE + 0x00u)
 #define SYST_UNIT0_OP    (SYST_BASE + 0x04u)
@@ -297,6 +323,13 @@ static void mbox_update(void)
 #define SYST_UNIT0_EN    (1u << 30)
 #define SYST_TARGET1_EN  (1u << 23)
 #define SYST_TARGET0_EN  (1u << 24)
+/* The systimer's own clock: fixed, XTAL-derived, independent of the CPU PLL.
+ * Measured 16.0003 MHz here by timing its counter against a 10 ms mtime
+ * window; hard-coded so the tick does not inherit any assumption about the
+ * CPU/mtime rate at all (the 400 M mtime constant was a 10x error that made
+ * the tick 100 Hz).  If a future part runs it at another rate, this is the
+ * one number to change. */
+#define SYST_HZ          16000000u
 #define SYST_SRC0        53u    /* ETS_SYSTIMER_TARGET0_INTR_SOURCE */
 #define SYST_SRC1        54u    /* ETS_SYSTIMER_TARGET1_INTR_SOURCE */
 /* The tick line.  Line 7 is the machine timer's own cause and an external
@@ -338,6 +371,15 @@ static uint64_t syst_read64(void)
     return v;
 }
 
+/* Hand a systimer comparator a target that is strictly in the future.
+ *
+ * The comparator is level-triggered: RAW stays up until the target is moved
+ * past the counter, so a target computed from a stale or lost reading
+ * re-fires the instant mret restores MIE - an endless trap loop, not a slow
+ * handler (OPEN-ITEMS §44: mcause 22, SYST_INT_RAW=1, MIE 0, no console).
+ * Two defences: the counter read never goes backwards (syst_read64 above),
+ * and the target comes from a high-water mark per comparator, so even a
+ * value that somehow lagged cannot land behind what is already programmed. */
 static void syst_target_write(int t, uint64_t v)
 {
     uint32_t lo = (uint32_t)v;
@@ -354,17 +396,6 @@ static void syst_target_write(int t, uint64_t v)
     }
 }
 
-static uint64_t mtime_read(void);
-
-/* Hand a systimer comparator a target that is strictly in the future.
- *
- * The comparator is level-triggered: RAW stays up until the target is moved
- * past the counter, so a target computed from a stale or lost reading
- * re-fires the instant mret restores MIE - an endless trap loop, not a slow
- * handler (OPEN-ITEMS §44: mcause 22, SYST_INT_RAW=1, MIE 0, no console).
- * Two defences: the counter read never goes backwards (syst_read64 above),
- * and the target comes from a high-water mark per comparator, so even a
- * value that somehow lagged cannot land behind what is already programmed. */
 static uint64_t s_tgt_floor[2];
 
 static void syst_rearm(int t)
@@ -542,13 +573,8 @@ static unsigned usj_tx_drain(void)
     return n;
 }
 
-/* Ask for an IN_EMPTY interrupt for the bytes the ring still holds.  With no
- * host the fifo never frees, no interrupt arrives, and nothing spins. */
-static void usj_tx_kick(void)
-{
-    *reg(USJ_BASE + USJ_INT_ENA) =
-            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
-}
+/* No USJ interrupt: the ring is drained from the write path, the idle poll
+ * and the wedge check.  See the console note in plat_timer_init(). */
 
 /* Watchdog recommit for a stalled IN fifo.  Unlike usj_unwedge(), this does
  * not clear the RX latch: a pending OUT packet belongs to tty_poll(). */
@@ -559,8 +585,6 @@ static void usj_recommit(void)
         return;
     *reg(USJ_BASE + USJ_INT_CLR) = USJ_INT_IN_EMPTY;
     *reg(USJ_BASE + USJ_EP1_CONF) = USJ_WR_DONE;
-    *reg(USJ_BASE + USJ_INT_ENA) =
-            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
 }
 #endif
 
@@ -591,7 +615,6 @@ static void usj_putc(char c)
         g_usj_dropped = g_usj_dropped + 1u;
         usj_ctx_timeout();
         usj_unwedge();
-        usj_tx_kick();
         return;
     }
     usj_txq[usj_tx_head] = c;
@@ -599,7 +622,6 @@ static void usj_putc(char c)
     usj_tx_head = next;
 
     usj_tx_drain();                     /* push the first packet now */
-    usj_tx_kick();
 }
 
 
@@ -825,7 +847,7 @@ static void usj_rescue_poll(void)
         *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
         usj_tx_tail = usj_tx_head;      /* the old connection's packet died */
         *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+        *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console: no interrupts */
         g_usj_rescue = 0;
     }
 }
@@ -834,12 +856,22 @@ static void usj_rescue_poll(void)
 int plat_console_getchar(void)
 {
 #if P4_CONSOLE_USJ
-    if (!(*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)))   /* OUT_DATA_AVAIL */
-        return -1;
-    g_usj_rx = g_usj_rx + 1u;
-    {
-        uint32_t c = *reg(USJ_BASE + USJ_EP1) & 0xFFu;
+    /* The USB-Serial/JTAG OUT endpoint first (the host that is typing on
+     * USB is the reader), then the wired UART as a fallback.  Note which
+     * sink the keystroke came from: console_sink_note() is what makes the
+     * active console the one somebody is actually using. */
+    if (*reg(USJ_BASE + USJ_EP1_CONF) & (1u << 2)) {     /* OUT_DATA_AVAIL */
+        uint32_t c;
 
+        g_usj_rx = g_usj_rx + 1u;
+        c = *reg(USJ_BASE + USJ_EP1) & 0xFFu;
+        /* No DTR_CHG interrupt (the console is polled): read the level.
+         * A SYNC byte right after the host lowered DTR is esptool asking
+         * for download mode; a terminal close never sends one. */
+        if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
+            g_usj_dtr_low_seen = 1;
+            g_usj_dtr_low_tick = tick_count;
+        }
         if (c == 0x1Cu) {                   /* Ctrl-\: rescue the console */
             usj_rescue_start();
             return -1;
@@ -847,18 +879,19 @@ int plat_console_getchar(void)
         if (c == 0xC0u && g_usj_dtr_low_seen &&
             (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
             usj_enter_download();
+        console_sink_note(1);               /* the host on USB is the reader */
         return (int)c;
     }
-#else
+#endif
     /* Polled RX.  tty_poll() runs off the tick, so input is served once a
      * millisecond; the 128-byte fifo is 11 ms of wire at 115200, which
-     * covers that without an RX interrupt.  No DTR, so no software download
-     * request: flashing goes through the ROM (BOOT held at power-on). */
+     * covers that without an RX interrupt.  The wired console has no DTR,
+     * so no software download request. */
     if (uart0_rx_count() <= 0)
         return -1;
     g_usj_rx = g_usj_rx + 1u;               /* the "bytes from host" counter */
+    console_sink_note(0);                   /* somebody is typing on the UART */
     return (int)(*reg(UART0_BASE + UART_FIFO_REG) & 0xFFu);
-#endif
 }
 
 int plat_console_set_baud(uint32_t baud)
@@ -869,19 +902,15 @@ int plat_console_set_baud(uint32_t baud)
 
 void plat_console_irq_enable(void) { }
 
-/* Machine timer (CLINT).  The HP core's mtime increments at the CPU clock:
- * the B-5a probe measured mtime and mcycle 1:1 at the 200 MHz handoff.
- * TIMG0 never counted on this chip (its gates and reset all read back as
- * programmed, but T0 stayed 0), so the tick uses the standard RISC-V MTIP
- * interrupt.  In CLIC mode the line still has to be enabled in the per-hart
- * CLIC block; programming the memory-mapped word is also what makes the
- * interrupt reach the core at all (mie.MTIE alone does nothing here). */
-/* mtime ticks at the core clock.  Measured on this part (2026-12-06): a
- * reload of 200000 for a 1 kHz tick produced 801 Hz, i.e. mtime runs at
- * 160.2 MHz, not the 200 MHz this constant used to assume (the 200 was
- * plat_cpu_hz()'s label, never a measurement).  The ROM hands off at 200 MHz;
- * p4_cpu_to_400() moves the CPLL to 400 and this constant follows it. */
-#define P4_TIMER_HZ      400000000u
+/* mtime rate.  It is clocked from the CPU domain (the B-5a probe measured
+ * mtime and mcycle 1:1 at the 200 MHz handoff, and a 40000-count CLINT
+ * reload timed at ~1.1 s here), so this is CPU/10 = 40 MHz after
+ * p4_cpu_to_400(): a fixed 400 M assumption made the systimer calibration
+ * 10x high and the tick 10x slow.  The tick itself is the SYSTIMER (XTAL),
+ * so this constant only serves the mtime timebase and diagnostics.  TIMG0
+ * never counted on this chip (its gates and reset read back as programmed,
+ * but T0 stayed 0), which is why the tick never used it. */
+#define P4_TIMER_HZ      40000000u
 
 static uint64_t mtime_read(void)
 {
@@ -912,8 +941,9 @@ static void p4_cpll_400(void);
 /* CPLL is 320 MHz at reset and the CPU divider is 2 (160 MHz).  Set the bus
  * dividers first (MEM <= 200 MHz, APB <= 100 MHz), then the CPU divider,
  * then pulse reg_soc_clk_div_update; finally move the CPLL itself to 400.
- * After it: CPU 400, MEM 200, APB 100.  mtime follows the CPU clock, so
- * P4_TIMER_HZ above is 400 MHz and the reload keeps the tick at 1 kHz. */
+ * After it: CPU 400, MEM 200, APB 100.  mtime follows the CPU domain (and
+ * measures 40 MHz here, i.e. CPU/10), which is why the tick is on the
+ * systimer and only the diagnostics use P4_TIMER_HZ. */
 static void p4_cpu_to_400(void)
 {
     u32 c1 = *reg(HP_SYS_CLKRST_BASE + 0x08u);
@@ -966,7 +996,7 @@ static uint32_t sram_read_mbs(uint8_t *base, uint32_t bytes, int reps)
 
     if (!sum)
         return 0;
-    /* mtime runs at P4_TIMER_HZ (320 MHz), not at the 1 kHz tick rate. */
+    /* mtime runs at P4_TIMER_HZ (40 MHz), not at the 1 kHz tick rate. */
     return (uint32_t)(((uint64_t)bytes * (uint64_t)reps * P4_TIMER_HZ) /
                       ((t1 - t0) * 1000000ull));
 }
@@ -1030,23 +1060,11 @@ void plat_timer_init(uint32_t hz)
     g_tick_dt_max = 0;
     g_tick_last = mtime_read();
 
-    /* Start the system timer on XTAL and measure its clock against mtime
-     * (400 MHz per P4_TIMER_HZ): 1 ms of mtime is 400000 counts, and the
-     * systimer delta over the same window gives its real rate without
-     * hard-coding a value this port has no way to verify. */
+    /* The tick is on the systimer's own fixed clock: no CPU-frequency term
+     * anywhere.  Only the counter is started here; the target comparators are
+     * armed below (hart 0) and in plat_timer_start_cpu() (hart 1). */
     *reg(SYST_CONF) |= SYST_CLK_EN | SYST_UNIT0_EN | SYST_TARGET0_EN;
-    {
-        uint64_t m0 = mtime_read();
-        uint32_t s0 = (uint32_t)syst_read64();
-        uint64_t m1;
-
-        do {
-            m1 = mtime_read();
-        } while ((uint32_t)(m1 - m0) < 400000u);
-        syst_hz = ((uint32_t)syst_read64() - s0) * 1000u;
-    }
-    if (syst_hz < 100000u)
-        syst_hz = 16000000u;        /* clock gate stayed shut: common rate */
+    syst_hz = SYST_HZ;
     syst_reload = syst_hz / tick_hz;
     if (!syst_reload)
         syst_reload = 1u;
@@ -1057,7 +1075,8 @@ void plat_timer_init(uint32_t hz)
 
     /* The machine timer stays off.  Its MTIP is a second source of the same
      * cause 7, so leaving it armed would double-tick, and it is the thing
-     * that keeps stopping after a ROM call.  mtime remains the timebase. */
+     * that keeps stopping after a ROM call (and its rate follows the CPU
+     * clock, unlike this XTAL counter).  mtime remains the timebase. */
     {
         volatile u32 *cmp = reg(mtimecmp_addr());
 
@@ -1075,37 +1094,35 @@ void plat_timer_init(uint32_t hz)
     __asm__ volatile("csrw 0x3a0, %0" : : "r"(CLIC_BASE));
     *reg(CLIC_BASE + 0x1000u + 4u * 7u) = 0x01C00100u;
 
-    /* Systimer target0 is what now raises the tick line (the machine timer
-     * above does not).  Source 53 -> SYST_LINE. */
+    /* Systimer target0 is what raises the tick line (the machine timer above
+     * does not).  Source 53 -> SYST_LINE. */
     *reg(INTMTX_BASE + 4u * SYST_SRC0) = SYST_LINE;
     *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
 
-    /* USB-Serial/JTAG: source 22 -> CPU line 21, enabled like the timer.
-     * RX and the IN_EMPTY drain both run from this line; the generic
-     * foreign-line path drains RX first, then plat_irq_service().
+    /* USB-Serial/JTAG: polled, no interrupt source.
      *
-     * With the wired console this line stays masked: it is a second
-     * interrupt source that can only fire for a sink nobody drains, and a
-     * stray latch out of the ROM would be an endless foreign-line trap. */
-#if P4_CONSOLE_USJ
-    *reg(INTMTX_BASE + 4u * USJ_SRC) = USJ_LINE;
-    *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
+     * This was the last piece of the console that kept breaking (§40/§44/
+     * §45): source 22 -> line 21 is a level-triggered CLIC line fed by a
+     * peripheral whose IN_TOKEN/SOF bits are latched even when masked
+     * (INT_ST reads 0, ip stays set, and the trap re-enters for ever).  The
+     * console does not need it: RX is the OUT fifo (polled from tty_poll at
+     * 1 kHz) and TX is a ring drained by the write path, the idle poll and
+     * the wedge check.  No line, no CLIC state, no storm.  Input latency is
+     * one tick, the same as the wired console. */
+    *reg(CLIC_BASE + 0x1000u + 4u * USJ_LINE) = 0u;   /* line off */
     *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-    *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
-#else
     *reg(USJ_BASE + USJ_INT_ENA) = 0;
-    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-#endif
 
     *(volatile uint32_t *)0x4FF00000u = 0x5A5AA5A5u;
     *(volatile uint32_t *)0x4FF1FFF8u = 0xC3C33C3Cu;
     off = sram_read_mbs(bench, 384u * 1024u, 4);
     kprintf("p4 sram: cache-on %u MB/s, cache-off %u MB/s (384 KiB x4)\n",
             (unsigned)g_sram_on_mbs, (unsigned)off);
-    kprintf("p4 cache: size=%08x mem=%08x/%08x\n",
+    kprintf("p4 cache: size=%08x mem=%08x/%08x arb=%08x\n",
             (unsigned)*reg(0x3FF10278u),
             (unsigned)*(volatile uint32_t *)0x4FF00000u,
-            (unsigned)*(volatile uint32_t *)0x4FF1FFF8u);
+            (unsigned)*(volatile uint32_t *)0x4FF1FFF8u,
+            (unsigned)*reg(P4_CACHE_L1_DCACHE_CTRL));
     kprintf("p4 clk: hp=%08x c0=%08x c1=%08x c2=%08x\n",
             (unsigned)*reg(0x50111040u), (unsigned)*reg(0x500E6004u),
             (unsigned)*reg(0x500E6008u), (unsigned)*reg(0x500E600Cu));
@@ -1131,7 +1148,7 @@ void plat_timer_init(uint32_t hz)
 
 /* Called on a secondary hart after it has joined.  Each hart has its own
  * systimer target (target0 for hart 0, target1 for hart 1) and its own
- * interrupt matrix, so both raise line 7 on the hart that owns them. */
+ * interrupt matrix, so both raise SYST_LINE on the hart that owns them. */
 void plat_timer_start_cpu(void)
 {
     uint32_t h = (uint32_t)plat_cpu_id() & 1u;
@@ -1195,21 +1212,16 @@ void plat_timer_tick(void)
     periods = (uint32_t)(elapsed / tick_reload);
     if (periods == 0u)
         periods = 1u;
-    if (periods > 64u)
-        periods = 64u;
+    if (periods > 60000u)
+        periods = 60000u;       /* 60 s: covers the longest flash write */
     /* Every hart needs its own tick (that is what preempts it), but the
      * shared counter is a wall clock: incrementing it on both harts makes
      * time run at 2x.  Only the boot CPU counts, as on qemu-virt. */
     tick_count += periods;
-    /* Rearm first, acknowledge second, and drain nothing.
-     *
-     * The old order was: drain the USB ring, then move the comparator, then
-     * clear.  With no host reading the CDC fifo the drain never finished,
-     * the comparator stayed in the past, and the level-triggered line
-     * re-entered on every mret - the console could not report it because the
-     * console was the thing being drained.  The wired console has no ring;
-     * the USB tap, when it is switched on, is drained from its own write
-     * path and from the idle poll, never from here. */
+    /* One period from now.  A target left in the past is a level-triggered
+     * interrupt that re-enters for ever, so the systimer rearm uses its
+     * high-water mark; the wall clock above already counted the missed
+     * periods. */
     syst_rearm(0);
     *reg(SYST_INT_CLR) = 1u;
     g_tick_arm = syst_reload;
@@ -1240,11 +1252,8 @@ static void p4_timer_reready(void)
      * point runs with interrupts masked and can leave the CLIC line words
      * cleared; the systimer target lives in the peripheral domain and normally
      * survives, but re-arming it costs one compare write and makes the
-     * recovery unconditional. */
+     * recovery unconditional.  The USJ has no CLIC line (it is polled). */
     *reg(CLIC_LINE(SYST_LINE)) = 0x01C00100u;
-#if P4_CONSOLE_USJ
-    *reg(CLIC_LINE(USJ_LINE)) = 0x01C00100u;
-#endif
     if (plat_cpu_id() & 1u) {
         syst_rearm(1);
         *reg(SYST_INT_CLR) = 2u;
@@ -1272,18 +1281,14 @@ static uint32_t g_poll_stuck_at;
 void plat_flash_park_poll(void)
 {
 #if P4_CONSOLE_USJ
-    uint32_t raw;
     uint32_t now;
 
     if (plat_cpu_id() != 0)
         return;
-    raw = *reg(USJ_BASE + USJ_INT_RAW);
-    if (raw & (USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG)) {
-        usj_tx_drain();
-        *reg(USJ_BASE + USJ_INT_CLR) = raw;
-        *reg(USJ_BASE + USJ_INT_ENA) =
-            USJ_INT_RECV_PKT | USJ_INT_IN_EMPTY | USJ_INT_DTR_CHG;
-    }
+    /* Polled console: push whatever the ring holds.  No interrupt tells us
+     * the fifo freed, so the idle round is the retry point (the write path
+     * also drains, which covers a busy task). */
+    usj_tx_drain();
     process_console_kick();
 
     /* The endpoint can wedge with a packet committed and the host no longer
@@ -1291,14 +1296,16 @@ void plat_flash_park_poll(void)
      * re-enumeration does.  The idle poll is the one context that still runs
      * when the interrupts are gone, so do the D+ drop here: the host sees a
      * disconnect/reconnect and reopens, instead of the board staying dead
-     * until somebody runs rescue.py.  Two seconds of no progress, then a
-     * 50 ms drop. */
+     * until somebody runs rescue.py.  The window must be longer than a
+     * legitimate flash write: on this part (HP core measured ~40 MHz) a
+     * 64 KiB dd masks interrupts for 8.6 s, and the old 2 s window
+     * re-enumerated the console in the middle of the soak ("rescue 2"). */
     if (!usj_free() && syst_reload) {
         now = (uint32_t)syst_read64();
         if (!g_poll_stuck_at)
             g_poll_stuck_at = now ? now : 1u;
         if ((uint32_t)(now - g_poll_stuck_at) >
-            2000u * (uint32_t)syst_reload) {
+            15000u * (uint32_t)syst_reload) {
             uint32_t conf = *reg(USJ_BASE + USJ_CONF0);
             uint32_t t0;
 
@@ -1315,8 +1322,7 @@ void plat_flash_park_poll(void)
             *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
             usj_tx_tail = usj_tx_head;
             *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-            *reg(USJ_BASE + USJ_INT_ENA) =
-                USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
+            *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console */
             g_usj_rescue_n = g_usj_rescue_n + 1u;
         }
     } else {
@@ -1332,6 +1338,21 @@ void plat_flash_park_poll(void)
 }
 
 int plat_idle_spin(void) { return 1; }
+
+/* The idle loop may not spin on the shared run queue: the P4's L1 D-cache
+ * arbiter can livelock when one hart keeps touching the same cacheable line
+ * while the other misses (IDFGH-18624), and the run queue scan does exactly
+ * that.  A short register loop is the pause - deliberately not mtime, which
+ * has stopped on this part (OPEN-ITEMS 39/40) and would turn the pause into
+ * a hang.  ~4000 iterations is about 30 us at 400 MHz (the console code
+ * measures ~3 cycles per spin here), two orders of magnitude below the 1 ms
+ * tick and far below any scheduler deadline; a task made ready during the
+ * pause is picked up when it ends. */
+void plat_idle_backoff(void)
+{
+    for (volatile uint32_t i = 0; i < 4000u; i++)
+        ;
+}
 
 uint64_t plat_ticks(void) { return tick_count; }
 
@@ -1371,6 +1392,12 @@ int plat_start_cpu(int id)
     if (id != 1)
         return 0;
 
+    /* Re-assert the L1 D-cache arbiter workaround: this is the last point
+     * before the second hart exists, and a stray ROM cache call since boot
+     * must not be allowed to put the field back into the livelocking mode
+     * (see p4_cache_arbiter_fix()). */
+    p4_cache_arbiter_fix();
+
     /* 1. Unstall: PMU CPU_SW_STALL holds a per-core code, 0xFF = run. */
     v = *reg(PMU_CPU_SW_STALL);
     *reg(PMU_CPU_SW_STALL) = (v & ~PMU_STALL_CORE1(0xFF)) |
@@ -1399,14 +1426,33 @@ int plat_start_cpu(int id)
 
 int plat_irq_is_tick(uint32_t line) { return line == SYST_LINE; }
 
-int plat_irq_foreign(uint32_t line) { (void)line; return 0; }
+int plat_irq_foreign(uint32_t line)
+{
+    /* The console and its tty are owned by the boot CPU: tty_poll(),
+     * console_echo_tick() and process_console_kick() are single-threaded and
+     * must not run on a secondary hart.  If a non-tick line ever reaches
+     * core 1 it is acknowledged and disabled there, and reported as handled
+     * so the generic path does not enter tty_poll() on this hart.  Measured
+     * on the P4 SMP image before the console moved: a console line delivered
+     * to core 1 ran that path concurrently with core 0 and corrupted the
+     * process/tty state (zeroed saved frame -> mepc 0, or a wild pointer).
+     * The console is polled now, so no line should arrive; this stays as the
+     * guard for any board interrupt a future driver routes to both harts. */
+    if (plat_cpu_id() != 0) {
+        *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
+        *reg(CLIC_LINE(line)) = 0u;
+        return 1;
+    }
+    return 0;
+}
 
 /* Any foreign line is acknowledged here.  The only peripheral that can
  * still raise one is the USB-Serial/JTAG block (its ROM interrupt enable
  * may survive a soft reboot); clear its latches unconditionally so a stray
  * packet cannot turn into an interrupt storm. */
 /* Timer state taken from a context that still runs when the tick does not:
- * the USJ receive interrupt.  {mtime lo, systimer target0 lo, systimer
+ * the diagnostic hook (once the USJ receive interrupt; now only a foreign
+ * line a driver might route).  {mtime lo, systimer target0 lo, systimer
  * counter - target0, CLIC line 22 word, tick_count at the sample, samples}.
  * A negative systimer-target difference means the comparator is still in the
  * future; a comparator far in the past with the line enabled and no tick
@@ -1432,28 +1478,10 @@ void plat_irq_service(uint32_t line)
     g_diag[4] = tick_count;
     g_diag_n = g_diag_n + 1u;
 
-    /* Serial input: tty_poll() has already drained RX (the trap path does
-     * that first).  Push the next packet out of the TX ring and ack both
-     * sources.  When the ring is empty, stop asking for IN_EMPTY: leaving
-     * the bit on re-enters for every idle USB frame. */
-#if P4_CONSOLE_USJ
-    usj_tx_drain();
-    if (usj_tx_tail == usj_tx_head)
-        *reg(USJ_BASE + USJ_INT_ENA) = USJ_INT_RECV_PKT | USJ_INT_DTR_CHG;
-
-    /* Remember when DTR fell, so a SYNC byte shortly after it can be told
-     * from a terminal close (which never sends one). */
-    if ((*reg(USJ_BASE + USJ_INT_RAW) & USJ_INT_DTR_CHG) &&
-        !(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
-        g_usj_dtr_low_seen = 1;
-        g_usj_dtr_low_tick = tick_count;
-    }
-    *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-#else
-    /* Nothing else raises a foreign line while the wired console is the only
-     * sink; the counters above are still worth keeping for /proc/console. */
+    /* The console is polled (see plat_timer_init), so no foreign line should
+     * reach this hook.  If one does, the counters above say when; the line
+     * itself is cleared by the trap path. */
     (void)g_diag_n;
-#endif
 }
 
 #if TOS_HAS_FLASH
@@ -1462,6 +1490,10 @@ static void plat_flash_init(void);
 
 void plat_board_early(void)
 {
+    /* Before anything else, and long before CPU1 is started: see the
+     * comment on p4_cache_arbiter_fix(). */
+    p4_cache_arbiter_fix();
+
     if (g_mbox[0] == MBOX_MAGIC) {
         for (int i = 0; i < 16; i++)
             g_mbox_prev[i] = g_mbox[i];
@@ -1930,4 +1962,3 @@ uint32_t plat_block_count(void)
 
 uint32_t plat_flash_detected_bytes(void) { return 0; }
 #endif
-
