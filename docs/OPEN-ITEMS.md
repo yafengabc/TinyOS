@@ -4739,7 +4739,9 @@ escue 2，
    上下文并拿 `fs_lock`。
 
 另有两项 P2（自旋预算按 400 MHz 写、wedge 15 s 仍可能误触发）记录在
-笔记里。以上都**未改代码**：需要上板按清单验证后再动。
+笔记里。**2026-12-13 晚已落代码**：`usj_tx_lock` 允许两个 hart 排空
+（P1-a），mailbox flash 写只在 `cpu_count <= 1` 时执行（P1-b）；**未上板
+验证**，按笔记 §5 的清单复测后才算修复。
 
 ## 48. P4 CPU 实际 40 MHz 的定位（2026-12-13，静态，待上板）
 
@@ -4750,8 +4752,9 @@ CPLL），现在是 `0x1ffffffc`（bit0=0，只差这一位）——**CPU 源在
 `0x50111040` 的源选择。12-13 打开 DTR 硬复位（`05acf8b`）之后所有启动都走
 USB 复位，于是从 400 悄悄退回 40；12-07 的 400 MHz 证据是 POR 路径。
 
-修法（待上板）：先拉 CPLL 到 400（CPU 还在 XTAL，安全）→ 再设分频 →
-最后置 `0x50111040` bit0 选 CPLL；启动时用固定 16 MHz 的 systimer 标尺测
-mtime，打印真实 MHz 并把 `P4_TIMER_HZ`/`plat_cpu_hz()` 改成测量值。
-完整分析、风险和验证清单见
+修法（已落代码，待上板）：先拉 CPLL 到 400（CPU 还在 XTAL，安全）→ 再设
+分频 → 用固定 16 MHz 的 systimer 标尺测 mtime；若仍 <200 MHz 且
+`hp_clk_ctrl` bit0=0，置 bit0 选 CPLL 再测一次。`P4_TIMER_HZ` 变成
+fallback，`plat_cpu_hz()` 返回测量值；启动打印
+`p4 cpu: N MHz (mtime/systimer), hp=...`。完整分析、风险和验证清单见
 [`docs/P4-CPU-CLOCK-NOTES.md`](P4-CPU-CLOCK-NOTES.md)。

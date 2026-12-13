@@ -58,6 +58,11 @@ jobs:
           - rpi-pico2-smp
           - rpi-pico2-rv32
           - rpi-pico2-rv32-smp
+          # 0.9.0: the ESP32-P4 port (UP + both HP cores).  The tag that
+          # publishes these is cut only after the P4 hardware gate in
+          # docs/TESTING.md (UART0 and USB-Serial/JTAG accept + soak).
+          - esp32p4-generic
+          - esp32p4-smp
     steps:
       - name: Checkout
         uses: actions/checkout@v4

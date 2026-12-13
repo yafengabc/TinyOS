@@ -65,7 +65,13 @@ XTAL（40 MHz），所以 mtime=40、CoreMark 126、smpbench 887 ms 全部吻合
 - 12-07 之后没人再读 `hp_clk_ctrl`；12-13 的时基修正把“10x 慢”从时钟
   问题变成了 CPU 问题，才暴露出来。
 
-## 4. 建议修法（待上板）
+## 4. 建议修法（已按 4.2/4.3 落代码，待上板）
+
+> 2026-12-13 晚的实现：p4_cpu_clock_init() = 现有分频/CPLL → 用固定
+> 16 MHz 的 systimer 测 mtime（10 ms 窗口）→ 若测得 <200 MHz 且
+> hp_clk_ctrl bit0=0，则置 bit0 再测一次；启动打印
+> p4 cpu: N MHz (mtime/systimer), hp=...。P4_TIMER_HZ 变成 fallback，
+> plat_cpu_hz() 返回测量值。**未上板验证**：按 4.4 跑过才算修复。
 
 ### 4.1 先区分“源没切”还是“CPLL 没锁”
 

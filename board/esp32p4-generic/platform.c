@@ -13,6 +13,7 @@
 #include "board.h"
 #include "console.h"
 #include "console_sink.h"
+#include "cpu.h"
 #include "string.h"
 
 extern void process_snapshot(void);
@@ -495,8 +496,11 @@ void plat_note_syscall(uint32_t nr)
     g_last_nr = nr;
     /* First system call after the host has sent anything: flash the
      * counters so the next boot can print what happened (the port close
-     * resets the chip, so RAM cannot keep them). */
-    if (g_usj_rx && !mbox_saved)
+     * resets the chip, so RAM cannot keep them).  A ROM flash erase+write
+     * from a trap is only safe while this is the only hart: on SMP the
+     * other hart may be inside a littlefs write and the SPI controller is
+     * shared (OPEN-ITEMS §47 P1-b), so skip the record there. */
+    if (cpu_count <= 1 && g_usj_rx && !mbox_saved)
         mbox_flash_save();
     /* Refresh the thread snapshot from a path that survives the tick: every
      * system call does.  Without this the snapshot froze with the clock and
@@ -540,20 +544,19 @@ static unsigned usj_tx_room(void)
  * context (putc) and from the IN_EMPTY interrupt, so tail is advanced with
  * interrupts masked: the interrupt can land between the fifo write and the
  * tail update, and both would otherwise advance the same index. */
+/* One lock for the IN fifo: either hart may produce console output (a task on
+ * hart 1 writes through the same console layer), and with the console polled
+ * either hart may drain.  The old "boot CPU only" rule existed because the
+ * IN_EMPTY interrupt could race the task path; there is no USJ interrupt any
+ * more, so a short lock replaces it. */
+static spin_t usj_tx_lock = SPIN_INIT;
+
 static unsigned usj_tx_drain(void)
 {
-    uint32_t irq = plat_irq_save();
+    uint32_t irq;
     unsigned n = 0;
 
-    /* One IN fifo, one driver: the boot CPU.  A second hart only enqueues
-     * and kicks (the ring is the handoff), so two harts never splice the
-     * same packet or race on tail.  The drain runs from task context and
-     * from the IN_EMPTY interrupt on CPU 0; the interrupt's level gate is
-     * shared, so a hart-1 drain would need a lock across both. */
-    if (plat_cpu_id() != 0) {
-        plat_irq_restore(irq);
-        return 0;
-    }
+    irq = plat_spin_lock_irqsave(&usj_tx_lock);
 
     /* 63, not 64: a full 64-byte packet is an unfinished USB transfer and
      * the host buffers it until a short packet arrives, which showed up as
@@ -569,7 +572,7 @@ static unsigned usj_tx_drain(void)
         g_usj_flush = g_usj_flush + 1u;         /* one packet */
         g_usj_free_seen = g_usj_free_seen + n;  /* bytes moved */
     }
-    plat_irq_restore(irq);
+    plat_spin_unlock_irqrestore(&usj_tx_lock, irq);
     return n;
 }
 
@@ -912,6 +915,12 @@ void plat_console_irq_enable(void) { }
  * but T0 stayed 0), which is why the tick never used it. */
 #define P4_TIMER_HZ      40000000u
 
+/* The measured mtime rate: P4_TIMER_HZ is only the fallback for a boot where
+ * the measurement window cannot be taken.  Everything that converts mtime
+ * counts to time (SRAM bandwidth, tick_dt, /proc/cpuinfo) reads this, so a
+ * wrong CPU clock shows up as a number instead of a silent 10x. */
+static u32 g_p4_mtime_hz = P4_TIMER_HZ;
+
 static uint64_t mtime_read(void)
 {
     u32 hi1, lo, hi2;
@@ -966,6 +975,65 @@ static void p4_cpu_to_400(void)
     p4_cpll_400();
 }
 
+/* Measure mtime against the systimer's fixed clock (SYST_HZ, 16 MHz): a
+ * 10 ms window is 160000 systimer counts, and mtime is CPU-clocked, so
+ * counts/10000 is the CPU frequency in MHz.  A bounded fallback on mtime
+ * keeps a dead systimer from spinning here for ever.
+ *
+ * This is the only place the CPU frequency is decided: the ROM leaves the
+ * CPU source on XTAL after a USB-UART / software reset (measured 40 MHz;
+ * POR leaves it on the CPLL, 320/400), and p4_cpu_to_400() only programs the
+ * dividers and the PLL.  The measurement makes that visible and lets
+ * p4_clock_init() switch the source only when it is needed. */
+static u32 p4_measure_cpu_hz(void)
+{
+    uint64_t m0, m1, limit;
+    uint32_t s0, s;
+
+    *reg(SYST_CONF) |= SYST_CLK_EN | SYST_UNIT0_EN;
+    m0 = mtime_read();
+    s0 = (uint32_t)syst_read64();
+    limit = m0 + 40000000ull;       /* 1 s at 40 MHz, 0.1 s at 400 */
+    do {
+        s = (uint32_t)syst_read64();
+        if ((uint32_t)(s - s0) >= 160000u)
+            break;
+    } while (mtime_read() - m0 < limit);
+    m1 = mtime_read();
+    if ((uint32_t)(s - s0) >= 160000u) {
+        u32 hz = (u32)((m1 - m0) / 10000u) * 1000000u;
+
+        if (hz >= 1000000u) {
+            g_p4_mtime_hz = hz;
+            return hz;
+        }
+    }
+    return g_p4_mtime_hz;           /* keep the previous value */
+}
+
+/* Dividers + CPLL, then (if the CPU is still on XTAL) select the CPLL.  The
+ * ROM's USB-reset path leaves hp_clk_ctrl bit0 = 0; POR leaves it at 1. */
+static void p4_cpu_clock_init(void)
+{
+    u32 hp;
+
+    p4_cpu_to_400();
+    (void)p4_measure_cpu_hz();
+
+    if (g_p4_mtime_hz < 200000000u) {
+        hp = *reg(0x50111040u);
+        kprintf("p4 cpu: %u MHz before source select (hp=%08x)\n",
+                (unsigned)(g_p4_mtime_hz / 1000000u), (unsigned)hp);
+        if (!(hp & 1u)) {
+            *reg(0x50111040u) = hp | 1u;    /* CPU source = CPLL */
+            (void)p4_measure_cpu_hz();
+        }
+    }
+    kprintf("p4 cpu: %u MHz (mtime/systimer), hp=%08x\n",
+            (unsigned)(g_p4_mtime_hz / 1000000u),
+            (unsigned)*reg(0x50111040u));
+}
+
 /* Read bandwidth over a working set larger than the L1 D-cache (64 KiB)
  * and the L2 (128 KiB), with the L2 on and off.  The region sits above the
  * cache, so it is SRAM in both cases; this answers whether the P4's L2
@@ -996,8 +1064,8 @@ static uint32_t sram_read_mbs(uint8_t *base, uint32_t bytes, int reps)
 
     if (!sum)
         return 0;
-    /* mtime runs at P4_TIMER_HZ (40 MHz), not at the 1 kHz tick rate. */
-    return (uint32_t)(((uint64_t)bytes * (uint64_t)reps * P4_TIMER_HZ) /
+    /* mtime runs at the measured CPU rate, not at the 1 kHz tick rate. */
+    return (uint32_t)(((uint64_t)bytes * (uint64_t)reps * g_p4_mtime_hz) /
                       ((t1 - t0) * 1000000ull));
 }
 
@@ -1052,10 +1120,13 @@ void plat_timer_init(uint32_t hz)
     uint8_t *bench = (uint8_t *)0x4FF20000u;   /* SRAM above the L2 cache */
     uint32_t off;
 
-    p4_cpu_to_400();
+    /* Clock first: dividers + CPLL, then (only if still on XTAL) select the
+     * CPLL.  The function measures mtime against the fixed systimer, so the
+     * boot log states the real CPU frequency instead of a constant. */
+    p4_cpu_clock_init();
 
     tick_hz = hz ? hz : 1000u;
-    tick_reload = P4_TIMER_HZ / tick_hz;
+    tick_reload = g_p4_mtime_hz / tick_hz;
     tick_count = 0;
     g_tick_dt_max = 0;
     g_tick_last = mtime_read();
@@ -1283,12 +1354,13 @@ void plat_flash_park_poll(void)
 #if P4_CONSOLE_USJ
     uint32_t now;
 
+    /* Polled console: push whatever the ring holds.  No interrupt tells us
+     * the fifo freed, so the idle round is the retry point.  Either hart may
+     * have produced the bytes (a task on hart 1 writes through the same
+     * console layer); usj_tx_drain() takes the ring/fifo lock. */
+    usj_tx_drain();
     if (plat_cpu_id() != 0)
         return;
-    /* Polled console: push whatever the ring holds.  No interrupt tells us
-     * the fifo freed, so the idle round is the retry point (the write path
-     * also drains, which covers a busy task). */
-    usj_tx_drain();
     process_console_kick();
 
     /* The endpoint can wedge with a packet committed and the host no longer
@@ -1640,7 +1712,7 @@ const char *plat_cpu_model(void) { return "ESP32-P4"; }
  * (WT9932P4-TINY-1V2), so the boot banner prints the real board, not just
  * the chip. */
 
-uint32_t plat_cpu_hz(void) { return 400000000u; }
+uint32_t plat_cpu_hz(void) { return g_p4_mtime_hz; }
 uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
