@@ -56,7 +56,6 @@ void usj_irq_service(void);
  * packet and clear every latch. */
 void usj_recommit(void);
 void usj_clear_latches(void);
-void usj_drop_queued(void);
 
 /* Counters (bytes offered, bytes moved into the FIFO, bytes dropped, packets
  * committed).  Stable across a boot; the board reports them in /proc. */

@@ -1,5 +1,10 @@
 # ESP32-P4 USJ 控制台：静态审阅（无板，2026-12-13）
 
+> **2026-12-14 更新**：§2.4 的 Ctrl-\ rescue 和 tick 轮询里的自动 D+
+> 重连、以及 `scripts/esp32p4/rescue.py` 已全部删除——它从未真正恢复过
+> 内核侧的停，且在没人读端口时每 15 s 空转一次重连（OPEN-ITEMS §49）。
+> 下面保留当时的设计记录，`usj_drop_queued()` 这个 API 也已随删除。
+>
 > 背景：板子暂时不在手边。这篇只做代码级核对，不改行为；所有结论都标了
 > `board/esp32p4-generic/platform.c` 的行号（commit `0f8ee99`），下一轮上板
 > 按 §5 的清单验证。`accept.py 34/34`（UART0 与 USJ 各一次）和 10 分钟 USJ
@@ -173,7 +178,7 @@ C3 和 P4 原来各有一份 USJ 实现（`drivers/serial/esp32c3/usj_console.c`
   P4 = 0 轮询）。
 - `usj_putc`、`usj_tx_drain`（spin lock，两 hart 可调）、`usj_tx_room`、
   `usj_tx_pending`、`usj_getchar`、`usj_flush`、`usj_irq_enable` /
-  `usj_irq_service`、`usj_recommit`、`usj_clear_latches`、`usj_drop_queued`。
+  `usj_irq_service`、`usj_recommit`、`usj_clear_latches`。
 - 计数器 `usj_written/moved/dropped/packets`；`usj_on_drop()` 弱钩子
   （P4 用来记 busy/ctx/unwedge）。
 - 板子只保留芯片特有的部分：P4 的 DTR/CHIP_RST/CFG_UPDATE、下载/rescue、

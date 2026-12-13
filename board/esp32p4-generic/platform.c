@@ -47,7 +47,6 @@ typedef unsigned int u32;
 #define USJ_CONF0       0x18u
 #define USJ_DP_PULLUP    (1u << 9)
 #define USJ_USB_PAD_EN   (1u << 14)
-#define USJ_PAD_OVERRIDE (1u << 8)
 #define USJ_CHIP_RST    0x4Cu
 #define USJ_CHIP_RST_DIS (1u << 2)
 #define USJ_CFG_UPDATE  0x60u
@@ -244,15 +243,6 @@ volatile uint32_t g_usj_rx;          /* bytes received from the host */
 volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first drop */
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
-
-/* Console rescue state: see usj_rescue_start() below.  Declared here because
- * plat_console_stats() reports the count. */
-static uint32_t g_usj_rescue_n;
-#if P4_CONSOLE_USJ
-static int g_usj_rescue;
-static uint32_t g_usj_rescue_tick;
-static uint32_t g_usj_rescue_conf;
-#endif
 
 static void mbox_update(void)
 {
@@ -588,8 +578,8 @@ volatile uint32_t g_room_n;
  * recover, recover_ok, wr_in, wr_in_len, room_n, ep1_conf, int_raw, int_st,
  * then the interrupted-level histogram {0, 31, other}, dt, dt_max, the
  * per-hart SMP view (ticks, line-7 word, MPIL), the core-1 launch state, the
- * exec cache-sync numbers and the console-rescue count. */
-static uint32_t console_stats[34];
+ * exec cache-sync numbers. */
+static uint32_t console_stats[33];
 
 const uint32_t *plat_console_stats(void)
 {
@@ -626,7 +616,6 @@ const uint32_t *plat_console_stats(void)
     console_stats[30] = g_sync_inv_dt;
     console_stats[31] = g_sync_wb_max;
     console_stats[32] = g_sync_inv_max;
-    console_stats[33] = g_usj_rescue_n;
     return console_stats;
 }
 
@@ -693,72 +682,6 @@ static void usj_enter_download(void)
 }
 #endif
 
-/* ---- console rescue ----------------------------------------------------
- * The IN endpoint can stop delivering while the host still ACKs it, and the
- * USJ registers then look identical to a healthy idle port (OPEN-ITEMS
- * section 40), so the device cannot detect it.  The OUT path keeps working,
- * so the host asks instead: 0x1C (Ctrl-\) drops D+ for 50 ms and the host
- * reloads the CDC interface, which resets the endpoint state.  The kernel
- * keeps running; only the serial connection blinks.  The USB-JTAG bridge
- * shares the PHY, so an active debug session dies with it - that is why the
- * toggle must live here and not in a debugger session. */
-/* 0 idle, 1 waiting for the host to close, 2 grace after the close,
- * 3 D+ is low, 4 done.  The host must let go of the port before the device
- * disappears: a removal with an open handle leaves the Windows serial
- * driver wedged, and a reopen then blocks until the device is restarted. */
-#if P4_CONSOLE_USJ
-static void usj_rescue_start(void)
-{
-    if (g_usj_rescue)
-        return;
-    g_usj_rescue_conf = *reg(USJ_BASE + USJ_CONF0);
-    g_usj_rescue = 1;
-    g_usj_rescue_tick = tick_count;
-    g_usj_rescue_n = g_usj_rescue_n + 1u;
-}
-
-static void usj_rescue_drop(void)
-{
-    *reg(USJ_BASE + USJ_CONF0) =
-            (g_usj_rescue_conf | USJ_PAD_OVERRIDE) & ~USJ_DP_PULLUP;
-    *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-    g_usj_rescue = 3;
-    g_usj_rescue_tick = tick_count;
-}
-
-/* Tick, CPU 0.  A terminal close lowers DTR; give the host 100 ms after that
- * before pulling D+ (and 3 s in total if it never lets go). */
-static void usj_rescue_poll(void)
-{
-    uint32_t dt = (uint32_t)tick_count - g_usj_rescue_tick;
-
-    if (!g_usj_rescue)
-        return;
-    if (g_usj_rescue == 1) {
-        if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL) || dt >= 3000u) {
-            g_usj_rescue = 2;
-            g_usj_rescue_tick = tick_count;
-        }
-        return;
-    }
-    if (g_usj_rescue == 2) {
-        if (dt >= 100u)
-            usj_rescue_drop();
-        return;
-    }
-    if (g_usj_rescue == 3) {
-        if (dt < 50u)
-            return;
-        *reg(USJ_BASE + USJ_CONF0) = g_usj_rescue_conf;
-        *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
-        *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-        usj_drop_queued();              /* the old connection's packet died */
-        *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-        *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console: no interrupts */
-        g_usj_rescue = 0;
-    }
-}
-#endif  /* P4_CONSOLE_USJ */
 
 int plat_console_getchar(void)
 {
@@ -778,10 +701,6 @@ int plat_console_getchar(void)
             if (!(*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
                 g_usj_dtr_low_seen = 1;
                 g_usj_dtr_low_tick = tick_count;
-            }
-            if (c == 0x1Cu) {               /* Ctrl-\: rescue the console */
-                usj_rescue_start();
-                return -1;
             }
             if (c == 0xC0u && g_usj_dtr_low_seen &&
                 (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
@@ -1323,12 +1242,6 @@ void plat_timer_tick(void)
     *reg(SYST_INT_CLR) = 1u;
     g_tick_arm = syst_reload;
     mbox_update();
-#if P4_CONSOLE_USJ
-    /* A pending console rescue is the one peripheral access this handler
-     * makes; it is a branch when no rescue is in progress.  It sits after
-     * the ack so it cannot delay the rearm. */
-    usj_rescue_poll();
-#endif
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry
@@ -1369,20 +1282,9 @@ static void p4_timer_reready(void)
  * packet is NAKed) and wakes whoever is waiting for a line. */
 extern void process_console_kick(void);
 
-/* When the idle poll first saw the IN fifo stuck with bytes still queued, in
- * systimer counts; 0 when it is moving.  g_usj_in_taken is set once the host
- * has taken a packet since the last rescue: with no reader the fifo is busy
- * from the first flush for ever, and that is not a wedge. */
-#if P4_CONSOLE_USJ
-static uint32_t g_poll_stuck_at;
-static uint32_t g_usj_in_taken;
-#endif
-
 void plat_flash_park_poll(void)
 {
 #if P4_CONSOLE_USJ
-    uint32_t now;
-
     /* Polled console: push whatever the ring holds.  No interrupt tells us
      * the fifo freed, so the idle round is the retry point.  Either hart may
      * have produced the bytes (a task on hart 1 writes through the same
@@ -1392,53 +1294,14 @@ void plat_flash_park_poll(void)
         return;
     process_console_kick();
 
-    /* The endpoint can wedge with a packet committed and the host no longer
-     * polling (OPEN-ITEMS 40).  Nothing in the fifo path clears that; only a
-     * re-enumeration does.  The idle poll is the one context that still runs
-     * when the interrupts are gone, so do the D+ drop here: the host sees a
-     * disconnect/reconnect and reopens, instead of the board staying dead
-     * until somebody runs rescue.py.
-     *
-     * It must not fire when nobody is reading: a busy IN fifo is then the
-     * normal state, and dropping D+ every window made a board with only the
-     * wired console re-enumerate every 15 s (OPEN-ITEMS 49).  So the rescue
-     * needs a host that is engaged - DTR asserted (the port is open) - and a
-     * fifo that was actually taken at least once since the last rescue.  The
-     * window is still counted from the first stuck poll, and it is longer
-     * than a legitimate flash write (a 64 KiB dd masks interrupts for ~8.6 s
-     * at 40 MHz, ~1 s at 320). */
-    if (!usj_free() && syst_reload && g_usj_in_taken &&
-        (*reg(USJ_BASE + USJ_CHIP_RST) & USJ_DTR_LEVEL)) {
-        now = (uint32_t)syst_read64();
-        if (!g_poll_stuck_at)
-            g_poll_stuck_at = now ? now : 1u;
-        if ((uint32_t)(now - g_poll_stuck_at) >
-            15000u * (uint32_t)syst_reload) {
-            uint32_t conf = *reg(USJ_BASE + USJ_CONF0);
-            uint32_t t0;
-
-            g_poll_stuck_at = 0;
-            g_usj_in_taken = 0;
-            *reg(USJ_BASE + USJ_CONF0) =
-                (conf | USJ_PAD_OVERRIDE) & ~USJ_DP_PULLUP;
-            *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-            t0 = (uint32_t)syst_read64();
-            while ((uint32_t)((uint32_t)syst_read64() - t0) <
-                   50u * (uint32_t)syst_reload)
-                ;
-            *reg(USJ_BASE + USJ_CONF0) = conf;
-            *reg(USJ_BASE + USJ_CHIP_RST) &= ~USJ_CHIP_RST_DIS;   /* official reset */
-            *reg(USJ_BASE + USJ_CFG_UPDATE) = 1u;
-            usj_drop_queued();
-            *reg(USJ_BASE + USJ_INT_CLR) = 0xFFFFFFFFu;
-            *reg(USJ_BASE + USJ_INT_ENA) = 0;   /* polled console */
-            g_usj_rescue_n = g_usj_rescue_n + 1u;
-        }
-    } else {
-        g_poll_stuck_at = 0;
-        if (usj_free())
-            g_usj_in_taken = 1;
-    }
+    /* No automatic D+ drop here any more.  The 15 s re-enumeration was added
+     * for the piperace 3 1 console stall of 2026-12-07, which turned out to
+     * be a kernel-side stall: re-enumerating only threw away the queued
+     * bytes and left the stuck writer stuck, so it never actually recovered
+     * anything, and with no reader attached a busy IN fifo is the normal
+     * state - the board re-enumerated every 15 s on the host for nothing
+     * (OPEN-ITEMS 49).  A genuinely wedged endpoint now needs a power cycle;
+     * the kernel-side stall is tracked in 39/40/50. */
 #else
     /* Wired console: there is no endpoint to poll and no fifo to unwedge.
      * The kick still runs - it is what wakes a reader blocked in read(). */

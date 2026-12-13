@@ -17,8 +17,9 @@ the download-mode protocol, and there is no Go equivalent worth depending on.
 JTAG chip reset so that closing a terminal cannot reboot the board, and it
 recognises esptool's download request (DTR pulse + the `0xC0` SYNC byte)
 instead, so the script needs no OpenOCD; `--openocd PATH` keeps the JTAG path
-for a hung application.  `esp32p4/rescue.py` recovers a console whose IN
-endpoint has wedged: it sends Ctrl-\ (0x1C), the kernel re-enumerates the CDC
-interface, and the shell keeps running.
+for a hung application.  A wedged console now needs a power cycle: the
+`rescue.py` Ctrl-\ re-enumeration was removed in 2026-12-14 (it never fixed
+the kernel-side stall it was added for and fired every 15 s with no reader,
+OPEN-ITEMS section 49).
 Everything a porter needs for build and CI is Go + a C toolchain; the board
 scripts are the one documented exception (see README.md "环境准备").

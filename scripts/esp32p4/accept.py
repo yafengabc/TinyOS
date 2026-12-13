@@ -13,15 +13,17 @@ There is no host reset: the console close deliberately does not reset the chip
 (OPEN-ITEMS section 40).  `boot()` therefore asks the running shell to
 `reboot` and captures the ROM banner (`rst:0x3 SW_SYS_RESET`) plus the new
 prompt.  That only works while the shell is alive; a board in download mode or
-a wedged console is recovered with scripts/esp32p4/rescue.py or a reflash.
+a wedged console needs a power cycle (the old Ctrl-\ / automatic D+ drop was
+removed in 2026-12-14: it never recovered the kernel-side stall and made an
+unattended board re-enumerate every 15 s, OPEN-ITEMS section 49).
 
 Not covered yet, and why:
 
-- `piperace` / `smp -s` (concurrent exec): 1 and 2 pairs pass, 3 pairs stop
-  the CDC IN endpoint (OPEN-ITEMS section 40): the device still sees SOFs,
-  but no more IN tokens, and only a re-enumeration (scripts/esp32p4/
-  rescue.py) clears it.  The kernel keeps running, but the workload is not
-  an acceptance gate until the host side is understood.
+- `smp -s` / `smpbench` (concurrent exec): they can stall the shell on this
+  port; the triggers found so far are kernel-side and are tracked in
+  OPEN-ITEMS sections 39/40/50.  `piperace 3 1` used to stop the CDC IN
+  endpoint and now passes 20/20 (2026-12-14), so it is no longer the reason
+  this is out of the gate.
 - LED/key/ADC/SPI/I2C/PWM: the P4 board has no device table yet, so there are
   no /dev nodes to exercise.  Add the table from the devkit schematic first.
 - csc/rvm/rcc: this target does not build the on-board script toolchain
@@ -53,7 +55,7 @@ class Board:
         try:
             self.s.write(b"reboot\r\n")
         except serial.SerialTimeoutException:
-            return "console write timed out (IN endpoint stalled? rescue.py)"
+            return "console write timed out (IN endpoint stalled? power-cycle the board)"
         return self.read_until_prompt(timeout)
 
     def close(self):
@@ -80,14 +82,14 @@ class Board:
         try:
             self.s.write(line.encode() + b"\r\n")
         except serial.SerialTimeoutException:
-            return "console write timed out (IN endpoint stalled? rescue.py)"
+            return "console write timed out (IN endpoint stalled? power-cycle the board)"
         return self.read_until_prompt(timeout)
 
     def ctrl(self, ch, timeout=4.0):
         try:
             self.s.write(bytes([ch]))
         except serial.SerialTimeoutException:
-            return "console write timed out (IN endpoint stalled? rescue.py)"
+            return "console write timed out (IN endpoint stalled? power-cycle the board)"
         return self.read_until_prompt(timeout)
 
 

@@ -187,14 +187,6 @@ void usj_clear_latches(void)
         wr(USJ_INT_CLR, 0xFFFFFFFFu);
 }
 
-void usj_drop_queued(void)
-{
-    uint32_t irq = plat_irq_save();
-
-    tx_tail = tx_head;
-    plat_irq_restore(irq);
-}
-
 void usj_flush(void)
 {
     int spin = 200000;
