@@ -4024,3 +4024,590 @@ SYSTIMER 计数）来判定。
 - 已恢复 HEAD（`509214e`，SYSTIMER tick + tick 排 TX），实测 uptime
   rate 0.99×。
 
+
+### 2026-12-12（USBPcap 定性 piperace 3 1 停顿）：主机 URB 挂起，非设备停止发 IN
+
+管理员终端跑 `scripts/esp32p4/usbcap_run.py COM35`，同时抓 USBPcap1~4，
+`piperace 3 1` 复现停顿，8 s 后发 CR，再 2 s 停抓。P4 在 **hub2**
+（其余 hub：1/4 open failed，3 只有 pcap 头）。解析脚本
+`scripts/esp32p4/usbcap_parse.py`，原始 pcap `build/diag/p4-piperace-hub2.pcap`（68 包）。
+
+时间线（相对抓包起点，ep 0x81 = CDC bulk IN，0x01 = bulk OUT）：
+
+```text
+3.7596  SUB  ep=0x01 dlen=14  'piperace 3 1\r\n'        -> CMP OK
+3.7598~3.8257  IN 一字节一包连续完成（回显 + spawn + 'p0: sent 1 KiB, '）
+3.825668  SUB  ep=0x81 dlen=0   OK       <-- 最后一个 IN URB
+11.7639   SUB  ep=0x01 dlen=1   '\r'     -> CMP OK        （CR 到了设备）
+14.7726   CMP  ep=0x81 dlen=0   CANCELLED(0xc0010000)     <-- 3.8257 那个 IN 11.9 s 后才结束
+```
+
+结论（主机侧，URB 层）：
+
+1. **主机并没有停止发 IN**：3.8257 提交的那个 IN URB 一直 pending 到
+   14.77 s 被脚本终止时才 CANCELLED。usbser 一次只挂一个 IN URB，
+   它没完成就不会提交下一个——这是"URB 挂起"，不是"主机不再 poll"。
+2. **设备确实没有完成这个 IN**：停顿前每个 IN SUB 都在 <15 ms 内 CMP；
+   停顿后那一个永远不 CMP。OUT（CR）始终 SUB/CMP 正常，与 §40 记录的
+   "OUT 一直通"一致。
+3. **CR 没能解开**（这次 after CR 无输出）：与早期"补 CR 能吐出 p1/p2/ok"
+   的观察不同，可能因为这次是干净 HEAD（自动重枚举开启），CR 到达后
+   设备侧 EP1_CONF 已 wedged。两种结果都指向同一处：IN 数据通路单向卡死。
+4. **toggle 层面**：USBPcap 抓的是 URB submit/complete，看不到总线 DATA0/DATA1
+   PID，无法直接证实 toggle 失步；但"IN URB pending 不被完成、OUT 正常、
+   只有重枚举能恢复"与 §40 的历史判断一致。要铁证到 toggle 位需 USB 分析仪。
+
+配套实验（本次已做并回撤，均无效，见当日 memory）：
+- `syst_read64` 探针：3 s 调用 +3088、spin_max=2、timeout=0 → 排除其卡死。
+- tick 发 ZLP（free 时）：wedge 时 EP1_CONF=0，一步没发（g_usj_zlp=0）。
+- tick 检测 EP1_CONF=0 清 latch + WR_DONE 重 commit：触发 1 次，
+  EP1_CONF 仍 0，端点未恢复 → 再证 WR_DONE 救不回失步状态。
+
+至此软件侧手段（tick 源、CLIC 重武装、FIFO 复位、包长、ZLP、重 commit、
+自动重枚举）已穷尽，问题定位在主机 usbser / USJ IN 数据通路的交互层面，
+需要 USB 分析仪或 Espressif 支持才能进一步定性。
+
+
+### 2026-12-12（C3 的 USJ 第一次吃 piperace 负载）：30/30 通过，P4 的停顿在 C3 上不复现
+
+先说这次为什么算新数据：C3 的验收控制台一直是 **UART0（CH343）**，
+`HISTORY.md` 里记着"C3 的原生 USB（USJ）在主机侧没验过"，12-08 那条也写明
+"C3 的 USB-Serial/JTAG 并没有被 piperace 覆盖"。所以 §40 的判据到今天才第一次
+搬到 C3 的 USJ 上。
+
+现场：C3 原生 USB = `VID_303A&PID_1001`，Windows 侧 COM10（CDC）+ 一个
+`USB JTAG/serial debug unit`（就是那块板的"双接口"）。`cat /proc/dev`：
+
+```text
+board: ESP32-C3 core (CH340K)
+uart0    uart  pin 21  tx21 rx20 115200 [CH340K USB-serial]
+usb0     usb   -       cdc console [native USB-Serial/JTAG]
+```
+
+`uptime` 报 `tick=1000 Hz cpus=1`，**单核**，这是后面分析的关键混杂因素。
+踩坑一条：打开 COM10 会复位芯片（`uptime` 从 0.9 s 起算），和 COM9 那条
+"开端口即复位"同一个原因（DTR/RTS 序列）；脚本里要一次开到底，别反复开关。
+
+结果（全部走 USJ 控制台，不经 CH340K）：
+
+| 命令 | 次数 | 结果 | 用时 |
+|---|---|---|---|
+| `piperace 3 1` | 20 | 全部 `piperace: ok` | 0.11 s 每次 |
+| `piperace 4 32` | 10 | `ok`（p3 因进程表满 exec 失败，与端点无关） | 0.16 s 每次 |
+| `piperace 3 64`（192 KiB） | 2 | `ok`，1163 KiB/s | 0.165 s |
+| `bench` | 1 | `done`，`a2-byte ticks=19 sum=249` | 0.06 s |
+
+30 次里没有一次出现"IN 不再完成"：每次结束后发 CR 都立刻回 `tos>`，
+没有任何一次需要 `rescue`/拔插。对比 P4 **同一条 `piperace 3 1` 稳定截断**。
+
+两版驱动的 IN 提交路径其实同构（都是"填 EP1 直到 `SERIAL_IN_EP_DATA_FREE`
+清零 → 写 `WR_DONE`"，ring 都是 1 KiB），差别只有两处：
+
+1. **单包长度**：C3 提交满 64 B（`USJ_PACKET`），P4 是 63 B——而 63 B 正是
+   12-06 为了绕开"满包被主机缓存到短包到来"的 8 s 停顿才改的。C3 用满包
+   却从不卡，说明"满包"本身在 C3 的 IP 上不是致命条件。
+2. **核数**：C3 单核，P4 双核 SMP；§40 记录的触发条件是"并发/任务切换下
+   失步"。P4 的 drain 虽然只在 CPU0 跑且关中断，但生产者来自两个核。
+
+所以结论要按混杂因素收窄：**这否掉的是"C3 的 USJ 在同样命令下也会卡"，
+不能反推"P4 是 USJ IP 缺陷"或"驱动没问题"。** 要让这条负面结果有分量，
+下一步该做的是把 C3 的负载加上并发（`piperace 1 8 &` 多开）凑够核间争用，
+或者干脆在 P4 上把 `piperace 3 1` 改成单核绑核再跑一次——若绑单核后 P4 也
+不卡，那 §40 的"并发失步"就被坐实，剩下的才是 IP/主机侧的事。
+
+顺带建议（未改动代码）：C3 的验收目前完全没覆盖 USJ 控制台，
+`piperace 3 1` ×3 可以在 USJ 上作为一条回归项加进 `scripts/esp-c3/accept.py`，
+成本 0.3 s，能守住"USJ 控制台退化"这一类回归。
+
+### P4 USJ wedge：寄存器级现场与 UART0 旁路（12-13 凌晨）
+
+在 `3e98712` 的 P4 板上用 `piperace 3 1` 再次命中 wedge，这次两侧都有现场。
+
+**wedge 前后（同一块板，COM35 走 USJ）**
+
+| 观察点 | 正常 | wedge 后 |
+|---|---|---|
+| `piperace 3 1` | 3 对全部 `verified 1 KiB` | 前 2 对完成，第 3 对无声 |
+| `EP1_CONF` | `0x2`（DATA_FREE=1） | **`0x0`**（DATA_FREE/OUT_DATA_AVAIL/WR_DONE 全 0） |
+| `INT_RAW` / `INT_ST` | `0x3` / `0x0` | `0x3` / `0x0`（IN_EMPTY 挂着但不使能） |
+| 主机侧 CR | 回 `tos> ` | `Write timeout`（字节进不去） |
+| UART (GPIO37) 旁路 | 有输出 | **也静默** |
+
+**新结论：OUT 方向一起死，且主机侧救不回来。** USJ 的 IN/OUT 共用一个 FIFO，
+TX 侧占满不放时 OUT 收不进数据，所以 `rescue.py` 的 0x1C 根本送不到设备；
+管理员权限下 `CM_Disable/Enable/Reenumerate` 曾成功恢复一次（芯片不复位、
+`uptime` 继续），第二次同样操作失效。
+
+**恢复路径（实测）**：物理断电，或 JTAG `reset run`
+（`openocd -f board/esp32p4-builtin.cfg -c "init" -c "reset run" -c "shutdown"`）。
+后者已验证可让板子重新启动到 `tos> `，不需要拔线。
+
+**重要反例**：命中的这次 `uptime` 报的是 `cpus=1`（core1 未上线），
+也就是说 **`piperace 3 1` 在单核运行下同样能把 USJ 打进 wedge**。
+§40 里"双核并发失步"不再是必要条件，绑单核实验的预期结论要重新写。
+
+**可诊断性缺陷（待修）**：wedge 之后连 UART 旁路也静默，因为 USJ 镜像是在
+`out_lock` 持有期间写的，TX 一死就把整个控制台锁住，"卡死瞬间内核在说什么"
+永远看不到。修法：USJ 输出只做"有 room 才写、没 room 就丢"，绝不在锁内等待。
+
+**UART0 旁路的已知坑**
+
+1. 波特率全程 **115200 有效**（`CLKDIV=347`，低 12 位），升频到 CPU 400 后不变；
+   曾误判为 "230400/460800"，实测 `printable=1.00` 仍在 115200。
+2. 开机那几行 `p4 clk:/p4 timer:/p4 core1:` 看起来像乱码，实为**两核同时写
+   同一 FIFO、按字节交错**（字节全部可打印），不是速率问题。
+3. UART 镜像若做成 best-effort（FIFO 满即丢），开机突发输出会丢行；抓完整
+   开机日志需要 128 深 FIFO 里留余量或有界等待。
+4. `GPIO37=TX`、`GPIO38=RX`，只发不收即可；37/38 短接与 USJ 无关。
+
+**另一条与 USJ 无关的观察（需单独跟）**：期间两次看到内核停在
+`0x4ffa6818`（`j .`），前一条调用是打印
+`"\ninit process exited with code %d - shutting down\n"`
+（`kernel/process.c:3930`）——即 `/bin/sh` 作为 init 启动后退出，内核转入
+`plat_shutdown()` 死等。同一镜像另一次启动却能正常出 `tos> `，故这是
+**启动期不稳定**，与 §40 的端点失步不是同一件事，值得单列跟踪。
+
+复现用的诊断镜像只在 `D:\projects\TinyOS-good` 工作树里（`3e98712` +
+`INITDBG` 打印 + UART0 主控制台），用户工作树未改动。
+
+## 42. P4：`EP1_CONF=0` 是"主机没在读"，不是端点卡死（2026-12-13，修正 §40）
+
+**这一节修正 §40 的定性。** 之前把 `EP1_CONF=0`（`DATA_FREE=0`）当作"USJ IN
+端点失步"，并据此认为整机停摆。用固件侧快照（`g_tw`）实测后，这个因果链
+**是反的**：端点给不出空间有两种完全不同的原因，而 §40 只记了其中一种。
+
+### 42.1 测量手段：把寄存器采样进 RAM，再用 JTAG 读 RAM
+
+调试通道读不到 CLINT：**正常运行**时用 JTAG 读 `mtime`(`0x2000BFF8`) 也返回
+0（两次校验），而读 SRAM 正常。所以改成**固件自己采样、写进 RAM**，死机后
+用 JTAG 读那 9 个槽（`g_tw`，地址由信标每秒以 `T <addr>` 上报，因为 ELF 是
+stripped 的、每次构建会移位）：
+
+```
+slot0-3  exec 的 cache 路径：写回前 / 写回后 / 失效后 / 重武装后
+slot4    最后一次送达的 tick
+slot5    selfheal 认定"真的错过了"的那一刻
+slot6    每次通过 idle 的状态（即将 wfi 的那一瞬）
+slot7    idle 通过计数 + mtime（读两次即可判断 CPU 是否还在转）
+slot8    每次进入 tick 处理：hart 号 / 优先级 / tick_count / 两 hart 计数
+```
+
+每槽 6 字：`tag, mtime_lo, mtimecmp_lo, CLIC line7, mstatus, mie`。
+
+### 42.2 结论：`piperace 3 1` 期间内核与 shell 都活着
+
+`piperace 3 1` 之后两个通道都静默，但 JTAG 读 slot7/slot8（间隔 3 s）：
+
+```
+idle passes : 37551 -> 40725   (+3174)
+tick_count  : 37767 -> 40977   (+3210)
+hart ticks  : 37545 -> 40719
+```
+
+**tick 与 idle 都在正常推进，mtime 在走**，CPU 不在 `wfi` 里睡死，也不是
+`mie` 被清（此前的"`mie=0`"结论作废：这个寄存器在本芯片 CLIC 模式下**读回
+恒为 0**，用 JTAG 写 `0x80` 后立刻读回仍是 0，而机器会复活，说明读值不可信）。
+静默的只有**控制台输出**，因为此时没有任何任务在写；`ps` 显示只剩 `sh`，
+`uptime` 连续增长未复位——`piperace` 已经跑完退出，只是它的尾部输出丢了。
+
+### 42.3 `EP1_CONF=0` 的真实含义
+
+刚开机、**没有人打开 COM35** 时读信标：
+
+```
+W 00001f40 00000000 0000c20a 00002004 ...    EP1_CONF=0 而机器完全正常
+```
+
+设备把 banner 写进 FIFO 后主机没来取，`DATA_FREE` 就一直不置位。所以
+`EP1_CONF=0` + `OUT` 写超时 = **主机侧没在读 IN**（或读的 URB 卡住），
+`socket` 层面的"端点失步"只是它的一个特例。§40 里那几次现场，事后看都
+符合"没有读者"，而不是 IP 缺陷。
+
+### 42.4 exec 的 cache 例程没有打掉中断（本次数据）
+
+```
+slot0 E0  mtime=...  cmp 领先 997.61 ms  clic7=1fc00100  mstatus=00000080
+slot3 E3  mtime=...  cmp 领先 999.91 ms  clic7=1fc00100  mstatus=00000080
+slot4 A0  最后一次 tick：cmp 落后 258 counts (0.65 ms)  clic7=1fc00101
+```
+
+exec 前后 `CLIC line7` 与 `mstatus` 都没变化，而 slot3 之后仍有 tick 送达
+（slot4，晚 364 ms）——所以 §38/§40 里"cache 例程把中断源打掉"在这块板上
+**没有复现**。
+
+### 42.5 顺手修掉的两个自身缺陷
+
+1. `p4_timer_selfheal()` 原来以 `mie.MTIE` 判据，而 `mie` 恒读 0，导致**每次
+   通过 idle 都重写 comparator**，把到期时间一直往后推——正是它自己在饿死
+   tick。改为按"比较器真的过期 ≥2 个 reload"判断，并且**必须用有符号比较**
+   （无符号时"比较器在未来"会回绕成"过期 4 s"，同样每 pass 触发）。
+   修正后健康状态下 slot5 为空、`selfheal` 计数不再增长。
+2. `usj_putc` 早就是丢弃式，不会举锁；但**控制台救援只能由主机发 0x1C 触发**，
+   而 FIFO 满时那个字节进不来——死锁。已在 tick 里加 IN 看门狗：环里有数据
+   且 FIFO 连续 300 ms 不动就重跑救援握手，4 s 退避。
+
+### 42.6 仍未解释的部分（下一轮）
+
+同一镜像里 `piperace 3 1` 有时**控制台静默 40 s+ 后自行恢复**，有时正常返回。
+两条通道同时静默而信标（tick 直写 UART，不过 console）继续，指向 `out_lock`
+被某个**阻塞**的任务长期占着。下一步是在 `console.c` 里导出
+`out_lock` 持有者 pid 与 `g_out_lock_held`，由 tick 采样进 slot7 后两位，
+即可直接指名。
+
+## 43. P4：入口跳 0 是"复位后 strap 采样不可靠"，不是镜像（2026-12-13）
+
+### 43.1 现象与误判
+
+同一镜像（`3490ea7` 与 `3e98712` 都出现过）在复位后加载到第一段就崩：
+
+```
+rst:0x3 (SW_SYS_RESET),boot:0x8 / 0xb (SPI_FAST_FLASH_BOOT)
+load:0x4ff90000,len:0x13abc        <- 只到第一段
+Guru Meditation Error: Core 0 panic'ed (Instruction access fault)
+PC : 0x00000000  MTVAL : 0x00000000  MCAUSE : 0x38000001  SP : 0x4ffbce00
+```
+
+`SP=0x4ffbce00` 是 **ROM 的栈**（同一地址上就是 ROM 的装载记录
+`entry / len`），而内核栈顶是 `0x4ffb1cd0`（`_start` 的 `auipc sp` 直接可读）。
+所以崩在应用第一条指令之前——**`_start` 那 11 条指令根本没执行**，
+UART0 补丁、heap、`max_procs` 全都不可能是原因（此前对 `3e98712`、
+`3490ea7+UART0` 的"源码有问题"结论全部作废）。
+
+另一次 dump 直接暴露了机制：
+
+```
+Core 0 panic'ed (Store/AMO access fault)
+PC : 0x4fc193e8   A4 : 0x5008d000   MTVAL : 0x05008c14
+```
+
+ROM 的 flash/SPI 初始化拿到的**外设基址是错的**，而它来自 strap 引脚。
+
+### 43.2 复位方式决定成败（实测）
+
+| 复位方式 | strap | 结果 |
+|---|---|---|
+| 物理拔插上电（真 POR） | `0x308` / `0x30b` | 一次成功，连跑数分钟 |
+| openocd `reset run` | `0x8` / `0xb` | 必坏：跳 0 或总线异常 |
+| CH343 `RTS→EN` 硬复位 | `0xb` | 同样坏 |
+
+结论：**这块板子的 strap 采样只在上电时可靠**。所有"成功率"统计只要用了
+`reset run` 就是在测 openocd 的复位，不是镜像。以后刷完必须真上电一次。
+
+> **2026-12-13 更正（见 §45.3）**：本表结论已被实测推翻。同一颗芯片以
+> `boot:0xb (SPI_FAST_FLASH_BOOT)`——正是表里判为"必坏"的那个值——完整加载
+> 并跑到 shell。`0x8/0xb` 与 `0x308/0x30b` 不是成败判据；§43.1 的"入口跳 0"
+> 另有原因，至今未定。**不要再拿这张表解释 P4 的启动失败。**
+
+附带：`LP_SYS_SYS_CTRL(0x50110008)` 的 bit2 会被 esptool 的 USB-JTAG 复位
+路径置位，置位后下次启动进 `wait usb download` 或同样跳 0。写回时必须
+清 bit2，而不是"原样恢复读到的值"（`build/diag/flash_clean.py`）。
+
+### 43.3 UART0 的角色：primary，不是 tap
+
+第一版补丁把 UART0 做成 **secondary**，结果必然失效：
+`console_sink_putc()` 是"先写 primary、再写 secondary"，primary 走
+`usj_putc` 之后 USJ 一旦不排空，primary 这一侧就把字节吃掉/堵住，
+UART0 一个字节也拿不到。实测就是**输入能回显、输出全消失**。
+
+正确接法（已改，见 `board/esp32p4-generic/platform.c`）：
+
+- `primary`   = UART0（GPIO37）：128 字节硬件 FIFO、有界等待、满了丢字节
+- `secondary` = USB-Serial/JTAG：best effort，环满即丢（有计数）
+- `plat_console_tx_room()` 改为按 UART0 `TX_COUNT` 回报，否则 USJ 一卡住
+  连行编辑器的回显节奏都会停
+- `plat_console_can_take()` 恒返回 1：把"CDC 的 fifo 死了"变成"丢字节"，
+  不再变成"整块板子静默"
+
+> **2026-12-13 更正**：这段的"已改"指的是 `D:\projects\TinyOS-good` 那棵诊断树
+> （`3e98712` + INITDBG + UART0 主控制台），**用户工作树里从来没有过 UART0 代码**
+> （`git log -S"UART0" -- board/esp32p4-generic/platform.c` 为空，`platform.c` 里
+> 一个 `UART0_BASE` 都没有）。板上跑的镜像一直只有 USJ 控制台，所以"UART0 也静默"
+> 这类结论在用户树上是不可复现的。用户树的 UART0-only 版本是 12-13 才落的，
+> 见 §44 末尾"12-13 二次尝试"。
+
+### 43.4 当前仍卡住的地方
+
+改完之后两个口**完全同步**（同一份启动日志，USJ 4543 B / UART0 4544 B），
+但 shell 进入"只回显不执行"：发 `ps`/`uptime`/`echo`，两个口都只出现回显，
+没有命令输出、也没有新的 `tos>` 提示符。回显走的是 `console_echo()` 的
+独立队列（`console.c` 注释：keystroke echo 是它自己的 owner），所以
+**回显正常不代表 shell 在跑**——这正是 §42.6 里那个"`out_lock` 被阻塞任务
+长期持有"的形态，现在有了稳定复现：拔插上电 → 提示符出现 → 发任何命令 →
+只回显。下一步仍是导出 `out_lock` 持有者 pid。
+
+### 43.5 本轮新增的调试脚本（`build/diag/`）
+
+- `cap_dual.py` 同时抓 USJ + UART0，跨同一次复位
+- `flash_clean.py` / `flash_recover.py` 置/清 FORCE 位后 esptool 写，带 hash 校验
+- `hw_reset.py` 用 CH343 的 DTR/RTS 拉 EN 做硬复位
+- `boot_stat.py` 连续复位统计（注意 §43.2：这个统计只对 POR 有意义）
+- `sym.py` 无 pyelftools 时的 ELF32 符号查找
+
+### 43.6 shell"只回显不执行"= 中断风暴（2026-12-13，新证据）
+
+UART0-only 版本（`plat_console_putc → UART0`、`getchar → UART0 RX`、去掉
+`USB_UART_CHIP_RST_DIS`）在真上电（`rst:0x1 POWERON`）下**完整启动并打完
+整份平台转储**，然后停住：`p4 last: ep1=...` 之后再无输出，也没有
+`TinyOS - a tiny ...` 与提示符。
+
+JTAG 停住时抓到的现场：
+
+```
+PC      = 0x4FF9D014          <- 内核 trap 入口的存寄存器序列（sw s2,72(sp)...）
+mcause  = 0xB8000015          <- bit31=1：这是中断，低 8 位 0x15 = 21
+mepc    = 0x4FF9D494
+mstatus = 0x00001881
+UART0 STATUS = 0xE000C000     <- TX 计数 0、RX 计数 0（不是串口卡住）
+CLIC 行字 0x20801000/1C/54 全读 0
+```
+
+也就是说 **CPU 一直在进 trap，任务永远得不到调度**。这条同时解释了：
+
+- 为什么"输入能回显"——回显是 `tty_poll()` 在中断里做的（`console.c`：
+  keystroke echo 有自己的 owner），中断照样跑，所以按键有反应；
+- 为什么"命令不执行"——任务态根本没被轮到，shell 的 `read()` 之后什么
+  都没发生；
+- 为什么之前"控制台静默但 tick 还在跑：只有中断活着。
+
+下一步：firmware 里已经有 `g_tr_ring[16][4]`（`{raw mcause, clic word,
+mepc, mstatus}`，platform.c 第 305 行）在记录最近 16 次 trap，但 ELF 被剥了
+符号、拿不到地址。把它导到固定地址（或每 tick 把 `g_tr_ring` 前 4 项写进
+mbox），就能用 JTAG 直接读出风暴里的中断号与 CLIC 行字，不必再靠猜。
+
+## 44. P4：控制台不通 = systimer 中断风暴 + 救援循环，不是 USB 坏了（2026-12-13 修正）
+
+这一节先记一次**错误结论**：2026-12-12 记的是"ROM 下载模式下 USB IN 方向整条
+不通"，把症状当成了硬件。物理拔插 + JTAG 采样之后推翻了这个判断，真正的原因在
+内核侧，保留这段经过是因为它决定了重刷镜像的正确姿势。
+
+### 修正后的事实
+
+物理拔插 USB（真正 POR）之后，芯片没有停在下载模式，而是**正常启动了应用**：
+
+```
+0x50110008 = 0x1ffbc7f8        FORCE_DOWNLOAD_BOOT(bit2)=0，SW_RST(bit1)=0
+halt -> PC  = 0x4FF9D18A       在内核 trap 入口
+       mcause = 0x88000016     bit31=1 中断、bit27=MINHV、cause=0x16=22=SYST_LINE
+       SYST_INT_ENA(0x500E2064) = 0x1
+       SYST_INT_RAW(0x500E2068) = 0x1      target0 一直挂着
+```
+
+CPU 在 systimer 中断里反复进出，`mstatus.MIE` 关着，于是：
+
+- 串口一个字节都没有——TX 只在 tick / USJ 中断里推；
+- 主机写 `COM35` 表现为 `Write timeout`——USJ 的 OUT FIFO 没人取，NAP 到底；
+- 唯一在跑的是中断本身，所以之前"按键能回显、命令不执行"也是同一个原因。
+
+**决定性一步**：JTAG 上把 `SYST_INT_ENA=0`、`SYST_INT_CLR=0x7` 之后 `resume`，
+CPU 立刻活了——连续两次 halt 抓到 `PC=0x4FF90CF4`（`cpu_id()`）和
+`PC=0x4FF954A2`，不再是同一个 trap 入口。即：主板与内核都健康，卡住的是这条中断。
+
+### 为什么刷不进去
+
+应用在 idle hook 的 `plat_flash_park_poll()` 里，只要 IN fifo 两秒没进展就
+**拉低 D+ 50 ms 做一次重枚举**。风暴期间 `usj_free()` 恒假，于是这个救援每两秒
+触发一次；主机侧看到的正好是"设备在、传输超时、收到 0 字节"。刷机失败是这条
+循环的症状，不是 USB 硬件故障。
+
+### 再次尝试 ROM 下载模式的结果
+
+JTAG 写 `FORCE_DOWNLOAD_BOOT|SYS_SW_RST` 确实让芯片回到 ROM：
+
+```
+0x50110008 = 0x1ffbc7fc   FORCE_DL 仍置位
+PC        = 0x4FC00F42    ROM，且三次采样都是这一个地址
+USJ       = EP1=0xC0 EP1_CONF=6 INT_RAW=0xd10f INT_ST=0x0c INT_ENA=0x200c
+```
+
+但 ROM 既不取 USB OUT（`Write timeout`），也不应答 UART0
+（`esptool -p COM19`：`No serial data received`）。`INT_ST` 的 bit2
+（`SERIAL_OUT_RECV_PKT`）是挂着的，说明字节到了 FIFO，只是没人处理——这条 ROM
+路径在当前状态下不可用，不要再用它当刷机入口。
+
+### 正确的刷机入口
+
+**按住 BOOT（GPIO35）再上电**，让 ROM 在干净的 strap 采样下进下载模式。这是唯一
+不依赖"芯片上电后自己进入某个状态"的路径：
+
+1. 按住 BOOT
+2. 拔插 USB（保持按住）
+3. 松开 BOOT
+4. `esptool -p COM35 --no-stub chip-id` 确认，再 `flash.py -p COM35 --target
+   esp32p4-generic --fs`
+
+### 顺带记下的两个诊断结论
+
+- **不要在复位后让 openocd `shutdown`**：它会把核留在 halt，ROM 于是永远不去取
+  USB OUT。`build/diag/oc_telnet.py` 现在支持 `OC_KILL=1`（直接杀进程、不复位
+  目标）。这是之前"ROM 下载模式下 USB 不通"的直接成因之一。
+- **`usj_probe.S` 的裸桩实验不能用来判定 USB 好坏**：桩执行了（`PC=0x4FF80022`
+  在自旋里），但它是从"应用被 JTAG 顶掉"的状态开始跑的，USJ 的 pad/fifo 状态是
+  应用留下的，主机侧一个字节也拿不到并不说明 IN 方向坏了。
+
+### 已排除的环节
+
+- **不是命令/参数**：`--no-stub` 与裸 pyserial 都失败，与 esptool 无关。
+- **不是软复位没生效**：JTAG 写 `0x50110008` 的 `SYS_SW_RST` 之后 PC 从待刷
+  stub 的 `0x4FC193A6` 回到 ROM 的 `0x4FC00F42`。
+- **不是 ROM 没配 USB**：`0x500D2000` 读得到端点与中断配置（`EP1_CONF=0x06`、
+  `INT_ENA=0x200c`），`INT_ST` 里 `SERIAL_OUT_RECV_PKT` 还挂着。
+- **不是 UART0 通道**：`esptool -p COM19 --no-stub` 报 `No serial data received`
+  （读超时，写是通的），串口侧无人应答。
+- **这块板没有软件复位通路**：CH343 的 RTS→EN、DTR→EN 两种接法各脉冲一次，
+  UART0 收 0 字节，连 ROM 的 `ESP-ROM:esp32p4` 横幅都没有，说明 modem 线没有
+  接到 EN/BOOT，只能物理断电。
+
+### 结局（2026-12-13，§45）
+
+本节上面的"按住 BOOT 拔插 USB"路线在本板上**四次实测全部失败**（2×BOOT+RST、
+1×BOOT 上电），芯片始终照常启动 flash 里的应用。实际走通的是 JTAG 改
+`LP_SYS_SYS_CTRL` 的 `FORCE_DOWNLOAD_BOOT|SYS_SW_RST`，全程不需要按键，
+配方见 §45.2；镜像为 **90544 B / 3 segments**，`accept.py` 34/34。
+保留本节是为了记住：`usj_probe.S` 裸桩、"USJ 坏了"、"复位态卡死"这三条推断
+都是错的，真因是 systimer 电平中断风暴。
+5. JTAG 直载（`load_image kernel.elf` + `reg pc 0x4ff90000` + `resume`）绕过 flash
+   的那条路已试过：`_start` 能单步执行（PC 逐 4 字节前进），但整跑之后
+   `mcause=0x30000007`（store 访问错误）`mepc=0x4ff8ff08`，随后 PC 落回 ROM——
+   看起来是 ROM 下载模式留下的 PMP/缓存状态，不是内核代码。等正常启动环境恢复
+   后再复核，不要用这次结果判断内核。
+
+### 12-13 二次尝试：UART0-only 控制台落地，UART0 寄存器已在硅上核对
+
+**先按"摘掉 USJ 控制台、只留 UART0"改，再谈风暴。** 理由是它把三个候选一次性
+切开：tick 是否被 `usj_tx_drain()` 拖死、`syst_read64()` 快照是否有效、重装目标
+是否真的前移。
+
+代码侧（`board/esp32p4-generic/platform.c`，`P4_CONSOLE_USJ 0`）：
+
+- `plat_console_primary_*` → UART0；`plat_console_secondary_ready()` 返回 0，
+  `console_sink_putc()` 于是只走 primary（`kernel/console_sink.c:47`）。USJ 的
+  代码保留但运行时不进，不触发 `-Wunused`。
+- `plat_timer_tick()` 里**删除 `usj_tx_drain()`**，顺序改为
+  `syst_rearm(0)` → `SYST_INT_CLR=1` → `mbox_update()`；次要 hart 同样先重装再清。
+- `plat_timer_init()` 里 USJ 源 22 → line 21 的映射与 CLIC 使能进 `#if`，
+  `#else` 只把 `USJ_INT_ENA=0` 并清所有 latch。
+- `plat_flash_park_poll()` 只剩 `process_console_kick()`（D+ 救援循环随之消失）。
+- 镜像 **90560 B / 3 segments**（改前 90992）。
+
+**UART0 寄存器实测（JTAG 读，未写）**，这条以前一直只有"ROM 配好了"的断言：
+
+```
+UART0_BASE 0x500CA000
+STATUS  +0x1C = 0xe000c000   TXFIFO=0（发送器空转）
+CLKDIV  +0x14 = 0x0030015b   int=347, frag=3 → 347+3/16
+CONF0   +0x20 = 0x0004001c   bit_num=3(8 data), stop=1 → 8N1
+```
+
+40 MHz XTAL（ROM 自报 `Crystal frequency: 40MHz`）下 `40e6/347.1875 = 115211`，
+与 115200 的偏差 0.01%，和 §41 记的 `CLKDIV=347`、`printable=1.00` 一致。
+**基址、波特率、帧格式三项都成立，代码里"不重编程 CLKDIV/CLK_CONF/IO_MUX"是对的。**
+IO_MUX 也没有被 ROM 显式接到 UART0 的迹象（GPIO37/38 的 `mcu_sel` 仍是 0），
+但 §41 的实测证明不需要它——不要再去动 IO_MUX。
+
+**刷机侧的新数据：ROM 通路不是死的，死的是 stub 握手。**
+
+```
+flash.py --openocd ... → esptool: Detecting chip type... ESP32-P4
+                                  Connected to ESP32-P4 on COM35   ← ROM 应答了
+                                  Uploading stub flasher...
+                                  Running stub flasher...          ← 卡死
+```
+
+即 `FORCE_DOWNLOAD_BOOT` 之后 ROM 确实在跑并握手成功，卡在"跑 stub"这一步；
+随后 `--no-stub` 直接写又回到 `Write timeout`。把进程杀掉后芯片停在半加载态，
+再用 openocd 复位只会得到：
+
+```
+Target halted, PC=0x4FC00F42, Halt cause (5) - PMP Load access fault
+```
+
+**`0x4FC00F42` + PMP load fault 说明"调试复位后"的芯片并不在 ROM 下载模式，
+而是 ROM 自己取数就被 PMP 挡住。** 本仓库内核从不写 PMP（`arch/rv32/start.S`
+里没有 pmp 指令），所以这是 ROM/调试复位留下的状态，不是内核配错了。
+
+- 因此 `reset run` / `mww 0x50110008` 这类"软"复位**不是**可用的恢复手段：
+  它给不出干净 ROM，反而让 ROM 端 fault。**只有物理断电**。
+- `build/diag/p4_rd.cfg`、`p4_state.cfg` 是本轮只读探针（Tcl `read_memory`；
+  `mdw` 在非 telnet 会话里输出会被丢弃）。
+
+## 45. P4：UART0 控制台在真机跑通，§43.2 与 §44 的恢复结论作废（2026-12-13）
+
+### 45.1 结果
+
+90544 B 的 `esp32p4-generic` 写入 `0x2000`、288 KiB ramdisk 写入 `0x80000`，
+UART0 主控制台出字并进入 shell：
+
+```
+ESP-ROM:esp32p4-eco7-20260109
+Build:Jan  9 2026
+rst:0x17 (CHIP_USB_UART_RESET),boot:0xb (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x4ff90000,len:0x138ac
+load:0x4ffa38b0,len:0x2898
+...
+tos>
+```
+
+`echo p4` 连打 5 轮，5/5 回显。两点随之成立：
+
+- §44 的 systimer 中断风暴在 `P4_CONSOLE_USJ 0` + tick 与 USJ 解耦后**不再复现**
+  （否则第一次回车之后就不会再有提示符）；
+- **CH343（COM19）确实接在 GPIO37/38 上**——ROM 自己的 banner 就是从这条线出来的，
+  所以"不重编程 IO_MUX"是对的，不要去动它。
+
+### 45.2 可复现的刷机配方（不按任何键）
+
+```
+# 1. 读真值，只改 bit1/bit2（其它位是时钟分频）
+openocd -s <scripts> -c "set _ONLYCPU 0x1" -f board/esp32p4-builtin.cfg \
+        -c "init" -c "halt" -c "mdw 0x50110008 1" -c "shutdown"     # 0x1ffbc7f8
+# 2. 置 FORCE_DOWNLOAD_BOOT，resume
+# 3. 再开会话：置 FORCE|SYS_SW_RST，shutdown（target error = 复位生效）
+# 4. 写盘
+esptool -p COM35 --before no-reset --after no-reset --no-stub \
+        write-flash 0x2000  build/tinyos-esp32p4-generic.bin \
+                    0x80000 build/tinyos-ramdisk-esp32p4-generic.bin
+# 5. 送回应用（DTR 复位，新镜像已清 CHIP_RST_DIS）
+esptool -p COM35 --before default-reset --no-reset --no-stub read-mac
+```
+
+关键在第 4 步：**`--no-stub` 配 JTAG 强制下载**才是通的路。§44 记的
+"卡在 Running stub flasher"是 stub 路径的死法，不能说明 ROM 通路不通。
+
+脚本：`build/diag/p4_force_download.ps1`（强制下载，读-改-写，读失败即中止）、
+`build/diag/p4_probe_state.ps1`（只读，dmstatus + `0x50110008`）。
+
+### 45.3 两条被实测推翻的结论
+
+1. **§43.2「strap 只在上电时可靠」不成立。** 本轮正常启动自报
+   `boot:0xb (SPI_FAST_FLASH_BOOT)`，正是该表判为"必坏"的值，却完整加载到 shell。
+2. **§44「只有物理断电」作为恢复手段不成立。** JTAG 写 `FORCE|SW_RST` 给出的是
+   可用的 ROM 下载模式，配合 `--no-stub` 能直接写盘；`reset run` 的 PMP fault
+   是另一回事，不能外推成"所有软复位都不可用"。
+
+一条仍然成立的：`SYS_SW_RST`/`FORCE_DOWNLOAD_BOOT` 在 always-on 域，
+写 `FORCE` 之后必须清回去（`1ffbc7f8`），否则每次上电都进下载模式。
+
+### 45.4 openocd 的坑（本轮代价：一次错误诊断）
+
+不带 `-c "set _ONLYCPU 0x1"` 时，`board/esp32p4-builtin.cfg` 会连 `hp.cpu1`
+一起 examine，失败后把**所有** hart 报成：
+
+```
+[esp32p4.hp.cpu0] unavailable.
+Error: [esp32p4.hp.cpu0] Examination failed
+```
+
+这与"内核被按在复位里"的现象完全一致，据此曾误判芯片处于复位态、去查
+`SYS_SW_RST` 残留（实测 `0x1ffbc7f8`，bit1/bit2 都是 0）。带上参数后立刻
+`Examined RISC-V core … Examination succeed`、`Chip revision v3.2`。
+**手工跑 openocd 一律加 `set _ONLYCPU 0x1`。**
+
+### 45.5 仍未解释
+
+- **BOOT(GPIO35) 始终没把芯片带进下载模式**：2 次 BOOT+RST、1 次 BOOT+上电，
+  每次都表现为芯片照常启动应用。是按键/走线问题，还是 P4 的 boot strap 不在
+  这颗脚上，未定。刷机已不依赖它，但 `board/esp32p4-generic/board_devs.c`
+  里 "Held at reset it enters the ROM download path" 这句注释需要实证或删除。
+- `scripts/esp32p4/flash.py`、`accept.py` 的默认端口仍是 `COM9`；本板是
+  `COM35`（USJ）/ `COM19`（CH343 UART0）。
