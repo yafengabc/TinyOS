@@ -72,6 +72,9 @@ regs_t  *process_current_frame(void);
  * state where the trap entry expects to find it). */
 int      process_ktask_running(void);
 void     process_snapshot(void);
+/* Ctrl-T diagnostic: one line per live thread plus the last pipe events.
+ * Lockless and callable from the tick; see process_threads_dump(). */
+void     process_threads_dump(void);
 void     process_ktask_trap_init(void);
 /* `cpu` pins the thread to one hart (-1 = anywhere).  A thread that owns a
  * device passes the hart that owns it. */

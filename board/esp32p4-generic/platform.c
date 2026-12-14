@@ -14,10 +14,12 @@
 #include "console.h"
 #include "console_sink.h"
 #include "cpu.h"
+#include "diag.h"
 #include "string.h"
 #include "usj.h"
 
 extern void process_snapshot(void);
+extern void process_threads_dump(void);
 extern volatile uint32_t g_ps_n;
 extern volatile int cpu_count;          /* kernel/cpu.c: online harts */
 static void mbox_flash_save(void);
@@ -683,6 +685,44 @@ static void usj_enter_download(void)
 #endif
 
 
+/* Ctrl-T: dump the task table and the pipe-event ring.  Primary-only,
+ * because the wired UART has no lock and the USJ ring does - and a stuck
+ * task is exactly the one that may be holding it. */
+static void p4_dump_threads(void)
+{
+    console_sink_mirror(0);
+    process_threads_dump();
+    console_sink_mirror(1);
+}
+
+/* Cross-hart console: tty_poll() and the tick counters belong to hart 0, so
+ * when hart 0 stops ticking nothing reads the wired console and the shell
+ * cannot report anything.  Hart 1 keeps ticking, so after a second without
+ * tick_count moving it dumps the table to UART0 itself.  It never touches the
+ * receive fifo: reading it here once ate a keystroke from an unrelated
+ * command (measured: `wheap` arrived as `ewheap` and accept lost a test). */
+static uint32_t g_p4_hb_tick;        /* last tick_count seen by hart 1   */
+static uint32_t g_p4_hb_syst;        /* systimer when it last changed    */
+static int      g_p4_hb_dumped;      /* one dump per stall               */
+
+static void p4_hart1_stall_poll(void)
+{
+    uint32_t now = (uint32_t)syst_read64();
+
+    if (tick_count != g_p4_hb_tick) {
+        g_p4_hb_tick = tick_count;
+        g_p4_hb_syst = now;
+        g_p4_hb_dumped = 0;
+        return;
+    }
+    if (g_p4_hb_dumped || (uint32_t)(now - g_p4_hb_syst) <= 2u * SYST_HZ)
+        return;
+    g_p4_hb_dumped = 1;
+    kprintf("dump: hart0 tick stopped %u ms ago, hart1 reporting\n",
+            (unsigned)((uint32_t)(now - g_p4_hb_syst) / (SYST_HZ / 1000u)));
+    p4_dump_threads();
+}
+
 int plat_console_getchar(void)
 {
 #if P4_CONSOLE_USJ
@@ -702,6 +742,10 @@ int plat_console_getchar(void)
                 g_usj_dtr_low_seen = 1;
                 g_usj_dtr_low_tick = tick_count;
             }
+            if (c == 0x14) {                /* Ctrl-T: task-table dump */
+                p4_dump_threads();
+                return -1;
+            }
             if (c == 0xC0u && g_usj_dtr_low_seen &&
                 (uint32_t)tick_count - g_usj_dtr_low_tick <= 5000u)
                 usj_enter_download();
@@ -717,8 +761,16 @@ int plat_console_getchar(void)
     if (uart0_rx_count() <= 0)
         return -1;
     g_usj_rx = g_usj_rx + 1u;               /* the "bytes from host" counter */
-    console_sink_note(0);                   /* somebody is typing on the UART */
-    return (int)(*reg(UART0_BASE + UART_FIFO_REG) & 0xFFu);
+    {
+        int c = (int)(*reg(UART0_BASE + UART_FIFO_REG) & 0xFFu);
+
+        if (c == 0x14) {                    /* Ctrl-T: task-table dump */
+            p4_dump_threads();
+            return -1;
+        }
+        console_sink_note(0);               /* somebody is typing on the UART */
+        return c;
+    }
 }
 
 int plat_console_set_baud(uint32_t baud)
@@ -1074,6 +1126,21 @@ void plat_timer_init(uint32_t hz)
     g_tick_dt_max = 0;
     g_tick_last = mtime_read();
 
+#if TOS_DIAG
+    /* The wedge counters live in .noinit so the next boot can report them;
+     * here they must start clean, or a dump shows a previous boot's lock. */
+    for (int i = 0; i < 2; i++) {
+        g_spin_in[i] = 0;
+        g_spin_wait[i] = 0;
+        g_spin_lock_addr[i] = 0;
+        g_spin_caller[i] = 0;
+        g_spin_count[i] = 0;
+        g_mask_in[i] = 0;
+        g_tick_ctr[i] = 0;
+    }
+    g_idle_site = 0;
+#endif
+
     /* The tick is on the systimer's own fixed clock: no CPU-frequency term
      * anywhere.  Only the counter is started here; the target comparators are
      * armed below (hart 0) and in plat_timer_start_cpu() (hart 1). */
@@ -1201,7 +1268,10 @@ void plat_timer_tick(void)
     if (h != 0u) {
         /* Secondary hart: re-arm its own systimer target and leave.  The
          * wall clock and the tick counters belong to hart 0; this handler
-         * exists to preempt whatever this hart is running. */
+         * exists to preempt whatever this hart is running.  It also watches
+         * hart 0: if the counter stopped, this is the only context left that
+         * can still read the wired console (see p4_hart1_stall_poll). */
+        p4_hart1_stall_poll();
         syst_rearm(1);
         *reg(SYST_INT_CLR) = 2u;
         return;

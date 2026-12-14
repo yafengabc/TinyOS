@@ -256,6 +256,11 @@ uint32_t plat_frame_get_user_sp(const regs_t *r)
     return r->useresp;
 }
 
+uint32_t plat_frame_pc(const regs_t *r)
+{
+    return r->eip;
+}
+
 int plat_fault_is_user(void *frame)
 {
     return (((const regs_t *)frame)->cs & 3) == 3;

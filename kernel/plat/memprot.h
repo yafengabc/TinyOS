@@ -190,6 +190,10 @@ int plat_fault_is_user(void *frame);
  * bottom, because nothing else will. */
 uint32_t plat_frame_get_user_sp(const regs_t *r);
 
+/* The pc this frame resumes at, for diagnostics only (the task-table dump).
+ * Each port names the field itself, so the dump stays free of eax/mepc. */
+uint32_t plat_frame_pc(const regs_t *r);
+
 /* Stop the machine. */
 void plat_panic_halt(void) __attribute__((noreturn));
 

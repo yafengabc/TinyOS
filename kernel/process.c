@@ -1520,7 +1520,6 @@ static regs_t *sched_switch(regs_t *r)
             return &next->saved;
         }
         spin_unlock(&proc_lock);
-
         /* No runnable task on this core and we are inside a fault exit: do
          * not idle here.  A HardFault has priority -1 on Cortex-M, so nothing
          * can preempt it - not even the SysTick that would wake a sleeper.
@@ -3842,6 +3841,7 @@ regs_t *process_exit(regs_t *r, int code)
     if (!p)
         panic("no current process");
 
+
 #ifdef TOS_KTHREADS
     /* exit() from a worker ends that thread, not the process: the window and
      * the descriptors are shared with siblings that must keep running. */
@@ -3970,6 +3970,135 @@ void process_snapshot(void)
     }
     g_ps_n = (uint32_t)n;
     g_ps_seq++;
+}
+
+/* ---- Ctrl-T task dump -------------------------------------------------
+ * A console that stopped answering has to say why without a debugger.  The
+ * dump is one line per live thread plus the tail of a small pipe-event ring,
+ * so a stall in the block/wake path shows as the last events (which task
+ * blocked, which one was delivered, which one found nothing to do).
+ *
+ * Deliberately lockless, same rule as process_snapshot(): the task holding
+ * proc_lock is exactly the one being inspected, and a torn row is acceptable
+ * for a diagnostic.  Nothing here touches an interrupt controller register -
+ * reading a CLIC line word from the core under test is itself suspect. */
+#define PIPE_EV_N 64
+volatile uint32_t g_pipe_ev_n;                 /* events recorded (masked) */
+volatile uint32_t g_pipe_ev[PIPE_EV_N][4];     /* tick, pid, dir, kind     */
+volatile uint32_t g_pipe_block_n;              /* went to sleep on a pipe  */
+volatile uint32_t g_pipe_deliver_n;            /* handed data to a waiter  */
+volatile uint32_t g_pipe_eagain_n;             /* waiter still empty/full  */
+
+static void pipe_ev(int dir, int kind)
+{
+    uint32_t n = g_pipe_ev_n;
+    uint32_t i = n & (PIPE_EV_N - 1u);
+
+    g_pipe_ev[i][0] = (uint32_t)plat_ticks();
+    g_pipe_ev[i][1] = (uint32_t)(current ? thread_pid(current) : 0);
+    g_pipe_ev[i][2] = (uint32_t)dir;
+    g_pipe_ev[i][3] = (uint32_t)kind;
+    g_pipe_ev_n = n + 1u;
+}
+
+static const char *thread_state_name(int s)
+{
+    switch (s) {
+    case ST_FREE:          return "free";
+    case ST_READY:         return "ready";
+    case ST_RUNNING:       return "run";
+    case ST_STOPPED:       return "stop";
+    case ST_WAIT_CHILD:    return "wchild";
+    case ST_WAIT_INPUT:    return "winput";
+    case ST_WAIT_SLEEP:    return "wsleep";
+    case ST_WAIT_PIPE:     return "wpipe";
+#ifdef TOS_KTHREADS
+    case ST_WAIT_THREAD:   return "wthread";
+    case ST_WAIT_MUTEX:    return "wmutex";
+    case ST_THREAD_ZOMBIE: return "zombie";
+    case ST_DYING:         return "dying";
+#endif
+    case ST_KT_WAIT:       return "ktwait";
+    case ST_KILLING:       return "killing";
+    case ST_NEW:           return "new";
+    }
+    return "?";
+}
+
+static const char *pipe_kind_name(uint32_t k)
+{
+    switch (k) {
+    case 1: return "block";
+    case 2: return "deliver";
+    case 3: return "eagain";
+    }
+    return "?";
+}
+
+void process_threads_dump(void)
+{
+    kprintf("dump: slot pid tid state wait wdir pipe cpu pc kpc buf len\n");
+    for (int i = 0; i < MAX_THREADS; i++) {
+        thread_t *t = &threads[i];
+        uint32_t kpc = 0;
+
+        if (t->state == ST_FREE)
+            continue;
+        if (t->kframe)
+            kpc = plat_frame_pc(t->kframe);
+        kprintf("dump: %d %d %d %s %d %d %d %d %08x %08x buf=%08x len=%u\n",
+                i, thread_pid(t), t->tid, thread_state_name(t->state),
+                t->wait_child, t->wdir, t->wpipe ? 1 : 0, t->cpu,
+                (unsigned)plat_frame_pc(&t->saved), (unsigned)kpc,
+                (unsigned)t->wbuf, (unsigned)t->wlen);
+    }
+#if TOS_DIAG
+    if (spin_trylock(&proc_lock)) {
+        kprintf("dump: proc_lock free\n");
+        spin_unlock(&proc_lock);
+    } else {
+        kprintf("dump: proc_lock HELD\n");
+    }
+    for (int c = 0; c < 2; c++)
+        kprintf("dump: cpu%d spin=%u caller=%08x n=%u\n",
+                c, g_spin_in[c], g_spin_caller[c], g_spin_count[c]);
+#endif
+    kprintf("dump: pipe block=%u deliver=%u eagain=%u n=%u\n",
+            (unsigned)g_pipe_block_n, (unsigned)g_pipe_deliver_n,
+            (unsigned)g_pipe_eagain_n, (unsigned)g_pipe_ev_n);
+#ifdef __riscv
+    {
+        extern volatile uint32_t g_mst_viol[4];
+        extern volatile uint32_t g_tr_m_userpc;
+        extern volatile uint32_t g_last_nr;
+
+        kprintf("dump: mst_viol=%u first_pc=%08x first_mst=%08x usermode_m=%u\n",
+                (unsigned)g_mst_viol[0], (unsigned)g_mst_viol[1],
+                (unsigned)g_mst_viol[2], (unsigned)g_tr_m_userpc);
+        kprintf("dump: last_nr=%u\n", (unsigned)g_last_nr);
+        {
+            extern volatile uint32_t g_sync_n, g_sync_wb_dt, g_sync_inv_dt;
+            extern volatile uint32_t g_sync_wb_max, g_sync_inv_max;
+
+            kprintf("dump: sync n=%u wb=%u/%u inv=%u/%u\n",
+                    (unsigned)g_sync_n, (unsigned)g_sync_wb_dt,
+                    (unsigned)g_sync_wb_max, (unsigned)g_sync_inv_dt,
+                    (unsigned)g_sync_inv_max);
+        }
+    }
+#endif
+    {
+        uint32_t n = g_pipe_ev_n;
+        uint32_t first = n > 8u ? n - 8u : 0u;
+
+        for (uint32_t i = first; i < n; i++) {
+            volatile uint32_t *e = g_pipe_ev[i & (PIPE_EV_N - 1u)];
+
+            kprintf("dump: ev%u tick=%u pid=%u dir=%u %s\n",
+                    (unsigned)i, (unsigned)e[0], (unsigned)e[1],
+                    (unsigned)e[2], pipe_kind_name(e[3]));
+        }
+    }
 }
 
 regs_t *process_wait(regs_t *r, int pid)
@@ -5081,18 +5210,26 @@ static thread_t *pipe_deliver_locked(struct pipe *p, int dir)
 
         if (dir == 0) {
             n = pipe_read(p, (void *)w->wbuf, w->wlen);
-            if (n == PIPE_EAGAIN)
+            if (n == PIPE_EAGAIN) {
+                g_pipe_eagain_n = g_pipe_eagain_n + 1u;
+                pipe_ev(dir, 3);
                 return NULL;        /* still empty, keep waiting */
+            }
         } else {
             n = pipe_write(p, (const void *)w->wbuf, w->wlen);
-            if (n == PIPE_EAGAIN)
+            if (n == PIPE_EAGAIN) {
+                g_pipe_eagain_n = g_pipe_eagain_n + 1u;
+                pipe_ev(dir, 3);
                 return NULL;        /* still full, keep waiting */
+            }
             /* Every reader closed while we waited: fail the write instead
              * of parking it forever. */
             if (n == PIPE_EPIPE)
                 n = -1;
         }
         w->wpipe = NULL;
+        g_pipe_deliver_n = g_pipe_deliver_n + 1u;
+        pipe_ev(dir, 2);
         plat_frame_set_ret(&w->saved, (uint32_t)n);
         proc_set_state(w, ST_READY);
         return w;                   /* n == 0 is EOF and is delivered too */
@@ -5126,6 +5263,8 @@ static regs_t *block_on_pipe_locked(regs_t *r, struct pipe *p, int dir,
     me->wlen  = len;
     proc_set_state(me, ST_WAIT_PIPE);
     me->cpu   = -1;
+    g_pipe_block_n = g_pipe_block_n + 1u;
+    pipe_ev(dir, 1);
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 
     return sched_switch(r);

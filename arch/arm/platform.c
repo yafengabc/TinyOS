@@ -1734,6 +1734,11 @@ uint32_t plat_frame_get_user_sp(const regs_t *r)
     return r->hw + ARM_HW_SIZE;
 }
 
+uint32_t plat_frame_pc(const regs_t *r)
+{
+    return r->pc;
+}
+
 int plat_fault_is_user(void *frame)
 {
     return frame_is_user((const regs_t *)frame);

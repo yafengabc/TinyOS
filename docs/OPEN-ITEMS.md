@@ -4922,3 +4922,31 @@ note 写真实值）；CPLL 切源作为独立后续项，启动测量保证以�
   它的后果而不是原因。下一步应在这条路径上做**不读 CLIC 寄存器**的
   插桩（例如在 `block_on_pipe_locked` / `pipe_wake_locked` 里计数并
   记录每对 (pid, wdir, 次数) 到 RAM，卡死后由另一 hart 的 Ctrl-T 读出）。
+
+### 2026-12-14 追加：卡在 exit 路径——读端退出没有唤醒阻塞的写端
+
+按上一条做的插桩（Ctrl-T 任务表 dump + 管道事件环 + 跨 hart 自动 dump，
+**不读任何中断控制器寄存器**；这套诊断本身过了 `accept.py` 34/34），
+`piperace 3 32` 冷启动卡死时给出：
+
+```
+1 2 2 wchild 3      piperace 等 pid 3
+2 3 3 wpipe wdir=1  pid 3（writer）仍阻塞在管道写
+3 4 4 run cpu=0     pid 4（reader）在 hart 0 上，最后进的系统调用是 exit
+pipe block=62 deliver=61 eagain=0     ← 唤醒全部成功，不是丢唤醒
+last_nr=0                              ← SYS_EXIT
+exit_stage=8                           ← sched_switch 里"本核无可运行任务"
+```
+
+也就是说：
+
+1. reader 子进程传完 32 KiB 后正常 `exit()`，走到 `task_release`（关 fd）
+   并在 `sched_switch` 里发现本核没有可运行任务（其余都在等）；
+2. 它的写端伙伴 pid 3 **仍然停在 `wpipe`**，而读端已经关掉 fd ——
+   **EPIPE 没有送到**；
+3. 父进程 `wchild` 等 pid 3，shell `wchild` 等父进程，整条链僵住；
+4. hart 0 随后在 idle 里等一个不会再来的唤醒，tick 冻结是**次生现象**。
+
+下一步（未做）：查 `fd_close()` → `proc_pipe_closed()` 在读端退出时对写端
+的唤醒——`pipe_drop_reader()` 的 "last" 判定、`wpipe/wdir` 匹配、
+`plat_frame_set_ret(-1)` 是否都走到了。
