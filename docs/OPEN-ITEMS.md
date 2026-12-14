@@ -4865,3 +4865,30 @@ note 写真实值）；CPLL 切源作为独立后续项，启动测量保证以�
   each` 之后不再返回，`^C` **无效**（shell 死）。这是目前最稳定的
   复现用例（一次就中），也再次说明问题在内核的并发 exec/pipe 路径，
   不是 USB 端点——同一次启动里 `0x1C` 救援已被删除，也没有触发任何重连。
+
+### 2026-12-14 定位：一部分卡死是"tick 丢失"（CLIC 锁存），不是任务死锁
+
+- **与 320 MHz 无关**：把 `p4_cpu_to_cpll()` 临时改成强制 XTAL（实测
+  40 MHz）后，`piperace 4 32` **第一次运行就同样卡死**，`sys` 侧的数字
+  与 320 MHz 时同构。所以 0.9.0 的时钟改动不背这个锅。
+- **插桩证据**（Ctrl-T 任务表 dump + 跨 hart dump + systimer/CLIC/trap-ring
+  读出；补丁留在本地 `build/diag-instrumentation.patch`，**未提交**，
+  因为插桩版本身不稳定）：
+  - 卡死时"没在打 tick"的那一侧 hart 仍然活着：在 idle 回退循环里，
+    `mstatus = 0x88`（MIE=1）；`piperace` 的写/读一侧分别是
+    `run`（在 cpu 0）和 `wpipe`，`proc_lock free`、`spin=0`。
+  - `SYST_TARGET0_LO` 停在 4 亿 counts 之前，`SYST_INT_RAW = 1`、
+    `SYST_INT_ENA = 1`。
+  - **该 hart 自己的 CLIC 行 22 读回 `0x1fc00100`：ip=0、ie=1** ——
+    源是高的、核是开的、优先级够，但挂起位没有置起来。
+  - trap ring 最后 8 条都是 `cause=b8000016`（line 22）打在同一个 idle
+    循环地址上，之后不再有任何 trap。
+- **结论**：tick 被 CLIC **静默丢弃**（ack 落在比较器仍为高电平时，
+  锁存不再触发），不是锁、不是缺页、不是任务死锁。死在 hart 0 时是
+  "tick 冻结 + 控制台死"；死在 hart 1 时系统还跑，但那个 hart 不再被
+  抢占（`hart ticks` 一侧停在 4 秒左右）。
+- **试过但没解决（均已回退）**：把 M 态返回路径的 MIL 也强制为 0；
+  在 idle 轮询里检测"源高 + 目标已过 + ip=0"就重装比较器。
+- **下一步**：查 P4 CLIC 行 22 的 level/edge 语义（当前 `attr=0xC0`），
+  或在 ack 前把比较器推到未来并**回读确认已低于计数器**再清中断；
+  备选是换一个不会丢锁存的 tick 源。
