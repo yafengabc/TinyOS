@@ -4950,3 +4950,12 @@ exit_stage=8                           ← sched_switch 里"本核无可运行�
 下一步（未做）：查 `fd_close()` → `proc_pipe_closed()` 在读端退出时对写端
 的唤醒——`pipe_drop_reader()` 的 "last" 判定、`wpipe/wdir` 匹配、
 `plat_frame_set_ret(-1)` 是否都走到了。
+
+**2026-12-14 复查（给 `process_pipe_closed()` 加了 close-r / woke-w 两个
+事件）**：关闭路径本身是干净的——reader 关读端时 `readers` 归 0，且
+`writers` 也是 0（该对两端都正常结束），所以不需要 EPIPE，没有 `woke-w`
+事件是正确的。真正卡住的那一对里：**写端阻塞在 `wpipe`，读端却是 `run`
+但不读**。结合 tick 已死、`proc_lock free`、`spin=0`，读端很像是在
+**M 态、关中断**地跑用户代码（start.S 里记过的 §40 老问题：CLIC 返回没有
+把任务放回 U 态，或 mret 带回了 MPIE=0）。下一次要动的是 `.Lrestore` 的
+判定：只要 `mepc` 落在用户窗口内，就强制 MPP=U + MPIE=1，不再只看 sp。

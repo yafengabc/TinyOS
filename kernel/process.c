@@ -4031,6 +4031,8 @@ static const char *pipe_kind_name(uint32_t k)
     case 1: return "block";
     case 2: return "deliver";
     case 3: return "eagain";
+    case 4: return "close-r";      /* dir field = readers left */
+    case 5: return "woke-w";       /* writer woken with EPIPE  */
     }
     return "?";
 }
@@ -5492,8 +5494,11 @@ void process_pipe_closed(struct pipe *p, int write_end)
             woke = pipe_wake_locked(p, 0);      /* readers must see EOF */
     } else {
         last = pipe_drop_reader(p);
-        if (!last && pipe_readers(p) == 0)
+        pipe_ev((int)pipe_readers(p), 4);       /* readers left after drop */
+        if (!last && pipe_readers(p) == 0) {
             woke = pipe_wake_locked(p, 1);      /* writers have nobody left */
+            pipe_ev(1, 5);                      /* wake scan ran */
+        }
     }
     plat_spin_unlock_irqrestore(&proc_lock, irq);
 
