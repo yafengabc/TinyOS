@@ -242,6 +242,9 @@ int process_fd_create(const char *path)
 }
 
 
+/* TEMPORARY probe: which fd kinds the pipe close path actually reaches. */
+void process_pipe_note(int arg, int kind);
+
 /* Close one descriptor of `p`.  Shared by the syscall (the caller is `p`)
  * and by task_release (a dead task, which is not necessarily current). */
 void fd_close_in(struct thread *p, int fd)
@@ -268,10 +271,12 @@ void fd_close_in(struct thread *p, int fd)
      * but writers exist" into "no data will ever arrive", and a writer that
      * checked in between would miss it. */
     case FD_PIPE_R:
+        process_pipe_note(fd, 6);          /* close reached a pipe read end */
         process_pipe_closed(f->u.pipe, 0);
         break;
 
     case FD_PIPE_W:
+        process_pipe_note(fd, 7);          /* close reached a pipe write end */
         process_pipe_closed(f->u.pipe, 1);
         break;
 

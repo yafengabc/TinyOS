@@ -4033,8 +4033,16 @@ static const char *pipe_kind_name(uint32_t k)
     case 3: return "eagain";
     case 4: return "close-r";      /* dir field = readers left */
     case 5: return "woke-w";       /* writer woken with EPIPE  */
+    case 6: return "fdcl-r";       /* dir field = fd number    */
+    case 7: return "fdcl-w";
     }
     return "?";
+}
+
+/* fd.c's close path cannot reach the ring directly (static here). */
+void process_pipe_note(int arg, int kind)
+{
+    pipe_ev(arg, kind);
 }
 
 void process_threads_dump(void)
