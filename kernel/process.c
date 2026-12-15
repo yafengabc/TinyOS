@@ -635,7 +635,22 @@ typedef struct {
     volatile int running;       /* offset 0: read by TRAP_ENTRY        */
     uint32_t t1_save;           /* offset 4: entry scratch             */
     uint32_t t2_save;           /* offset 8                            */
+#ifdef TOS_RV32_CLIC
+    /* Trap nesting stack, managed by start.S: kind 1 = interrupt entry,
+     * 0 = exception entry.  sched_idle() runs with interrupts enabled
+     * inside a handler, so a nested tick's mcause would otherwise be
+     * mistaken for the entry type of the trap being returned from. */
+    uint32_t trap_depth;        /* offset 12: entries used             */
+    uint32_t trap_kind[8];      /* offset 16: 0 exception, 1 interrupt */
+#endif
 } ktask_cpu_t;
+
+#ifdef TOS_RV32_CLIC
+_Static_assert(__builtin_offsetof(ktask_cpu_t, trap_depth) == 12,
+               "start.S trap kind stack offsets");
+_Static_assert(__builtin_offsetof(ktask_cpu_t, trap_kind) == 16,
+               "start.S trap kind stack offsets");
+#endif
 
 static ktask_cpu_t ktask_cpu[MAX_CPUS];
 uint32_t ktask_entry_sp[MAX_CPUS];      /* start.S, indexed by mhartid   */

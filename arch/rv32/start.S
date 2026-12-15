@@ -416,6 +416,25 @@ trap_vectors_h1:
     csrr    t0, mtval
     sw      t0, 140(sp)
 
+#ifdef TOS_RV32_CLIC
+    /* Push this trap's entry type (mcause[31]) on the hart's nesting
+     * stack, reached through mscratch (ktask_cpu_t, process.c).  The
+     * return path needs the entry type of the trap it is exiting, and
+     * sched_idle() can enable interrupts inside a handler, so a nested
+     * tick must not be mistaken for the outer trap's type. */
+    lw      t0, 136(sp)
+    srli    t0, t0, 31              /* 0 exception, 1 interrupt */
+    csrr    t1, mscratch
+    lw      t2, 12(t1)              /* depth */
+    li      t3, 8
+    bgeu    t2, t3, .Lkind_push_full
+    slli    t3, t2, 2
+    add     t3, t1, t3
+    sw      t0, 16(t3)
+    addi    t2, t2, 1
+    sw      t2, 12(t1)
+.Lkind_push_full:
+#endif
     mv      a0, sp
     call    trap_handler
 
@@ -468,18 +487,32 @@ rv32_enter_user:
     /* fall through */
 
 .Lrestore:
+#ifdef TOS_RV32_CLIC
+    /* Fetch the entry type of the trap being exited from the per-hart
+     * nesting stack (0 = exception when entered directly, e.g. the very
+     * first rv32_enter_user()).  Live mcause is not enough: sched_idle()
+     * enables interrupts inside a handler, and a nested tick leaves the
+     * live mcause interrupt-typed even when the outer trap is an ecall. */
+    csrr    t6, mscratch
+    lw      t5, 12(t6)
+    beqz    t5, .Lkind_none
+    addi    t5, t5, -1
+    sw      t5, 12(t6)
+    slli    t5, t5, 2
+    add     t6, t6, t5
+    lw      t6, 16(t6)
+    j       .Lkind_got
+.Lkind_none:
+    li      t6, 0
+.Lkind_got:
+#endif
     lw      t0, 128(sp)
     csrw    mepc, t0
 
-    /* The frame owns its return state.  This block derives mstatus.MPP,
-     * mstatus.MPIE and the CLIC mirror mcause[29:28] once, from the
-     * interrupted stack, and the tail below copies them into the CSRs
-     * verbatim - it never reads a live CSR again.
-     *
-     * The stack, not mstatus.MPP, decides the privilege: the P4's CLIC can
-     * leave a user task executing in M-mode for one trap, and MPP then says
-     * M for a frame that is really a user frame.  A stack inside
-     * [__app_base, __kernel_base) means user; anything else is kernel. */
+    /* The interrupted stack decides the privilege: the P4's CLIC can
+     * leave a user task executing in M-mode for one trap, so mstatus.MPP
+     * is not trusted.  A stack inside [__app_base, __kernel_base) means
+     * user; anything else is kernel. */
     lw      t0, 132(sp)             /* frame mstatus */
     lw      t1, 136(sp)             /* frame mcause  */
     lw      t2,   8(sp)             /* interrupted sp */
@@ -524,11 +557,67 @@ rv32_enter_user:
     li      t0, 0x00000080          /* MPIE=1, MPP=U, everything else 0 */
     li      t2, 0
 2:  sw      t0, 132(sp)
-    /* mcause: keep the cause code, take MPP from t2 and the MPIE mirror
-     * (bit 27) from the mstatus we are about to write, and clear MPIL
-     * (bits 23:16): this kernel never nests interrupt levels, so every
-     * return pops mintstatus.MIL to 0.  The old code read the live mcause
-     * on the M path, which under a nested trap is the inner trap's value. */
+#ifdef TOS_RV32_CLIC
+    /* mcause.interrupt (bit 31) must match the entry type of the trap
+     * being returned from.  On this CLIC mret reloads mintstatus.MIL from
+     * mcause[23:16] only when bit 31 is set, and a mismatched mret
+     * corrupts the CLIC state (the next exception is never delivered and
+     * the interrupt level can stay stuck).  A task resumed out of a tick
+     * carries a frame saved by its last ecall, whose bit 31 is clear:
+     * returning it with bit 31 clear left MIL at the tick's level and
+     * killed all further ticks on that hart.
+     *
+     * Exception exit at MIL 0 keeps the interrupt bit clear.  An
+     * exception taken at non-zero MIL (inside an interrupt handler)
+     * returns at that MIL with the interrupt bit set.  Interrupt exit
+     * sets the bit; an exception-saved frame gets MPIL cleared so it
+     * resumes at MIL 0, while an interrupt-saved frame keeps its MPIL.
+     * The cause code stays from the frame; MPP and the MPIE mirror are
+     * overwritten from the privilege decision and mstatus below. */
+    /* t6 = entry type of the trap being exited, from the nesting stack
+     * pushed at trap entry (0 exception, 1 interrupt). */
+    beqz    t6, .Lmc_exc
+    li      t3, 0x80000000
+    and     t4, t1, t3
+    bnez    t4, .Lmc_irqset
+    li      t3, 0x00ff0000
+    not     t3, t3
+    and     t1, t1, t3
+.Lmc_irqset:
+    li      t3, 0x80000000
+    or      t1, t1, t3
+    j       .Lmc_done
+.Lmc_exc:
+    csrr    t4, 0xfb1               /* mintstatus */
+    srli    t4, t4, 24              /* MIL */
+    beqz    t4, .Lmc_exc0
+    li      t3, 0x00ff0000
+    not     t3, t3
+    and     t1, t1, t3
+    slli    t4, t4, 16
+    or      t1, t1, t4
+    li      t3, 0x80000000
+    or      t1, t1, t3
+    j       .Lmc_done
+.Lmc_exc0:
+    li      t3, 0x80000000
+    not     t3, t3
+    and     t1, t1, t3
+.Lmc_done:
+    li      t3, 0x38000000          /* MPP + MPIE mirror */
+    not     t3, t3
+    and     t1, t1, t3
+    or      t1, t1, t2
+    slli    t3, t0, 20
+    li      t4, 0x08000000
+    and     t3, t3, t4
+    or      t1, t1, t3
+    sw      t1, 136(sp)
+#else
+    /* Standard trap return: keep the cause code, take MPP from t2 and the
+     * MPIE mirror (bit 27) from the mstatus we are about to write, and
+     * clear MPIL (bits 23:16): this kernel never nests interrupt levels,
+     * so every return pops mintstatus.MIL to 0. */
     li      t3, 0x38ff0000
     not     t3, t3
     and     t1, t1, t3
@@ -538,6 +627,7 @@ rv32_enter_user:
     and     t3, t3, t4
     or      t1, t1, t3
     sw      t1, 136(sp)
+#endif
 
     lw      x1,    4(sp)
     lw      x3,   12(sp)

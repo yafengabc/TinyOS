@@ -141,7 +141,7 @@ type Target struct {
 	winGrain     int
 	winStack     int
 	winGuard     int
-	winStackArea int   // PLAT_STACK_AREA; 0 = no area (old layout)
+	winStackArea int // PLAT_STACK_AREA; 0 = no area (old layout)
 
 	// CPUs is how many harts this target is built for.  0 and 1 mean the
 	// same thing - a uniprocessor, with no TOS_MAX_CPUS define at all, so
@@ -598,6 +598,12 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 		if b.Target.CPUs > 1 {
 			archFlags = append(archFlags, "-DTOS_SECONDARY_LAUNCHED")
 		}
+		/* The HP core's interrupt controller is a CLIC: mret restores
+		 * mintstatus.MIL from mcause.MPIL, and mcause.interrupt must
+		 * match the entry type of the trap being exited.  start.S needs
+		 * this to build the return CSRs (the other RV32 boards use the
+		 * standard trap/mret rules and have no mintstatus CSR). */
+		archFlags = append(archFlags, "-DTOS_RV32_CLIC")
 	}
 	if b.Target.PinDevs > 0 {
 		archFlags = append(archFlags,
