@@ -270,7 +270,7 @@ python scripts/esp-c3/flash.py --full -p COM4
 python scripts/esp-c3/accept.py -p COM4
 ```
 
-- 验收是 **42 项**：其中 `csc -> rvm -> rcc -> native` 三条脚本链路占 15 项
+- 验收是 **43 项**：其中 `csc -> rvm -> rcc -> native` 三条脚本链路占 15 项
   （`/tests/cover.c`、`state.c`、`ready.c`，各自与 `tests/onboard/*.expected`
   逐行比对，且 rvm 与原生必须一致），另有 3 项是 `exec()` 的路径规则（`./名字`、
   当前目录里的裸名字、能删掉）。本机 `tos.conf`

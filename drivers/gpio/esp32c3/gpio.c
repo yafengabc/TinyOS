@@ -33,7 +33,9 @@
 #define GPIO_FUNC_OUT(n) (GPIO_BASE + 0x554u + 4u * (uint32_t)(n))
 
 #define IO_MUX_BASE      0x60009000u
-#define IO_MUX(n)        (IO_MUX_BASE + 4u * (uint32_t)(n))
+/* IO_MUX_GPIOn_REG = base + 0x04 + 4*n (TRM 5.14.2).  Writing base+4*n
+ * configures pin n-1 (and pin 0 would hit PIN_CTRL). */
+#define IO_MUX(n)        (IO_MUX_BASE + 0x04u + 4u * (uint32_t)(n))
 
 #define IO_MUX_FUN_WPD   (1u << 7)
 #define IO_MUX_FUN_WPU   (1u << 8)
@@ -84,11 +86,13 @@ int plat_gpio_configure(int pin, int mode)
          * (the level the pin is driving), which is also how the emulator
          * models the pad.
          *
-         * One register per pad: [7:0] which signal drives the output, [8]
-         * whether the output enable comes from the GPIO peripheral (that is
-         * what makes GPIO_ENABLE_W1TS matter), [9]/[10] the inversions. */
+         * One register per pad.  On the C3 the field is only 8 bits:
+         * [7:0] OUT_SEL (128 = GPIO_OUT_REG[n]), [8] OUT_INV_SEL,
+         * [9] OEN_SEL, [10] OEN_INV_SEL.  Writing only 128 leaves the
+         * inverter off; bit 8 is NOT OEN_SEL here (that is the P4
+         * layout) - setting it inverted every output pin. */
         mux |= IO_MUX_FUN_IE;
-        mmio_write32(GPIO_FUNC_OUT(pin), SIG_GPIO_OUT_IDX | (1u << 8));
+        mmio_write32(GPIO_FUNC_OUT(pin), SIG_GPIO_OUT_IDX);
         mmio_write32(GPIO_ENABLE_W1TS, 1u << pin);
         break;
     default:

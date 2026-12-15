@@ -136,6 +136,15 @@ def main():
         out = b.cmd(line)
         check(results, name, out, want=want)
 
+    # GPIO output must reach the pad and read back the driven level: the C3
+    # OUT_SEL register's bit 8 is OUT_INV_SEL (not OEN_SEL), and IO_MUX uses
+    # the +4 offset - a regression there inverted every pin or wrote the
+    # previous pin's mux.
+    check(results, "gpio output readback follows the pin",
+          b.cmd("gpio mode 4 out") + b.cmd("gpio 4 0") + b.cmd("gpio 4 1") +
+          b.cmd("gpio 4"),
+          want=("gpio 4: out", "wrote 0, reads 0", "wrote 1, reads 1"))
+
     # Writes must reach SPI flash and survive a power cycle, which means the
     # littlefs image on the chip and not just a cache.
     check(results, "wfile writes", b.cmd("wfile accept.txt abracadabra"),
