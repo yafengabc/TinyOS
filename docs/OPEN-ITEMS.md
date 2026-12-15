@@ -5177,6 +5177,14 @@ COM10，丝印 `GPIO8 LOG RGB LED`）。0.9 preflight §3.5 的实现侧 C3 门�
 - §11 的 PWM/SPI/I2C 电气验收仍未做；其它板 Pico 2/RP2040 门禁仍
   `NOT RUN`，0.9 tag 未切。
 
+**2026-12-16 最终提交复验（`ae55451`）**：C3 双口板 UART0 accept **43/43**；
+USJ accept **41/43**（仍只有 `boot banner` 与 `write survived reset` 两项 USB
+复位重枚举限制，`reboot resets the chip` 与文件系统持久化均 PASS）；
+`transtest` COM36 与 COM10 `--no-reset` 均 **6/6**（1024/16384/65536 CRC 全对）；
+`rawstorm` 两个口均 **511 B, gaps=0, lost=0, worst=0**。1 Mbaud 与 LED 目视
+沿用 2026-12-15 结果。卡片：
+`docs/acceptance/2026-12-16-c3-final-ae55451.md`。
+
 ## 55. 裸命令名被根目录同名目录遮蔽（`/pio` 遮蔽 `/bin/pio`，2026-12-16，`ae55451`）
 
 RP2040 上跑 `pio_accept.py` 时只有 **2/17**：`pio` 命令静默无输出，但
