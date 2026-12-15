@@ -5130,6 +5130,17 @@ kernel/USJ/console，所以判断为既有偶发问题，尚未复现定位。�
 和重复 USJ accept 时继续观察；若再出现记录 `[spin] cpu ... stuck on lock`
 地址和当时命令。
 
+**2026-12-16 最终提交复测（`ae55451`）**：刚接入时 `accept.py -p COM35`
+在 `cat /proc/dev` 处连续 3 次同样失败（18/47）；用旧提交 `728107f` 的镜像
+复测也在同一位置失败，确认不是 `5c17467`/`ae55451` 引入的回归。按错误提示
+**物理断电/重插** P4 后，`esp32p4-smp` 与 `esp32p4-generic` 的 UART0/USJ
+accept 均 **47/47**。10 分钟 USJ soak 第一次跑到 534 s（1006 条命令）时宿主
+写阻塞（旧本地脚本没有 `write_timeout`），重开端口后重跑完整 600 s：
+**1133 条命令，late=0 stalls=0 bad=None**（`smpbench` + 64 KiB `dd` 写/读/rm
++ `ls/free/ps/uptime`）。该 USB-Serial/JTAG IN 端点停顿仍会偶发，仍未定位到
+内核/驱动内的根因；后续若复现继续记录端点寄存器/panic 地址。卡片：
+`docs/acceptance/2026-12-16-p4-final-ae55451.md`。
+
 ## 54. ESP32-C3 双口板 0.9 门禁：GPIO/LED/WS2812/USJ flush（2026-12-15，已修）
 
 板子为 ESP32-C3-MINI-1 双口核心板（CH340K UART0 = COM36 + native USJ =
