@@ -4831,7 +4831,7 @@ note 写真实值）；CPLL 切源作为独立后续项，启动测量保证以�
 
 ## 50. P4：`smpbench` 混合负载下会卡死（40 MHz 与 320 MHz 都有），2026-12-14
 
-**状态：既有问题，未修**。这条直接挡住 0.9.0 的 P4 T4 门槛，必须先定性再决定。
+**状态：已修（2026-12-15，`16e4afb`）**。根因和修复见本节末尾；下面保留排查记录。
 
 - **现象**：混合 soak（`smpbench` + 64 KiB `dd` 写/读 + `rm` + `ls/free/ps/uptime`）
   里，`smpbench` 偶尔在打印 `smpbench: 5000000 iterations per worker,
@@ -4981,3 +4981,50 @@ exit_stage=8                           ← sched_switch 里"本核无可运行�
   **hart 0 不只是丢了 tick，而是不再接收任何中断**，同时 `proc_lock free`、
   两核 `spin=0`、worker 仍标 `run`。下一步要查为什么 hart 0 在 M 态/CLIC
   里对外部中断完全屏蔽（MIL 卡高或 MIE=0 的路径），而不是 pipe。
+
+**2026-12-15 定性与修复（`16e4afb`）**：
+- **根因是 P4 CLIC 的 `mret` 入口类型不匹配**，不是 pipe、锁或 ROM：
+  - `mcause[31]` 是 interrupt 标志，`mcause[23:16]` 是 MPIL（旧中断级别）。
+    这颗 CLIC 的 `mret` **只有在 `mcause[31]=1` 时才用 MPIL 恢复
+    `mintstatus.MIL`**；而且 P4 上 **`mret` 的 bit31 与当前退出陷阱的入口
+    类型不匹配会破坏 CLIC 状态**（后续同优先级中断不再投递，异常也可能
+    不再投递）。
+  - 旧 `.Lrestore` 把**保存帧**的 `mcause[31]` 原样写回。tick 中断抢占后
+    调度器恢复一个由 `ecall` 保存的任务帧时，当前陷阱入口是 interrupt
+    （live bit31=1），帧 bit31=0；`mret` 不弹 MIL，用户态带着 tick 线
+    同级的 `MIL=31` 继续跑，之后同级的 SYSTIMER line 22 永远不再投递，
+    该 hart 的 tick 就停了。之后 hart 上的任务/管道状态看起来像 pipe
+    卡死，之前 `piperace: bad byte` 也是这种损坏状态下的次生现象。
+  - **不能只读 live `mcause` 判入口类型**：`sched_idle()` 在陷阱处理程序
+    内打开中断，嵌套 tick 会把 live `mcause` 改成 interrupt 类型；外层
+    处理程序若是一个 ecall（exception），返回时就会拿错类型再次触发
+    mismatch。
+- **修法**：`ktask_cpu_t`（经 `mscratch` 访问）增加每 hart 的陷阱嵌套栈
+  `trap_depth` + `trap_kind[8]`。`trap_entry` 在保存帧后压入本陷阱的
+  `mcause[31]`，`.Lrestore` 开头弹出入口类型；写回 `mcause` 时强制
+  bit31 与入口类型一致：
+  - interrupt 入口：bit31=1；帧本身是 exception 保存的则清 MPIL=0
+    （回到 MIL 0），interrupt 保存的帧保留 MPIL；
+  - exception 入口且当前 MIL=0：bit31=0；
+  - exception 入口且当前 MIL≠0（中断处理程序内发生异常）：bit31=1 且
+    MPIL=当前 MIL。
+  同时保留原 `.Lrestore` 的栈判定特权（`[__app_base, __kernel_base)`
+  为 user）和 MPIE 规则。全部新逻辑用 `TOS_RV32_CLIC` 宏包起来，只有
+  esp32p4 目标定义（C3/qemu/RP2350 仍走标准 trap/mret 路径，不碰
+  `mintstatus` CSR）。
+- **验证**（`esp32p4-smp`，UART0 COM19，WT9932P4-TINY-1V2 P4 v3.2）：
+  - `piperace 3 32` 冷启动 **5/5 ok**（修复前 0/5），约 66 ms；
+    `piperace 4 32` 3/3、`piperace 4 64` 3/3、默认 `piperace` 3/3。
+  - `accept.py` UART0 **34/34**，`accept.py -p COM35`（USJ）**34/34**。
+  - T0 `go build/vet` PASS（`go test` 仅原有
+    `TestPinnedToolchainSources` 失败，OPEN-ITEMS §15）；T1
+    `build all` 20/20；T2 smoke rv32/rv32smp/arm 3/3 + 两个 `-expect`
+    + soak 3/3。
+  - 10 分钟 USJ 混合 soak（`P4_SOAK_SECS=600 P4_PORT=COM35`）**PASS**：
+    1318 轮 `smpbench` + 64 KiB `dd` 写/读/`rm` + `ls/free/ps/uptime`，
+    `late=0 stalls=0 bad=None`，见验收卡
+    `docs/acceptance/2026-12-15-rv32-clic-mret-esp32p4-smp-16e4afb.md`。
+- 临时探针（Ctrl-T/idle/SYSTIMER/pipe 读写计数等）已全部移除；保留的
+  `29c75f3`/`54a8843` 等诊断基础设施前一轮已提交。
+- 仍未跑：Pico 2（ARM/RV32 ×4）、RP2040（×2）、C3、ATK 硬件门槛
+  `NOT RUN`（板不在本机）；0.9.0 tag 仍需这些板补齐。
