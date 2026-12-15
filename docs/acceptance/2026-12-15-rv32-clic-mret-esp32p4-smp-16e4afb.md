@@ -18,12 +18,13 @@ T2:                PASS（smoke rv32/rv32smp/arm 3/3；两个 -expect 2/2；
                    soak.py --cycles 3 3/3）
 T3:                PASS（esp32p4-smp：piperace 3 32 冷启动 5/5；4 32 3/3；
                    4 64 3/3；默认 piperace 3/3；accept.py UART0 34/34；
-                   accept.py -p COM35 34/34）
+                   accept.py -p COM35 34/34。esp32p4-generic UP 补测：
+                   accept.py 34/34，piperace 3 32 冷启动 3/3）
 T4:                PASS（10 分钟 USJ 混合 soak：1318 轮，late=0，stalls=0，
                    bad=None；含 smpbench + 64 KiB dd 写/读/rm + ls/free/ps/uptime）
 logs:              build/p4-accept-clicfix.log、build/p4-accept-usj-clicfix.log、
                    build/t2-smoke-*-clicfix.log、build/t2-soak-clicfix.log、
-                   build/p4-soak-gate-clicfix2.log
+                   build/p4-soak-gate-clicfix2.log、build/p4-up-accept-clicfix.log
                    （本地日志，未提交）
 notes:             其余板 T3/T4 未跑（板不在本机）：Pico 2 ×4、RP2040 ×2、
                    C3、ATK-DNRP2350AM SMP → NOT RUN，记 OPEN-ITEMS §50。
