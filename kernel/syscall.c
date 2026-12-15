@@ -200,11 +200,14 @@ static regs_t *do_exec(regs_t *r, const syscall_t *sc)
         if (n + 5 < sizeof(alt)) {
             memcpy(alt, "/bin/", 5);
             memcpy(alt + 5, path, n + 1);
-            /* The copy in the current directory wins when it is there;
-             * otherwise /bin is both what we try and the name the error
-             * message should show ("not found" naming /bin is what a shell
-             * user expects). */
-            if (path_stat(rpath, &size, &type) != 0)
+            /* The copy in the current directory wins when it is there as a
+             * regular file; otherwise /bin is both what we try and the name
+             * the error message should show ("not found" naming /bin is what
+             * a shell user expects).  A directory of the same name - the
+             * root's /pio program directory shadowing the `pio` command -
+             * must not hide /bin. */
+            if (path_stat(rpath, &size, &type) != 0 ||
+                type != TOS_FTYPE_REG)
                 strcpy(rpath, alt);
         }
     }

@@ -224,12 +224,12 @@ static int program_exists(const char *name)
     char path[TOS_PATH_MAX];
 
     if (strchr(name, '/'))
-        return stat(name, &st) == 0;
-    if (stat(name, &st) == 0)
+        return stat(name, &st) == 0 && st.type == TOS_FTYPE_REG;
+    if (stat(name, &st) == 0 && st.type == TOS_FTYPE_REG)
         return 1;
     if (snprintf(path, sizeof(path), "/bin/%s", name) >= (int)sizeof(path))
         return 0;
-    return stat(path, &st) == 0;
+    return stat(path, &st) == 0 && st.type == TOS_FTYPE_REG;
 }
 
 /* exec only spawns a child; the caller decides whether to wait for it.
