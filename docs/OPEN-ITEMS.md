@@ -567,6 +567,16 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   fault 覆盖旧报告），实测收益 8e-5，暂不做。crash soak 的判据按“提示符 + 报告
   体（含 `cfsr`/`control`）完整”执行，首行丢失按已知限制记录。
 
+  **2026-12-16 修复（`5c17467`）**：该决定已改。Pico 2 `rpi-pico2-smp` 的
+  UART0 全量 accept 中 `D prot heap/stack/null/dev` 四项同时丢首行（shell
+  提示符与延迟 fault 报告在双核争 `out_lock`，try-lock 整行丢弃），已不再是
+  8e-5 级别。新增 `kprintf_wait()`：沿用 `out_lock_take()` 的规则，另一核
+  持锁时等待、只有同核重入才丢弃；ARM/RV32 用户 fault 报告与 stack overflow
+  通知改用它，标题/寄存器字也合成单次整行输出；panic 与致命内核 trap 仍保持
+  try-lock。Pico 2 四镜像 UART0 accept 与两个 SMP 镜像的
+  heartbeat/dd_stress/reboot_soak 全过，卡片
+  `docs/acceptance/2026-12-16-pico2-0.9-gate-5c17467.md`。
+
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
 
