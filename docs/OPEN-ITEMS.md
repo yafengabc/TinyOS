@@ -5119,3 +5119,39 @@ USJ accept.py 也跑到 **47/47**；UART0 accept.py 多次 47/47。第一次 pan
 kernel/USJ/console，所以判断为既有偶发问题，尚未复现定位。后续 P4 T4 soak
 和重复 USJ accept 时继续观察；若再出现记录 `[spin] cpu ... stuck on lock`
 地址和当时命令。
+
+## 54. ESP32-C3 双口板 0.9 门禁：GPIO/LED/WS2812/USJ flush（2026-12-15，已修）
+
+板子为 ESP32-C3-MINI-1 双口核心板（CH340K UART0 = COM36 + native USJ =
+COM10，丝印 `GPIO8 LOG RGB LED`）。0.9 preflight §3.5 的实现侧 C3 门禁
+在 `13c59a7`、`9e37e99`、`7736f1c`、`fb74175` 完成，发现并修掉：
+
+1. **C3 GPIO 驱动两个寄存器布局错误**：`IO_MUX_GPIOn_REG` 是
+   `0x60009004 + 4*n`（原来少了 +4，配置到前一个脚）；C3 的
+   `GPIO_FUNCn_OUT_SEL_CFG` bit8 是 `OUT_INV_SEL`，原代码按 P4 的
+   OEN_SEL 写 `128 | (1<<8)`，把所有 GPIO 输出反相。`accept.py` 增加
+   GPIO4 输出回读检查（42 → 43 项）。
+2. **RGB LED 在 GPIO8 而不是 GPIO6**：WS2812 时序重定为 0 码
+   high 8 / low 52、1 码 high 22 / low 36、reset 10032 nop
+   （5 周期/次，160 MHz；high≈0.33/0.8 us），发送循环放 `.text.iram`
+   （SRAM），首次使用先拉低并等待 IO_MUX 稳定（strapping 上拉会让首帧
+   G 字节被采成 1，绿灯）。目视确认 `rgb0=1` 白、`rgb0=0` 灭。
+3. **C3 `plat_console_flush()` 无条件 `usj_flush()`**：UART0 会话没有
+   主机读 COM10 时，每次写控制台都自旋 ~30 万次 MMIO（中断关闭），
+   期间 UART0 RX FIFO 溢出；xfer PUT 在 ACK/NAK 后下一行丢开头
+   159–317 字节（4/5 或 0/3）。只在 `console_sink_room() >= 0`（USB 为
+   活动控制台）时 flush USJ，UART0 会话不再等 USB。
+4. **transtest 的 CH340K 节奏**：128 B / 2 ms 对 CH340K 在 115200/1M 都会
+   喂爆 FIFO；按 VID 区分 native CDC（保持 128 B / 2 ms）与 USB-UART
+   bridge（32 B 分片，间隔 max(5 ms, 1.5×线速)）。115200 与 1 Mbaud
+   （临时 `uart_baud=1000000` 构建）均 6/6 PUT/GET CRC。
+
+**验收结果**（`2026-12-15-c3-dualport-0.9-gate-fb74175.md`）：
+- `accept.py -p COM36` **43/43**；`-p COM10` **41/43**（2 项是 USB 复位
+  重枚举的已知行）。
+- `transtest.py COM36` **6/6**（重复 6/6、6/6）；`COM10 --no-reset` **6/6**；
+  1 Mbaud COM36 **6/6**。
+- `rawstorm.py` COM36/COM10 都是 511 B、gaps=0 lost=0 worst=0。
+- T0 PASS（仅既有 pinned）；T1 20/20；T2 smoke 3/3 + soak 3/3；T4 NOT RUN。
+- §11 的 PWM/SPI/I2C 电气验收仍未做；其它板 Pico 2/RP2040 门禁仍
+  `NOT RUN`，0.9 tag 未切。
