@@ -13,9 +13,17 @@
  *             docs/OPEN-ITEMS.md 45.2 - it needs no button at all.
  *   USB       native USB-Serial/JTAG is the console (COM port, 303A:1001);
  *             its PHY pins 24..27 are internal, not header pins.
- *   UART0     TXD=GPIO37, RXD=GPIO38.  Not used as a console in v1 - the
- *             kernel's console is pad-only USB-Serial/JTAG - so it is
- *             listed here as a fact, not wired to a driver.
+ *   UART0     TXD=GPIO37, RXD=GPIO38.  This is the console on the board's
+ *             CH343 bridge (COM19); also listed as the uart0 device.
+ *   I2C       SDA=GPIO7, SCL=GPIO8, shared by the MIPI DSI and CSI FPC
+ *             connectors (per the user guide's FPC pinout).
+ *   SPI2      SCK=GPIO30, MOSI=GPIO29, MISO=GPIO31, all on the J7 header;
+ *             CS is a plain GPIO supplied by the caller.
+ *   ADC       ADC1 channels 0..7 on GPIO16..GPIO23 (J7 header, left/right
+ *             banks).  ADC2 (GPIO49..54) is not offered: GPIO51 is the
+ *             WS2812 data pad.
+ *   PWM       LEDC has 8 channels/4 timers, routable to any header GPIO
+ *             except the USB PHY pads (24..27) and the UART0 console (37/38).
  *   Flash     16 MiB on the module (boot + littlefs at 0x80000).
  *
  * This board has no plain on/off LED: the only controllable light is the
@@ -38,9 +46,21 @@ static const board_dev_t p4_devs[] = {
     { "key0",  "BOOT",           TOS_DEV_KEY, TOS_DEV_ACTIVE_LOW, KEY_PIN, -1,
       "low = pressed" },
     { "uart0", "UART0 header",   TOS_DEV_UART, 0, 37, 38,
-      "tx37 rx38 (not the console)" },
+      "tx37 rx38 console" },
     { "usb0",  "native USB-Serial/JTAG", TOS_DEV_USB, 0, -1, -1,
       "cdc console" },
+    { "adc0",  "GPIO16 / ADC1_0", TOS_DEV_ADC, 0, 16, 0, "12 bit, 3.9 V" },
+    { "adc1",  "GPIO17 / ADC1_1", TOS_DEV_ADC, 0, 17, 1, "12 bit, 3.9 V" },
+    { "adc2",  "GPIO18 / ADC1_2", TOS_DEV_ADC, 0, 18, 2, "12 bit, 3.9 V" },
+    { "adc3",  "GPIO19 / ADC1_3", TOS_DEV_ADC, 0, 19, 3, "12 bit, 3.9 V" },
+    { "adc4",  "GPIO20 / ADC1_4", TOS_DEV_ADC, 0, 20, 4, "12 bit, 3.9 V" },
+    { "adc5",  "GPIO21 / ADC1_5", TOS_DEV_ADC, 0, 21, 5, "12 bit, 3.9 V" },
+    { "adc6",  "GPIO22 / ADC1_6", TOS_DEV_ADC, 0, 22, 6, "12 bit, 3.9 V" },
+    { "adc7",  "GPIO23 / ADC1_7", TOS_DEV_ADC, 0, 23, 7, "12 bit, 3.9 V" },
+    { "spi0",  "SPI2 header",    TOS_DEV_SPI, 0, 30, 0, "sck30 mosi29 miso31" },
+    { "i2c0",  "I2C (DSI/CSI FPC)", TOS_DEV_I2C, 0, 7, 0, "sda7 scl8" },
+    { "pwm0",  "8 LEDC channels", TOS_DEV_PWM, 0, -1, 0,
+      "gp0..54 except 24..27,37,38" },
     { "flash0", "16 MiB module", TOS_DEV_FLASH, 0, -1, -1,
       "spi, boot + littlefs" },
 };

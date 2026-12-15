@@ -24,8 +24,10 @@ Not covered yet, and why:
   OPEN-ITEMS sections 39/40/50.  `piperace 3 1` used to stop the CDC IN
   endpoint and now passes 20/20 (2026-12-14), so it is no longer the reason
   this is out of the gate.
-- LED/key/ADC/SPI/I2C/PWM: the P4 board has no device table yet, so there are
-  no /dev nodes to exercise.  Add the table from the devkit schematic first.
+- Electrical validation of the board peripherals: PWM waveform/measurement
+  needs a scope or LED, SPI loopback needs a MOSI-MISO jumper, and I2C needs
+  an external slave.  The suite checks that each driver configures, transfers
+  and reports without a fault, and that GPIO/LED readback follows writes.
 - csc/rvm/rcc: this target does not build the on-board script toolchain
   (`tools` lists only the core applets), so the C3 suite's toolchain block
   does not apply here.
@@ -159,6 +161,51 @@ def main():
     ]:
         out = b.cmd(line)
         check(results, name, out, want=want)
+
+    # Board devices: the WS2812 LED and BOOT key, ADC1 channels 0..7,
+    # GPIO readback, LEDC PWM, GP-SPI2 and the bit-banged I2C bus.
+    check(results, "device table lists the P4 board peripherals",
+          b.cmd("cat /proc/dev"),
+          want=("WT9932P4-TINY-1V2", "rgb0", "key0", "adc0", "adc7",
+                "spi0", "i2c0", "pwm0"))
+    check(results, "ws2812 LED follows 1/0",
+          b.cmd("echo 1 > /dev/rgb0") + b.cmd("cat /dev/rgb0") +
+          b.cmd("echo 0 > /dev/rgb0") + b.cmd("cat /dev/rgb0"),
+          want=("1", "0"))
+    out = b.cmd("cat /dev/key0")
+    check_ok(results, "BOOT key reads 0/1",
+             any(l.strip() in ("0", "1")
+                 for l in output_lines(out, "cat /dev/key0")))
+    check(results, "gpio output readback follows the pin",
+          b.cmd("gpio mode 12 out") + b.cmd("gpio 12 1") +
+          b.cmd("gpio 12 0"),
+          want=("gpio 12: out", "wrote 1, reads 1", "wrote 0, reads 0"))
+    check(results, "gpio pull-up and pull-down read back",
+          b.cmd("gpio mode 12 up") + b.cmd("gpio 12") +
+          b.cmd("gpio mode 12 down") + b.cmd("gpio 12"),
+          want=("gpio 12: up", "gpio 12: 1", "gpio 12: down",
+                "gpio 12: 0"))
+    out = b.cmd("adc")
+    check(results, "ADC1 reports 8 channels and samples every channel", out,
+          want=("adc: 8 channels, 12 bits, 3900 mV reference",
+                "adc 0:", "adc 7:"))
+    check_ok(results, "ADC conversions succeed on every channel",
+             "conversion failed" not in out)
+    check(results, "ADC device node reads a raw count",
+          b.cmd("cat /dev/adc0"), want=())
+    check(results, "PWM configures a header pin",
+          b.cmd("pwm 12 1000 50"), want=("pwm: GP12 = 1000 Hz, 50%",))
+    check(results, "PWM releases the pin",
+          b.cmd("pwm 12 off"), want=("pwm: GP12 off",))
+    check(results, "PWM refuses the USB PHY pad",
+          b.cmd("pwm 24 1000 50"), want=("cannot set GP24",))
+    check(results, "SPI2 transfer completes",
+          b.cmd("spi send 0 -1 1000000 hello"),
+          want=("spi: sent 5 byte(s), recv:",))
+    check(results, "I2C bus scan runs to completion",
+          b.cmd("i2c scan 0"),
+          want=("i2c: scanning bus 0 at 100000 Hz",
+                "i2c: 0 device(s)"))
 
     # Writes must reach SPI flash and survive a reset, which means the littlefs
     # image on the chip and not just a cache.
