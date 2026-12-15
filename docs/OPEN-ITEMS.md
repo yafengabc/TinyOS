@@ -4969,3 +4969,15 @@ exit_stage=8                           ← sched_switch 里"本核无可运行�
 所以这不是 pipe 的唤醒 bug，而是"某个任务在 M 态停住、同时 tick 不再
 到来"这个更底层的问题。下一步要么在 hart 1 上用软件中断给 hart 0 取样
 （能记录它停在哪条 pc），要么接受现状先把 P4 作为已知限制发布。
+
+**2026-12-15 框架清理 + 跨核取样结论**：
+- 框架清理（`10e4da1`）：`.Lrestore` 的返回状态改为帧内一次算好并照抄
+  （不再读 live `mcause` 弹 MIL；所有返回 `MPIL=0`），删掉 `g_mst_viol`、
+  mbox 死代码、`plat_apb_hz()`，`esp32p4-smp` `max_procs` 8→16。
+  `build all` 20/20、QEMU smoke 3/3、`accept.py` 34/34。
+- **仍未修掉** `piperace 3 32` 冷启动卡死（0/5）。跨核取样（源号 **79**
+  不是 80，映射到 CLIC line 23；健康时 `ipi_ack=9` 验证通过）显示卡死时
+  `cpu_int_from_cpu0=1 ipi_ack=0` 且 trap ring 没有 line 23 条目 ——
+  **hart 0 不只是丢了 tick，而是不再接收任何中断**，同时 `proc_lock free`、
+  两核 `spin=0`、worker 仍标 `run`。下一步要查为什么 hart 0 在 M 态/CLIC
+  里对外部中断完全屏蔽（MIL 卡高或 MIE=0 的路径），而不是 pipe。
