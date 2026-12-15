@@ -1,16 +1,20 @@
-/* The ESP32-C3 core board (ESP32-C3MINI-1-N4 on a CH340K carrier), as data.
+/* The dual-USB ESP32-C3 core board (ESP32-C3-MINI-1 module on a CH340K
+ * carrier, product labels "GPIO8 LOG RGB LED"), as data.
  *
  * Every on-board peripheral this port can name is one line in the table:
  * what it is called, which class it belongs to, which pin it sits on, and
  * how it is wired.  /proc/dev prints this table, the kernel turns the LED /
  * key rows into /dev nodes, and nothing else in the tree hard-codes a pin
- * for this board - a caller says "the LED", not "GPIO6".
+ * for this board - a caller says "the LED", not "GPIO8".
  *
  * Pin facts, from the board's own pinout diagram (the silkscreen numbers
  * are header positions 1..15, the GPIO numbers are what the chip uses):
  *
- *   RGB LED   WS2812 on GPIO6.  The data line only; power comes from the
- *             3V3 rail, so logic levels work without a level shifter.
+ *   RGB LED   WS2812 on GPIO8 (the board's pinout labels it "LOG RGB LED").
+ *             The data line only; power comes from the 3V3 rail, so logic
+ *             levels work without a level shifter.  Confirmed on the
+ *             dual-port CH340K board 2026-12-15 (the earlier note here said
+ *             GPIO6, which was a different board).
  *   KEY (BOOT) GPIO9, to GND through the strapping network, internal
  *             pull-up needed: 0 = pressed.  Held at reset it enters the
  *             ROM download mode, exactly like the ATK board's KEY1.
@@ -43,7 +47,7 @@
 #define GPIO_OUT_W1TS    (GPIO_BASE + 0x08)
 #define GPIO_OUT_W1TC    (GPIO_BASE + 0x0C)
 
-#define LED_PIN   6              /* WS2812 data in */
+#define LED_PIN   8              /* WS2812 data in (RGB LED) */
 #define KEY_PIN   9              /* BOOT button */
 
 static const board_dev_t c3_devs[] = {
@@ -90,18 +94,30 @@ const char *plat_board_name(void)
  * exactly like /dev/led0 does on the ATK board, which is what makes the
  * shell's led0 examples work unchanged.
  *
- * Bit-banging at 12 bit-periods per bit is ~90 us for 24 bits, well under
- * the 50 us reset latch, so a single interrupts-off window per frame is
- * both correct and short.  The WS2812 datasheet timings (800 kHz class):
- *   0 code: 0.4 us high + 0.85 us low
- *   1 code: 0.8 us high + 0.45 us low
- * At the ROM's 20 MHz one cycle is 50 ns; those are 8/17 and 16/9 cycles.
- * At 160 MHz (if someone turns the PLL on) they are 1/16 scale and still
- * within the part's tolerance because the ratio is what matters. */
+ * One 24-bit frame on the WS2812.  The pixel is the XL-5050RGBC-WS2812B:
+ *   0 code high 200..410 ns (table 0.20..0.35 us)
+ *   1 code high 640..1000 ns (some tables 0.55..1.2 us)
+ *   low can be stretched to ~15 us without a reset; reset >= 100 us.
+ *
+ * The C3 has no usable mcycle (csrr 0xB00 traps illegal instruction), so
+ * the delays are counted nop-loop iterations.  Measured on this board
+ * (CPU 160 MHz, SYSTIMER + the 0x7e2 cycle counter):
+ *   - the `nop; addi; bnez` loop takes 5 cycles (31.25 ns) per iteration;
+ *   - a GPIO W1TS/W1TC store stalls ~8 cycles (~50 ns), and the pad changes
+ *     when that store completes;
+ *   - a bit period with 8/17 iterations measured 913 ns total.
+ * The high pulse is therefore iters * 31.25 ns + the clear-store latency:
+ *   0 code:  8 iters -> ~0.33 us high; 52 iters low -> ~1.7 us
+ *   1 code: 22 iters -> ~0.8 us high;  36 iters low -> ~1.2 us
+ * The old 16-iteration 1-code came out at ~0.56 us (below the 640 ns
+ * threshold) and the old 17-iteration 0-code low was only ~0.6 us, so the
+ * pixel never lit.  Reset is ~313 us low (10032 iterations), like the P4
+ * driver. */
 #define WS_T0H 8
-#define WS_T0L 17
-#define WS_T1H 16
-#define WS_T1L 9
+#define WS_T0L 52
+#define WS_T1H 22
+#define WS_T1L 36
+#define WS_RESET 10032
 
 static int led_ready;
 static int key_ready;
@@ -110,13 +126,15 @@ static int led_state;
 /* The 24-bit pixel, GRB order per the WS2812 datasheet. */
 static uint32_t ws_pixel;
 
-static void ws_send(void)
+/* Timing-critical: keep the frame loop in SRAM (.text.iram in the XIP
+ * linker script) so cache misses cannot stretch a pulse. */
+static void __attribute__((section(".text.iram"), noinline)) ws_send(void)
 {
     uint32_t mask;
     uint32_t pin_mask = 1u << LED_PIN;
-    uint32_t idle = mmio_read32(GPIO_OUT_REG) & ~pin_mask;
+    uint32_t irq;
 
-    plat_irq_disable();
+    irq = plat_irq_save();
     for (mask = 0x800000u; mask; mask >>= 1) {
         uint32_t high = (ws_pixel & mask) ? WS_T1H : WS_T0H;
         uint32_t low  = (ws_pixel & mask) ? WS_T1L : WS_T0L;
@@ -128,8 +146,10 @@ static void ws_send(void)
         for (uint32_t i = 0; i < low; i++)
             asm volatile ("nop");
     }
-    mmio_write32(GPIO_OUT_REG, idle);   /* leave the line low for the latch */
-    plat_irq_enable();
+    mmio_write32(GPIO_OUT_W1TC, pin_mask);
+    for (uint32_t i = 0; i < WS_RESET; i++)
+        asm volatile ("nop");
+    plat_irq_restore(irq);
 }
 
 int plat_led_count(void)
@@ -144,14 +164,17 @@ int plat_led_set(int idx, int on)
     if (!led_ready) {
         if (plat_gpio_configure(LED_PIN, PLAT_GPIO_OUT) < 0)
             return -1;
+        /* GPIO8 is a strapping pin with a pull-up: let the IO_MUX switch
+         * and the output-enable settle with the line held low before the
+         * first frame.  Without this settle the first G byte (bits 0..7)
+         * was sent while the pad was still being handed over, latched as
+         * 1s and the pixel showed green; later frames were correct. */
+        mmio_write32(GPIO_OUT_W1TC, 1u << LED_PIN);
+        for (volatile uint32_t i = 0; i < 20000u; i++)
+            ;
         led_ready = 1;
     }
-    if (on) {
-        /* White: max green, max red, max blue (GRB). */
-        ws_pixel = 0xFFFFFF;
-    } else {
-        ws_pixel = 0;
-    }
+    ws_pixel = on ? 0xFFFFFFu : 0u;     /* white / dark, GRB order */
     ws_send();
     led_state = on ? 1 : 0;
     return 0;

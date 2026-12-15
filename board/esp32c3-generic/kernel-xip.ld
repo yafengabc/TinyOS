@@ -20,6 +20,9 @@
  *                from flash, so no literal pool and no branches outside it.
  *   .text.trap   a trap can arrive while the flash is being erased or
  *                written, when fetching from it is impossible.
+ *   .text.iram   timing-critical drivers (the C3 WS2812 bit-bang loop):
+ *                from XIP the first fetch can miss the cache and stretch a
+ *                pulse; 8 bytes of loop in SRAM keeps the counts exact.
  */
 
 ENTRY(_start)
@@ -37,6 +40,7 @@ SECTIONS
         *(.text.boot)
         *(.text.entry)
         *(.text.trap*)
+        *(.text.iram)
         . = ALIGN(4);
         LONG(0);
     }
