@@ -69,6 +69,7 @@ import time
 import zlib
 
 import serial
+import serial.tools.list_ports as list_ports
 
 PROMPT = b"tos> "
 DEFAULT_CHUNK = 4096
@@ -85,9 +86,27 @@ def b64_raw(b):
     return base64.b64encode(b).rstrip(b"=").decode("ascii")
 
 
+def is_native_cdc(port):
+    """True for the native USB-Serial/JTAG / USB CDC ports (RP2 2e8a,
+    ESP32-C3/S3/P4 303a).  USB-UART bridges (1a86 CH340/CH343, ...) are
+    paced by the baud rate instead: their small FIFO drops bytes when the
+    host writes a 4 KiB chunk at USB speed into a 115200 line."""
+    if "://" in port:
+        return False
+    try:
+        for p in list_ports.comports():
+            if p.device == port and p.vid in (0x2E8A, 0x303A):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class Board:
     def __init__(self, port, baud=115200, dtr=False, chunk=DEFAULT_CHUNK):
         self.chunk = chunk
+        self.baud = baud
+        self.is_cdc = is_native_cdc(port)
         # pyserial's URL form also accepts a QEMU chardev:
         #   socket://127.0.0.1:5599
         # 2 ms, not 100: pyserial's read(n) returns when n bytes arrived *or*
@@ -177,13 +196,34 @@ class Board:
         up at that cadence.  A socket session has no baud rate, so QEMU
         hands the whole write to the 16550 at once and its 16-byte FIFO
         overruns on anything larger; 8-byte pieces keep the model alive.
-        XFER_PIECE/XFER_GAP override the cadence for tests."""
+        XFER_PIECE/XFER_GAP override the cadence for tests.  A USB-UART
+        bridge cannot swallow 64 KiB/s into a 115200 line: the host must pace
+        at the wire rate or the bridge's FIFO drops the start of the line -
+        measured on the C3 CH340K, where the default 128 B / 2 ms cadence
+        lost the first 213 bytes of a 1024-byte chunk at 115200 (NAK r1
+        n=1162).  32-byte pieces with a 5 ms floor also pass the 1 Mbaud
+        CH340K case (128 B / 2 ms still lost the first 384 bytes there)."""
         if piece is None:
             env_piece = int(os.environ.get("XFER_PIECE", "0"))
-            piece = env_piece if env_piece > 0 else (8 if self.socket else 128)
+            if env_piece > 0:
+                piece = env_piece
+            elif self.socket:
+                piece = 8
+            elif self.is_cdc:
+                piece = 128
+            else:
+                piece = 32
         if gap is None:
             env_gap = os.environ.get("XFER_GAP")
-            gap = float(env_gap) if env_gap else (0.005 if self.socket else 0.002)
+            if env_gap:
+                gap = float(env_gap)
+            elif self.socket:
+                gap = 0.005
+            elif self.is_cdc:
+                gap = 0.002
+            else:
+                wire = piece * 10.0 / max(self.baud, 1)
+                gap = max(0.005, wire * 1.5)
         for off in range(0, len(data), piece):
             end = min(off + piece, len(data))
             self.s.write(data[off:end])
