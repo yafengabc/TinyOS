@@ -142,7 +142,16 @@ void plat_console_flush(void)
         if (uart_tx_count() == 0)
             break;
     }
-    usj_flush();
+    /* Wait for the USJ packet only when USB is the active console (the
+     * policy console_sink applies to output).  Calling usj_flush()
+     * unconditionally stalls every UART0-session write for ~300k MMIO
+     * polls while nobody reads COM10, with interrupts off, so the UART RX
+     * FIFO overruns and an xfer line loses its prefix right after ACK/NAK
+     * (measured 2026-12-15: first 159-317 bytes gone at 115200/1M).  On a
+     * USB session the host is reading, so the flush is quick and keeps the
+     * reboot/panic tail from being cut off. */
+    if (console_sink_room() >= 0)
+        usj_flush();
 }
 
 /* Echo paces itself against this instead of blocking in putc(): the drain
