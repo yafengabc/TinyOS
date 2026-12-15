@@ -52,6 +52,9 @@ static int            out_mid;         /* last character was not a newline  */
  * ever runs under it. */
 static spin_t         out_lock = SPIN_INIT;
 
+static int  out_lock_take(void);
+static void out_lock_give(void);
+
 /* The one place a character leaves the kernel.
  *
  * The panel, when there is one, is a second screen rather than a second
@@ -346,13 +349,14 @@ int ksnprintf(char *buf, size_t size, const char *fmt, ...)
     return n;
 }
 
-void kprintf(const char *fmt, ...)
+/* Shared body of kprintf() and kprintf_wait().  `wait` selects how the
+ * output lock is taken: kprintf() must never spin (see its comment), while
+ * kprintf_wait() is for diagnostics that have to survive a line the other
+ * core is printing at the same moment. */
+static void kprintf_emit(const char *fmt, __builtin_va_list ap, int wait)
 {
     char buf[256];
-    __builtin_va_list ap;
-    __builtin_va_start(ap, fmt);
     int n = kvsnprintf(buf, sizeof(buf), fmt, ap);
-    __builtin_va_end(ap);
 
     if (n > (int)sizeof(buf) - 1)
         n = sizeof(buf) - 1;
@@ -363,14 +367,37 @@ void kprintf(const char *fmt, ...)
      * holder is waiting for something that needs *this* core, spinning here
      * hangs the machine.  Dropping a line under contention costs a log
      * entry; spinning costs the board. */
-    if (!spin_trylock(&out_lock))
+    if (wait) {
+        if (!out_lock_take())
+            return;
+    } else if (!spin_trylock(&out_lock)) {
         return;
+    }
     echo_drain_locked(-1);
     adopt_line_locked();
     int who = process_current_pid();
     for (int i = 0; i < n; i++)
         out_char_as(buf[i], who);
-    spin_unlock(&out_lock);
+    if (wait)
+        out_lock_give();
+    else
+        spin_unlock(&out_lock);
+}
+
+void kprintf(const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    kprintf_emit(fmt, ap, 0);
+    __builtin_va_end(ap);
+}
+
+void kprintf_wait(const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    kprintf_emit(fmt, ap, 1);
+    __builtin_va_end(ap);
 }
 
 void console_init(void)
@@ -403,7 +430,9 @@ void console_set_color(uint8_t fg, uint8_t bg)
  * core the caller is an interrupt landing inside our own critical section, and
  * waiting would deadlock - there dropping is the only answer.  Kernel logging
  * (kprintf) keeps its own try-lock rule: a line of diagnostics is worth
- * losing to keep a wedged board printable. */
+ * losing to keep a wedged board printable.  kprintf_wait() uses this same
+ * rule for the fault-report dump, whose lines must not be lost when it lands
+ * next to a shell prompt on the other core. */
 static volatile int out_lock_cpu = -1;
 
 static int out_lock_take(void)

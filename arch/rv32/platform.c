@@ -90,11 +90,13 @@ static void fault_report_print(uint32_t cause, uint32_t epc, uint32_t tval,
                                int pid)
 {
     plat_fault_pump();
-    kprintf("\n[pid %d] %s at 0x%08x", pid, cause_name(cause), (unsigned)epc);
     if ((cause == RV_MCAUSE_LOAD_FAULT || cause == RV_MCAUSE_STORE_FAULT) &&
         tval)
-        kprintf(" (address 0x%08x)", (unsigned)tval);
-    kprintf("\n");
+        kprintf_wait("\n[pid %d] %s at 0x%08x (address 0x%08x)\n",
+                     pid, cause_name(cause), (unsigned)epc, (unsigned)tval);
+    else
+        kprintf_wait("\n[pid %d] %s at 0x%08x\n",
+                     pid, cause_name(cause), (unsigned)epc);
     plat_fault_pump();
 }
 
@@ -282,7 +284,7 @@ regs_t *trap_handler(regs_t *f)
         if ((cause == RV_MCAUSE_LOAD_FAULT ||
              cause == RV_MCAUSE_STORE_FAULT) &&
             process_stack_overflow_at(f->sp)) {
-            kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
+            kprintf_wait("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
                     "declare TOS_STACK() for the depth you need; killing\n",
                     process_current_pid(), (unsigned)f->sp);
             return process_exit(f, 139);

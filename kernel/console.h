@@ -30,6 +30,12 @@ void console_adopt_line(void);
 void console_shutdown(void);
 
 void kprintf(const char *fmt, ...);
+/* kprintf() that waits for the other core's line to finish rather than
+ * dropping this one.  For user-fault diagnostics: the deferred report lands
+ * while the shell prompt may still be printing on the other core.  Never use
+ * it from the panic/fatal paths, which must stay able to print on a wedged
+ * machine. */
+void kprintf_wait(const char *fmt, ...);
 int  ksnprintf(char *buf, size_t size, const char *fmt, ...);
 int  kvsnprintf(char *buf, size_t size, const char *fmt, __builtin_va_list ap);
 void panic(const char *fmt, ...) __attribute__((noreturn));

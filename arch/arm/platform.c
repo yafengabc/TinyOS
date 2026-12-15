@@ -230,11 +230,12 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
          * header was measured missing on some cycles while every later line
          * arrived, i.e. the reset discarded what was already queued. */
         plat_fault_pump();
-        kprintf("\n[pid %d cpu %d] %s at 0x%08x", pid, cpu,
-                vec_name(f->vec), f->pc);
         if (addr)
-            kprintf(" (address 0x%08x)", addr);
-        kprintf("\n");
+            kprintf_wait("\n[pid %d cpu %d] %s at 0x%08x (address 0x%08x)\n",
+                         pid, cpu, vec_name(f->vec), f->pc, addr);
+        else
+            kprintf_wait("\n[pid %d cpu %d] %s at 0x%08x\n",
+                         pid, cpu, vec_name(f->vec), f->pc);
         plat_fault_pump();
 #ifndef TOS_ARM_M0P
         /* On a real board the exception name alone is not enough: CFSR says
@@ -260,7 +261,7 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
             mmio_write32(ARM_HFSR, hfsr);
             mmio_write32(ARM_SFSR, sfsr);
 
-            kprintf("  cfsr=0x%08x hfsr=0x%08x mmfar=0x%08x bfar=0x%08x\n",
+            kprintf_wait("  cfsr=0x%08x hfsr=0x%08x mmfar=0x%08x bfar=0x%08x\n",
                     cfsr, hfsr, mmfar, bfar);
 
             /* A stack that runs past its bottom takes the exception frame
@@ -274,16 +275,16 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
                 uint32_t psp;
 
                 __asm__ volatile("mrs %0, psp" : "=r"(psp));
-                kprintf("  (stacking error: sp 0x%08x left the stack - stack "
+                kprintf_wait("  (stacking error: sp 0x%08x left the stack - stack "
                         "overrun, not a wild pointer)\n", (unsigned)psp);
             }
 
-            kprintf("  sfsr=0x%08x sfar=0x%08x sau_ctrl=0x%08x sau_type=0x%08x\n",
+            kprintf_wait("  sfsr=0x%08x sfar=0x%08x sau_ctrl=0x%08x sau_type=0x%08x\n",
                     sfsr, sfar, mmio_read32(ARM_SAU_CTRL),
                     mmio_read32(ARM_SAU_TYPE));
-            kprintf("  aircr=0x%08x shcsr=0x%08x\n",
+            kprintf_wait("  aircr=0x%08x shcsr=0x%08x\n",
                     mmio_read32(ARM_AIRCR), mmio_read32(ARM_SHCSR));
-            kprintf("  shpr1=0x%08x shpr2=0x%08x shpr3=0x%08x\n",
+            kprintf_wait("  shpr1=0x%08x shpr2=0x%08x shpr3=0x%08x\n",
                     mmio_read32(ARM_SHPR1), mmio_read32(ARM_SHPR2),
                     mmio_read32(ARM_SHPR3));
             {
@@ -295,7 +296,7 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
                 uint32_t faultmask, basepri;
                 __asm__ volatile("mrs %0, faultmask" : "=r"(faultmask));
                 __asm__ volatile("mrs %0, basepri" : "=r"(basepri));
-                kprintf("  faultmask=0x%08x basepri=0x%08x systick_csr=0x%08x\n",
+                kprintf_wait("  faultmask=0x%08x basepri=0x%08x systick_csr=0x%08x\n",
                         faultmask, basepri,
                         mmio_read32(ARM_SCS_BASE + 0x010u));
             }
@@ -306,39 +307,43 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
                checks that regs_t was built from the right stack: if these
                eight words disagree with the fields below, the frame pointer
                (not the user program) is what is broken. */
-            kprintf("  icsr=0x%08x ufsr=0x%04x frame=0x%08x\n",
+            kprintf_wait("  icsr=0x%08x ufsr=0x%04x frame=0x%08x\n",
                     mmio_read32(ARM_SCS_BASE + 0xD04u),
                     (unsigned)(cfsr >> 16), (unsigned)(uintptr_t)f);
             const uint32_t *hwp = (const uint32_t *)(uintptr_t)f->hw;
-            kprintf("  hwords:");
-            for (int i = 0; i < 8; i++)
-                kprintf(" %08x", (unsigned)hwp[i]);
-            kprintf("\n");
+            char line[112];
+            int n = ksnprintf(line, sizeof line, "  hwords:");
+            for (int i = 0; i < 8 && n < (int)sizeof line - 12; i++)
+                n += ksnprintf(line + n, sizeof line - (size_t)n,
+                               " %08x", (unsigned)hwp[i]);
+            kprintf_wait("%s\n", line);
         }
 #endif
         plat_fault_pump();
-        kprintf("  lr=0x%08x xpsr=0x%08x hw=0x%08x exc=0x%08x\n",
+        kprintf_wait("  lr=0x%08x xpsr=0x%08x hw=0x%08x exc=0x%08x\n",
                 f->lr, f->xpsr, f->hw, f->exc_return);
         plat_fault_pump();
-        kprintf("  r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x\n",
+        kprintf_wait("  r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x\n",
                 f->r0, f->r1, f->r2, f->r3);
         /* r4-r11 are not part of the hardware frame: arm_trap_enter copies
          * them out of the live registers, so they are as accurate as r0-r3. */
         plat_fault_pump();
-        kprintf("  r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x\n",
+        kprintf_wait("  r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x\n",
                 f->r4, f->r5, f->r6, f->r7);
         plat_fault_pump();
-        kprintf("  r8=0x%08x r9=0x%08x r10=0x%08x r11=0x%08x r12=0x%08x\n",
+        kprintf_wait("  r8=0x%08x r9=0x%08x r10=0x%08x r11=0x%08x r12=0x%08x\n",
                 f->r8, f->r9, f->r10, f->r11, f->r12);
         plat_fault_pump();
         {
             /* The exact bytes at the faulting PC settle "bad instruction"
              * vs "bad data access" without a debugger. */
             const uint16_t *insn = (const uint16_t *)(uintptr_t)(f->pc & ~1u);
-            kprintf("  code@pc:");
-            for (int i = 0; i < 8; i++)
-                kprintf(" %04x", (unsigned)insn[i]);
-            kprintf("\n");
+            char line[64];
+            int n = ksnprintf(line, sizeof line, "  code@pc:");
+            for (int i = 0; i < 8 && n < (int)sizeof line - 8; i++)
+                n += ksnprintf(line + n, sizeof line - (size_t)n,
+                               " %04x", (unsigned)insn[i]);
+            kprintf_wait("%s\n", line);
         }
         plat_fault_pump();
         {
@@ -347,23 +352,26 @@ static void fault_report_print(const regs_t *f, uint32_t addr, int pid, int cpu)
             __asm__ volatile("mrs %0, psp" : "=r"(psp));
             __asm__ volatile("mrs %0, msp" : "=r"(msp));
             __asm__ volatile("mrs %0, primask" : "=r"(primask));
-            kprintf("  control=0x%08x psp=0x%08x msp=0x%08x\n",
+            kprintf_wait("  control=0x%08x psp=0x%08x msp=0x%08x\n",
                     ctrl, psp, msp);
             /* An SVC taken with PRIMASK=1 is escalated to HardFault with
                CFSR completely clear.  Exception entry does not save
                PRIMASK, so this is the value user code was running with.
                (BASEPRI is deliberately not read: ARMv6-M has no such
                register and this diagnostic builds for the M0+ too.) */
-            kprintf("  primask=0x%08x\n", primask);
+            kprintf_wait("  primask=0x%08x\n", primask);
         }
 #ifdef TOS_SYSCALL_TRACE
         {
             extern uint32_t g_sys_trace[16];
             extern uint32_t g_sys_trace_i;
-            kprintf("  trace:");
-            for (int i = 0; i < 16; i++)
-                kprintf(" %04x", (unsigned)g_sys_trace[(g_sys_trace_i + (uint32_t)i) & 15u]);
-            kprintf("\n");
+            char line[128];
+            int n = ksnprintf(line, sizeof line, "  trace:");
+            for (int i = 0; i < 16 && n < (int)sizeof line - 8; i++)
+                n += ksnprintf(line + n, sizeof line - (size_t)n,
+                               " %04x",
+                               (unsigned)g_sys_trace[(g_sys_trace_i + (uint32_t)i) & 15u]);
+            kprintf_wait("%s\n", line);
         }
 #endif
 }
@@ -452,7 +460,7 @@ regs_t *arm_handle_fault(regs_t *f)
         {
             uint32_t cfsr = mmio_read32(ARM_CFSR);
             if (cfsr & (ARM_CFSR_MSTKERR | ARM_CFSR_MUNSTKERR)) {
-                kprintf("\n[pid %d] stack overflow (exception frame could not be stacked); "
+                kprintf_wait("\n[pid %d] stack overflow (exception frame could not be stacked); "
                         "declare TOS_STACK() for the depth you need; killing\n",
                         process_current_pid());
                 mmio_write32(ARM_CFSR, cfsr);
@@ -467,7 +475,7 @@ regs_t *arm_handle_fault(regs_t *f)
             uint32_t sp = plat_frame_get_user_sp(f);
 
             if (process_stack_overflow_at(sp)) {
-                kprintf("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
+                kprintf_wait("\n[pid %d] stack overflow (sp 0x%08x left the stack); "
                         "declare TOS_STACK() for the depth you need; killing\n",
                         process_current_pid(), (unsigned)sp);
                 return process_exit(f, 139);
