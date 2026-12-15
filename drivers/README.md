@@ -22,9 +22,10 @@ read them through `platform.h` / the board headers.
 drivers/
   gpio/
     esp32c3/            GPIO/ADC
+    esp32p4/            GPIO (board/esp32p4-generic: ADC1/PWM/SPI2/I2C)
     rp2040/             GPIO/ADC
     rp2350/             GPIO/ADC
-    rp2350rv/                     GPIO/ADC (Hazard3)
+    rp2350rv/           GPIO/ADC (Hazard3)
   serial/esp32c3/       USB-Serial/JTAG console
   spi/
     rp2350/             SPI + spi.h

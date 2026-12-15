@@ -5028,3 +5028,50 @@ exit_stage=8                           ← sched_switch 里"本核无可运行�
   `29c75f3`/`54a8843` 等诊断基础设施前一轮已提交。
 - 仍未跑：Pico 2（ARM/RV32 ×4）、RP2040（×2）、C3、ATK 硬件门槛
   `NOT RUN`（板不在本机）；0.9.0 tag 仍需这些板补齐。
+
+## 51. ESP32-P4 板级驱动：GPIO/LED/key/ADC/PWM/SPI2/I2C（2026-12-15，`60421ba`）
+
+`board/esp32p4-generic` 补齐了 C3/RP2040 已有的外设驱动接口（GPIO、WS2812
+LED、BOOT key 在 `396d079` 已有）：
+
+- **ADC**（`adc.c`）：ADC1 one-shot 通道 0..7（GPIO16..23），12 bit，12 dB
+  衰减（标称满量程 3.9 V，受 3.3 V 供电限制）；走 LP_ADC `0x50127000`
+  （MEAS1_CTRL2 启停/轮询 DONE，12 bit 结果）。ADC2（GPIO49..54）不暴露。
+- **PWM**（`pwm.c`）：LEDC `0x500D3000`，8 通道/4 timer，20 bit 分辨率；
+  时钟固定为 40 MHz XTAL（`PERI_CLK_CTRL22.LEDC_CLK_SRC_SEL=0`），
+  输出经 GPIO matrix（信号 126+chan），拒绝 USB PHY（24..27）和 UART0
+  控制台（37/38）。
+- **SPI2**（`spi.c`）：GP-SPI2 CPU buffer 模式，固定 40 MHz XTAL，
+  SCK=GPIO30 / MOSI=GPIO29 / MISO=GPIO31（J7 排针，GPIO matrix 信号
+  53/55/54），CS 由调用者给 GPIO。注意 P4 的 GP-SPI 数据缓冲是按 32 位字
+  **小端**（byte0 在 [7:0]，与 C3 不同），且输入选择寄存器数组从
+  `0x500E0158` 开始（`FUNCn_IN_SEL_CFG = 0x158 + 4n`，SVD 漏了 FUNC0 那一
+  项，按 `0x15C+4n` 会错一位）。
+- **I2C**（`i2c.c`）：GPIO bit-bang，SDA=GPIO7 / SCL=GPIO8（DSI/CSI FPC
+  的 I2C 引脚），和 C3 一样避开了硬件命令 FIFO。
+- `board.conf`：`peripherals = ..., adc, spi, i2c, pwm`，`features = pwm,
+  spi, i2c`；`board_devs.c` 增加 `adc0..7`、`spi0`、`i2c0`、`pwm0` 设备行。
+- `scripts/esp32p4/accept.py`：从 34 项扩到 **47 项**（`/proc/dev`、WS2812、
+  BOOT、GPIO 上下拉/回读、ADC 8 通道、PWM 设置/释放/拒绝、SPI 传输、
+  I2C scan）。
+
+**实测**（WT9932P4-TINY-1V2，P4 rev v3.2，COM19 UART0 / COM35 USJ）：
+- `esp32p4-smp` `accept.py` UART0 **47/47**，`-p COM35` **47/47**；
+  `esp32p4-generic` `accept.py` **47/47**。
+- SPI 用临时把 FSPIQ_IN 路由到 MOSI 焊盘做内部回环：`spi loop 0 -1
+  1000000` 回 `55 aa 00 ff` 且 `loopback ok`，1/4/8 字节 `spi send` 也完全
+  一致（验证了时钟、GPIO matrix 路由和字内字节序）。
+- PWM：2 Hz/50% 连续 `gpio 12` 采样出现 0/1 交替；1 Hz 0%/100% 等一个
+  周期后回读 0/1；`pwm 24`/`pwm 37` 被拒绝。
+- ADC：8 通道均成功出数（悬空约 2.4–2.7 V 原始计数值），`/dev/adc0` 可读。
+- T0 build/vet PASS（`go test` 仅原有 `TestPinnedToolchainSources` 失败）；
+  T1 `build all` 20/20；T2 smoke rv32/rv32smp/arm 3/3 + soak 3/3 PASS。
+
+**未做（电气验收，后续有表笔/示波器/外设时补）**：
+1. PWM 波形频率/占空比（示波器或 LED/舵机）。
+2. SPI 真实 MOSI→MISO 跳线下的 `spi loop 0 -1`（本次是用 GPIO matrix
+   内部回环代替验证）。
+3. I2C 接真实从设备（`i2c scan 0` 应列出地址；当前无器件时 0 devices
+   正常返回，需要总线有上拉）。
+4. ADC 用已知电压（接 GND/3V3）核对线性/零点；当前只验证 eFuse 校准
+   未加载时的原始计数和完成位。
