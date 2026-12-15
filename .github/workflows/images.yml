@@ -165,6 +165,19 @@ jobs:
               echo
               echo "Put the board in download mode first (hold BOOT, tap RESET)."
             } > "$out/tinyos-$target.flash.txt"
+          elif [[ "$target" == esp32p4-* ]]; then
+            cp "build/tinyos-$target.bin" "$out/"
+            cp "build/tinyos-ramdisk-$target.bin" "$out/"
+            {
+              echo "TinyOS $target ESP32-P4 flash images"
+              echo
+              echo "Write the kernel at 0x2000 and the filesystem at 0x80000:"
+              echo
+              echo "  esptool --chip esp32p4 write-flash 0x2000 tinyos-$target.bin 0x80000 tinyos-ramdisk-$target.bin"
+              echo
+              echo "From a checkout, scripts/esp32p4/flash.py -p <USJ COM> --target $target --fs"
+              echo "also clears FORCE_DOWNLOAD_BOOT and does the hard reset afterwards."
+            } > "$out/tinyos-$target.flash.txt"
           else
             cp "build/tinyos-$target.uf2" "$out/"
             {
@@ -430,5 +443,5 @@ jobs:
             gh release create "$tag" "${files[@]}" \
               --repo "$repo" \
               --title "TinyOS $tag" \
-              --notes "TinyOS $tag flashable images for ESP32-C3, RP2040 and RP2350 (ARM/RISC-V, single and dual core), plus standalone host tools for Windows and Linux."
+              --notes "TinyOS $tag flashable images for ESP32-C3, ESP32-P4, RP2040 and RP2350 (ARM/RISC-V, single and dual core), plus standalone host tools for Windows and Linux."
           fi
