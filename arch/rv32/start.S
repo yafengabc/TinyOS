@@ -471,16 +471,15 @@ rv32_enter_user:
     lw      t0, 128(sp)
     csrw    mepc, t0
 
-    /* Where does sp point after this, and which privilege does the frame
-     * belong to?  The interrupted stack answers both: a stack inside the
-     * user area is a user task, anything else is kernel.  The saved
-     * mstatus is not trustworthy - the P4's CLIC can leave a user task
-     * running in M-mode for one trap (see the end of this routine), and
-     * then mstatus.MPP says M for a frame that is really a user frame.
-     * mstatus.MPP is what plain RISC-V obeys on mret; mcause[29:28] is what
-     * the P4's CLIC obeys, so both are written to match the stack.  The
-     * patched values go back into the frame so the tail below has one
-     * place to read them from. */
+    /* The frame owns its return state.  This block derives mstatus.MPP,
+     * mstatus.MPIE and the CLIC mirror mcause[29:28] once, from the
+     * interrupted stack, and the tail below copies them into the CSRs
+     * verbatim - it never reads a live CSR again.
+     *
+     * The stack, not mstatus.MPP, decides the privilege: the P4's CLIC can
+     * leave a user task executing in M-mode for one trap, and MPP then says
+     * M for a frame that is really a user frame.  A stack inside
+     * [__app_base, __kernel_base) means user; anything else is kernel. */
     lw      t0, 132(sp)             /* frame mstatus */
     lw      t1, 136(sp)             /* frame mcause  */
     lw      t2,   8(sp)             /* interrupted sp */
@@ -496,83 +495,48 @@ rv32_enter_user:
     .option pop
     bgeu    t2, t3, 9f              /* at/above the image: kernel */
     j       1f                      /* user stack -> U */
-    /* kernel stack: MPP = M, and unwind the frame */
-9:
-#else
-    .option push
-    .option norelax
-    la      t3, __app_base
-    .option pop
-    bgeu    t2, t3, 1f              /* user stack -> U */
-    /* kernel stack: MPP = M, and unwind the frame */
-#endif
+9:  /* kernel stack: MPP = M, keep the frame's MPIE (it may have been inside
+     * a critical section), unwind the frame */
     li      t3, 0x00001800
     or      t0, t0, t3
     li      t2, 0x30000000
     addi    t3, sp, FRAME_SIZE
     sw      t3,   8(sp)             /* frame->sp = frame + FRAME_SIZE */
     j       2f
-1:  /* User return: build mstatus instead of restoring it.  The saved copy
-     * is whatever the trap that produced the frame had, and a frame saved
-     * inside an M-mode trap carries MPIE=0 - restoring that verbatim ran the
-     * task with interrupts disabled, after which no tick was ever taken
-     * again (OPEN-ITEMS §40).  MPP=U and MPIE=1 is the whole contract for a
-     * user frame, so write exactly that and count the frames that needed
-     * fixing. */
+#else
     .option push
     .option norelax
-    la      t3, g_mst_viol
+    la      t3, __app_base
     .option pop
-    lw      t4, 0(t3)
-    lw      t5, 132(sp)             /* saved mstatus */
-    li      t6, 0x00001880          /* MPP mask | MPIE */
-    and     t5, t5, t6
-    li      t6, 0x00000080
-    beq     t5, t6, 3f
-    addi    t4, t4, 1
-    sw      t4, 0(t3)
-    lw      t4, 4(t3)               /* first offence only */
-    bnez    t4, 3f
-    lw      t4, 128(sp)             /* where it was going */
-    sw      t4, 4(t3)
-    lw      t4, 132(sp)             /* the frame's own mstatus */
-    sw      t4, 8(t3)
-    li      t4, 1                   /* path id: U return */
-    sw      t4, 12(t3)
-3:  li      t0, 0x00000080          /* MPIE=1, MPP=U, everything else 0 */
+    bgeu    t2, t3, 1f              /* user stack -> U */
+    /* kernel stack: MPP = M, keep the frame's MPIE, unwind the frame */
+    li      t3, 0x00001800
+    or      t0, t0, t3
+    li      t2, 0x30000000
+    addi    t3, sp, FRAME_SIZE
+    sw      t3,   8(sp)
+    j       2f
+#endif
+1:  /* User return: the user-frame contract is MPP=U and MPIE=1, whatever the
+     * trap saved.  A frame saved inside an M-mode trap carries MPIE=0, and
+     * restoring that ran the task with interrupts off for ever (OPEN-ITEMS
+     * §40).  Build exactly that. */
+    li      t0, 0x00000080          /* MPIE=1, MPP=U, everything else 0 */
     li      t2, 0
 2:  sw      t0, 132(sp)
-    li      t3, 0x30000000
+    /* mcause: keep the cause code, take MPP from t2 and the MPIE mirror
+     * (bit 27) from the mstatus we are about to write, and clear MPIL
+     * (bits 23:16): this kernel never nests interrupt levels, so every
+     * return pops mintstatus.MIL to 0.  The old code read the live mcause
+     * on the M path, which under a nested trap is the inner trap's value. */
+    li      t3, 0x38ff0000
     not     t3, t3
     and     t1, t1, t3
-    or      t1, t1, t2              /* MPP -> mcause[29:28] */
-    li      t3, 0x08000000          /* MPIE */
+    or      t1, t1, t2
+    slli    t3, t0, 20
+    li      t4, 0x08000000
+    and     t3, t3, t4
     or      t1, t1, t3
-    /* mcause[23:16] is the CLIC's saved interrupt level (MPIL): mret pops
-     * mintstatus.MIL back to it.
-     *
-     * A user frame must pop to 0, not to the live value.  A user task always
-     * runs at interrupt level 0, so anything else is a level the trap never
-     * pushed - and once it is the timer's own level the tick stops for good,
-     * because a level-31 line cannot preempt MIL=31.  Measured on the P4 at
-     * the `piperace 2 8` hang: mcause=0x081f0008 (MPIL=0x1f) at the user
-     * ecall, with tick_count frozen at 413 and every task either ready or
-     * parked (OPEN-ITEMS §40).
-     *
-     * The M-mode path keeps the live value: the hardware pushed it when this
-     * trap was taken and mret must undo exactly one push.  Bits 23:16 are
-     * zero on the C3/qemu, so this is a no-op there. */
-    li      t3, 0x00ff0000
-    beqz    t2, .Lmil_user
-    csrr    t4, mcause
-    and     t4, t4, t3
-    j       .Lmil_set
-.Lmil_user:
-    li      t4, 0
-.Lmil_set:
-    not     t3, t3
-    and     t1, t1, t3
-    or      t1, t1, t4
     sw      t1, 136(sp)
 
     lw      x1,    4(sp)

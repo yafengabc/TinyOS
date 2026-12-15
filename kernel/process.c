@@ -4063,11 +4063,12 @@ void process_threads_dump(void)
                 (unsigned)t->wbuf, (unsigned)t->wlen);
     }
 #if TOS_DIAG
-    if (spin_trylock(&proc_lock)) {
-        kprintf("dump: proc_lock free\n");
-        spin_unlock(&proc_lock);
-    } else {
-        kprintf("dump: proc_lock HELD\n");
+    {
+        int got = spin_trylock(&proc_lock);
+
+        if (got)
+            spin_unlock(&proc_lock);    /* never print while holding it */
+        kprintf("dump: proc_lock %s\n", got ? "free" : "HELD");
     }
     for (int c = 0; c < 2; c++)
         kprintf("dump: cpu%d spin=%u caller=%08x n=%u\n",
@@ -4078,13 +4079,10 @@ void process_threads_dump(void)
             (unsigned)g_pipe_eagain_n, (unsigned)g_pipe_ev_n);
 #ifdef __riscv
     {
-        extern volatile uint32_t g_mst_viol[4];
         extern volatile uint32_t g_tr_m_userpc;
         extern volatile uint32_t g_last_nr;
 
-        kprintf("dump: mst_viol=%u first_pc=%08x first_mst=%08x usermode_m=%u\n",
-                (unsigned)g_mst_viol[0], (unsigned)g_mst_viol[1],
-                (unsigned)g_mst_viol[2], (unsigned)g_tr_m_userpc);
+        kprintf("dump: usermode_m=%u\n", (unsigned)g_tr_m_userpc);
         kprintf("dump: last_nr=%u\n", (unsigned)g_last_nr);
         {
             extern volatile uint32_t g_sync_n, g_sync_wb_dt, g_sync_inv_dt;

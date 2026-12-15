@@ -22,11 +22,6 @@ extern void process_snapshot(void);
 extern void process_threads_dump(void);
 extern volatile uint32_t g_ps_n;
 extern volatile int cpu_count;          /* kernel/cpu.c: online harts */
-static void mbox_flash_save(void);
-static volatile int mbox_saved;
-#if TOS_HAS_FLASH
-static void mbox_flash_report(void);
-#endif
 
 extern uint8_t __ramdisk_start[];
 extern uint8_t __ramdisk_end[];
@@ -52,6 +47,17 @@ typedef unsigned int u32;
 #define USJ_CHIP_RST    0x4Cu
 #define USJ_CHIP_RST_DIS (1u << 2)
 #define USJ_CFG_UPDATE  0x60u
+
+/* Cross-core sampling (diagnostic).  HP_SYSTEM.CPU_INT_FROM_CPU_0 is core 0's
+ * software-interrupt input, routed to a free CLIC line, so hart 1 can make
+ * hart 0 trap even when hart 0's own tick is dead.  The trap records its mepc
+ * in the trap ring; if the request is still pending in the dump, hart 0 is
+ * not taking interrupts at all.  Source number is 79 on this chip (found by
+ * probing 78..84 and then single sources; the interrupts.h enum position is
+ * one higher, 80, which never fires).  Nothing else uses this line. */
+#define P4_IPI_SRC        79u
+#define P4_IPI_LINE       23u
+#define CPU_INT_FROM_CPU0 0x500E5010u
 
 #define TIMG0_BASE        0x500C2000u
 #define TIMG_WDTCONFIG0   0x48u
@@ -197,23 +203,10 @@ static const usj_cfg_t p4_usj_cfg = {
 volatile uint32_t g_usj_recover;
 volatile uint32_t g_usj_recover_ok;
 
-/* Survives the core reset that closing the CDC port causes (see the .noinit
- * section in kernel.ld).  g_mbox is this boot's live state; plat_board_early
- * copies the previous boot's copy into g_mbox_prev before touching it. */
-#define MBOX_MAGIC 0x50424d58u
-extern uint32_t __noinit_start[];
 /* Published by process.c / syscall.c. */
 extern volatile uint32_t g_wr_in_n, g_wr_in_len;
 extern volatile uint32_t g_usj_busy, g_room_n;
 extern volatile uint32_t g_ps_n;
-__attribute__((section(".noinit"))) volatile uint32_t g_mbox[16];
-__attribute__((section(".noinit"))) volatile uint32_t g_mbox_prev[16];
-/* The longest run seen so far: several resets in a row (port close, then the
- * JTAG attach) each start a boot of a few ticks, so "previous" is not the
- * interesting one.  Keep the record with the highest tick_count. */
-__attribute__((section(".noinit"))) volatile uint32_t g_mbox_best[16];
-
-static void mbox_update(void);
 
 static int usj_free(void)
 {
@@ -246,25 +239,6 @@ volatile uint32_t g_usj_ctx[5];      /* {flag, syscall, pid, tick, wr} first dro
 volatile int      g_usj_first;
 volatile uint32_t g_last_nr;
 
-static void mbox_update(void)
-{
-    g_mbox[0] = MBOX_MAGIC;
-    g_mbox[1] = tick_count;
-    g_mbox[2] = g_last_nr;
-    g_mbox[3] = *reg(USJ_BASE + USJ_EP1_CONF);
-    g_mbox[4] = *reg(USJ_BASE + USJ_INT_ENA - 8u);   /* INT_RAW  (0x08)   */
-    g_mbox[5] = *reg(USJ_BASE + USJ_INT_ENA - 4u);   /* INT_ST   (0x0c)   */
-    g_mbox[6] = usj_written();
-    g_mbox[7] = usj_packets();
-    g_mbox[8] = usj_dropped();
-    g_mbox[9] = g_usj_busy;
-    g_mbox[10] = g_usj_recover;
-    g_mbox[11] = g_usj_recover_ok;
-    g_mbox[12] = g_room_n;
-    g_mbox[13] = g_wr_in_n;
-    g_mbox[14] = g_wr_in_len;
-    g_mbox[15] = g_ps_n;
-}
 /* §40: the timer stopped arriving while the CPU was healthy, and the state
  * that can do that is CLIC's: the line's pending/enable/level word, plus
  * mcause.MPIL (the level an mret would pop back to).  Both are invisible over
@@ -398,7 +372,8 @@ static void syst_rearm(int t)
     syst_target_write(t, tgt);
 }
 
-extern uint8_t __app_base[];        /* the user window (linker script)    */
+extern uint8_t __app_base[];
+extern uint8_t __kernel_base[];
 
 volatile uint32_t g_tr_n[8];        /* traps by (raw mcause & 7)          */
 volatile uint32_t g_tr_mpil_last;   /* mcause[23:16] at the last trap     */
@@ -435,6 +410,7 @@ volatile uint32_t g_clic7_now;      /* line word, sampled outside a trap  */
 volatile uint32_t g_p4_hart_ticks[2];  /* timer interrupts taken, by hart */
 volatile uint32_t g_p4_hart_clic[2];   /* that hart's own line-7 word     */
 volatile uint32_t g_p4_hart_mpil[2];   /* mcause MPIL seen in its tick    */
+volatile uint32_t g_p4_ipi_ack;        /* cross-core samples taken        */
 volatile uint32_t g_sync_n;            /* plat_cache_sync_user() calls    */
 volatile uint32_t g_sync_wb_dt;        /* mtime ticks spent writing back  */
 volatile uint32_t g_sync_inv_dt;       /* ... and invalidating I-caches   */
@@ -462,7 +438,9 @@ void plat_note_trap(uint32_t cause, uint32_t mepc)
     g_tr_clic_last = clic;
     if (mpp == 3u) {
         g_tr_mpp_m = g_tr_mpp_m + 1u;
-        if (mepc >= (uint32_t)__app_base)
+        /* User code executing in M-mode: the pc is in the user window, not
+         * merely at/above __app_base (the kernel image lives above it too). */
+        if (mepc >= (uint32_t)__app_base && mepc < (uint32_t)__kernel_base)
             g_tr_m_userpc = g_tr_m_userpc + 1u;
     } else if (mpp == 0u) {
         g_tr_mpp_u = g_tr_mpp_u + 1u;
@@ -479,14 +457,6 @@ void plat_note_syscall(uint32_t nr)
     extern void process_snapshot(void);
 
     g_last_nr = nr;
-    /* First system call after the host has sent anything: flash the
-     * counters so the next boot can print what happened (the port close
-     * resets the chip, so RAM cannot keep them).  A ROM flash erase+write
-     * from a trap is only safe while this is the only hart: on SMP the
-     * other hart may be inside a littlefs write and the SPI controller is
-     * shared (OPEN-ITEMS §47 P1-b), so skip the record there. */
-    if (cpu_count <= 1 && g_usj_rx && !mbox_saved)
-        mbox_flash_save();
     /* Refresh the thread snapshot from a path that survives the tick: every
      * system call does.  Without this the snapshot froze with the clock and
      * showed the table as it was before the run. */
@@ -692,6 +662,27 @@ static void p4_dump_threads(void)
 {
     console_sink_mirror(0);
     process_threads_dump();
+    /* The cross-core sample: `pending` stays 1 when hart 0 never took the
+     * line (interrupts off); when it took it, the newest trap entry carries
+     * the pc it was interrupted at. */
+    {
+        uint32_t n = g_tr_ring_n;
+        uint32_t first = n > 6u ? n - 6u : 0u;
+
+        kprintf("dump: cpu_int_from_cpu0=%u ipi_ack=%u traps n=%u\n",
+                (unsigned)*reg(CPU_INT_FROM_CPU0),
+                (unsigned)g_p4_ipi_ack, (unsigned)n);
+        kprintf("dump: ipi map=%08x line23=%08x\n",
+                (unsigned)*reg(INTMTX_BASE + 4u * P4_IPI_SRC),
+                (unsigned)*reg(CLIC_LINE(P4_IPI_LINE)));
+        for (uint32_t i = first; i < n; i++) {
+            volatile uint32_t *e = g_tr_ring[i & 15u];
+
+            kprintf("dump: trap %u cause=%08x mepc=%08x mst=%08x\n",
+                    (unsigned)i, (unsigned)e[0], (unsigned)e[2],
+                    (unsigned)e[3]);
+        }
+    }
     console_sink_mirror(1);
 }
 
@@ -718,6 +709,10 @@ static void p4_hart1_stall_poll(void)
     if (g_p4_hb_dumped || (uint32_t)(now - g_p4_hb_syst) <= 2u * SYST_HZ)
         return;
     g_p4_hb_dumped = 1;
+    /* Ask hart 0 for a pc sample: if it takes the line, the trap ring gets an
+     * entry whose mepc is where it was stuck; if the request is still pending
+     * when the dump is printed, it is running with interrupts off. */
+    *reg(CPU_INT_FROM_CPU0) = 1u;
     kprintf("dump: hart0 tick stopped %u ms ago, hart1 reporting\n",
             (unsigned)((uint32_t)(now - g_p4_hb_syst) / (SYST_HZ / 1000u)));
     p4_dump_threads();
@@ -1154,6 +1149,11 @@ void plat_timer_init(uint32_t hz)
     *reg(SYST_INT_ENA) = 1u;        /* target0 */
     syst_target_write(0, syst_read64() + syst_reload);
 
+    /* Cross-core sample line: source 80 (CPU_INT_FROM_CPU_0) -> line 23, so
+     * hart 1 can interrupt this one for a pc sample (see plat_irq_foreign). */
+    *reg(INTMTX_BASE + 4u * P4_IPI_SRC) = P4_IPI_LINE;
+    *reg(CLIC_LINE(P4_IPI_LINE)) = 0x01C00100u;
+
     /* The machine timer stays off.  Its MTIP is a second source of the same
      * cause 7, so leaving it armed would double-tick, and it is the thing
      * that keeps stopping after a ROM call (and its rate follows the CPU
@@ -1224,7 +1224,6 @@ void plat_timer_init(uint32_t hz)
             (unsigned)*reg(HP_SYS_CLKRST_BASE + 0xC0u),
             (unsigned)*reg(0x50115200u));
 
-    mbox_flash_report();
 
     plat_irq_enable();
 }
@@ -1311,7 +1310,6 @@ void plat_timer_tick(void)
     syst_rearm(0);
     *reg(SYST_INT_CLR) = 1u;
     g_tick_arm = syst_reload;
-    mbox_update();
 }
 
 /* Put the timer back the way plat_timer_init() left it.  Every ROM entry
@@ -1472,6 +1470,11 @@ int plat_irq_is_tick(uint32_t line) { return line == SYST_LINE; }
 
 int plat_irq_foreign(uint32_t line)
 {
+    if (line == P4_IPI_LINE) {
+        *reg(CPU_INT_FROM_CPU0) = 0;        /* ack: one sample taken */
+        g_p4_ipi_ack = g_p4_ipi_ack + 1u;
+        return 1;
+    }
     /* The console and its tty are owned by the boot CPU: tty_poll(),
      * console_echo_tick() and process_console_kick() are single-threaded and
      * must not run on a secondary hart.  If a non-tick line ever reaches
@@ -1538,17 +1541,6 @@ void plat_board_early(void)
      * comment on p4_cache_arbiter_fix(). */
     p4_cache_arbiter_fix();
 
-    if (g_mbox[0] == MBOX_MAGIC) {
-        for (int i = 0; i < 16; i++)
-            g_mbox_prev[i] = g_mbox[i];
-        g_mbox_prev[0] = MBOX_MAGIC;
-        if (g_mbox_best[0] != MBOX_MAGIC || g_mbox[1] > g_mbox_best[1]) {
-            for (int i = 0; i < 16; i++)
-                g_mbox_best[i] = g_mbox[i];
-            g_mbox_best[0] = MBOX_MAGIC;
-        }
-    }
-    mbox_update();
 
     /* Measure SRAM with the L2 on before turning it off.  The region is
      * above the 128 KiB cache, so it is SRAM either way; the number answers
@@ -1687,7 +1679,6 @@ const char *plat_cpu_model(void) { return "ESP32-P4"; }
  * the chip. */
 
 uint32_t plat_cpu_hz(void) { return g_p4_mtime_hz; }
-uint32_t plat_apb_hz(void) { return 200000000u; }
 
 int plat_window_needs_stack_alignment(void) { return 1; }
 
@@ -1890,61 +1881,6 @@ int plat_block_erase(uint32_t lba, uint32_t count)
     p4_timer_reready();
     flash_irq_restore(mie);
     return rc;
-}
-
-/* Post-mortem mailbox in the flash gap before the littlefs partition
- * (lfs_offset = 512 KiB).  DRAM and LP SRAM both lose it across the chip
- * reset that closing the CDC port causes, and the console cannot report a
- * console that is wedged - but flash keeps it until the next boot prints
- * it. */
-#define MBOX_FLASH_ADDR 0x60000u
-static void mbox_flash_save(void)
-{
-    static uint32_t buf[128];
-    uint32_t mie;
-
-    if (mbox_saved)
-        return;
-    mbox_saved = 1;
-
-    for (int i = 0; i < 128; i++)
-        buf[i] = 0;
-    buf[0] = 0x50424d58u;                 /* "PBMX"                    */
-    buf[1] = tick_count;
-    buf[2] = g_last_nr;
-    buf[3] = usj_written();
-    buf[4] = usj_packets();
-    buf[5] = usj_dropped();
-    buf[6] = usj_moved();
-    buf[7] = g_usj_rx;
-    buf[8] = g_ps_n;
-    buf[9] = *reg(USJ_BASE + USJ_EP1_CONF);
-    buf[10] = *reg(USJ_BASE + 0x08u);     /* INT_RAW                   */
-    buf[11] = *reg(USJ_BASE + 0x0Cu);     /* INT_ST                    */
-    buf[12] = g_tick_dt;
-    buf[13] = g_tick_arm;
-    buf[14] = g_usj_busy;
-    buf[15] = g_usj_recover;
-
-    mie = flash_irq_off();
-    rom_flash_erase(MBOX_FLASH_ADDR / P4_FLASH_SECTOR);
-    rom_flash_write(MBOX_FLASH_ADDR, buf, 512);
-    p4_timer_reready();
-    flash_irq_restore(mie);
-}
-
-static void mbox_flash_report(void)
-{
-    static uint32_t buf[128];
-
-    if (rom_flash_read(MBOX_FLASH_ADDR, buf, 512) != 0)
-        return;
-    if (buf[0] != 0x50424d58u)
-        return;
-    kprintf("p4 last: tick=%u nr=%u ps=%u rx=%u wr=%u flush=%u drop=%u free=%u\n",
-            buf[1], buf[2], buf[8], buf[7], buf[3], buf[4], buf[5], buf[6]);
-    kprintf("p4 last: ep1=%08x raw=%08x st=%08x dt=%u arm=%u busy=%u rec=%u\n",
-            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]);
 }
 
 uint32_t plat_block_size(void)
