@@ -5075,3 +5075,47 @@ LED、BOOT key 在 `396d079` 已有）：
    正常返回，需要总线有上拉）。
 4. ADC 用已知电压（接 GND/3V3）核对线性/零点；当前只验证 eFuse 校准
    未加载时的原始计数和完成位。
+
+## 52. ESP32-P4 WS2812 一直白灯：GPIO 写延迟计入高电平（2026-12-15，`728107f`）
+
+`/dev/rgb0` 读写状态正确但 5050 RGB 灯一直白、不响应任何帧（白色正是片上
+XL-5050RGBC-WS2812B；旁边的小红灯是 3.3V 电源指示，不可控）。
+
+**根因**：GPIO51 上写 `GPIO_OUT1_W1TS/W1TC` 的 store 本身会让 CPU 停顿约
+85 周期（320 MHz 下约 270 ns），pad 在 store 完成时才翻转；所以高电平时
+间 = store 延迟 + 两次 store 之间等待。旧代码在 W1TS 后等 400 ns 再写
+W1TC，实际 0 码高电平约 700 ns；XL-5050RGBC-WS2812B 把 200..410 ns 判为
+0、640..1000 ns 判为 1，于是 0 全变 1，全零帧也锁成白色（全 1）。实测
+`a=mcycle; W1TS; W1TC; b=mcycle` 两次连续 store 为 178 周期；100/400/700 ns
+等待只额外增加 36/138/243 周期。
+
+**修复**（`board/esp32p4-generic/board_devs.c`）：
+- 0 码：`W1TS` 后立即 `W1TC`，高电平约 270 ns（store 延迟本身）。
+- 1 码：`W1TS` 后等 470 ns 再 `W1TC`，高电平约 750 ns。
+- 低电平：清位后等 1700 ns（0）/1200 ns（1），实际约 2.0/1.5 us；
+  帧尾 reset 320 us。
+- 删除遗留的 `ws_pin_sweep/ws_dbg_probe` TEMP DIAG 死代码。
+
+**验证**（WT9932P4-TINY-1V2，P4 rev v3.2，COM19 UART0 / COM35 USJ）：
+- 用户目视：临时红色映射 `rgb0=1` 灯变红、`rgb0=0` 熄灭；最终白色映射
+  `rgb0=1` 白色、`rgb0=0` 熄灭。
+- `esp32p4-smp` accept.py UART0 **47/47**、USJ **47/47**；
+  `esp32p4-generic` accept.py **47/47**。
+- T0 build/vet PASS（go test 仅既有 `TestPinnedToolchainSources` 失败）；
+  T1 `build all` 20/20；T2 smoke rv32/rv32smp/arm 3/3 + soak 3/3 PASS。
+
+验收卡：`docs/acceptance/2026-12-15-p4-ws2812-esp32p4smp-728107f.md`。
+
+## 53. P4 USJ 控制台偶发 `spin lock` panic / 写超时（2026-12-15，未关闭）
+
+2026-12-15 跑 `scripts/esp32p4/accept.py -p COM35` 时出现两次偶发失败：
+- 一次在 `cat /proc/dev` 输出中途控制台停止，随后输出里出现 `spin lock`
+  （`kernel/cpu.c` 的 40M 自旋超时 panic），COM35 写超时；
+- 一次在 `echo 1 > /dev/rgb0` 处写超时，随后 COM19/COM35 都无提示符。
+
+同一镜像随后（COM19 `reboot` 或重刷后）手动 `echo 1/0 > /dev/rgb0` 正常，
+USJ accept.py 也跑到 **47/47**；UART0 accept.py 多次 47/47。第一次 panic
+发生在任何 LED 写之前，且本次只改 `board_devs.c` 的 WS2812 驱动，不改
+kernel/USJ/console，所以判断为既有偶发问题，尚未复现定位。后续 P4 T4 soak
+和重复 USJ accept 时继续观察；若再出现记录 `[spin] cpu ... stuck on lock`
+地址和当时命令。
