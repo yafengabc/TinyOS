@@ -5165,3 +5165,21 @@ COM10，丝印 `GPIO8 LOG RGB LED`）。0.9 preflight §3.5 的实现侧 C3 门�
 - T0 PASS（仅既有 pinned）；T1 20/20；T2 smoke 3/3 + soak 3/3；T4 NOT RUN。
 - §11 的 PWM/SPI/I2C 电气验收仍未做；其它板 Pico 2/RP2040 门禁仍
   `NOT RUN`，0.9 tag 未切。
+
+## 55. 裸命令名被根目录同名目录遮蔽（`/pio` 遮蔽 `/bin/pio`，2026-12-16，`ae55451`）
+
+RP2040 上跑 `pio_accept.py` 时只有 **2/17**：`pio` 命令静默无输出，但
+`/bin/pio` 手工运行正常、`ls /bin` 也有 `pio`。根因是
+`kernel/syscall.c` 的 `do_exec()` 对裸命令名先查 cwd 再回退 `/bin`，而候选
+检查只看 `path_stat()` 成功；当前目录为 `/` 时根目录的 `/pio` 程序目录
+抢先命中，随后 `process_exec()` 对目录失败且不回退 `/bin/pio`。
+`user/sh/sh.c` 的 `program_exists()` 同样把目录当作可执行程序，所以连
+`/bin/tools` 回退和错误消息都没有，表现为静默失败。
+
+修复：`do_exec()` 只让 cwd 候选为 `TOS_FTYPE_REG`（普通文件）时获胜，否则
+回退 `/bin/<name>`；`program_exists()` 同步只认 `TOS_FTYPE_REG`。QEMU rv32
+`cd /tmp; mkdir hello; hello` 冒烟确认仍执行 `/bin/hello`。RP2040 两镜像
+`pio_accept.py` 均 **17/17**（汇编/装载/loopback），`accept.py` CDC/UART
+均 30/30，`rpi-pico-smp` 10 分钟 soak PASS（68 cycles）。目视
+`--visual` blink/ws2812 未跑。验收卡：
+`docs/acceptance/2026-12-16-rp2040-0.9-gate-ae55451.md`。
