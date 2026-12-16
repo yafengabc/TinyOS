@@ -3396,7 +3396,7 @@ static void regalloc_one(int fi)
     rewrite_one(fi);
 }
 
-/* ---- streaming output: RIR2 ------------------------------------------- */
+/* ---- streaming output: RIR8 ------------------------------------------- */
 
 #define OUT_HDR 32      /* RIR8: 8-byte record stream aligned after header */
 
