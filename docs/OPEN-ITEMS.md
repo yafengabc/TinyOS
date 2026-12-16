@@ -586,6 +586,13 @@ QEMU rv32-rir `rvm-cover`、C3 `accept.py` 43/43 和直接执行带参验证通�
 测试 PASS）；QEMU arm 还验证了 Thumb-2 `rcc` 原生 argv 参数；Thumb-1
 （RP2040 板）运行未复测。
 
+**2026-12-16 后续同步（`e4aae4b`）**：再同步 `tinyos-script` main
+`7b782c1` 的 csc/rcc 优化（csc 符号表 128、while 循环整数上界外提；rcc
+板级指令/标签上限、标签/函数表压缩、RV32 立即数/div/mod/调用/返回精简、
+只保存用到的 callee-saved 寄存器）。T0/T1/T2 全过，QEMU rv32/arm
+`rvm-cover` 与 Thumb-2 原生 argv、C3 UART0 43/43 及直接 RIR/`#!` 带参复验
+通过。卡：`docs/acceptance/2026-12-16-rir8-sync-e4aae4b.md`。
+
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
 

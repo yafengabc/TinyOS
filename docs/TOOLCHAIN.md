@@ -82,7 +82,8 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
 
 ## 移植注意
 
-> 2026-12-16：pinned 已同步到 `tinyos-script` main 的 RIR8（代码基线 `b7cc843`）：
+> 2026-12-16：pinned 已同步到 `tinyos-script` main 的 RIR8（代码基线 `7b782c1`，
+> 含 Thumb argv 与 csc/rcc 优化）：
 > 8 字节 RIR8 记录、`rvm [-r reps] [-s] [-q] image [args...]`，内核 binfmt
 > 把 `#!` 脚本和 `RIR8` magic 分别交给解释器（RIR8 → `/bin/rvm`）。
 > 本文件下面关于 RIR2 / 20 字节记录的说明是历史版本，最新规格以
