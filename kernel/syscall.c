@@ -8,6 +8,7 @@
 #include "heap.h"
 #include "platform.h"
 #include "process.h"
+#include "binfmt.h"
 #include "periph.h"
 #include "tty.h"
 #include "elf.h"
@@ -154,6 +155,31 @@ static int path_stat(const char *path, uint32_t *size, uint8_t *type)
     return ramdisk_stat(path, size, type);
 }
 
+/* Resolve a program name the way open()/stat() resolve paths, and for a bare
+ * name fall back to /bin when the cwd entry is missing or not a regular file.
+ * A directory of the same name (the root's /pio directory vs the `pio`
+ * command) must not hide the command in /bin. */
+static int resolve_exec_path(const char *name, char *rpath, int cap)
+{
+    if (resolve_path(name, rpath, cap) < 0)
+        return -1;
+    if (!strchr(name, '/')) {
+        uint32_t size;
+        uint8_t type;
+        size_t n = strlen(name);
+        char alt[TOS_PATH_MAX];
+
+        if (n + 5 < sizeof(alt)) {
+            memcpy(alt, "/bin/", 5);
+            memcpy(alt + 5, name, n + 1);
+            if (path_stat(rpath, &size, &type) != 0 ||
+                type != TOS_FTYPE_REG)
+                strcpy(rpath, alt);
+        }
+    }
+    return 0;
+}
+
 static regs_t *do_exec(regs_t *r, const syscall_t *sc)
 {
     /* On the stack: two cores can exec() at once, and this buffer is read
@@ -185,48 +211,116 @@ static regs_t *do_exec(regs_t *r, const syscall_t *sc)
      * themselves; doing it here gives `run`, script lines and every program
      * that calls exec() the same order. */
     char rpath[TOS_PATH_MAX];
+    char exec_path[TOS_PATH_MAX];
 
-    if (resolve_path(path, rpath, sizeof(rpath)) < 0) {
+    if (resolve_exec_path(path, rpath, (int)sizeof(rpath)) < 0) {
+        plat_frame_set_ret(r, (uint32_t)-1);
+        return r;
+    }
+    strcpy(exec_path, rpath);
+
+    /* binfmt: a script/shebang or a registered interpreter artifact is not
+     * loaded into the task window itself.  Follow the interpreter chain
+     * (bounded so `#!/bin/same-script` cannot loop forever) and launch the
+     * final interpreter userland program with the original script path and
+     * caller arguments.  The kernel does not execute the script language. */
+    char binterp[BINFMT_MAX_DEPTH][TOS_PATH_MAX];
+    char barg[BINFMT_MAX_DEPTH][BINFMT_ARG_MAX];
+    uint8_t bhas_arg[BINFMT_MAX_DEPTH];
+    int bdepth = 0;
+
+    for (;;) {
+        struct binfmt_req req;
+        int br;
+
+        br = binfmt_probe(rpath, &req);
+        if (br < 0) {
+            kprintf("exec: '%s': malformed interpreter line\n", rpath);
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        if (br == 0)
+            break;
+        if (bdepth >= BINFMT_MAX_DEPTH) {
+            kprintf("exec: '%s': interpreter nesting too deep\n", rpath);
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        if (resolve_exec_path(req.interp, rpath, (int)sizeof(rpath)) < 0) {
+            kprintf("exec: '%s': bad interpreter path\n", req.interp);
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        strcpy(binterp[bdepth], rpath);
+        if (req.has_arg)
+            strcpy(barg[bdepth], req.arg);
+        else
+            barg[bdepth][0] = '\0';
+        bhas_arg[bdepth] = (uint8_t)(req.has_arg != 0);
+        bdepth++;
+    }
+
+    int prefix = 0;
+    if (bdepth > 0) {
+        for (int d = 0; d < bdepth; d++)
+            prefix += 1 + (bhas_arg[d] ? 1 : 0);
+        prefix += 1;                /* original script path */
+    }
+    int tail = argc > 1 ? argc - 1 : 0;
+    int final_argc = bdepth > 0 ? prefix + tail : argc;
+    if (final_argc > MAX_EXEC_ARGS) {
+        kprintf("exec: too many arguments for interpreter\n");
         plat_frame_set_ret(r, (uint32_t)-1);
         return r;
     }
 
-    if (!strchr(path, '/')) {
-        uint32_t size;
-        uint8_t type;
-        size_t n = strlen(path);
-        char alt[TOS_PATH_MAX];
-
-        if (n + 5 < sizeof(alt)) {
-            memcpy(alt, "/bin/", 5);
-            memcpy(alt + 5, path, n + 1);
-            /* The copy in the current directory wins when it is there as a
-             * regular file; otherwise /bin is both what we try and the name
-             * the error message should show ("not found" naming /bin is what
-             * a shell user expects).  A directory of the same name - the
-             * root's /pio program directory shadowing the `pio` command -
-             * must not hide /bin. */
-            if (path_stat(rpath, &size, &type) != 0 ||
-                type != TOS_FTYPE_REG)
-                strcpy(rpath, alt);
-        }
+    if (argc > 0 && !process_user_ok(sc->a1, (uint32_t)argc * 4)) {
+        plat_frame_set_ret(r, (uint32_t)-1);
+        return r;
     }
 
-    if (argc > 0) {
+    if (final_argc > 0) {
         /* These strings used to sit in a static 12 x 256-byte array: 3 KiB
          * of .bss held for the whole uptime to serve a window that lasts
          * one exec().  Allocate only the slots actually asked for, from the
          * same arena the loader is about to use. */
-        argbuf = kmalloc((size_t)argc * EXEC_ARG_MAX);
+        argbuf = kmalloc((size_t)final_argc * EXEC_ARG_MAX);
         if (!argbuf) {
             plat_frame_set_ret(r, (uint32_t)-1);
             return r;
         }
-        if (!process_user_ok(sc->a1, (uint32_t)argc * 4)) {
-            kfree(argbuf);
-            plat_frame_set_ret(r, (uint32_t)-1);
-            return r;
+    }
+
+    int ai = 0;
+    if (bdepth > 0) {
+        /* Outermost interpreter first, then each nested interpreter, then
+         * the original script path, then the caller's arguments[1..]. */
+        for (int d = bdepth - 1; d >= 0; d--) {
+            char *dst = argbuf + (size_t)ai * EXEC_ARG_MAX;
+            strcpy(dst, binterp[d]);
+            argv[ai++] = dst;
+            if (bhas_arg[d]) {
+                dst = argbuf + (size_t)ai * EXEC_ARG_MAX;
+                strcpy(dst, barg[d]);
+                argv[ai++] = dst;
+            }
         }
+        {
+            char *dst = argbuf + (size_t)ai * EXEC_ARG_MAX;
+            strcpy(dst, exec_path);
+            argv[ai++] = dst;
+        }
+        const uint32_t *uargv = (const uint32_t *)sc->a1;
+        for (int i = 1; i < argc; i++) {
+            argv[ai] = argbuf + (size_t)ai * EXEC_ARG_MAX;
+            if (!copy_user_string(argv[ai], uargv[i], EXEC_ARG_MAX)) {
+                kfree(argbuf);
+                plat_frame_set_ret(r, (uint32_t)-1);
+                return r;
+            }
+            ai++;
+        }
+    } else if (argc > 0) {
         const uint32_t *uargv = (const uint32_t *)sc->a1;
         for (int i = 0; i < argc; i++) {
             argv[i] = argbuf + (size_t)i * EXEC_ARG_MAX;
@@ -238,7 +332,8 @@ static regs_t *do_exec(regs_t *r, const syscall_t *sc)
         }
     }
 
-    int rc = process_exec(r, rpath, argv, argc, strchr(path, '/') != NULL);
+    int report = strchr(path, '/') != NULL || bdepth > 0;
+    int rc = process_exec(r, rpath, argv, final_argc, report);
     /* process_exec() lays the strings out in the new image's initial stack
      * before it returns, so the buffer is dead as soon as it does - on the
      * success path too, where the frame now describes the new program. */

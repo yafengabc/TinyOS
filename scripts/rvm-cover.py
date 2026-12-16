@@ -15,7 +15,9 @@ each other.  That is the end-to-end coverage: one script source, both backends.
 
 This is the pre-board half of the same chain the C3 and RP2040 acceptance run:
 `cover` is the feature matrix, `state` the state-machine demo, `ready` the
-yield()/ready(fd) natives.  Run it before flashing a board.
+yield()/ready(fd) natives.  Run it before flashing a board.  It also runs a
+RIR8 image directly through the kernel binfmt handler (magic -> /bin/rvm)
+and a `#!` script through /bin/sh, checking argument passing end to end.
 
     python scripts/rvm-cover.py              # rv32 (default), all three scripts
     python scripts/rvm-cover.py --target arm # thumb2 backend
@@ -82,7 +84,9 @@ def main():
         ["csc /tests/%s.c /tests/%s.rir" % (n, n) for n in scripts] +
         ["rvm /tests/%s.rir" % n for n in scripts] +
         ["rcc /tests/%s.rir /bin/%s" % (n, n) for n in scripts] +
-        list(scripts))
+        list(scripts) +
+        ["csc /tests/args.c /args.rir", "/args.rir -l foo bar",
+         "/tests/shebang.sh", "/tests/shebang_arg.sh one two"])
     rc, out = run(["go", "run", "./cmd/tostest", "smoke",
                    "-target", args.target, "-commands", cmds,
                    "-commandwait-ms", "120000"], root)
@@ -128,6 +132,14 @@ def main():
             print("PASS: %-5s csc -> rvm -> rcc -> native, %d lines, both backends match"
                   % (name, len(want)))
 
+    direct = ("arg=-l", "arg=foo", "arg=bar", "argc=4", "LONG",
+              "shebang-ok", "/tests/shebang_arg.sh one two")
+    if not all(s in out for s in direct):
+        print("FAIL: binfmt direct execution did not pass arguments through")
+        print(out[-5000:])
+        return 1
+    if ok:
+        print("PASS: binfmt RIR8 + #! script direct execution with args")
     if not ok:
         print(out[-5000:])
         return 1

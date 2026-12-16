@@ -11,6 +11,7 @@
 #include "mem_domain.h"
 #include "lz4.h"
 #include "exec_format.h"
+#include "binfmt.h"
 #include "kassert.h"
 #include "pipe.h"
 #include "devfs.h"
@@ -3100,6 +3101,12 @@ uint32_t process_execfmt_text(char *buf, uint32_t cap)
         off += (uint32_t)n;
         if (off >= cap - 1)
             break;
+    }
+
+    if (off < cap - 1) {
+        uint32_t bn = binfmt_text(buf + off, cap - off);
+        if (bn)
+            off += bn;
     }
     return off;
 }

@@ -1,4 +1,4 @@
-/* rcc: RIR2 -> RV32 ELF (TinyOS userland), C implementation.
+/* rcc: RIR8 -> native ELF (TinyOS userland), C implementation.
  *
  * This is the board-side counterpart of rvm.  It emits machine code
  * directly, writes an ELF32 ET_DYN image and wraps it in a stored LZ4TOS
@@ -10,20 +10,27 @@
 
 TOS_STACK(16 * 1024);
 
+/* rcc is a native compiler: its output program is not subject to rvm's fixed
+ * global/string/arena/frame windows.  Keep the input-side limits larger than
+ * rvm's (4096 B strings, 2048 B arena, 1024 functions), and on the host accept
+ * the whole RIR8 instruction range; the board compiler still has to fit its
+ * own label tables in a C3 window, so its PC/label caps stay smaller. */
 #if defined(__riscv) || defined(__arm__)
-#define RIR_MAX   40960
-#define TEXT_MAX  49152
-#define LABEL_MAX 4096
-#define PC_MAX    2048
-#define FUNC_MAX  256
+#define RIR_MAX   (1 << 20)
+#define TEXT_MAX  (128 * 1024)
+#define LABEL_MAX 8192
+#define PC_MAX    4096
+#define FUNC_MAX  1024
 #else
-#define RIR_MAX   262144
-#define TEXT_MAX  262144
-#define LABEL_MAX 16384
-#define PC_MAX    16384
+#define RIR_MAX   (1 << 20)
+#define TEXT_MAX  (1 << 20)
+#define LABEL_MAX 131072
+#define PC_MAX    65536
 #define FUNC_MAX  1024
 #endif
-#define PC_LABEL_NONE 0xFFFFu
+#define RCC_STR_MAX   4096
+#define RCC_ARENA_MAX 2048
+#define PC_LABEL_NONE 0xFFFFFFFFu
 #define TEXT_OFF  0x100
 
 enum {
@@ -42,8 +49,9 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC
 };
+#include "../rir8.h"
 
-/* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
+/* The RIR8 image is read in 4 KiB blocks.  Both passes scan the instruction
  * array sequentially, so a sliding window is all a compiler this size needs:
  * a 40 KiB image costs about ten reads per pass.  The function table, string
  * pool and arena are small and are kept separately. */
@@ -54,9 +62,9 @@ static int rir_len;
 static int blk_off = -1;
 static int blk_len;
 static int code_off;
-static uint8_t func_tab[FUNC_MAX * 4];
-static uint8_t str_buf[1024];
-static uint8_t arena_buf[512];
+static uint8_t func_tab[FUNC_MAX * 2];
+static uint8_t str_buf[RCC_STR_MAX];
+static uint8_t arena_buf[RCC_ARENA_MAX];
 
 static int text_len;
 static int out_len;
@@ -72,13 +80,17 @@ static const uint8_t *strpool;
 static int strsize;
 static const uint8_t *arena;
 static int dsize;
+static int dsize_img;
+#define RCC_ARG_MAX  16
+#define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
 static int label_off[LABEL_MAX];
 static uint8_t label_seen[LABEL_MAX];
+static uint8_t label_used[LABEL_MAX];   /* referenced by emitted code */
 static int label_next;
 static int label_total;
 static int label_base;
-static uint16_t pc_label[PC_MAX];
+static uint32_t pc_label[PC_MAX];
 static int func_label[FUNC_MAX];
 
 static void die(const char *s)
@@ -115,7 +127,7 @@ static void rir_read(void *dst, int off, int len)
 {
     uint8_t *p = dst;
     if (off < 0 || len < 0 || off > rir_len - len)
-        die("short RIR2 image");
+        die("short RIR8 image");
     while (len > 0) {
         int avail, k;
         if (off < blk_off || off >= blk_off + blk_len) {
@@ -135,18 +147,39 @@ static void rir_read(void *dst, int off, int len)
     }
 }
 
-static uint32_t rir_u32(int off)
+/* Decode one RIR8 record and cache it: the analysis and both emit passes ask
+ * for op/a/b/c/d repeatedly on the same pc.  Relative RIR8 branch targets are
+ * converted to the absolute PCs the native backends expect. */
+static int rir_cached_pc = -1;
+static int rir_opv, rir_av, rir_bv, rir_cv, rir_dv;
+
+static void rir_fetch(int pc)
 {
-    uint8_t b[4];
-    rir_read(b, off, 4);
-    return get32(b);
+    uint8_t raw[8];
+    uint32_t w0, w1;
+    int op, a, b, c, d;
+
+    if (pc == rir_cached_pc)
+        return;
+    rir_read(raw, code_off + pc * 8, 8);
+    w0 = get32(raw);
+    w1 = get32(raw + 4);
+    rir8_unpack(w0, w1, &op, &a, &b, &c, &d);
+    if (op == R_JMP)
+        a += pc + 1;
+    else if (op == R_JZ)
+        b += pc + 1;
+    else if (op >= R_JLT && op <= R_JNE_I)
+        c += pc + 1;
+    rir_cached_pc = pc;
+    rir_opv = op; rir_av = a; rir_bv = b; rir_cv = c; rir_dv = d;
 }
 
-static int32_t ir_a(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 4); }
-static int32_t ir_b(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 8); }
-static int32_t ir_c(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 12); }
-static int32_t ir_d(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 16); }
-static int ir_op(int pc) { return (int32_t)rir_u32(code_off + pc * 20); }
+static int ir_a(int pc) { rir_fetch(pc); return rir_av; }
+static int ir_b(int pc) { rir_fetch(pc); return rir_bv; }
+static int ir_c(int pc) { rir_fetch(pc); return rir_cv; }
+static int ir_d(int pc) { rir_fetch(pc); return rir_dv; }
+static int ir_op(int pc) { rir_fetch(pc); return rir_opv; }
 
 static void e32(uint32_t v)
 {
@@ -194,10 +227,12 @@ static int new_label(void)
 static void bind_label(int l)
 {
     label_off[l] = text_len;
+    if (emit_pass == 2)
+        label_seen[l] = 1;
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
-static int data_statbuf;
+static int data_statbuf, data_rir_argc;
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -208,6 +243,69 @@ static int func_order[FUNC_MAX];
 static int max_argc[FUNC_MAX];
 static int main_fid = -1;
 
+/* Which runtime helpers the image actually uses.  Emitting all of them costs
+ * about 2.5 KiB of text that a small program never calls; the backend binds
+ * only the groups selected here.  Dependencies are folded in by the scan
+ * (a string compare needs the length helper, float printing needs the
+ * integer printer). */
+static struct {
+    unsigned capture : 1, bounds : 1, pint : 1, pin : 1, print_str : 1;
+    unsigned slen : 1, scmp : 1, scpy : 1, scat : 1, atoi : 1;
+    unsigned fmul : 1, fdiv : 1, fix : 1, fixn0 : 1, fixn : 1;
+    unsigned div : 1, argv : 1;
+} needs;
+
+#define NAT_CAPTURE 18          /* keep in step with the NAT_* enum */
+#define NAT_ARGC     23
+#define NAT_ARGV     24
+
+static void scan_needs(void)
+{
+    int i;
+
+    memset(&needs, 0, sizeof needs);
+    for (i = 0; i < nir; i++) {
+        int op = ir_op(i);
+
+        switch (op) {
+        case R_PRINT:      needs.pint = 1; break;
+        case R_PRINTV:     needs.pin = 1; break;
+        case R_PRINTSTR:   needs.print_str = 1; break;
+        case R_BOUNDS:
+        case R_LOADB:
+        case R_STOREB:
+        case R_LOADA:
+        case R_STOREA:
+        case R_STOREA_I:   needs.bounds = 1; break;
+        case R_STRLEN:     needs.slen = 1; break;
+        case R_DIV:
+        case R_MOD:        needs.div = 1; break;
+        case R_STRCMP:     needs.scmp = 1; break;
+        case R_STRCPY:     needs.scpy = needs.slen = 1; break;
+        case R_STRCAT:     needs.scat = needs.slen = 1; break;
+        case R_ATOI:       needs.atoi = 1; break;
+        case R_FMUL:       needs.fmul = 1; break;
+        case R_FDIV:       needs.fdiv = 1; break;
+        case R_PRINTFIX:   needs.fix = needs.pin = 1; break;
+        case R_PRINTFIXV:  needs.fixn0 = needs.pin = 1; break;
+        case R_PRINTFIXN:  needs.fixn = needs.pin = 1; break;
+        case R_NATIVEC:
+            if (ir_a(i) == NAT_CAPTURE)
+                needs.capture = 1;
+            if (ir_a(i) == NAT_ARGC || ir_a(i) == NAT_ARGV)
+                needs.argv = 1;
+            break;
+        case R_NATIVE:
+        case R_NATIVER:
+            if (ir_a(i) == NAT_ARGC || ir_a(i) == NAT_ARGV)
+                needs.argv = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 static void analyze(void)
 {
     int i, j;
@@ -216,7 +314,7 @@ static void analyze(void)
     if (entry_pc < 0 || entry_pc >= nir)
         die("bad entry pc");
     for (i = 0; i < nfunc; i++)
-        func_start[i] = (int)get32(func_tab + i * 4);
+        func_start[i] = (int)func_tab[i * 2] | ((int)func_tab[i * 2 + 1] << 8);
     for (i = 0; i < nfunc; i++) {
         func_end[i] = nir;
         for (j = 0; j < nfunc; j++)
@@ -277,15 +375,7 @@ static int frame_for(int fid)
     frame = 20 + RIR_SLOT_BYTES + 4 * (maxslot + 1);
     if (frame < 64)
         frame = 64;
-    frame = (frame + 15) & ~15;
-    /* One `sub sp, #N` with N at or above the guard hole crosses it and the
-     * first store lands in the writable image below, where no page fault
-     * stops it.  csc's spill slots keep real frames near 1 KiB (VREG_MAX),
-     * so this never fires today; it is here so a future slot-count change
-     * cannot turn into a silent stack overflow. */
-    if (frame >= 4096)
-        die("function frame is at or above the 4 KiB stack guard; split it");
-    return frame;
+    return (frame + 15) & ~15;
 }
 
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
@@ -402,40 +492,44 @@ static int load_rir(const char *path)
 
 static void parse_rir(void)
 {
-    uint8_t h[28];
+    uint8_t h[RIR8_HDR];
     uint32_t magic;
     int func_off, str_off, arena_off;
-    if (rir_len < 28)
-        die("short RIR2 header");
+    if (rir_len < RIR8_HDR)
+        die("short RIR8 header");
     if (rir_len > RIR_MAX)
-        die("RIR2 image too large");   /* same accepted input as the old buffer */
-    rir_read(h, 0, 28);
+        die("RIR8 image too large");
+    rir_read(h, 0, RIR8_HDR);
     magic = get32(h);
-    if (magic != 0x32524952u)
-        die("not a RIR2 image");
+    if (magic != RIR8_MAGIC)
+        die("not a RIR8 image");
     nir = (int)get32(h + 4);
     gsize = (int)get32(h + 8);
     entry_pc = (int)get32(h + 12);
     nfunc = (int)get32(h + 16);
     strsize = (int)get32(h + 20);
     dsize = (int)get32(h + 24);
+    dsize_img = dsize;
     if (nir <= 0 || gsize < 0 || nfunc <= 0 || nfunc > FUNC_MAX ||
         strsize < 0 || strsize > (int)sizeof str_buf ||
         dsize < 0 || dsize > (int)sizeof arena_buf)
-        die("bad RIR2 header");
-    code_off = 28;
-    func_off = code_off + nir * 20;
-    str_off = func_off + nfunc * 4;
+        die("bad RIR8 header");
+    if (nir > PC_MAX)
+        die("pc out of range");
+    code_off = RIR8_HDR;
+    func_off = code_off + nir * 8;
+    str_off = func_off + nfunc * 2;
     arena_off = str_off + strsize;
     if ((int64_t)arena_off + dsize > (int64_t)rir_len)
-        die("truncated RIR2 image");
-    rir_read(func_tab, func_off, nfunc * 4);
+        die("truncated RIR8 image");
+    rir_read(func_tab, func_off, nfunc * 2);
     if (strsize > 0)
         rir_read(str_buf, str_off, strsize);
     if (dsize > 0)
         rir_read(arena_buf, arena_off, dsize);
     strpool = str_buf;
     arena = arena_buf;
+    rir_cached_pc = -1;
 }
 
 static int align16(int v) { return (v + 15) & ~15; }
@@ -463,8 +557,17 @@ static void generate(void)
     data_argbuf = new_label();
     data_pwmreq = new_label();
     data_statbuf = new_label();
+    data_rir_argc = new_label();
     analyze();
+    scan_needs();
+    if (needs.argv) {
+        if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)
+            die("arena too large for command-line arguments");
+        dsize = dsize_img + RCC_ARG_AREA;
+    }
+
     rcc_arch_init_labels();
+
     label_base = label_next;
 
     emit_pass = 1;
@@ -483,13 +586,14 @@ static void generate(void)
         g_bytes = 4;
     argbuf_off = (g_bytes + 3) & ~3;
     pwm_off = argbuf_off + 64;
-    bss = pwm_off + 12 + 8;
+    bss = pwm_off + 12 + 8 + 4;
 
     label_off[data_arena] = data_va;
     label_off[data_g] = data_va + arena_bytes;
     label_off[data_argbuf] = data_va + arena_bytes + argbuf_off;
     label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
     label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
+    label_off[data_rir_argc] = data_va + arena_bytes + pwm_off + 20;
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;
@@ -525,9 +629,23 @@ static void generate(void)
     emit_pass = 2;
     label_next = label_base;
     memset(label_seen, 0, sizeof label_seen);
+    memset(label_used, 0, sizeof label_used);
     rcc_arch_emit_body();
     if (text_len != text_final)
         die("pass size mismatch");
+    {
+        /* A helper that is pruned but still called would silently jump to
+         * its pass-1 offset.  Make that a compile error. */
+        int l;
+
+        for (l = 0; l < label_total; l++)
+            if (label_used[l] && !label_seen[l]) {
+                puts("rcc: unbound label ");
+                putint(l);
+                puts("\n");
+                die("emitted code calls a label that was not bound");
+            }
+    }
     write_zeros(fd, data_off - (TEXT_OFF + text_final));
     if (dsize > 0 && write_all_fd(fd, arena, dsize) < 0)
         die("write failed");

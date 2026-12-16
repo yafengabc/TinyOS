@@ -125,9 +125,7 @@ static int pc_label_for(int pc)
         return lbl;
     }
     l = alloc_label();
-    if (l >= (int)PC_LABEL_NONE)
-        die("too many labels");
-    pc_label[pc] = (uint16_t)l;
+    pc_label[pc] = (uint32_t)l;
     return l;
 }
 
@@ -152,6 +150,7 @@ static void e_call(int label)
         text_len += 8;
         return;
     }
+    label_used[label] = 1;
     {
         int32_t d = label_off[label] - text_len;
         int32_t hi = (d + 0x800) >> 12;
@@ -167,6 +166,7 @@ static void e_j(int label)
         text_len += 4;
         return;
     }
+    label_used[label] = 1;
     e32(enc_j(label_off[label] - text_len, X_ZERO));
 }
 
@@ -176,6 +176,7 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
         text_len += 4;
         return;
     }
+    label_used[label] = 1;
     e32(enc_b(label_off[label] - text_len, rs1, rs2, (uint32_t)f3));
 }
 
@@ -233,6 +234,10 @@ static void emit_prologue(int fid, int frame, int argc)
     for (i = 0; i < 12; i++)
         e_sw(rreg(i), 4 + 4 * i, X_SP);
     e_sw(X_GP, 52, X_SP);
+    if (fid == main_fid) {
+        e_la(X_T3, data_rir_argc);
+        e_lw(rreg(0), 0, X_T3);
+    }
     if (argc > 0) {
         int n = argc > 13 ? 13 : argc;
         e_la(X_T3, data_argbuf);
@@ -430,6 +435,31 @@ static void emit_native_argbuf(int id, int dst)
         e_lbu(X_A0, 6, X_SP);         /* revents low byte */
         e_addi(X_SP, X_SP, 8);
         break;
+    case 23: /* argc() */
+        e_la(X_A0, data_rir_argc);
+        e_lw(X_A0, 0, X_A0);
+        break;
+    case 24: { /* argv(i): offset in the arena table copied at startup */
+        int bad = new_label(), done = new_label();
+        e_arg_val(X_T0, 0);
+        e_branch_to(4, X_T0, X_ZERO, bad); /* blt idx, 0, bad */
+        e_la(X_T1, data_rir_argc);
+        e_lw(X_T1, 0, X_T1);
+        e_branch_to(5, X_T0, X_T1, bad);   /* bge idx, argc, bad */
+        e_li(X_T1, RCC_ARG_MAX);
+        e_branch_to(5, X_T0, X_T1, bad);   /* bge idx, table max, bad */
+        e_la(X_T2, data_arena);
+        e_li(X_T3, dsize_img);
+        e_add(X_T2, X_T2, X_T3);
+        e_slli(X_T4, X_T0, 2);
+        e_add(X_T2, X_T2, X_T4);
+        e_lw(X_A0, 0, X_T2);
+        e_j(done);
+        bind_label(bad);
+        e_li(X_A0, -1);
+        bind_label(done);
+        break;
+    }
     default:
         die("bad argbuf native");
     }
@@ -771,6 +801,7 @@ static void emit_function(int fid)
 static void emit_string_helpers(void)
 {
     int ret, loop;
+    if (needs.slen) {
     bind_label(L_slen);
     ret = new_label();
     loop = new_label();
@@ -790,7 +821,9 @@ static void emit_string_helpers(void)
     bind_label(ret);
     e_mv(X_A0, X_T0);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
 
+    if (needs.scmp) {
     bind_label(L_scmp);
     {
         int aempty = new_label(), aok = new_label();
@@ -846,7 +879,9 @@ static void emit_string_helpers(void)
         e_li(X_A0, 0);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.scpy) {
     bind_label(L_scpy);
     {
         int r = new_label(), z = new_label(), src = new_label();
@@ -901,7 +936,9 @@ static void emit_string_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.scat) {
     bind_label(L_scat);
     {
         int r = new_label(), z = new_label(), src = new_label();
@@ -963,7 +1000,9 @@ static void emit_string_helpers(void)
         e_addi(X_SP, X_SP, 48);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.atoi) {
     bind_label(L_atoi);
     {
         int zero = new_label(), skip = new_label(), s1 = new_label(), sign = new_label();
@@ -1025,10 +1064,12 @@ static void emit_string_helpers(void)
         e_li(X_A0, 0);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 }
 
 static void emit_float_helpers(void)
 {
+    if (needs.fmul) {
     bind_label(L_fmul);
     e_xor(X_T0, X_A0, X_A1);
     e_srai(X_T0, X_T0, 31);
@@ -1058,7 +1099,9 @@ static void emit_float_helpers(void)
     e_xor(X_A0, X_A0, X_T0);
     e_sub(X_A0, X_A0, X_T0);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
 
+    if (needs.fdiv) {
     bind_label(L_fdiv);
     {
         int nz = new_label(), negmax = new_label(), clamp = new_label();
@@ -1117,7 +1160,9 @@ static void emit_float_helpers(void)
         e_li(X_A0, 2147483647);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.fix || needs.fixn0) {
     bind_label(L_fix);
     e_li(X_A1, 1);
     {
@@ -1194,7 +1239,9 @@ static void emit_float_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.fixn) {
     bind_label(L_fixn);
     {
         int d0 = new_label(), d4 = new_label(), dok = new_label();
@@ -1277,6 +1324,7 @@ static void emit_float_helpers(void)
         e_addi(X_SP, X_SP, 48);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 }
 
 
@@ -1338,24 +1386,17 @@ static void emit_capture_helper(void)
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 }
 
-static void emit_helpers(void)
+static void emit_int_print_helpers(void)
 {
-    emit_capture_helper();
-    bind_label(L_bounds);
-    e_la(X_A1, rodata_msg);
-    e_li(X_A2, 7);
-    e_li(X_A0, 1);
-    e_li(X_A7, 1);
-    e_ecall();
-    e_li(X_A0, 1);
-    e_li(X_A7, 0);
-    e_ecall();
-
-    bind_label(L_pi);
-    e_li(X_A1, 1);
-    e_j(L_picommon);
-    bind_label(L_pin);
-    e_li(X_A1, 0);
+    if (needs.pint) {
+        bind_label(L_pi);
+        e_li(X_A1, 1);
+        e_j(L_picommon);
+    }
+    if (needs.pin) {
+        bind_label(L_pin);
+        e_li(X_A1, 0);
+    }
     bind_label(L_picommon);
     {
         int pos = new_label(), digit = new_label(), sign = new_label();
@@ -1399,36 +1440,57 @@ static void emit_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+}
 
-    bind_label(L_par);
-    {
-        int ret = new_label(), loop = new_label(), done = new_label();
-        e_branch_to(4, X_A0, X_ZERO, ret);      /* blt a0, zero, ret */
-        e_addi(X_SP, X_SP, -16);
-        e_sw(X_RA, 12, X_SP);
-        e_la(X_T1, data_arena);
-        e_add(X_T1, X_T1, X_A0);
-        e_li(X_T2, dsize);
-        e_sub(X_T2, X_T2, X_A0);
-        e_mv(X_T3, X_T1);
-        e_li(X_T4, 0);
-        bind_label(loop);
-        e_branch_to(5, X_T4, X_T2, done);       /* bge t4, t2, done */
-        e_lbu(X_T5, 0, X_T1);
-        e_branch_to(0, X_T5, X_ZERO, done);     /* beq t5, zero, done */
-        e_addi(X_T1, X_T1, 1);
-        e_addi(X_T4, X_T4, 1);
-        e_j(loop);
-        bind_label(done);
-        e_mv(X_A1, X_T3);
-        e_mv(X_A2, X_T4);
+static void emit_helpers(void)
+{
+    if (needs.capture)
+        emit_capture_helper();
+    if (needs.bounds) {
+        bind_label(L_bounds);
+        e_la(X_A1, rodata_msg);
+        e_li(X_A2, 7);
         e_li(X_A0, 1);
         e_li(X_A7, 1);
         e_ecall();
-        e_lw(X_RA, 12, X_SP);
-        e_addi(X_SP, X_SP, 16);
-        bind_label(ret);
-        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
+    }
+
+    if (needs.pint || needs.pin)
+        emit_int_print_helpers();
+    if (needs.print_str) {
+        bind_label(L_par);
+        {
+            int ret = new_label(), loop = new_label(), done = new_label();
+            e_branch_to(4, X_A0, X_ZERO, ret);      /* blt a0, zero, ret */
+            e_addi(X_SP, X_SP, -16);
+            e_sw(X_RA, 12, X_SP);
+            e_la(X_T1, data_arena);
+            e_add(X_T1, X_T1, X_A0);
+            e_li(X_T2, dsize);
+            e_sub(X_T2, X_T2, X_A0);
+            e_mv(X_T3, X_T1);
+            e_li(X_T4, 0);
+            bind_label(loop);
+            e_branch_to(5, X_T4, X_T2, done);       /* bge t4, t2, done */
+            e_lbu(X_T5, 0, X_T1);
+            e_branch_to(0, X_T5, X_ZERO, done);     /* beq t5, zero, done */
+            e_addi(X_T1, X_T1, 1);
+            e_addi(X_T4, X_T4, 1);
+            e_j(loop);
+            bind_label(done);
+            e_mv(X_A1, X_T3);
+            e_mv(X_A2, X_T4);
+            e_li(X_A0, 1);
+            e_li(X_A7, 1);
+            e_ecall();
+            e_lw(X_RA, 12, X_SP);
+            e_addi(X_SP, X_SP, 16);
+            bind_label(ret);
+            e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        }
     }
     emit_string_helpers();
     emit_float_helpers();
@@ -1464,11 +1526,67 @@ static void emit_rodata(void)
         e32((uint32_t)p10[i]);
 }
 
+static void emit_rir_args_copy(void)
+{
+    int loop = new_label(), done = new_label();
+    int copy = new_label(), copy_done = new_label(), more = new_label();
+    int capped = new_label();
+
+    /* On entry A0=argc, A1=argv from the initial stack.  Reserve an argv
+     * table at arena[dsize_img..] and copy each argument string after it so
+     * the script sees ordinary arena string offsets. */
+    e_mv(X_A2, X_A1);                 /* argv */
+    e_mv(X_T0, X_A0);                 /* argc, capped to table size */
+    e_li(X_T1, RCC_ARG_MAX);
+    e_branch_to(6, X_T0, X_T1, capped); /* bltu argc, max, capped */
+    e_mv(X_T0, X_T1);
+    bind_label(capped);
+    e_mv(X_T1, X_T0);                 /* T1 = capped argc */
+    e_li(X_T0, 0);                    /* T0 = i */
+    e_la(X_T2, data_arena);
+    e_li(X_T3, dsize_img);
+    e_add(X_T3, X_T2, X_T3);          /* T3 = arena + table offset */
+    e_li(X_T4, dsize_img + RCC_ARG_MAX * 4); /* T4 = next string offset */
+    e_li(X_T5, dsize);                /* T5 = arena cap end */
+    bind_label(loop);
+    e_branch_to(5, X_T0, X_T1, done); /* bge i, count, done */
+    e_slli(X_T6, X_T0, 2);
+    e_add(X_T6, X_A2, X_T6);
+    e_lw(X_A3, 0, X_T6);              /* src = argv[i] */
+    e_branch_to(5, X_T4, X_T5, done); /* bge dst, cap, done */
+    e_slli(X_T6, X_T0, 2);
+    e_add(X_T6, X_T3, X_T6);
+    e_sw(X_T4, 0, X_T6);              /* table[i] = dst offset */
+    e_add(X_T6, X_T2, X_T4);          /* dst ptr */
+    bind_label(copy);
+    e_lbu(X_A4, 0, X_A3);
+    e_branch_to(5, X_T4, X_T5, copy_done);
+    e_sb(X_A4, 0, X_T6);
+    e_addi(X_A3, X_A3, 1);
+    e_addi(X_T6, X_T6, 1);
+    e_addi(X_T4, X_T4, 1);
+    e_branch_to(1, X_A4, X_ZERO, more); /* if byte != 0, continue */
+    e_j(copy_done);
+    bind_label(more);
+    e_j(copy);
+    bind_label(copy_done);
+    e_addi(X_T0, X_T0, 1);
+    e_j(loop);
+    bind_label(done);
+}
+
 void rcc_arch_emit_body(void)
 {
     int i, halt;
     text_len = 0;
     halt = new_label();
+    /* TinyOS exec enters with [argc][argv..][NULL] on the stack. */
+    e_lw(X_A0, 0, X_SP);
+    e_addi(X_A1, X_SP, 4);
+    e_la(X_T3, data_rir_argc);
+    e_sw(X_A0, 0, X_T3);
+    if (needs.argv)
+        emit_rir_args_copy();
     e_call(func_label_for(main_fid));
     e_li(X_A7, 0);
     e_ecall();

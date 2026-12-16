@@ -20,7 +20,7 @@ TOS_STACK(16 * 1024);
 #define SRC_MAX 4096
 #define NODE_MAX 256
 #define IR_MAX 256
-#define VREG_MAX 24
+#define VREG_MAX 96
 #endif
 
 typedef struct Node Node;
@@ -67,6 +67,7 @@ typedef struct {
     int is_char;        /* char scalar, still stored in one word */
     int is_char_array;  /* byte array in the string arena */
     int is_string;      /* word holding a string-arena offset */
+    int is_argv;        /* `char **argv` parameter: argv[i] is a native */
 } Sym;
 
 typedef struct {
@@ -107,6 +108,7 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC
 };
+#include "rir8.h"
 
 typedef struct {
     int name_off;           /* offset into name_pool */
@@ -114,7 +116,7 @@ typedef struct {
     signed char nparams;
     signed char rtype;      /* 0 = int, 1 = float, 2 = string */
     signed char rtype_struct; /* >0 when the function returns a struct type */
-    signed char ptype[8];   /* 0 = int, -1 = float, -2 = string, >0 = struct */
+    signed char ptype[8];   /* 0 = int, -1 = float, -2 = string, -3 = argv, >0 = struct */
 } Sig;                      /* 20 bytes: 256 functions cost 5 KiB, not 85 */
 
 /* The function table is per file, not per function body: pass 2 re-reads the
@@ -149,13 +151,13 @@ static int src_fd;
 static char tok[64];
 static int tok_kind; /* 0 eof, 1 ident, 2 num, 3 punct, 4 string, 5 float */
 static int tok_num;
-static char strpool[1024];
+static char strpool[2048];
 static int strsize;
 
 /* Mutable byte arena for char arrays and expression string literals.  Its
  * initial contents are written after the string pool; the VM keeps both the
  * initial image and a working copy so benchmark repetitions start clean. */
-#define ARENA_MAX 512
+#define ARENA_MAX 1024
 static uint8_t arena[ARENA_MAX];
 static int arena_next;
 
@@ -173,7 +175,7 @@ static int nconsts;
 static int nlocals;
 static int nglobals;
 static int gdata_next;
-#define GMAX 512            /* rvm's fixed global word array */
+#define GMAX 1024           /* rvm's fixed global word array */
 
 static RIR ir[IR_MAX];
 static int nir;
@@ -483,7 +485,7 @@ static Sym *sym_add_global(const char *name)
 {
     Sym *s = sym_add(name, 1);
     if (gdata_next >= GMAX)
-        die("too many global words (max 512)");
+        die("too many global words (max 1024)");
     s->offset = gdata_next++;
     return s;
 }
@@ -1571,7 +1573,7 @@ enum {
     NAT_SLEEP, NAT_UPTIME, NAT_RUN,
     NAT_OPEN, NAT_CREATE, NAT_READ, NAT_WRITE, NAT_CLOSE, NAT_UNLINK,
     NAT_CAPTURE, NAT_READDIR, NAT_ISDIR,
-    NAT_YIELD, NAT_READY
+    NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
 };
 
 
@@ -1601,6 +1603,8 @@ static int native_lookup_hash(uint64_t h, int *nargs, int *hasret)
         { "isdir",      NAT_ISDIR,      1, 1 },
         { "yield",      NAT_YIELD,      0, 1 },
         { "ready",      NAT_READY,      1, 1 },
+        { "argc",       NAT_ARGC,       0, 1 },
+        { "argv",       NAT_ARGV,       1, 1 },
     };
     for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
         if (str_hash(tab[i].name) == h) {
@@ -2034,6 +2038,14 @@ static int gen_expr_into(Node *n, int dst)
     case N_INDEX:
         s = sym_find_hash(n->hash);
         if (!s) die_node(n, "unknown array");
+        if (s->is_argv) {
+            a = gen_value(n->lhs);
+            a = coerce_to(a, last_type, 0);
+            emit(R_ARG, 0, a, 0, 0);
+            emit(R_NATIVEC, NAT_ARGV, dst, 0, 0);
+            last_type = 2;
+            return dst;
+        }
         if (s->is_char_array) {
             a = gen_value(n->lhs);
             a = coerce_to(a, last_type, 0);
@@ -2220,7 +2232,13 @@ static int gen_expr_into(Node *n, int dst)
         a = gen_value(n->lhs);
         a = coerce_to(a, last_type, 0);
         if (n->rhs->kind == N_NUM && !n->rhs->ftype) {
-            emit(R_STOREA_I, s->offset, a, n->rhs->val, s->alen);
+            if (n->rhs->val < -32768 || n->rhs->val > 32767) {
+                int t = new_temp();
+                emit(R_CONST, n->rhs->val, 0, 0, t);
+                emit(R_STOREA, s->offset, a, t, s->alen);
+            } else {
+                emit(R_STOREA_I, s->offset, a, n->rhs->val, s->alen);
+            }
         } else {
             b = gen_value(n->rhs);
             b = coerce_to(b, last_type, 0);
@@ -2317,7 +2335,7 @@ static int gen_expr_into(Node *n, int dst)
             } else {
                 emit(R_NATIVE, nid, a0, a1, a2);
             }
-            last_type = 0;
+            last_type = nid == NAT_ARGV ? 2 : 0;
             return dst;
         }
         fid = func_lookup_hash(n->hash);
@@ -3170,6 +3188,30 @@ static void allocate_func(int fi, int lo, int hi)
             }
         }
     }
+    /* A linear [first, last] interval is not a live range across a loop
+     * back edge: the header runs again and re-reads values whose last
+     * textual use is before a temporary defined later in the body.  Extend
+     * every vreg read anywhere in [target, branch] to the branch so the
+     * allocator cannot hand its register to such a temporary. */
+    for (int pc = lo; pc < hi; pc++) {
+        int t = -1;
+        if (ir[pc].op == R_JMP)
+            t = ir[pc].a;
+        else if (ir[pc].op == R_JZ)
+            t = ir[pc].b;
+        else if (branch_is_fused(ir[pc].op))
+            t = ir[pc].c;
+        if (t < lo || t > pc)
+            continue;
+        for (int j = t; j <= pc; j++) {
+            int f[3], n = rir_uses(&ir[j], f);
+            for (int k = 0; k < n; k++) {
+                int v = rir_get(&ir[j], f[k]);
+                if (v >= 0 && v < VREG_MAX && last[v] < pc)
+                    last[v] = pc;
+            }
+        }
+    }
     for (int v = 0; v < VREG_MAX; v++) if (first[v] >= 0) order[m++] = v;
     /* sort by interval start (insertion sort, small n) */
     for (int i = 1; i < m; i++) {
@@ -3197,7 +3239,7 @@ static void allocate_func(int fi, int lo, int hi)
             reg_end[r] = last[v];
         } else {
             phys[v] = -1;
-            /* rvm has a fixed 16-slot frame and will reject slots >= 16 at
+            /* rvm has a fixed 32-slot frame and will reject slots >= 32 at
              * runtime; rcc sizes its frame from maxslot, so csc must NOT
              * reject large functions here (large files use csc -> rcc). */
             slot[v] = nspill++;
@@ -3287,7 +3329,7 @@ static void regalloc_one(int fi)
 
 /* ---- streaming output: RIR2 ------------------------------------------- */
 
-#define OUT_HDR 28
+#define OUT_HDR 32      /* RIR8: 8-byte record stream aligned after header */
 
 static int out_fd;
 static int out_nir;
@@ -3309,12 +3351,11 @@ static void write_u32(int fd, int v)
 
 static void write_ir(const RIR *q)
 {
-    uint8_t b[20];
-    int v[5];
-    v[0] = q->op; v[1] = q->a; v[2] = q->b; v[3] = q->c; v[4] = q->d;
-    for (int k = 0; k < 5; k++)
-        put32(b + k * 4, v[k]);
-    write_all(out_fd, b, 20);
+    uint32_t w0, w1;
+    if (rir8_pack(q->op, q->a, q->b, q->c, q->d, &w0, &w1) != 0)
+        die("RIR8 operand out of range");
+    write_u32(out_fd, (int)w0);
+    write_u32(out_fd, (int)w1);
 }
 
 static int out_begin(const char *path)
@@ -3331,15 +3372,22 @@ static int out_finish(int mainid)
 {
     uint8_t h[OUT_HDR];
 
-    for (int i = 0; i < nfuncs; i++)
-        write_u32(out_fd, sigs[i].entry_pc);
+    for (int i = 0; i < nfuncs; i++) {
+        uint8_t b[2];
+        int pc = sigs[i].entry_pc;
+        if (pc < 0 || pc > 0xffff)
+            die("function entry pc out of range");
+        b[0] = (uint8_t)pc;
+        b[1] = (uint8_t)(pc >> 8);
+        write_all(out_fd, b, 2);
+    }
     if (strsize > 0)
         write_all(out_fd, strpool, strsize);
     if (arena_next > 0)
         write_all(out_fd, arena, arena_next);
 
     memset(h, 0, sizeof h);
-    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = '2';
+    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = '8';
     put32(h + 4, out_nir);
     put32(h + 8, gdata_next);
     put32(h + 12, sigs[mainid].entry_pc);
@@ -3431,6 +3479,8 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
                 if (accept("*")) {
                     char_ptr = 1;
                     ptype = -2;
+                    if (accept("*"))
+                        ptype = -3;
                 }
             } else if (is_kw("struct")) {
                 next();
@@ -3451,9 +3501,9 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
             strncpy(cur_params[pi], tok, 32 - 1);
             f->ptype[pi] = ptype;
             next();
-            if (char_param && !char_ptr && accept("[")) {
+            if (char_param && accept("[")) {
                 expect("]");
-                f->ptype[pi] = -2;
+                f->ptype[pi] = char_ptr ? -3 : -2;
             }
             if (accept(")")) break;
             expect(",");
@@ -3478,6 +3528,8 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
             ps->is_struct = 1;
             ps->stype = f->ptype[p];
             ps->is_param = 1;
+        } else if (f->ptype[p] == -3) {
+            ps->is_argv = 1;
         } else if (f->ptype[p] == -2) {
             ps->is_string = 1;
         } else if (f->ptype[p] < 0) {
@@ -3506,12 +3558,13 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
 
     for (int pc = 0; pc < nir; pc++) {
         RIR q = ir[pc];
+        /* RIR8 branches are relative to the next instruction. */
         if (q.op == R_JMP)
-            q.a += out_nir;
+            q.a = q.a - (pc + 1);
         else if (q.op == R_JZ)
-            q.b += out_nir;
+            q.b = q.b - (pc + 1);
         else if (branch_is_fused(q.op))
-            q.c += out_nir;
+            q.c = q.c - (pc + 1);
         write_ir(&q);
     }
     out_nir += nir;
