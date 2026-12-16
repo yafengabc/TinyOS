@@ -116,16 +116,16 @@ static int pc_label_for(int pc)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
         int lbl = (int)pc_label[pc];
-        if (emit_pass == 2 && !label_seen[lbl]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
-            label_seen[lbl] = 1;
+            LABEL_SET(label_seen, lbl);
             if (l != lbl)
                 die("label order mismatch");
         }
         return lbl;
     }
     l = alloc_label();
-    pc_label[pc] = (uint32_t)l;
+    pc_label[pc] = (label_ref_t)l;
     return l;
 }
 
@@ -147,17 +147,14 @@ static void e_la(int rd, int label)
 static void e_call(int label)
 {
     if (emit_pass == 1) {
-        text_len += 8;
+        text_len += 4;
         return;
     }
-    label_used[label] = 1;
-    {
-        int32_t d = label_off[label] - text_len;
-        int32_t hi = (d + 0x800) >> 12;
-        int32_t lo = d - (hi << 12);
-        e32(((uint32_t)hi & 0xfffff) << 12 | ((uint32_t)X_RA << 7) | 0x17);
-        e32(enc_i(lo, X_RA, X_RA, 0, 0x67));
-    }
+    LABEL_SET(label_used, label);
+    /* TEXT_MAX is 128 KiB on the board and <=1 MiB on the host, so the
+     * ±1 MiB JAL range covers the whole image; no auipc/jalr pair is
+     * needed for an internal call. */
+    e32(enc_j(label_off[label] - text_len, X_RA));
 }
 
 static void e_j(int label)
@@ -166,7 +163,7 @@ static void e_j(int label)
         text_len += 4;
         return;
     }
-    label_used[label] = 1;
+    LABEL_SET(label_used, label);
     e32(enc_j(label_off[label] - text_len, X_ZERO));
 }
 
@@ -176,7 +173,7 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
         text_len += 4;
         return;
     }
-    label_used[label] = 1;
+    LABEL_SET(label_used, label);
     e32(enc_b(label_off[label] - text_len, rs1, rs2, (uint32_t)f3));
 }
 
@@ -210,9 +207,9 @@ static int func_label_for(int fid)
 {
     int l;
     if (func_label[fid] >= 0) {
-        if (emit_pass == 2 && !label_seen[func_label[fid]]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, func_label[fid])) {
             l = alloc_label();
-            label_seen[func_label[fid]] = 1;
+            LABEL_SET(label_seen, func_label[fid]);
             if (l != func_label[fid])
                 die("label order mismatch");
         }
@@ -223,17 +220,17 @@ static int func_label_for(int fid)
     return l;
 }
 
-static int func_epi[FUNC_MAX];
+static label_ref_t func_epi[FUNC_MAX];
 
-static void emit_prologue(int fid, int frame, int argc)
+static void emit_prologue(int fid, int frame, int argc, uint16_t save)
 {
     int i;
     bind_label(func_label_for(fid));
     e_addi(X_SP, X_SP, -frame);
     e_sw(X_RA, 0, X_SP);
-    for (i = 0; i < 12; i++)
-        e_sw(rreg(i), 4 + 4 * i, X_SP);
-    e_sw(X_GP, 52, X_SP);
+    for (i = 0; i <= 12; i++)
+        if (save & (uint16_t)(1u << i))
+            e_sw(rreg(i), 4 + 4 * i, X_SP);
     if (fid == main_fid) {
         e_la(X_T3, data_rir_argc);
         e_lw(rreg(0), 0, X_T3);
@@ -246,14 +243,14 @@ static void emit_prologue(int fid, int frame, int argc)
     }
 }
 
-static void emit_epilogue(int fid, int frame)
+static void emit_epilogue(int fid, int frame, uint16_t save)
 {
     int i;
     bind_label(func_epi[fid]);
     e_lw(X_RA, 0, X_SP);
-    for (i = 0; i < 12; i++)
-        e_lw(rreg(i), 4 + 4 * i, X_SP);
-    e_lw(X_GP, 52, X_SP);
+    for (i = 0; i <= 12; i++)
+        if (save & (uint16_t)(1u << i))
+            e_lw(rreg(i), 4 + 4 * i, X_SP);
     e_addi(X_SP, X_SP, frame);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));      /* ret */
 }
@@ -467,6 +464,37 @@ static void emit_native_argbuf(int id, int dst)
         e_mv(rreg(dst), X_A0);
 }
 
+static int pc_has_branch_target(int fid, int pc)
+{
+    int i;
+    for (i = func_start[fid]; i < func_end[fid]; i++) {
+        int op = ir_op(i);
+        if (op == R_JMP) {
+            if (ir_a(i) == pc) return 1;
+        } else if (op == R_JZ) {
+            if (ir_b(i) == pc) return 1;
+        } else if (op >= R_JLT && op <= R_JNE_I) {
+            if (ir_c(i) == pc) return 1;
+        }
+    }
+    return 0;
+}
+
+/* If the divisor was loaded by the immediately preceding R_CONST into the
+ * same RIR register, it is a compile-time non-zero value unless some branch
+ * can enter directly at this pc.  Skip the divide-by-zero guard in that case
+ * (% 97 in bigir/hugeir was paying three extra instructions per modulo). */
+static int divisor_known_nonzero(int fid, int pc, int divisor)
+{
+    int prev;
+    if (pc <= func_start[fid])
+        return 0;
+    prev = pc - 1;
+    if (ir_op(prev) != R_CONST || ir_d(prev) != divisor || ir_a(prev) == 0)
+        return 0;
+    return !pc_has_branch_target(fid, pc);
+}
+
 static void emit_insn(int fid, int pc)
 {
     int op = ir_op(pc);
@@ -482,23 +510,35 @@ static void emit_insn(int fid, int pc)
         /* RV32's div raises no exception: x/0 gives -1, which disagrees with
          * rvm and the ARM backend.  Guard zero the same way R_MOD does.
          * INT_MIN / -1 already yields INT_MIN on RV32 hardware. */
-        int nz = new_label(), end = new_label();
-        e_branch_to(1, rreg(b), X_ZERO, nz);
-        e_li(rreg(d), 0);
-        e_j(end);
-        bind_label(nz);
-        e_div(rreg(d), rreg(a), rreg(b));
-        bind_label(end);
+        if (divisor_known_nonzero(fid, pc, b)) {
+            e_div(rreg(d), rreg(a), rreg(b));
+            break;
+        }
+        {
+            int nz = new_label(), end = new_label();
+            e_branch_to(1, rreg(b), X_ZERO, nz);
+            e_li(rreg(d), 0);
+            e_j(end);
+            bind_label(nz);
+            e_div(rreg(d), rreg(a), rreg(b));
+            bind_label(end);
+        }
         break;
     }
     case R_MOD: {
-        int nz = new_label(), end = new_label();
-        e_branch_to(1, rreg(b), X_ZERO, nz);
-        e_li(rreg(d), 0);
-        e_j(end);
-        bind_label(nz);
-        e_rem(rreg(d), rreg(a), rreg(b));
-        bind_label(end);
+        if (divisor_known_nonzero(fid, pc, b)) {
+            e_rem(rreg(d), rreg(a), rreg(b));
+            break;
+        }
+        {
+            int nz = new_label(), end = new_label();
+            e_branch_to(1, rreg(b), X_ZERO, nz);
+            e_li(rreg(d), 0);
+            e_j(end);
+            bind_label(nz);
+            e_rem(rreg(d), rreg(a), rreg(b));
+            bind_label(end);
+        }
         break;
     }
     case R_LT: e_slt(rreg(d), rreg(a), rreg(b)); break;
@@ -523,7 +563,8 @@ static void emit_insn(int fid, int pc)
     case R_JMP: e_j(pc_label_for(a)); break;
     case R_RET:
         e_mv(X_A0, rreg(a));
-        e_j(func_epi[fid]);
+        if (pc + 1 < func_end[fid])
+            e_j(func_epi[fid]);
         break;
     case R_HALT:
         e_li(X_A0, 0);
@@ -622,12 +663,20 @@ static void emit_insn(int fid, int pc)
     case R_INC: e_addi(rreg(d), rreg(a), 1); break;
     case R_DEC: e_addi(rreg(d), rreg(a), -1); break;
     case R_ADDI:
-        e_li(X_T3, b);
-        e_add(rreg(d), rreg(a), X_T3);
+        if (b >= -2048 && b <= 2047)
+            e_addi(rreg(d), rreg(a), b);
+        else {
+            e_li(X_T3, b);
+            e_add(rreg(d), rreg(a), X_T3);
+        }
         break;
     case R_SUBI:
-        e_li(X_T3, b);
-        e_sub(rreg(d), rreg(a), X_T3);
+        if (b >= -2047 && b <= 2048)
+            e_addi(rreg(d), rreg(a), -b);
+        else {
+            e_li(X_T3, b);
+            e_sub(rreg(d), rreg(a), X_T3);
+        }
         break;
     case R_MULI:
         e_li(X_T3, b);
@@ -783,17 +832,18 @@ static void emit_insn(int fid, int pc)
 static void emit_function(int fid)
 {
     int frame = frame_for(fid);
+    uint16_t save = (uint16_t)(func_used_mask(fid) & 0x1fffu);
     int pc;
     int epi = new_label();
     func_epi[fid] = epi;
-    emit_prologue(fid, frame, max_argc[fid]);
+    emit_prologue(fid, frame, max_argc[fid], save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
         if (label_off[l] < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }
-    emit_epilogue(fid, frame);
+    emit_epilogue(fid, frame, save);
 }
 
 /* ---- runtime helpers ------------------------------------------------ */

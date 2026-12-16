@@ -476,6 +476,17 @@ static void e_bic_imm(int rd, int rn, int imm)
 
 static void e_push(void)  { e16(0xB5F0); }   /* {r4-r7, lr} */
 static void e_pop(void)   { e16(0xBDF0); }   /* {r4-r7, pc} */
+
+/* RIR 0..3 map to r4..r7; keep only the used ones in the 16-bit list. */
+static void e_push_mask(int save)
+{
+    e16((uint16_t)(0xB500 | ((save & 0x0f) << 4)));
+}
+
+static void e_pop_mask(int save)
+{
+    e16((uint16_t)(0xBD00 | ((save & 0x0f) << 4)));
+}
 static void e_svc0(void)  { e16(0xDF00); }
 static void e_b_self(void) { e16(0xE7FE); }
 
@@ -487,7 +498,7 @@ static int inv_cond(int c);
 static int32_t br_off(int label)
 {
     if (emit_pass == 2)
-        label_used[label] = 1;
+        LABEL_SET(label_used, label);
     return (int32_t)label_off[label] - (int32_t)(text_len + 4);
 }
 
@@ -572,16 +583,16 @@ static int pc_label_for(int pc)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
         int lbl = (int)pc_label[pc];
-        if (emit_pass == 2 && !label_seen[lbl]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
-            label_seen[lbl] = 1;
+            LABEL_SET(label_seen, lbl);
             if (l != lbl)
                 die("label order mismatch");
         }
         return lbl;
     }
     l = alloc_label();
-    pc_label[pc] = (uint32_t)l;
+    pc_label[pc] = (label_ref_t)l;
     return l;
 }
 
@@ -630,15 +641,15 @@ static int L_udiv, L_sdiv, L_smull;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn, L_capture;
 static int rodata_empty, rodata_p10;
 static int data_bss_size;
-static int func_epi[FUNC_MAX];
+static label_ref_t func_epi[FUNC_MAX];
 
 static int func_label_for(int fid)
 {
     int l;
     if (func_label[fid] >= 0) {
-        if (emit_pass == 2 && !label_seen[func_label[fid]]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, func_label[fid])) {
             l = alloc_label();
-            label_seen[func_label[fid]] = 1;
+            LABEL_SET(label_seen, func_label[fid]);
             if (l != func_label[fid])
                 die("label order mismatch");
         }
@@ -649,11 +660,11 @@ static int func_label_for(int fid)
     return l;
 }
 
-static void emit_prologue(int fid, int argc, int frame)
+static void emit_prologue(int fid, int argc, int frame, uint16_t save)
 {
     int i;
     bind_label(func_label_for(fid));
-    e_push();
+    e_push_mask(save & 0x0f);
     e_sub_imm(ARM_SP, ARM_SP, frame);
     if (fid == main_fid) {
         e_la(ARM_SCRATCH0, data_rir_argc);
@@ -670,11 +681,11 @@ static void emit_prologue(int fid, int argc, int frame)
     }
 }
 
-static void emit_epilogue(int fid, int frame)
+static void emit_epilogue(int fid, int frame, uint16_t save)
 {
     bind_label(func_epi[fid]);
     e_add_imm(ARM_SP, ARM_SP, frame);
-    e_pop();
+    e_pop_mask(save & 0x0f);
 }
 
 /* ---- instruction selection ------------------------------------------ */
@@ -1187,19 +1198,20 @@ static void emit_insn(int fid, int pc)
 static void emit_function(int fid)
 {
     int pc;
+    uint16_t save = (uint16_t)(func_used_mask(fid) & 0x0f);
     int epi = new_label();
     int frame = frame_for(fid);
     if (frame < SLOT_BYTES)
         frame = SLOT_BYTES;
     func_epi[fid] = epi;
-    emit_prologue(fid, max_argc[fid], frame);
+    emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
         if (label_off[l] < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }
-    emit_epilogue(fid, frame);
+    emit_epilogue(fid, frame, save);
 }
 
 /* ---- runtime helpers ------------------------------------------------ */

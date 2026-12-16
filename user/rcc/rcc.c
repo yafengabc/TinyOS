@@ -18,8 +18,8 @@ TOS_STACK(16 * 1024);
 #if defined(__riscv) || defined(__arm__)
 #define RIR_MAX   (1 << 20)
 #define TEXT_MAX  (128 * 1024)
-#define LABEL_MAX 8192
-#define PC_MAX    4096
+#define LABEL_MAX 16384
+#define PC_MAX    8192
 #define FUNC_MAX  1024
 #else
 #define RIR_MAX   (1 << 20)
@@ -30,8 +30,22 @@ TOS_STACK(16 * 1024);
 #endif
 #define RCC_STR_MAX   4096
 #define RCC_ARENA_MAX 2048
-#define PC_LABEL_NONE 0xFFFFFFFFu
+#define PC_LABEL_NONE (-1)
 #define TEXT_OFF  0x100
+
+/* Label/PC indices and parser PCs fit 16-bit signed values on the board
+ * limits (LABEL_MAX 8192, PC_MAX 4096); the host keeps 32-bit tables because
+ * LABEL_MAX/PC_MAX are much larger there. */
+#if defined(__riscv) || defined(__arm__)
+typedef int16_t func_pc_t;
+typedef int16_t label_ref_t;
+_Static_assert(LABEL_MAX <= 0x7fff && PC_MAX <= 0x7fff,
+               "rcc 16-bit PC/label tables are too narrow");
+#else
+typedef int32_t func_pc_t;
+typedef int32_t label_ref_t;
+#endif
+_Static_assert(FUNC_MAX <= 0xffff, "func_order is uint16_t");
 
 enum {
     R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
@@ -85,13 +99,18 @@ static int dsize_img;
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
 static int label_off[LABEL_MAX];
-static uint8_t label_seen[LABEL_MAX];
-static uint8_t label_used[LABEL_MAX];   /* referenced by emitted code */
+/* Per-label pass-2 flags used to be a byte each; bit-packing cuts 16 KiB to
+ * 2 KiB on the board.  Labels are always < LABEL_MAX. */
+#define LABEL_BITSET_BYTES ((LABEL_MAX + 7) / 8)
+static uint8_t label_seen[LABEL_BITSET_BYTES];
+static uint8_t label_used[LABEL_BITSET_BYTES]; /* referenced by emitted code */
+#define LABEL_BIT(set, l) ((set)[(l) >> 3] & (uint8_t)(1u << ((l) & 7)))
+#define LABEL_SET(set, l) ((set)[(l) >> 3] |= (uint8_t)(1u << ((l) & 7)))
 static int label_next;
 static int label_total;
 static int label_base;
-static uint32_t pc_label[PC_MAX];
-static int func_label[FUNC_MAX];
+static label_ref_t pc_label[PC_MAX];
+static label_ref_t func_label[FUNC_MAX];
 
 static void die(const char *s)
 {
@@ -228,7 +247,7 @@ static void bind_label(int l)
 {
     label_off[l] = text_len;
     if (emit_pass == 2)
-        label_seen[l] = 1;
+        LABEL_SET(label_seen, l);
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
@@ -237,10 +256,10 @@ static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
 
-static int func_start[FUNC_MAX];
-static int func_end[FUNC_MAX];
-static int func_order[FUNC_MAX];
-static int max_argc[FUNC_MAX];
+static func_pc_t func_start[FUNC_MAX];
+static func_pc_t func_end[FUNC_MAX];
+static uint16_t func_order[FUNC_MAX];
+static uint16_t max_argc[FUNC_MAX];
 static int main_fid = -1;
 
 /* Which runtime helpers the image actually uses.  Emitting all of them costs
@@ -376,6 +395,112 @@ static int frame_for(int fid)
     if (frame < 64)
         frame = 64;
     return (frame + 15) & ~15;
+}
+
+/* Field indices of register operands read by an RIR instruction.  This is
+ * the backend-independent half of csc's register-use map; func_used_mask
+ * also marks the destination fields so every callee-saved slot a function
+ * touches is preserved. */
+static int ir_used_fields(int op, int *f)
+{
+    switch (op) {
+    case R_MOV: case R_JZ: case R_RET: case R_PRINT: case R_PRINTV:
+        f[0] = 0; return 1;
+    case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_STOREG: case R_LOADA: case R_ARG: f[0] = 1; return 1;
+    case R_STOREA: f[0] = 1; f[1] = 2; return 2;
+    case R_STOREL: f[0] = 0; return 1;
+    case R_INC: case R_DEC:
+    case R_ADDI: case R_SUBI: case R_MULI:
+        f[0] = 0; return 1;
+    case R_JLT: case R_JGE: case R_JGT: case R_JLE: case R_JEQ: case R_JNE:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        f[0] = 0; return 1;
+    case R_STOREA_I: f[0] = 1; return 1;
+    case R_NATIVE: f[0] = 1; f[1] = 2; f[2] = 3; return 3;
+    case R_NATIVER: f[0] = 1; f[1] = 2; return 2;
+    case R_NATIVEC: return 0;   /* arguments come from ARG */
+    case R_LOADD: f[0] = 0; return 1;
+    case R_STORED: f[0] = 0; f[1] = 2; return 2;
+    case R_SHLI: case R_SHRI: f[0] = 0; return 1;
+    case R_FMUL: case R_FDIV: f[0] = 0; f[1] = 1; return 2;
+    case R_PRINTFIX: case R_PRINTFIXV: f[0] = 0; return 1;
+    case R_BOUNDS: case R_PRINTFIXN: f[0] = 0; return 1;
+    case R_STRLEN: case R_ATOI: case R_PRINTSTR:
+        f[0] = 0; return 1;
+    case R_LOADB:
+        f[0] = 1; return 1;
+    case R_STOREB: f[0] = 1; f[1] = 2; return 2;
+    case R_STRCMP:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_STRCPY: case R_STRCAT:
+        f[0] = 0; f[1] = 1; f[2] = 2; return 3;
+    default: return 0;
+    }
+}
+
+/* Field index of the destination register, or -1. */
+static int ir_dest_field(int op)
+{
+    switch (op) {
+    case R_CONST: case R_MOV: case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+    case R_LOADG: case R_LOADA: case R_LOADL:
+    case R_INC: case R_DEC:
+    case R_ADDI: case R_SUBI: case R_MULI:
+        return 3;   /* d */
+    case R_CALL:
+        return 1;   /* return value goes to b */
+    case R_NATIVER:
+        return 3;   /* d */
+    case R_NATIVEC:
+        return 1;   /* b: dst, or -1 */
+    case R_LOADD:
+        return 3;   /* d */
+    case R_SHLI: case R_SHRI: case R_FMUL: case R_FDIV:
+    case R_LOADB: case R_STRCPY: case R_STRCAT:
+    case R_STRLEN: case R_STRCMP: case R_ATOI:
+        return 3;   /* d */
+    default:
+        return -1;
+    }
+}
+
+/* RIR registers a function can touch: every operand plus the argument slots
+ * its prologue writes (and main's argc slot).  The backend intersects this
+ * with the RIR registers that live in machine registers. */
+static uint16_t func_used_mask(int fid)
+{
+    uint16_t mask = 0;
+    int pc, i, n, vals[4], f[3], d;
+
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc);
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(op, f);
+        for (i = 0; i < n; i++) {
+            int v = vals[f[i]];
+            if (v >= 0 && v < 16)
+                mask |= (uint16_t)(1u << v);
+        }
+        d = ir_dest_field(op);
+        if (d >= 0) {
+            int v = vals[d];
+            if (v >= 0 && v < 16)
+                mask |= (uint16_t)(1u << v);
+        }
+    }
+    n = max_argc[fid];
+    if (n > 16) n = 16;
+    for (i = 0; i < n; i++)
+        mask |= (uint16_t)(1u << i);
+    if (fid == main_fid)
+        mask |= 1u;             /* prologue initializes RIR0 from argc */
+    return mask;
 }
 
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
@@ -639,7 +764,7 @@ static void generate(void)
         int l;
 
         for (l = 0; l < label_total; l++)
-            if (label_used[l] && !label_seen[l]) {
+            if (LABEL_BIT(label_used, l) && !LABEL_BIT(label_seen, l)) {
                 puts("rcc: unbound label ");
                 putint(l);
                 puts("\n");

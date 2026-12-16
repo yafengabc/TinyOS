@@ -8,7 +8,7 @@ TOS_STACK(16 * 1024);
 
 #define SRC_MAX 8192
 #define NODE_MAX 4096
-#define SYM_MAX 64
+#define SYM_MAX 128
 #define IR_MAX 1024
 #define VREG_MAX 256
 
@@ -18,26 +18,44 @@ TOS_STACK(16 * 1024);
 #undef IR_MAX
 #undef VREG_MAX
 #define SRC_MAX 4096
-#define NODE_MAX 256
+#define NODE_MAX 512
 #define IR_MAX 256
 #define VREG_MAX 96
 #endif
 
 typedef struct Node Node;
+/* 40 bytes on the 32-bit targets.  The child pointers are overlaid by node
+ * kind (IF uses cond/then/els; FOR uses lhs/cond/rhs/body; calls use args;
+ * blocks/loops use body), and val/field_off are never live together.  That
+ * keeps the pointer payload to five words plus the 64-bit hash and lets a
+ * board compile hold 512 nodes in ~6 KiB more BSS than the old 256x56 B. */
 struct Node {
-    uint64_t hash;      /* identifier hash; N_DECL keeps a text-pool offset */
-    Node *lhs, *rhs;
-    Node *cond, *then, *els, *body, *next;
-    Node *args;
-    int val;
-    uint32_t field_off; /* text-pool offset of a (possibly dotted) field path */
+    uint64_t hash;      /* identifier hash; N_DECL: text-pool offset */
+    union {
+        Node *lhs;
+        Node *els;      /* N_IF */
+        Node *args;     /* calls / printf */
+    };
+    Node *rhs;
+    Node *cond;         /* if / while / do / for */
+    union {
+        Node *body;     /* blocks / loops / switch cases */
+        Node *then;     /* N_IF */
+    };
+    Node *next;
+    union {
+        int val;
+        uint32_t field_off; /* dotted field path in text_pool */
+    };
     uint16_t alen;
     uint16_t line;
-    uint8_t kind;
-    uint8_t stype;
-    uint8_t ftype;      /* 1 = Q16.16 float literal/value */
-    uint8_t ctype;      /* 1 = char, 2 = char array, 3 = string */
+    uint16_t kind : 6;
+    uint16_t stype : 5;
+    uint16_t ftype : 1; /* 1 = Q16.16 float literal/value */
+    uint16_t ctype : 2; /* 1 = char, 2 = char array, 3 = string */
 };
+_Static_assert(sizeof(void *) != 4 || sizeof(Node) == 40,
+               "Node layout must stay 40 bytes on 32-bit targets");
 
 enum {
     N_NUM, N_VAR, N_ADD, N_SUB, N_MUL, N_DIV, N_MOD,
@@ -51,33 +69,37 @@ enum {
     N_MEMBER, N_ASSIGN_MEMBER,
     N_MEMBER_INDEX, N_ASSIGN_MEMBER_INDEX
 };
+_Static_assert(N_ASSIGN_MEMBER_INDEX < 64, "Node.kind bitfield too narrow");
 
 typedef struct {
     char name[32];
     uint64_t hash;
-    int reg;
-    int global;
-    int offset;
-    int is_array;
-    int alen;
-    int stype;      /* >0 for a struct variable */
-    int is_struct;
-    int is_param;   /* struct parameter: reg holds the base offset */
-    int is_float;
-    int is_char;        /* char scalar, still stored in one word */
-    int is_char_array;  /* byte array in the string arena */
-    int is_string;      /* word holding a string-arena offset */
-    int is_argv;        /* `char **argv` parameter: argv[i] is a native */
+    int16_t reg;
+    uint16_t offset;
+    uint16_t alen;
+    uint16_t stype : 5;       /* >0 for a struct variable */
+    uint16_t global : 1;
+    uint16_t is_array : 1;
+    uint16_t is_struct : 1;
+    uint16_t is_param : 1;    /* struct parameter: reg holds the base offset */
+    uint16_t is_float : 1;
+    uint16_t is_char : 1;     /* char scalar, still stored in one word */
+    uint16_t is_char_array : 1; /* byte array in the string arena */
+    uint16_t is_string : 1;   /* word holding a string-arena offset */
+    uint16_t is_argv : 1;     /* `char **argv` parameter: argv[i] is a native */
 } Sym;
+_Static_assert(sizeof(void *) != 4 || sizeof(Sym) == 48,
+               "Sym layout must stay 48 bytes on 32-bit targets");
 
 typedef struct {
     char name[32];
-    int nfields;
     char fields[8][32];
-    int ftype[8];   /* 0 = int, >0 = nested struct type id */
-    int foff[8];    /* word offset inside the struct */
-    int size;       /* total words */
+    uint8_t nfields;
+    uint8_t ftype[8];   /* 0 = int, >0 = nested struct type id */
+    uint8_t foff[8];    /* word offset inside the struct (size <= 64) */
+    uint8_t size;       /* total words (checked <= 64) */
 } StructType;
+_Static_assert(sizeof(StructType) == 306, "StructType layout changed");
 
 #if defined(__riscv) || defined(__arm__)
 #define STRUCT_MAX 8
@@ -88,9 +110,11 @@ static StructType structs[STRUCT_MAX];
 static int nstructs;
 
 typedef struct {
-    int op;
-    int a, b, c, d;
+    uint8_t op;
+    int a, b;
+    int16_t c, d;
 } RIR;
+_Static_assert(sizeof(RIR) == 16, "RIR layout must stay 16 bytes");
 
 enum {
     R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
@@ -111,13 +135,14 @@ enum {
 #include "rir8.h"
 
 typedef struct {
-    int name_off;           /* offset into name_pool */
-    int entry_pc;
+    uint16_t name_off;      /* offset into name_pool */
+    uint16_t entry_pc;
     signed char nparams;
     signed char rtype;      /* 0 = int, 1 = float, 2 = string */
     signed char rtype_struct; /* >0 when the function returns a struct type */
     signed char ptype[8];   /* 0 = int, -1 = float, -2 = string, -3 = argv, >0 = struct */
-} Sig;                      /* 20 bytes: 256 functions cost 5 KiB, not 85 */
+} Sig;
+_Static_assert(sizeof(Sig) == 16, "Sig layout must stay 16 bytes");
 
 /* The function table is per file, not per function body: pass 2 re-reads the
  * parameter names from the source, so only the type summary has to survive
@@ -481,12 +506,21 @@ static Sym *sym_add(const char *name, int global)
     return s;
 }
 
+static int global_alloc(int n)
+{
+    if (n < 0 || n > GMAX - gdata_next)
+        die("too many global words (max 1024)");
+    {
+        int off = gdata_next;
+        gdata_next += n;
+        return off;
+    }
+}
+
 static Sym *sym_add_global(const char *name)
 {
     Sym *s = sym_add(name, 1);
-    if (gdata_next >= GMAX)
-        die("too many global words (max 1024)");
-    s->offset = gdata_next++;
+    s->offset = global_alloc(1);
     return s;
 }
 
@@ -495,8 +529,7 @@ static Sym *sym_add_array(const char *name, int len, int is_global)
     Sym *s = sym_add(name, is_global);
     s->is_array = 1;
     s->alen = len;
-    s->offset = gdata_next;
-    gdata_next += len;
+    s->offset = global_alloc(len);
     return s;
 }
 
@@ -554,8 +587,7 @@ static Sym *sym_add_struct(const char *name, int stype, int global)
     Sym *s = sym_add(name, global);
     s->is_struct = 1;
     s->stype = stype;
-    s->offset = gdata_next;
-    gdata_next += structs[stype - 1].size;
+    s->offset = global_alloc(structs[stype - 1].size);
     if (!global) {
         s->reg = -1;
         nlocals--;
@@ -570,8 +602,9 @@ static Sym *sym_add_struct_array(const char *name, int stype, int len, int globa
     s->is_array = 1;
     s->stype = stype;
     s->alen = len;
-    s->offset = gdata_next;
-    gdata_next += structs[stype - 1].size * len;
+    if (len < 0 || len > GMAX)
+        die("too many global words (max 1024)");
+    s->offset = global_alloc(structs[stype - 1].size * len);
     if (!global) {
         s->reg = -1;
         nlocals--;
@@ -584,7 +617,7 @@ static Sym *sym_add_float(const char *name, int global)
     Sym *s = sym_add(name, global);
     s->is_float = 1;
     if (global)
-        s->offset = gdata_next++;
+        s->offset = global_alloc(1);
     return s;
 }
 
@@ -604,7 +637,7 @@ static Sym *sym_add_char(const char *name, int global)
     Sym *s = sym_add(name, global);
     s->is_char = 1;
     if (global)
-        s->offset = gdata_next++;
+        s->offset = global_alloc(1);
     return s;
 }
 
@@ -613,7 +646,7 @@ static Sym *sym_add_string(const char *name, int global)
     Sym *s = sym_add(name, global);
     s->is_string = 1;
     if (global)
-        s->offset = gdata_next++;
+        s->offset = global_alloc(1);
     return s;
 }
 
@@ -2483,15 +2516,34 @@ static int branch_is_fused(int op)
     return op >= R_JLT && op <= R_JNE_I;
 }
 
-/* Branch to target when the condition is false. */
-static int gen_cond_false(Node *c)
+/* True for the comparison forms whose false branch can compare against a
+ * register or an immediate in one IR instruction. */
+static int cond_has_int_imm(Node *c)
+{
+    return (c->kind == N_LT || c->kind == N_GT || c->kind == N_EQ ||
+            c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) &&
+           c->rhs->kind == N_NUM && !c->rhs->ftype &&
+           node_float_hint(c->lhs) == 0;
+}
+
+/* Branch to target when the condition is false.  If constreg >= 0 it holds
+ * the condition's immediate RHS and was hoisted out of a loop. */
+static int gen_cond_false_pre(Node *c, int constreg)
 {
     int a, b;
 
     if (c->kind == N_LT || c->kind == N_GT || c->kind == N_EQ ||
         c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) {
-        if (c->rhs->kind == N_NUM && !c->rhs->ftype &&
-            node_float_hint(c->lhs) == 0) {
+        if (cond_has_int_imm(c)) {
+            if (constreg >= 0) {
+                a = gen_value(c->lhs);
+                return emit(c->kind == N_LT ? R_JGE :
+                            c->kind == N_GT ? R_JLE :
+                            c->kind == N_EQ ? R_JNE :
+                            c->kind == N_NE ? R_JEQ :
+                            c->kind == N_LE ? R_JGT : R_JLT,
+                            a, constreg, 0, 0);
+            }
             a = gen_value(c->lhs);
             return emit(c->kind == N_LT ? R_JGE_I :
                         c->kind == N_GT ? R_JLE_I :
@@ -2520,6 +2572,11 @@ static int gen_cond_false(Node *c)
     return emit(R_JZ, a, 0, 0, 0);
 }
 
+static int gen_cond_false(Node *c)
+{
+    return gen_cond_false_pre(c, -1);
+}
+
 static void set_branch_target(int idx, int target)
 {
     if (branch_is_fused(ir[idx].op)) ir[idx].c = target;
@@ -2529,18 +2586,20 @@ static void set_branch_target(int idx, int target)
 #define LOOP_MAX 16
 
 typedef struct {
-    int brk[32], nbrk;
-    int cont[32], ncont;
+    uint16_t brk[32];
+    uint16_t cont[32];
+    int nbrk, ncont;
     int cont_target;
 } LoopCtx;
 
 typedef struct {
-    int brk[32], nbrk;
+    uint16_t brk[32];
+    int nbrk;
 } SwitchCtx;
 
 typedef struct {
-    int is_switch;
-    int idx;
+    int16_t idx;
+    uint8_t is_switch;
 } BreakRef;
 
 static LoopCtx loops[LOOP_MAX];
@@ -2593,11 +2652,11 @@ static void loop_push(int cont_target)
     nloop++;
 }
 
-static int loop_jump(int *list, int *n)
+static int loop_jump(uint16_t *list, int *n)
 {
     int j = emit(R_JMP, 0, 0, 0, 0);
     if (*n >= 32) die("too many break/continue in one loop");
-    list[(*n)++] = j;
+    list[(*n)++] = (uint16_t)j;
     return j;
 }
 
@@ -2783,9 +2842,17 @@ static void gen_stmt(Node *n)
     case N_WHILE: {
         int start;
         int br;
-        loop_push(nir);
+        int hoist = -1;
+        /* Keep a loop-invariant comparison bound in a register instead of
+         * rematerializing it on every iteration (especially wide immediates
+         * such as 10,000,000 on their own RIR8 record). */
+        if (cond_has_int_imm(n->cond)) {
+            hoist = new_temp();
+            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+        }
         start = nir;
-        br = gen_cond_false(n->cond);
+        loop_push(start);
+        br = gen_cond_false_pre(n->cond, hoist);
         gen_stmt(n->body);
         emit(R_JMP, start, 0, 0, 0);
         set_branch_target(br, nir);
@@ -2884,9 +2951,9 @@ static void gen_stmt(Node *n)
 #define NPHYS 16
 #define NSCRATCH 3          /* physical 13,14,15 reserved for spill reloads/stores */
 
-static int func_phys[VREG_MAX];
-static int func_slot[VREG_MAX];
-static int func_remat[VREG_MAX];
+static uint8_t func_phys[VREG_MAX];    /* physical reg or 0xff sentinel */
+static int16_t func_slot[VREG_MAX];    /* spill slot or -1 */
+static uint8_t func_remat[VREG_MAX];
 static int func_cval[VREG_MAX];
 static RIR newir[IR_MAX];
 
@@ -3105,7 +3172,7 @@ static int rir_pure(int op)
  * values stay untouched, so this cannot drop a live definition. */
 static void dce(void)
 {
-    int used[VREG_MAX];
+    uint8_t used[VREG_MAX];
 
     memset(used, 0, sizeof used);
     for (int i = 0; i < nir; i++) {
@@ -3156,15 +3223,17 @@ static void compact(void)
 
 static void allocate_func(int fi, int lo, int hi)
 {
-    int first[VREG_MAX], last[VREG_MAX];
-    int defcnt[VREG_MAX], isconst[VREG_MAX], cval[VREG_MAX];
-    int order[VREG_MAX], m = 0;
+    int16_t first[VREG_MAX], last[VREG_MAX], defcnt[VREG_MAX];
+    uint8_t isconst[VREG_MAX];
+    uint16_t order[VREG_MAX];
+    int cval[VREG_MAX], m = 0;
     int reg_end[NPHYS];
-    int *phys = func_phys, *slot = func_slot;
+    uint8_t *phys = func_phys;
+    int16_t *slot = func_slot;
     int nparams = sigs[fi].nparams + (sigs[fi].rtype_struct > 0 ? 1 : 0);
 
     for (int v = 0; v < VREG_MAX; v++) {
-        first[v] = -1; last[v] = -1; phys[v] = -1; slot[v] = -1;
+        first[v] = -1; last[v] = -1; phys[v] = 0xff; slot[v] = -1;
         defcnt[v] = 0; isconst[v] = 1; cval[v] = 0;
         func_remat[v] = 0;
     }
@@ -3235,18 +3304,18 @@ static void allocate_func(int fi, int lo, int hi)
         for (r = nparams; r < NPHYS - NSCRATCH; r++)
             if (reg_end[r] == -1) break;
         if (r < NPHYS - NSCRATCH) {
-            phys[v] = r;
+            phys[v] = (uint8_t)r;
             reg_end[r] = last[v];
         } else {
-            phys[v] = -1;
+            phys[v] = 0xff;
             /* rvm has a fixed 32-slot frame and will reject slots >= 32 at
              * runtime; rcc sizes its frame from maxslot, so csc must NOT
              * reject large functions here (large files use csc -> rcc). */
-            slot[v] = nspill++;
+            slot[v] = (int16_t)nspill++;
         }
     }
     for (int v = 0; v < VREG_MAX; v++)
-        if (phys[v] == -1 && defcnt[v] == 1 && isconst[v] && v >= nparams) {
+        if (phys[v] == 0xff && defcnt[v] == 1 && isconst[v] && v >= nparams) {
             func_remat[v] = 1;
             func_cval[v] = cval[v];
         }
@@ -3264,12 +3333,12 @@ static void rewrite_one(int fi)
             int f[3], n = rir_uses(&ir[pc], f);
             for (int k = 0; k < n; k++) {
                 int v = rir_get(&ir[pc], f[k]);
-                if (v >= 0 && v < VREG_MAX && func_phys[v] == -1) extra++;
+                if (v >= 0 && v < VREG_MAX && func_phys[v] == 0xff) extra++;
             }
             int d = rir_dest_field(&ir[pc]);
             if (d >= 0) {
                 int v = rir_get(&ir[pc], d);
-                if (v >= 0 && v < VREG_MAX && func_phys[v] == -1) extra++;
+                if (v >= 0 && v < VREG_MAX && func_phys[v] == 0xff) extra++;
             }
         }
         out += 1 + extra;
@@ -3284,7 +3353,7 @@ static void rewrite_one(int fi)
         n = rir_uses(&q, f);
         for (int k = 0; k < n; k++) {
             int v = rir_get(&q, f[k]);
-            if (v >= 0 && v < VREG_MAX && func_phys[v] == -1) {
+            if (v >= 0 && v < VREG_MAX && func_phys[v] == 0xff) {
                 int sc = NPHYS - NSCRATCH + k;   /* 13 for first, 14 for second */
                 if (func_remat[v])
                     newir[out++] = (RIR){ R_CONST, func_cval[v], 0, 0, sc };
@@ -3299,7 +3368,7 @@ static void rewrite_one(int fi)
         df = -1;
         if (d >= 0) {
             int v = rir_get(&q, d);
-            if (v >= 0 && v < VREG_MAX && func_phys[v] == -1) {
+            if (v >= 0 && v < VREG_MAX && func_phys[v] == 0xff) {
                 if (!func_remat[v])
                     df = func_slot[v];
                 rir_put(&q, d, NPHYS - 1);       /* 15 */
@@ -3554,7 +3623,9 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
     dce();
     compact();
     regalloc_one(*fi);
-    f->entry_pc = out_nir;
+    if (out_nir > 0xffff)
+        die("function entry pc out of range");
+    f->entry_pc = (uint16_t)out_nir;
 
     for (int pc = 0; pc < nir; pc++) {
         RIR q = ir[pc];
