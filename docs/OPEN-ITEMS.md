@@ -577,6 +577,15 @@ RV32 的 `drivers/usb/rp2350rv`（1 KiB 环、泵只在 CPU 0）用同一机制�
   heartbeat/dd_stress/reboot_soak 全过，卡片
   `docs/acceptance/2026-12-16-pico2-0.9-gate-5c17467.md`。
 
+**2026-12-16 后续功能（`7f8df0c`）**：新增内核 binfmt 解释器分发：
+`#!` 脚本按首行解释器（可选单个参数）启动，`RIR8` magic 登记为 `/bin/rvm`；
+`/proc/execfmt` 增加 `binfmt` 段，嵌套最多 4 层，sh 不再有 RIR 特判。
+同步 tinyos-script main `b7cc843` 的 RIR8 工具链（含 `rvm image [args...]`）。
+QEMU rv32-rir `rvm-cover`、C3 `accept.py` 43/43 和直接执行带参验证通过；
+详见 `docs/acceptance/2026-12-16-rir8-binfmt-7f8df0c.md`。T0 全绿（pinned
+测试 PASS）；QEMU arm 还验证了 Thumb-2 `rcc` 原生 argv 参数；Thumb-1
+（RP2040 板）运行未复测。
+
 若 (a) 出现 `N > 0` 或 (b) 仍截断，先看 `/proc/usbboot` 的 `handed` 是否还在增长：
 增长说明泵在工作、问题在主机/端点；停住说明泵没被调度，回到 §5b 第 5 条的 PendSV 检查。
 

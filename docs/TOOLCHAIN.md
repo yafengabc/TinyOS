@@ -82,6 +82,12 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
 
 ## 移植注意
 
+> 2026-12-16：pinned 已同步到 `tinyos-script` main 的 RIR8（代码基线 `b7cc843`）：
+> 8 字节 RIR8 记录、`rvm [-r reps] [-s] [-q] image [args...]`，内核 binfmt
+> 把 `#!` 脚本和 `RIR8` magic 分别交给解释器（RIR8 → `/bin/rvm`）。
+> 本文件下面关于 RIR2 / 20 字节记录的说明是历史版本，最新规格以
+> `tinyos-script/docs/rir8.md` 为准。
+
 TinyOS 保存的是独立仓库的**固定副本**。用 PowerShell 复制时
 `Copy-Item` 会保留源文件的 mtime，而构建只会在源比目标新时重编，所以复制后
 要 touch：
