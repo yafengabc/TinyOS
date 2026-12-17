@@ -1916,10 +1916,13 @@ static void copy_struct_words(int dstbase, int srcbase, int nw)
 static void emit_struct_call(int fid, Node *args, int dstbase)
 {
     int argc = 0;
+    int av[16];
 
     for (Node *p = args; p; p = p->next) {
         int v, pt;
         if (argc >= sigs[fid].nparams)
+            die_node(p, "too many arguments");
+        if (argc >= 16)
             die_node(p, "too many arguments");
         pt = sigs[fid].ptype[argc];
         if (pt > 0) {
@@ -1933,11 +1936,15 @@ static void emit_struct_call(int fid, Node *args, int dstbase)
                 v = coerce_to(v, last_type, pt < 0 ? 1 : 0);
             }
         }
-        emit(R_ARG, argc++, v, 0, 0);
+        av[argc++] = v;
     }
     if (argc != sigs[fid].nparams)
         die_node(args, "wrong argument count");
-    emit(R_ARG, argc++, dstbase, 0, 0);
+    if (argc >= 16)
+        die_node(args, "too many arguments");
+    av[argc++] = dstbase;
+    for (int i = 0; i < argc; i++)
+        emit(R_ARG, i, av[i], 0, 0);
     emit(R_CALL, fid, new_temp(), argc, 0);
 }
 
@@ -2375,25 +2382,31 @@ static int gen_expr_into(Node *n, int dst)
         if (fid < 0) die_node(n, "unknown function");
         if (sigs[fid].rtype_struct > 0)
             die_node(n, "struct-returning call needs an assignment target");
-        for (Node *p = n->args; p; p = p->next) {
-            int v, to, pt;
-            if (argc >= sigs[fid].nparams) die_node(n, "too many arguments");
-            pt = sigs[fid].ptype[argc];
-            if (pt > 0) {
-                v = gen_struct_ref(p);
-            } else {
-                v = gen_value(p);
-                if (pt == -2) {
-                    if (last_type != 2)
-                        die_node(p, "string argument expected");
+        {
+            int av[16];
+            for (Node *p = n->args; p; p = p->next) {
+                int v, to, pt;
+                if (argc >= sigs[fid].nparams) die_node(n, "too many arguments");
+                if (argc >= 16) die_node(n, "too many arguments");
+                pt = sigs[fid].ptype[argc];
+                if (pt > 0) {
+                    v = gen_struct_ref(p);
                 } else {
-                    to = pt < 0 ? 1 : 0;
-                    if (to >= 0) v = coerce_to(v, last_type, to);
+                    v = gen_value(p);
+                    if (pt == -2) {
+                        if (last_type != 2)
+                            die_node(p, "string argument expected");
+                    } else {
+                        to = pt < 0 ? 1 : 0;
+                        if (to >= 0) v = coerce_to(v, last_type, to);
+                    }
                 }
+                av[argc++] = v;
             }
-            emit(R_ARG, argc++, v, 0, 0);
+            if (argc != sigs[fid].nparams) die_node(n, "wrong argument count");
+            for (int i = 0; i < argc; i++)
+                emit(R_ARG, i, av[i], 0, 0);
         }
-        if (argc != sigs[fid].nparams) die_node(n, "wrong argument count");
         emit(R_CALL, fid, dst, argc, 0);
         last_type = sigs[fid].rtype;
         return dst;
@@ -2862,15 +2875,22 @@ static void gen_stmt(Node *n)
     case N_FOR: {
         int save = vreg;
         int start, br = -1;
+        int hoist = -1;
         if (n->lhs) {
             int s2 = vreg;
             gen_stmt(n->lhs);
             vreg = s2;
         }
+        /* Hoist a loop-invariant integer comparison bound out of `for` loops
+         * too, not just `while` loops. */
+        if (n->cond && cond_has_int_imm(n->cond)) {
+            hoist = new_temp();
+            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+        }
         loop_push(-1);
         start = nir;
         if (n->cond)
-            br = gen_cond_false(n->cond);
+            br = gen_cond_false_pre(n->cond, hoist);
         gen_stmt(n->body);
         loop_set_cont(nir);
         if (n->rhs) {
@@ -3111,6 +3131,27 @@ static void copy_prop(void)
  * the instruction with NOP instead of removing it. */
 static int rir_pure(int op);
 
+/* Clear straight-line code after an unconditional transfer until the next
+ * possible branch target.  This removes unreachable default returns and the
+ * code after them without changing target indexes. */
+static void trim_unreachable(void)
+{
+    char target[IR_MAX];
+    int dead = 0;
+
+    mark_targets(target);
+    for (int i = 0; i < nir; i++) {
+        if (target[i])
+            dead = 0;
+        if (dead) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (ir[i].op == R_JMP || ir[i].op == R_RET || ir[i].op == R_HALT)
+            dead = 1;
+    }
+}
+
 static void peephole(void)
 {
     char target[IR_MAX];
@@ -3122,6 +3163,18 @@ static void peephole(void)
         int d = rir_dest_field(&ir[i]);
         int v, f[3], n;
 
+        if (ir[i].op == R_JMP && ir[i].a == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (ir[i].op == R_JZ && ir[i].b == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (branch_is_fused(ir[i].op) && ir[i].c == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
         if (d < 0) continue;
         if (!rir_pure(ir[i].op)) continue;   /* never drop stores/calls/prints */
         v = rir_get(&ir[i], d);
@@ -3219,6 +3272,591 @@ static void compact(void)
     }
     memcpy(ir, newir, (size_t)out * sizeof(RIR));
     nir = out;
+}
+
+/* Loop-invariant code motion for constant temporaries and immediate operands.
+ * Runs before compact(); the original constant becomes a NOP so branch target
+ * indices are remapped by compact() afterwards. */
+static int branch_target_field(int op)
+{
+    if (op == R_JMP) return 0;
+    if (op == R_JZ) return 1;
+    if (branch_is_fused(op)) return 2;
+    return -1;
+}
+
+static int insert_ir_before(int pos, RIR q)
+{
+    if (nir >= IR_MAX)
+        return 0;
+    for (int j = nir; j > pos; j--)
+        ir[j] = ir[j - 1];
+    nir++;
+    ir[pos] = q;
+    for (int j = 0; j < nir; j++) {
+        int tf = branch_target_field(ir[j].op), t;
+        if (tf < 0)
+            continue;
+        t = rir_get(&ir[j], tf);
+        if (t >= pos)
+            rir_put(&ir[j], tf, t + 1);
+    }
+    return 1;
+}
+
+static int loop_has_outside_entry(int start, int back)
+{
+    for (int j = 0; j < nir; j++) {
+        int tf = branch_target_field(ir[j].op), t;
+        if (tf < 0)
+            continue;
+        t = rir_get(&ir[j], tf);
+        if ((j < start || j > back) && t >= start && t <= back)
+            return 1;
+    }
+    return 0;
+}
+
+static int loop_writes_reg(int start, int back, int v)
+{
+    for (int j = start; j <= back; j++) {
+        int df = rir_dest_field(&ir[j]);
+        if (df >= 0 && rir_get(&ir[j], df) == v)
+            return 1;
+    }
+    return 0;
+}
+
+static int find_preheader_const(int start, int back, int val, int *reg_out)
+{
+    for (int j = start - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+        if (ir[j].a == val && !loop_writes_reg(start, back, ir[j].d)) {
+            *reg_out = ir[j].d;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* True when virtual register v may be read on some path starting at pc
+ * before it is overwritten.  Used by the loop strength-reduction pass to
+ * prove that an expression temporary is dead after its loop. */
+static int vreg_live_at(int pc, int v)
+{
+    uint8_t seen[IR_MAX];
+    uint16_t work[IR_MAX];
+    int sp = 0;
+
+    if (pc < 0 || pc >= nir)
+        return 0;
+    memset(seen, 0, sizeof seen);
+    seen[pc] = 1;
+    work[sp++] = (uint16_t)pc;
+    while (sp) {
+        int i = work[--sp];
+        int op = ir[i].op, f[3], n, df, t;
+
+        n = rir_uses(&ir[i], f);
+        for (int k = 0; k < n; k++)
+            if (rir_get(&ir[i], f[k]) == v)
+                return 1;
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0 && rir_get(&ir[i], df) == v)
+            continue;
+        if (op == R_RET || op == R_HALT)
+            continue;
+        if (op == R_JMP) {
+            t = ir[i].a;
+            if (t >= 0 && t < nir && !seen[t]) {
+                seen[t] = 1;
+                work[sp++] = (uint16_t)t;
+            }
+            continue;
+        }
+        if (op == R_JZ || branch_is_fused(op)) {
+            t = (op == R_JZ) ? ir[i].b : ir[i].c;
+            if (t >= 0 && t < nir && !seen[t]) {
+                seen[t] = 1;
+                work[sp++] = (uint16_t)t;
+            }
+        }
+        if (i + 1 < nir && !seen[i + 1]) {
+            seen[i + 1] = 1;
+            work[sp++] = (uint16_t)(i + 1);
+        }
+    }
+    return 0;
+}
+
+/* Loop induction strength reduction for straight-line canonical loops.
+ *
+ * For `for (i = 0; ...; i = i + 1)` bodies containing `(i * c) + inv`
+ * where inv is loop-invariant, maintain acc = i*c + inv across iterations:
+ * initialise acc = inv in the preheader, replace the expression result with
+ * acc, and add c to acc before the back-edge.  This removes the multiply and
+ * add from the loop.  Only simple branch-free bodies with a unique back-edge
+ * and a zero preheader initialiser are transformed. */
+static int max_ir_vreg(void)
+{
+    int maxv = -1;
+    for (int i = 0; i < nir; i++) {
+        int f[3], n = rir_uses(&ir[i], f), df;
+        for (int k = 0; k < n; k++) {
+            int v = rir_get(&ir[i], f[k]);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0) {
+            int v = rir_get(&ir[i], df);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+    }
+    return maxv;
+}
+
+static void strength_reduce_loops(void)
+{
+    int changed = 1;
+
+    while (changed) {
+        changed = 0;
+        for (int back = 0; back < nir && !changed; back++) {
+            int h, idx, bound, exit_pc, init_pc = -1, j, bad = 0;
+
+            if (ir[back].op != R_JMP)
+                continue;
+            h = ir[back].a;
+            if (h < 0 || h >= back || ir[h].op != R_JGE)
+                continue;
+            idx = ir[h].a;
+            bound = ir[h].b;
+            exit_pc = ir[h].c;
+            if (idx < 0 || idx >= VREG_MAX || back - 1 <= h)
+                continue;
+            if (ir[back - 1].op != R_INC ||
+                ir[back - 1].a != idx || ir[back - 1].d != idx)
+                continue;
+            if (loop_has_outside_entry(h, back))
+                continue;
+
+            /* Simple straight-line body: no inner branch or direct exit. */
+            for (j = h + 1; j < back - 1; j++) {
+                int op = ir[j].op;
+                if (op == R_JMP || op == R_JZ || op == R_RET ||
+                    op == R_HALT || branch_is_fused(op)) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+
+            /* Latest preheader initialiser for the index must be zero. */
+            {
+                for (j = h - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+                    if (ir[j].d == idx) {
+                        if (ir[j].a == 0)
+                            init_pc = j;
+                        break;
+                    }
+                }
+                if (init_pc < 0)
+                    continue;
+                /* No branch may enter after the initialiser except the
+                 * loop's own back-edge to the header. */
+                for (j = 0; j < nir; j++) {
+                    int tf = branch_target_field(ir[j].op), t;
+                    if (tf < 0)
+                        continue;
+                    t = rir_get(&ir[j], tf);
+                    if (t > init_pc && t <= h) {
+                        if (j == back && t == h)
+                            continue;
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (bad)
+                    continue;
+            }
+
+            /* Only the canonical tail R_INC may rewrite the index. */
+            for (j = h; j <= back; j++) {
+                int df = rir_dest_field(&ir[j]);
+                if (df >= 0 && rir_get(&ir[j], df) == idx && j != back - 1) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+
+            /* Find one `R_MULI idx,c -> t; R_ADD t,inv -> val` pair. */
+            {
+                int mul_pc = -1, add_pc = -1, val = -1;
+                int inv = -1, c = 0;
+
+                for (j = h + 1; j + 1 < back - 1 && !bad; j++) {
+                    int mt, mv, minv, val_uses = 0, ok = 1;
+                    if (ir[j].op != R_MULI || ir[j].a != idx)
+                        continue;
+                    if (ir[j + 1].op != R_ADD)
+                        continue;
+                    mt = ir[j].d;
+                    mv = ir[j + 1].d;
+                    if (mt < 0 || mt >= VREG_MAX || mv < 0 || mv >= VREG_MAX ||
+                        mt == mv)
+                        continue;
+                    if (ir[j + 1].a == mt)
+                        minv = ir[j + 1].b;
+                    else if (ir[j + 1].b == mt)
+                        minv = ir[j + 1].a;
+                    else
+                        continue;
+                    if (minv < 0 || minv >= VREG_MAX || minv == idx ||
+                        loop_writes_reg(h, back, minv))
+                        continue;
+                    if (ir[j].b == 0 || mv == bound)
+                        continue;
+                    for (int k = init_pc; k < h && ok; k++) {
+                        int df = rir_dest_field(&ir[k]);
+                        if (df >= 0 && rir_get(&ir[k], df) == minv)
+                            ok = 0;
+                    }
+                    if (!ok)
+                        continue;
+
+                    /* t must be read only by this ADD inside the loop and
+                     * dead after it. */
+                    for (int k = h + 1; k < back; k++) {
+                        int f[3], n = rir_uses(&ir[k], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mt && k != j + 1)
+                                ok = 0;
+                    }
+                    if (!ok || vreg_live_at(exit_pc, mt))
+                        continue;
+
+                    /* val must not be read before the ADD (including the
+                     * header) and must be rewritten after it. */
+                    for (int k = h; k <= j + 1; k++) {
+                        int f[3], n = rir_uses(&ir[k], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mv)
+                                ok = 0;
+                    }
+                    for (int k = j + 2; k < back && ok; k++) {
+                        int f[3], n = rir_uses(&ir[k], f), df;
+                        df = rir_dest_field(&ir[k]);
+                        if (df >= 0 && rir_get(&ir[k], df) == mv)
+                            ok = 0;
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mv)
+                                val_uses++;
+                    }
+                    if (!ok || val_uses == 0 || vreg_live_at(exit_pc, mv))
+                        continue;
+                    mul_pc = j;
+                    add_pc = j + 1;
+                    val = mv;
+                    inv = minv;
+                    c = ir[j].b;
+                    break;
+                }
+                if (mul_pc < 0)
+                    continue;
+
+                if (nir + 2 > IR_MAX)
+                    continue;
+                {
+                    int acc = max_ir_vreg() + 1;
+                    if (acc >= VREG_MAX)
+                        continue;
+
+                    for (j = add_pc + 1; j < back; j++) {
+                        int f[3], n = rir_uses(&ir[j], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[j], f[q]) == val)
+                                rir_put(&ir[j], f[q], acc);
+                    }
+                    ir[mul_pc].op = R_NOP;
+                    ir[add_pc].op = R_NOP;
+                    /* Keep R_INC immediately before the back-edge JMP so
+                     * rcc's canonical loop-tail recognition still applies. */
+                    if (!insert_ir_before(back - 1,
+                            (RIR){ R_ADDI, acc, c, 0, acc }))
+                        die("RIR overflow in strength reduction");
+                    /* Insert before the preheader constant run so rcc's
+                     * preheader-constant recognition still sees it. */
+                    if (!insert_ir_before(init_pc,
+                            (RIR){ R_MOV, inv, 0, 0, acc }))
+                        die("RIR overflow in strength reduction");
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* 2x unroll branch-free canonical loops whose bound is a positive even
+ * constant.  Pairs of iterations stay in range because the index increments
+ * by exactly one and the loop always starts at zero. */
+static void unroll_loops(void)
+{
+    int changed = 1;
+
+    while (changed) {
+        changed = 0;
+        for (int back = 0; back < nir; back++) {
+            int h, idx, bound, exit, body_count, init_pc = -1;
+            int bound_val = 0, bad = 0, j;
+
+            if (ir[back].op != R_JMP)
+                continue;
+            h = ir[back].a;
+            if (h < 0 || h >= back || ir[h].op != R_JGE)
+                continue;
+            idx = ir[h].a;
+            bound = ir[h].b;
+            exit = ir[h].c;
+            if (exit != back + 1 || back - 1 <= h)
+                continue;
+            if (ir[back - 1].op != R_INC ||
+                ir[back - 1].a != idx || ir[back - 1].d != idx)
+                continue;
+            if (loop_has_outside_entry(h, back))
+                continue;
+            body_count = back - h - 2;
+            if (body_count <= 0)
+                continue;
+            for (j = h + 1; j < back - 1; j++) {
+                int op = ir[j].op;
+                if (op == R_RET || op == R_HALT) {
+                    bad = 1;
+                    break;
+                }
+                if (op == R_JMP || op == R_JZ || branch_is_fused(op)) {
+                    int tf = branch_target_field(op);
+                    int t = rir_get(&ir[j], tf);
+                    if (t < h + 1 || t > back - 1) {
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (op == R_INC && ir[j].a == idx && ir[j].d == idx) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+            for (j = h; j <= back; j++) {
+                int df = rir_dest_field(&ir[j]);
+                if (df < 0)
+                    continue;
+                {
+                    int v = rir_get(&ir[j], df);
+                    if (v == bound) {
+                        bad = 1;
+                        break;
+                    }
+                    if (v == idx && j != back - 1) {
+                        bad = 1;
+                        break;
+                    }
+                }
+            }
+            if (bad)
+                continue;
+            {
+                int found_idx = 0, found_bound = 0;
+                for (j = h - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+                    int v = ir[j].a, dst = ir[j].d;
+                    if (dst == idx) {
+                        if (v == 0) {
+                            found_idx = 1;
+                            init_pc = j;
+                        } else {
+                            bad = 1;
+                        }
+                    } else if (dst == bound && !found_bound) {
+                        found_bound = 1;
+                        bound_val = v;
+                    }
+                }
+                if (bad || !found_idx || !found_bound ||
+                    bound_val < 2 || (bound_val & 1))
+                    continue;
+            }
+            for (j = 0; j < nir; j++) {
+                int tf = branch_target_field(ir[j].op), t;
+                if (tf < 0)
+                    continue;
+                t = rir_get(&ir[j], tf);
+                if (t > init_pc && t <= h) {
+                    if (j == back && t == h)
+                        continue;
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+            {
+                int factor = 2, k;
+                if ((bound_val & 3) == 0 && body_count <= 12)
+                    factor = 4;
+                if (nir + (factor - 1) * (body_count + 1) > IR_MAX)
+                    continue;
+                {
+                    int pos = back;
+                    for (k = 1; k < factor; k++) {
+                        int copy_start = pos;
+                        for (j = 0; j < body_count; j++) {
+                            RIR q = ir[h + 1 + j];
+                            if (!insert_ir_before(pos, q))
+                                die("RIR overflow in loop unroll");
+                            pos++;
+                        }
+                        if (!insert_ir_before(pos, ir[back - 1]))
+                            die("RIR overflow in loop unroll");
+                        pos++;
+                        for (j = 0; j < body_count; j++) {
+                            RIR *q = &ir[copy_start + j];
+                            int tf = branch_target_field(q->op), t;
+                            if (tf < 0)
+                                continue;
+                            t = rir_get(q, tf);
+                            if (t >= h + 1 && t <= back - 1)
+                                rir_put(q, tf, t + (copy_start - (h + 1)));
+                        }
+                    }
+                }
+            }
+            changed = 1;
+            break;
+        }
+    }
+}
+
+static void hoist_loop_consts(void)
+{
+    int maxv = -1, nextv, changed = 1;
+
+    for (int i = 0; i < nir; i++) {
+        int f[3], n = rir_uses(&ir[i], f), df;
+        for (int k = 0; k < n; k++) {
+            int v = rir_get(&ir[i], f[k]);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0) {
+            int v = rir_get(&ir[i], df);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+    }
+    nextv = maxv + 1;
+
+    while (changed) {
+        changed = 0;
+        for (int pc = 0; pc < nir; pc++) {
+            int op = ir[pc].op;
+            int start = -1, back = -1, best = 0x7fffffff;
+            int val = -1, field = -1, newop = -1;
+
+            if (op == R_CONST) {
+                /* handled below */
+            } else {
+                switch (op) {
+                case R_ADDI:
+                    if (ir[pc].b >= -2048 && ir[pc].b <= 2047)
+                        continue;
+                    val = ir[pc].b; field = 1; newop = R_ADD; break;
+                case R_SUBI:
+                    if (ir[pc].b >= -2047 && ir[pc].b <= 2048)
+                        continue;
+                    val = ir[pc].b; field = 1; newop = R_SUB; break;
+                case R_MULI:
+                    val = ir[pc].b; field = 1; newop = R_MUL; break;
+                case R_JLT_I: val = ir[pc].b; field = 1; newop = R_JLT; break;
+                case R_JGE_I: val = ir[pc].b; field = 1; newop = R_JGE; break;
+                case R_JGT_I: val = ir[pc].b; field = 1; newop = R_JGT; break;
+                case R_JLE_I: val = ir[pc].b; field = 1; newop = R_JLE; break;
+                case R_JEQ_I: val = ir[pc].b; field = 1; newop = R_JEQ; break;
+                case R_JNE_I: val = ir[pc].b; field = 1; newop = R_JNE; break;
+                case R_STOREA_I:
+                    if (ir[pc].c == 0)
+                        continue;
+                    val = ir[pc].c; field = 2; newop = R_STOREA; break;
+                default:
+                    continue;
+                }
+            }
+            for (int j = 0; j < nir; j++) {
+                int t;
+                if (ir[j].op != R_JMP)
+                    continue;
+                t = ir[j].a;
+                if (t < 0 || t > j || t > pc || pc > j)
+                    continue;
+                if (j - t < best) {
+                    best = j - t;
+                    start = t;
+                    back = j;
+                }
+            }
+            if (start < 0 || loop_has_outside_entry(start, back))
+                continue;
+
+            if (op == R_CONST) {
+                int df = rir_dest_field(&ir[pc]), v, defs = 0, bad_use = 0;
+                if (df < 0)
+                    continue;
+                v = rir_get(&ir[pc], df);
+                if (v < 0 || v >= VREG_MAX)
+                    continue;
+                for (int j = start; j <= back && !bad_use; j++) {
+                    int f[3], n = rir_uses(&ir[j], f), dfj;
+                    for (int k = 0; k < n; k++) {
+                        if (rir_get(&ir[j], f[k]) == v && j < pc) {
+                            bad_use = 1;
+                            break;
+                        }
+                    }
+                    dfj = rir_dest_field(&ir[j]);
+                    if (dfj >= 0 && rir_get(&ir[j], dfj) == v)
+                        defs++;
+                }
+                if (bad_use || defs != 1)
+                    continue;
+                if (!insert_ir_before(start, ir[pc]))
+                    continue;
+                ir[pc + 1].op = R_NOP;
+                changed = 1;
+                break;
+            }
+            {
+                int temp = -1;
+                if (!find_preheader_const(start, back, val, &temp)) {
+                    if (nextv >= VREG_MAX)
+                        continue;
+                    temp = nextv++;
+                    if (!insert_ir_before(start, (RIR){ R_CONST, val, 0, 0, temp }))
+                        continue;
+                    pc++;
+                }
+                ir[pc].op = newop;
+                rir_put(&ir[pc], field, temp);
+                changed = 1;
+                break;
+            }
+        }
+    }
 }
 
 static void allocate_func(int fi, int lo, int hi)
@@ -3619,8 +4257,12 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
         emit(R_RET, z, 0, 0, 0);
     }
     copy_prop();
+    trim_unreachable();
     peephole();
     dce();
+    strength_reduce_loops();
+    hoist_loop_consts();
+    unroll_loops();
     compact();
     regalloc_one(*fi);
     if (out_nir > 0xffff)

@@ -84,6 +84,8 @@ static int text_len;
 static int out_len;
 static const char *out_path;
 static int emit_pass;
+static int rcc_repass;      /* RV32 branch-relaxation layout pass */
+static int emit_pc;         /* current IR pc during emit_insn */
 static int out_fd;
 
 static int nir;
@@ -98,7 +100,25 @@ static int dsize_img;
 #define RCC_ARG_MAX  16
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
-static int label_off[LABEL_MAX];
+/* Offsets are packed into 24 bits so 16,384 labels cost 48 KiB instead of
+ * 64 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
+#define LABEL_OFF_NONE 0xFFFFFFu
+static uint8_t label_off[LABEL_MAX * 3];
+static int label_off_get(int l)
+{
+    const uint8_t *p = label_off + (unsigned)l * 3;
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16);
+    return v == LABEL_OFF_NONE ? -1 : (int)v;
+}
+static void label_off_set(int l, int v)
+{
+    uint8_t *p = label_off + (unsigned)l * 3;
+    uint32_t u = v < 0 ? LABEL_OFF_NONE : (uint32_t)v;
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+    p[2] = (uint8_t)(u >> 16);
+}
 /* Per-label pass-2 flags used to be a byte each; bit-packing cuts 16 KiB to
  * 2 KiB on the board.  Labels are always < LABEL_MAX. */
 #define LABEL_BITSET_BYTES ((LABEL_MAX + 7) / 8)
@@ -111,6 +131,15 @@ static int label_total;
 static int label_base;
 static label_ref_t pc_label[PC_MAX];
 static label_ref_t func_label[FUNC_MAX];
+#if defined(__riscv) || defined(__arm__)
+#define PC_LABEL_SHORT_BIT 0x4000u
+#define PC_LABEL_INDEX_MASK 0x3fffu
+#else
+#define PC_LABEL_SHORT_BIT 0x40000000u
+#define PC_LABEL_INDEX_MASK 0x3fffffffu
+#endif
+#define PC_LABEL_GET(pc) ((int)((unsigned)pc_label[(pc)] & PC_LABEL_INDEX_MASK))
+#define PC_LABEL_IS_SHORT(pc) (((unsigned)pc_label[(pc)] & PC_LABEL_SHORT_BIT) != 0)
 
 static void die(const char *s)
 {
@@ -200,6 +229,51 @@ static int ir_c(int pc) { rir_fetch(pc); return rir_cv; }
 static int ir_d(int pc) { rir_fetch(pc); return rir_dv; }
 static int ir_op(int pc) { rir_fetch(pc); return rir_opv; }
 
+/* Register argument passing is an internal rcc calling convention.  It is
+ * enabled only when every R_ARG belongs to a contiguous ARG* group followed
+ * directly by CALL or NATIVEC, as csc emits; hand-written/non-canonical
+ * images keep the shared data_argbuf convention instead. */
+static int rcc_reg_args;
+static int rcc_main_argc;
+
+static int scan_reg_arg_groups(void)
+{
+    int pc;
+    for (pc = 0; pc < nir; pc++) {
+        int op = ir_op(pc), j;
+        if (op != R_ARG)
+            continue;
+        j = pc + 1;
+        while (j < nir && ir_op(j) == R_ARG)
+            j++;
+        if (j >= nir)
+            return 0;
+        op = ir_op(j);
+        if (op != R_CALL && op != R_NATIVEC)
+            return 0;
+    }
+    return 1;
+}
+
+/* True when the ARG group containing pc ends in a function CALL and all its
+ * argument indices fit the backend's argument registers. */
+static int arg_group_uses_regs(int pc, int nregs)
+{
+    int lo = pc, j;
+    if (!rcc_reg_args)
+        return 0;
+    while (lo > 0 && ir_op(lo - 1) == R_ARG)
+        lo--;
+    j = lo;
+    while (j < nir && ir_op(j) == R_ARG) {
+        int a = ir_a(j);
+        if (a < 0 || a >= nregs)
+            return 0;
+        j++;
+    }
+    return j < nir && ir_op(j) == R_CALL;
+}
+
 static void e32(uint32_t v)
 {
     uint8_t b[4];
@@ -229,10 +303,10 @@ static int alloc_label(void)
     int l = label_next++;
     if (l >= LABEL_MAX)
         die("too many labels");
-    if (emit_pass == 2 && l >= label_total)
+    if ((emit_pass == 2 || rcc_repass) && l >= label_total)
         die("label order mismatch");
     if (l >= label_total) {
-        label_off[l] = -1;
+        label_off_set(l, -1);
         label_total = l + 1;
     }
     return l;
@@ -245,8 +319,8 @@ static int new_label(void)
 
 static void bind_label(int l)
 {
-    label_off[l] = text_len;
-    if (emit_pass == 2)
+    label_off_set(l, text_len);
+    if (emit_pass == 2 || rcc_repass)
         LABEL_SET(label_seen, l);
 }
 
@@ -261,6 +335,49 @@ static func_pc_t func_end[FUNC_MAX];
 static uint16_t func_order[FUNC_MAX];
 static uint16_t max_argc[FUNC_MAX];
 static int main_fid = -1;
+
+/* Opcodes whose native expansion may call a runtime helper or another
+ * function and therefore clobber the link register.  The list is
+ * conservative across backends (Thumb-1 divides call helpers, RV32 divides
+ * inline). */
+static int ir_clobbers_lr(int op)
+{
+    switch (op) {
+    case R_CALL:
+    case R_NATIVE: case R_NATIVER: case R_NATIVEC:
+    case R_PRINT: case R_PRINTV: case R_PRINTSTR:
+    case R_PRINTFIX: case R_PRINTFIXV: case R_PRINTFIXN:
+    case R_BOUNDS:
+    case R_LOADA: case R_STOREA: case R_STOREA_I:
+    case R_LOADB: case R_STOREB:
+    case R_STRLEN: case R_STRCMP: case R_STRCPY: case R_STRCAT:
+    case R_ATOI: case R_FMUL: case R_FDIV:
+    case R_DIV: case R_MOD:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int func_clobbers_lr(int fid)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++)
+        if (ir_clobbers_lr(ir_op(pc)))
+            return 1;
+    return 0;
+}
+
+static int func_has_spills(int fid)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc);
+        if (op == R_LOADL || op == R_STOREL)
+            return 1;
+    }
+    return 0;
+}
 
 /* Which runtime helpers the image actually uses.  Emitting all of them costs
  * about 2.5 KiB of text that a small program never calls; the backend binds
@@ -498,9 +615,33 @@ static uint16_t func_used_mask(int fid)
     if (n > 16) n = 16;
     for (i = 0; i < n; i++)
         mask |= (uint16_t)(1u << i);
-    if (fid == main_fid)
+    if (fid == main_fid && rcc_main_argc)
         mask |= 1u;             /* prologue initializes RIR0 from argc */
     return mask;
+}
+
+/* The prologue loads data_rir_argc into RIR0 only for main.  If main's first
+ * instruction writes RIR0 without reading it, the entry value is dead. */
+static int main_entry_argc_live(void)
+{
+    int pc, op, vals[4], f[3], n, i, d;
+
+    if (main_fid < 0 || func_start[main_fid] >= func_end[main_fid])
+        return 1;
+    pc = func_start[main_fid];
+    op = ir_op(pc);
+    vals[0] = ir_a(pc);
+    vals[1] = ir_b(pc);
+    vals[2] = ir_c(pc);
+    vals[3] = ir_d(pc);
+    n = ir_used_fields(op, f);
+    for (i = 0; i < n; i++)
+        if (vals[f[i]] == 0)
+            return 1;
+    d = ir_dest_field(op);
+    if (d >= 0 && vals[d] == 0)
+        return 0;
+    return 1;
 }
 
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
@@ -684,6 +825,8 @@ static void generate(void)
     data_statbuf = new_label();
     data_rir_argc = new_label();
     analyze();
+    rcc_reg_args = scan_reg_arg_groups();
+    rcc_main_argc = main_entry_argc_live();
     scan_needs();
     if (needs.argv) {
         if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)
@@ -696,7 +839,17 @@ static void generate(void)
     label_base = label_next;
 
     emit_pass = 1;
+    rcc_repass = 0;
     rcc_arch_emit_body();
+#if defined(__riscv) || defined(RCC_ARCH_RV32)
+    rcc_arch_relax_branches();
+    rcc_repass = 1;
+    label_next = label_base;
+    memset(label_seen, 0, sizeof label_seen);
+    memset(label_used, 0, sizeof label_used);
+    rcc_arch_emit_body();
+    rcc_repass = 0;
+#endif
     text_final = text_len;
 
     {
@@ -713,12 +866,12 @@ static void generate(void)
     pwm_off = argbuf_off + 64;
     bss = pwm_off + 12 + 8 + 4;
 
-    label_off[data_arena] = data_va;
-    label_off[data_g] = data_va + arena_bytes;
-    label_off[data_argbuf] = data_va + arena_bytes + argbuf_off;
-    label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
-    label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
-    label_off[data_rir_argc] = data_va + arena_bytes + pwm_off + 20;
+    label_off_set(data_arena, data_va);
+    label_off_set(data_g, data_va + arena_bytes);
+    label_off_set(data_argbuf, data_va + arena_bytes + argbuf_off);
+    label_off_set(data_pwmreq, data_va + arena_bytes + pwm_off);
+    label_off_set(data_statbuf, data_va + arena_bytes + pwm_off + 12);
+    label_off_set(data_rir_argc, data_va + arena_bytes + pwm_off + 20);
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;

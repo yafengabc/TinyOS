@@ -21,7 +21,7 @@
 #define ARM_LR       14
 #define ARM_PC       15
 
-#define VREG_IN_REG 7          /* RIR 0..6 -> r4..r10                  */
+#define VREG_IN_REG 8          /* RIR 0..6 -> r4..r10, 7 -> r12        */
 #define SLOT_BYTES 40          /* 9 slots (RIR 7..15) + alignment      */
 
 /* ---- instruction encoders ------------------------------------------- */
@@ -258,14 +258,20 @@ static void e_smull(int lo, int hi, int rn, int rm)
          (uint16_t)(((lo & 0xF) << 12) | ((hi & 0xF) << 8) | (rm & 0xF)));
 }
 
+static void e_umull(int lo, int hi, int rn, int rm)
+{
+    e32h((uint16_t)(0xFBA0 | (rn & 0xF)),
+         (uint16_t)(((lo & 0xF) << 12) | ((hi & 0xF) << 8) | (rm & 0xF)));
+}
+
 static void e_bic_imm(int rd, int rn, int imm)
 {
     e32h((uint16_t)(0xF020 | (((imm >> 11) & 1) << 10) | (rn & 0xF)),
          (uint16_t)((((imm >> 8) & 7) << 12) | ((rd & 0xF) << 8) | (imm & 0xFF)));
 }
 
-static void e_push(void)  { e32h(0xE92D, 0x4FF0); }   /* {r4-r11, lr} */
-static void e_pop(void)   { e32h(0xE8BD, 0x8FF0); }   /* {r4-r11, pc} */
+static void e_push(void)  { e32h(0xE92D, 0x5FF0); }   /* {r4-r12, lr} */
+static void e_pop(void)   { e32h(0xE8BD, 0x9FF0); }   /* {r4-r12, pc} */
 
 /* Prologue/epilogue subset: RIR 0..6 map to r4..r10.  Push/pop still take
  * one instruction; only the transferred register list shrinks.  A subset
@@ -273,8 +279,10 @@ static void e_pop(void)   { e32h(0xE8BD, 0x8FF0); }   /* {r4-r11, pc} */
 static void e_push_mask(int save)
 {
     uint16_t regs = (uint16_t)((save & 0x7f) << 4);
-    if (regs & 0x700)
-        e32h(0xE92D, (uint16_t)(0x4000 | regs));   /* lr + r4..r10 subset */
+    if (save & 0x80)
+        regs |= (uint16_t)(1u << 12);              /* RIR7 -> r12 */
+    if (regs & 0x1700)
+        e32h(0xE92D, (uint16_t)(0x4000 | regs));   /* lr + r4..r12 subset */
     else
         e16((uint16_t)(0xB500 | regs));            /* 16-bit push {r4..r7, lr} */
 }
@@ -282,8 +290,10 @@ static void e_push_mask(int save)
 static void e_pop_mask(int save)
 {
     uint16_t regs = (uint16_t)((save & 0x7f) << 4);
-    if (regs & 0x700)
-        e32h(0xE8BD, (uint16_t)(0x8000 | regs));   /* pc + r4..r10 subset */
+    if (save & 0x80)
+        regs |= (uint16_t)(1u << 12);              /* RIR7 -> r12 */
+    if (regs & 0x1700)
+        e32h(0xE8BD, (uint16_t)(0x8000 | regs));   /* pc + r4..r12 subset */
     else
         e16((uint16_t)(0xBD00 | regs));            /* 16-bit pop {r4..r7, pc} */
 }
@@ -294,7 +304,7 @@ static void e_b_self(void) { e16(0xE7FE); }
 /* Branch offset: label_off is a link-time address, PC reads as insn+4. */
 static int32_t br_off(int label)
 {
-    return (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    return (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
 }
 
 static void e_b(int label)
@@ -331,12 +341,12 @@ static void e_bcond(int cond, int label)
 static void e_la(int rd, int label)
 {
     uint32_t here = (uint32_t)(text_len + 4);
-    int32_t delta = (int32_t)label_off[label] - (int32_t)here;
+    int32_t delta = (int32_t)label_off_get(label) - (int32_t)here;
     e32h(0xF000, 0xF800);            /* bl .+4  -> lr = here */
     e_bic_imm(rd, ARM_LR, 1);
-    e_movw(ARM_TMP, (uint32_t)delta);
-    e_movt(ARM_TMP, (uint32_t)delta);
-    e_add_reg(rd, rd, ARM_TMP);
+    e_movw(ARM_LR, (uint32_t)delta);
+    e_movt(ARM_LR, (uint32_t)delta);
+    e_add_reg(rd, rd, ARM_LR);
 }
 
 static int pc_label_for(int pc)
@@ -345,7 +355,7 @@ static int pc_label_for(int pc)
     if (pc < 0 || pc >= PC_MAX)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
-        int lbl = (int)pc_label[pc];
+        int lbl = PC_LABEL_GET(pc);
         if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
             LABEL_SET(label_seen, lbl);
@@ -378,11 +388,18 @@ static int vreg_ok(int v)
     return v;
 }
 
+static int vreg_phys(int v)
+{
+    if (v >= 0 && v < 7)
+        return 4 + v;
+    return 12;                       /* RIR7 -> r12, still callee-saved */
+}
+
 static void ld_vreg(int tmp, int v)
 {
     vreg_ok(v);
     if (v < VREG_IN_REG)
-        e_mov_w(tmp, 4 + v);
+        e_mov_w(tmp, vreg_phys(v));
     else
         e_ldr_imm(tmp, ARM_SP, 4 * (v - VREG_IN_REG));
 }
@@ -391,9 +408,97 @@ static void st_vreg(int v, int src)
 {
     vreg_ok(v);
     if (v < VREG_IN_REG)
-        e_mov_w(4 + v, src);
+        e_mov_w(vreg_phys(v), src);
     else
         e_str_imm(src, ARM_SP, 4 * (v - VREG_IN_REG));
+}
+
+/* RIR 0..6 live in r4..r10 and can be used directly as instruction
+ * operands.  Anything above 6 is still a frame slot and must be loaded into
+ * a low scratch register first.  r11 is reserved as the fixed data_g base. */
+static int t2_reg(int v, int tmp)
+{
+    if (v >= 0 && v < VREG_IN_REG)
+        return vreg_phys(v);
+    ld_vreg(tmp, v);
+    return tmp;
+}
+
+static int t2_dst_reg(int d, int tmp)
+{
+    return (d >= 0 && d < VREG_IN_REG) ? vreg_phys(d) : tmp;
+}
+
+static void t2_store_dst(int d, int reg)
+{
+    if (d >= 0 && d < VREG_IN_REG) {
+        int p = vreg_phys(d);
+        if (reg != p)
+            e_mov_w(p, reg);
+    } else {
+        st_vreg(d, reg);
+    }
+}
+
+/* Thumb-2 CMP (immediate) for an 8-bit unsigned constant, else materialise in
+ * r1 (callers keep r1 free for that fallback). */
+static void t2_cmp_imm(int rn, int imm)
+{
+    if (imm >= 0 && imm <= 255) {
+        e32h((uint16_t)(0xF1B0 | (rn & 0xF)),
+             (uint16_t)(0x0F00 | (imm & 0xFF)));
+    } else {
+        e_li(ARM_SCRATCH1, (uint32_t)imm);
+        e_cmp(rn, ARM_SCRATCH1);
+    }
+}
+
+static void t2_li(int rd, uint32_t v)
+{
+    if (rd >= 0 && rd < 8 && v <= 255u)
+        e_movs_imm8(rd, (int)v);
+    else
+        e_li(rd, v);
+}
+
+/* Address of a fixed data label, relative to the r11 data_g base when it
+ * fits an immediate, otherwise the old PC-relative sequence. */
+static void t2_la_data(int rd, int label)
+{
+    int g_bytes, argbuf_off, rel = 0, known = 1;
+
+    if (label == data_g) {
+        rel = 0;
+    } else if (label == data_arena) {
+        rel = -((dsize + 3) & ~3);
+    } else if (label == data_argbuf || label == data_pwmreq ||
+               label == data_statbuf || label == data_rir_argc) {
+        g_bytes = gsize * 4;
+        if (g_bytes <= 0)
+            g_bytes = 4;
+        argbuf_off = (g_bytes + 3) & ~3;
+        if (label == data_argbuf) rel = argbuf_off;
+        else if (label == data_pwmreq) rel = argbuf_off + 64;
+        else if (label == data_statbuf) rel = argbuf_off + 76;
+        else rel = argbuf_off + 84;
+    } else {
+        known = 0;
+    }
+    if (!known) {
+        e_la(rd, label);
+        return;
+    }
+    if (rd == 11 && rel == 0)
+        return;
+    if (rel >= -4095 && rel <= 4095) {
+        if (rel >= 0)
+            e_add_imm(rd, 11, rel);
+        else
+            e_sub_imm(rd, 11, -rel);
+    } else {
+        e_li(rd, (uint32_t)rel);
+        e_add_reg(rd, 11, rd);
+    }
 }
 
 /* ---- labels and per-function emission ------------------------------- */
@@ -425,20 +530,25 @@ static int func_label_for(int fid)
 static void emit_prologue(int fid, int argc, int frame, uint16_t save)
 {
     int i;
-    bind_label(func_label_for(fid));
-    e_push_mask(save & 0x7f);
-    e_sub_imm(ARM_SP, ARM_SP, frame);
-    if (fid == main_fid) {
-        e_la(ARM_SCRATCH0, data_rir_argc);
+    e_push_mask(save);
+    if (frame)
+        e_sub_imm(ARM_SP, ARM_SP, frame);
+    if (fid == main_fid && rcc_main_argc) {
+        t2_la_data(ARM_SCRATCH0, data_rir_argc);
         e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 0);
         st_vreg(0, ARM_SCRATCH1);
     }
     if (argc > 0) {
         int n = argc > 9 ? 9 : argc;
-        e_la(ARM_SCRATCH0, data_argbuf);
-        for (i = 0; i < n; i++) {
-            e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
-            st_vreg(i, ARM_SCRATCH1);
+        if (rcc_reg_args && n <= 4) {
+            for (i = 0; i < n; i++)
+                st_vreg(i, i);          /* r0..r3 -> RIR 0..3 */
+        } else {
+            e_la(ARM_SCRATCH0, data_argbuf);
+            for (i = 0; i < n; i++) {
+                e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
+                st_vreg(i, ARM_SCRATCH1);
+            }
         }
     }
 }
@@ -446,8 +556,9 @@ static void emit_prologue(int fid, int argc, int frame, uint16_t save)
 static void emit_epilogue(int fid, int frame, uint16_t save)
 {
     bind_label(func_epi[fid]);
-    e_add_imm(ARM_SP, ARM_SP, frame);
-    e_pop_mask(save & 0x7f);
+    if (frame)
+        e_add_imm(ARM_SP, ARM_SP, frame);
+    e_pop_mask(save);
 }
 
 /* ---- instruction selection ------------------------------------------ */
@@ -469,10 +580,10 @@ static int inv_cond(int c)
 static void emit_setcc(int cond, int tmp, int ra, int rb)
 {
     int done = new_label();
-    e_li(tmp, 0);
+    t2_li(tmp, 0);
     e_cmp(ra, rb);
     e_bcond(inv_cond(cond), done);
-    e_li(tmp, 1);
+    t2_li(tmp, 1);
     bind_label(done);
 }
 
@@ -605,89 +716,408 @@ static void emit_native_argbuf(int id, int dst)
         st_vreg(dst, 0);
 }
 
+static int t2_index_bounded(int fid, int pc, int idx, int lim)
+{
+    int h, j;
+
+    if (lim <= 0)
+        return 0;
+    for (h = func_start[fid]; h < pc; h++) {
+        int exit, bound, bad = 0, pre = h;
+        int found_init = 0, found_bound = 0;
+        if (ir_op(h) != R_JGE || ir_a(h) != idx)
+            continue;
+        exit = ir_c(h);
+        if (exit <= pc || exit >= func_end[fid] || exit - 2 <= h)
+            continue;
+        if (ir_op(exit - 1) != R_JMP || ir_a(exit - 1) != h)
+            continue;
+        if (ir_op(exit - 2) != R_INC ||
+            ir_a(exit - 2) != idx || ir_d(exit - 2) != idx)
+            continue;
+        bound = ir_b(h);
+        if (idx == bound)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            int v = ir_a(j), dst = ir_d(j);
+            if (dst == idx) {
+                if (v == 0)
+                    found_init = 1;
+                else
+                    bad = 1;
+            } else if (dst == bound) {
+                if (found_bound || v != lim)
+                    bad = 1;
+                else
+                    found_bound = 1;
+            }
+            pre = j;
+        }
+        if (bad || !found_init || !found_bound)
+            continue;
+        /* No branch may enter the bound/header except the loop's own back
+         * edge, nor enter the loop body from outside its range. */
+        for (j = func_start[fid]; j < func_end[fid]; j++) {
+            int op = ir_op(j), target = -1;
+            if (op == R_JMP) target = ir_a(j);
+            else if (op == R_JZ) target = ir_b(j);
+            else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
+            if (target > pre && target < h) {
+                bad = 1;
+                break;
+            }
+            if (target == h && j != exit - 1) {
+                bad = 1;
+                break;
+            }
+            if ((j < h || j >= exit) && target > h && target < exit) {
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
+            continue;
+        /* The induction variable and bound must not be rewritten in body. */
+        for (j = h + 1; j < exit - 2; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound)
+                    bad = 1;
+                else if (v == idx &&
+                         !(op == R_INC && ir_a(j) == idx && ir_d(j) == idx))
+                    bad = 1;
+                if (bad)
+                    break;
+            }
+        }
+        if (!bad)
+            return 1;
+    }
+    return 0;
+}
+
+static int t2_pc_has_branch_target(int fid, int pc)
+{
+    int i;
+    for (i = func_start[fid]; i < func_end[fid]; i++) {
+        int op = ir_op(i);
+        if (op == R_JMP) {
+            if (ir_a(i) == pc) return 1;
+        } else if (op == R_JZ) {
+            if (ir_b(i) == pc) return 1;
+        } else if (op >= R_JLT && op <= R_JNE_I) {
+            if (ir_c(i) == pc) return 1;
+        }
+    }
+    return 0;
+}
+
+static int t2_loop_const_value(int fid, int pc, int reg, int *val_out)
+{
+    int back, j;
+
+    for (back = func_start[fid]; back < func_end[fid]; back++) {
+        int h, written = 0, bad = 0;
+        if (ir_op(back) != R_JMP)
+            continue;
+        h = ir_a(back);
+        if (h < func_start[fid] || h > pc || pc > back)
+            continue;
+        for (j = h; j <= back; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0 && vals[df] == reg) {
+                written = 1;
+                break;
+            }
+        }
+        if (written)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            if (ir_d(j) != reg)
+                continue;
+            if (ir_a(j) == 0)
+                return 0;
+            for (int k = func_start[fid]; k < func_end[fid]; k++) {
+                int op = ir_op(k), target = -1;
+                if (op == R_JMP) target = ir_a(k);
+                else if (op == R_JZ) target = ir_b(k);
+                else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(k);
+                if ((k < h || k > back) && target > j && target <= back) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (!bad) {
+                *val_out = ir_a(j);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int t2_const_value(int fid, int pc, int reg, int *val_out)
+{
+    if (pc > func_start[fid]) {
+        int prev = pc - 1;
+        if (ir_op(prev) == R_CONST && ir_d(prev) == reg &&
+            !t2_pc_has_branch_target(fid, pc)) {
+            *val_out = ir_a(prev);
+            return 1;
+        }
+    }
+    return t2_loop_const_value(fid, pc, reg, val_out);
+}
+
+static void t2_udiv_magic(uint32_t d, uint32_t *magic, int *shift);
+static int t2_operand_nonnegative(int fid, int pc, int reg);
+static int t2_magic_ok, t2_magic_header = -1, t2_magic_back;
+static uint32_t t2_magic_value, t2_magic_div;
+
 static void emit_insn(int fid, int pc)
 {
     int op = ir_op(pc);
     int a = ir_a(pc), b = ir_b(pc), c = ir_c(pc), d = ir_d(pc);
 
     switch (op) {
-    case R_CONST: e_li(ARM_SCRATCH0, (uint32_t)a); st_vreg(d, ARM_SCRATCH0); break;
-    case R_MOV: ld_vreg(ARM_SCRATCH0, a); st_vreg(d, ARM_SCRATCH0); break;
-    case R_ADD: ld_vreg(0, a); ld_vreg(1, b); e_add_reg(2, 0, 1); st_vreg(d, 2); break;
-    case R_SUB: ld_vreg(0, a); ld_vreg(1, b); e_sub_reg(2, 0, 1); st_vreg(d, 2); break;
-    case R_MUL: ld_vreg(0, a); ld_vreg(1, b); e_mul(2, 0, 1); st_vreg(d, 2); break;
-    case R_DIV: ld_vreg(0, a); ld_vreg(1, b); e_sdiv(2, 0, 1); st_vreg(d, 2); break;
-    case R_MOD: {
-        int nz = new_label(), end = new_label(), zero = new_label();
-        ld_vreg(0, a);
-        ld_vreg(1, b);
-        e_cmp_zero(1);
-        e_bcond(1 /* NE */, nz);
-        e_li(2, 0);
-        e_b(end);
-        bind_label(nz);
-        e_sdiv(2, 0, 1);
-        e_mls(2, 2, 1, 0);
-        bind_label(end);
-        (void)zero;
-        st_vreg(d, 2);
+    case R_CONST:
+        if (d < VREG_IN_REG)
+            t2_li(vreg_phys(d), (uint32_t)a);
+        else {
+            t2_li(0, (uint32_t)a);
+            st_vreg(d, 0);
+        }
+        break;
+    case R_MOV:
+        if (a == d)
+            break;
+        if (a < VREG_IN_REG && d < VREG_IN_REG)
+            e_mov_w(vreg_phys(d), vreg_phys(a));
+        else if (a >= VREG_IN_REG && d < VREG_IN_REG)
+            e_ldr_imm(vreg_phys(d), ARM_SP, 4 * (a - VREG_IN_REG));
+        else if (a < VREG_IN_REG && d >= VREG_IN_REG)
+            e_str_imm(vreg_phys(a), ARM_SP, 4 * (d - VREG_IN_REG));
+        else {
+            e_ldr_imm(0, ARM_SP, 4 * (a - VREG_IN_REG));
+            e_str_imm(0, ARM_SP, 4 * (d - VREG_IN_REG));
+        }
+        break;
+    case R_ADD: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_add_reg(rd, ra, rb);
+        t2_store_dst(d, rd);
         break;
     }
-    case R_LT: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(11 /* LT */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_GT: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(12 /* GT */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_EQ: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(0 /* EQ */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_NE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(1 /* NE */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_LE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(13 /* LE */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_GE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(10 /* GE */, 2, 0, 1); st_vreg(d, 2); break;
-    case R_JZ:
-        ld_vreg(0, a);
-        e_cmp_zero(0);
+    case R_SUB: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_sub_reg(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_MUL: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_mul(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_DIV: {
+        int ra = t2_reg(a, 0), rd = t2_dst_reg(d, 2), cval;
+        if (t2_const_value(fid, pc, b, &cval)) {
+            if (cval == 0)
+                t2_li(rd, 0);
+            else {
+                uint32_t dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+                if (t2_operand_nonnegative(fid, pc, a) &&
+                    (dabs & (dabs - 1u)) != 0) {
+                    uint32_t magic;
+                    int sh;
+                    t2_udiv_magic(dabs, &magic, &sh);
+                    if (t2_magic_ok && magic == t2_magic_value &&
+                        pc >= t2_magic_header && pc <= t2_magic_back) {
+                        e_umull(2, 3, ra, 0);
+                    } else {
+                        t2_li(1, magic);
+                        e_umull(2, 3, ra, 1);
+                    }
+                    if (sh)
+                        e_lsr_imm(3, 3, sh);
+                    if (cval < 0) {
+                        t2_li(2, 0);
+                        e_sub_reg(rd, 2, 3);
+                    } else if (rd != 3) {
+                        e_mov_w(rd, 3);
+                    }
+                } else {
+                    t2_li(1, (uint32_t)cval);
+                    e_sdiv(rd, ra, 1);
+                }
+            }
+        } else {
+            int rb = t2_reg(b, 1);
+            e_sdiv(rd, ra, rb);
+        }
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_MOD: {
+        int nz = new_label(), end = new_label(), cval;
+        int ra = t2_reg(a, 0);
+        int rd = t2_dst_reg(d, 2);
+        if (t2_const_value(fid, pc, b, &cval)) {
+            if (cval == 0)
+                t2_li(rd, 0);
+            else {
+                uint32_t dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+                if (t2_operand_nonnegative(fid, pc, a) &&
+                    (dabs & (dabs - 1u)) != 0) {
+                    uint32_t magic;
+                    int sh;
+                    t2_udiv_magic(dabs, &magic, &sh);
+                    if (t2_magic_ok && magic == t2_magic_value &&
+                        pc >= t2_magic_header && pc <= t2_magic_back) {
+                        e_umull(2, 3, ra, 0);
+                        if (sh)
+                            e_lsr_imm(3, 3, sh);
+                    } else {
+                        t2_li(1, magic);
+                        e_umull(2, 3, ra, 1);
+                        if (sh)
+                            e_lsr_imm(3, 3, sh);
+                        t2_li(1, dabs);
+                    }
+                    e_mul(2, 3, 1);
+                    e_sub_reg(rd, ra, 2);
+                } else {
+                    t2_li(1, (uint32_t)cval);
+                    e_sdiv(2, ra, 1);
+                    e_mls(rd, 2, 1, ra);
+                }
+            }
+            if (d >= VREG_IN_REG)
+                st_vreg(d, rd);
+            break;
+        }
+        {
+            int rb = t2_reg(b, 1);
+            e_cmp_zero(rb);
+            e_bcond(1 /* NE */, nz);
+            t2_li(rd, 0);
+            e_b(end);
+            bind_label(nz);
+            e_sdiv(2, ra, rb);
+            e_mls(rd, 2, rb, ra);
+            bind_label(end);
+        }
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
+        break;
+    }
+    case R_LT:
+    case R_GT:
+    case R_EQ:
+    case R_NE:
+    case R_LE:
+    case R_GE: {
+        int cond = op == R_LT ? 11 : op == R_GT ? 12 : op == R_EQ ? 0 :
+                   op == R_NE ? 1 : op == R_LE ? 13 : 10;
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        emit_setcc(cond, rd, ra, rb);
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
+        break;
+    }
+    case R_JZ: {
+        int ra = t2_reg(a, 0);
+        e_cmp_zero(ra);
         e_bcond(0 /* EQ */, pc_label_for(b));
         break;
+    }
     case R_JMP: e_b(pc_label_for(a)); break;
     case R_RET:
-        ld_vreg(0, a);
-        e_b(func_epi[fid]);
+        if (a >= 0 && a < VREG_IN_REG)
+            e_mov_w(0, vreg_phys(a));
+        else
+            e_ldr_imm(0, ARM_SP, 4 * (a - VREG_IN_REG));
+        if (pc + 1 < func_end[fid])
+            e_b(func_epi[fid]);
         break;
     case R_HALT:
         e_movs_imm8(0, 0);
         e_svc0();
         break;
-    case R_LOADG:
-        e_la(ARM_SCRATCH0, data_g);
-        e_ldr_imm(1, ARM_SCRATCH0, a * 4);
-        st_vreg(d, 1);
+    case R_LOADG: {
+        int off = a * 4, rd = t2_dst_reg(d, 0);
+        if (off >= 0 && off <= 4095)
+            e_ldr_imm(rd, 11, off);
+        else {
+            e_li(3, (uint32_t)off);
+            e_add_reg(3, 11, 3);
+            e_ldr_imm(rd, 3, 0);
+        }
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
         break;
-    case R_STOREG:
-        e_la(ARM_SCRATCH0, data_g);
-        ld_vreg(1, b);
-        e_str_imm(1, ARM_SCRATCH0, a * 4);
+    }
+    case R_STOREG: {
+        int off = a * 4, rb = t2_reg(b, 0);
+        if (off >= 0 && off <= 4095)
+            e_str_imm(rb, 11, off);
+        else {
+            e_li(3, (uint32_t)off);
+            e_add_reg(3, 11, 3);
+            e_str_imm(rb, 3, 0);
+        }
         break;
+    }
     case R_LOADA:
     case R_STOREA:
     case R_STOREA_I: {
         int lim = (op == R_LOADA) ? c : d;
-        int ok = new_label();
-        e_la(ARM_SCRATCH0, data_g);
-        ld_vreg(1, b);
-        e_li(2, (uint32_t)lim);
-        e_cmp(1, 2);
-        e_bcond(3 /* CC: idx < len */, ok);
-        e_bl(L_bounds);
-        bind_label(ok);
-        if (a)
-            e_add_imm(ARM_SCRATCH0, ARM_SCRATCH0, a * 4);
-        e_lsl_imm(1, 1, 2);
-        e_add_reg(ARM_SCRATCH0, ARM_SCRATCH0, 1);
+        int idxr = t2_reg(b, 1);
+        int base = 11;
+        if (!t2_index_bounded(fid, pc, b, lim)) {
+            int ok = new_label();
+            if (lim >= 0 && lim <= 255) {
+                e32h((uint16_t)(0xF1B0 | (idxr & 0xF)),
+                     (uint16_t)(0x0F00 | (lim & 0xFF)));
+            } else {
+                e_li(2, (uint32_t)lim);
+                e_cmp(idxr, 2);
+            }
+            e_bcond(3 /* CC: idx < len */, ok);
+            e_bl(L_bounds);
+            bind_label(ok);
+        }
+        if (a) {
+            int off = a * 4;
+            if (off >= 0 && off <= 4095)
+                e_add_imm(0, 11, off);
+            else {
+                e_li(3, (uint32_t)off);
+                e_add_reg(0, 11, 3);
+            }
+            base = 0;
+        }
         if (op == R_LOADA) {
-            e_ldr_imm(1, ARM_SCRATCH0, 0);
-            st_vreg(d, 1);
+            int rd = t2_dst_reg(d, 2);
+            e_ldr_reg_shift(rd, base, idxr, 2);
+            if (d >= VREG_IN_REG)
+                st_vreg(d, rd);
         } else if (op == R_STOREA) {
-            ld_vreg(2, c);
-            e_str_imm(2, ARM_SCRATCH0, 0);
+            int valr = t2_reg(c, 2);
+            e_str_reg_shift(valr, base, idxr, 2);
         } else {
-            e_li(2, (uint32_t)c);
-            e_str_imm(2, ARM_SCRATCH0, 0);
+            t2_li(2, (uint32_t)c);
+            e_str_reg_shift(2, base, idxr, 2);
         }
         break;
     }
@@ -722,85 +1152,150 @@ static void emit_insn(int fid, int pc)
         break;
     }
     case R_ARG:
-        e_la(ARM_SCRATCH0, data_argbuf);
-        ld_vreg(1, b);
-        e_str_imm(1, ARM_SCRATCH0, a * 4);
+        if (arg_group_uses_regs(pc, 4)) {
+            ld_vreg(a, b);              /* r0..r3 */
+        } else {
+            t2_la_data(ARM_SCRATCH0, data_argbuf);
+            ld_vreg(1, b);
+            e_str_imm(1, ARM_SCRATCH0, a * 4);
+        }
         break;
     case R_CALL:
         e_bl(func_label_for(a));
         st_vreg(b, 0);
         break;
-    case R_LOADL:
-        e_ldr_imm(0, ARM_SP, 36 + 4 * a);
-        st_vreg(d, 0);
+    case R_LOADL: {
+        int off = 36 + 4 * a;
+        if (d < VREG_IN_REG)
+            e_ldr_imm(vreg_phys(d), ARM_SP, off);
+        else {
+            e_ldr_imm(0, ARM_SP, off);
+            st_vreg(d, 0);
+        }
         break;
+    }
     case R_STOREL:
-        ld_vreg(0, a);
-        e_str_imm(0, ARM_SP, 36 + 4 * b);
+        if (a < VREG_IN_REG)
+            e_str_imm(vreg_phys(a), ARM_SP, 36 + 4 * b);
+        else {
+            e_ldr_imm(0, ARM_SP, 4 * (a - VREG_IN_REG));
+            e_str_imm(0, ARM_SP, 36 + 4 * b);
+        }
         break;
-    case R_INC: ld_vreg(0, a); e_add_imm(2, 0, 1); st_vreg(d, 2); break;
-    case R_DEC: ld_vreg(0, a); e_add_imm(2, 0, -1); st_vreg(d, 2); break;
+    case R_INC:
+    case R_DEC: {
+        int src = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        e_add_imm(rd, src, op == R_INC ? 1 : -1);
+        t2_store_dst(d, rd);
+        break;
+    }
     case R_ADDI:
-        ld_vreg(0, a);
-        e_li(1, (uint32_t)b);
-        e_add_reg(2, 0, 1);
-        st_vreg(d, 2);
+    case R_SUBI: {
+        int src = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        if (b >= -4095 && b <= 4095) {
+            if (op == R_ADDI)
+                e_add_imm(rd, src, b);
+            else
+                e_sub_imm(rd, src, b);
+        } else {
+            t2_li(1, (uint32_t)b);
+            if (op == R_ADDI)
+                e_add_reg(rd, src, 1);
+            else
+                e_sub_reg(rd, src, 1);
+        }
+        t2_store_dst(d, rd);
         break;
-    case R_SUBI:
-        ld_vreg(0, a);
-        e_li(1, (uint32_t)b);
-        e_sub_reg(2, 0, 1);
-        st_vreg(d, 2);
+    }
+    case R_MULI: {
+        int src = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        uint32_t bv = (uint32_t)b;
+        if (b == 0)
+            t2_li(rd, 0);
+        else if (b == 1) {
+            if (rd != src)
+                e_mov_w(rd, src);
+        } else if (b > 0 && (bv & (bv - 1u)) == 0) {
+            int sh = 0;
+            while ((1u << sh) < bv)
+                sh++;
+            e_lsl_imm(rd, src, sh);
+        } else {
+            t2_li(1, bv);
+            e_mul(rd, src, 1);
+        }
+        t2_store_dst(d, rd);
         break;
-    case R_MULI:
-        ld_vreg(0, a);
-        e_li(1, (uint32_t)b);
-        e_mul(2, 0, 1);
-        st_vreg(d, 2);
+    }
+    case R_JLT:
+    case R_JGE:
+    case R_JGT:
+    case R_JLE:
+    case R_JEQ:
+    case R_JNE: {
+        int cond = op == R_JLT ? 11 : op == R_JGE ? 10 : op == R_JGT ? 12 :
+                   op == R_JLE ? 13 : op == R_JEQ ? 0 : 1;
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1);
+        e_cmp(ra, rb);
+        e_bcond(cond, pc_label_for(c));
         break;
-    case R_JLT: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(11, pc_label_for(c)); break;
-    case R_JGE: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(10, pc_label_for(c)); break;
-    case R_JGT: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(12, pc_label_for(c)); break;
-    case R_JLE: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(13, pc_label_for(c)); break;
-    case R_JEQ: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(0, pc_label_for(c)); break;
-    case R_JNE: ld_vreg(0, a); ld_vreg(1, b); e_cmp(0, 1); e_bcond(1, pc_label_for(c)); break;
+    }
     case R_JLT_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(11, pc_label_for(c)); break;
     case R_JGE_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(10, pc_label_for(c)); break;
     case R_JGT_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(12, pc_label_for(c)); break;
     case R_JLE_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(13, pc_label_for(c)); break;
     case R_JEQ_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(0, pc_label_for(c)); break;
-    case R_JNE_I:
-        ld_vreg(0, a); e_li(1, (uint32_t)b); e_cmp(0, 1); e_bcond(1, pc_label_for(c)); break;
+    case R_JNE_I: {
+        int cond = op == R_JLT_I ? 11 : op == R_JGE_I ? 10 : op == R_JGT_I ? 12 :
+                   op == R_JLE_I ? 13 : op == R_JEQ_I ? 0 : 1;
+        int ra = t2_reg(a, 0);
+        t2_cmp_imm(ra, b);
+        e_bcond(cond, pc_label_for(c));
+        break;
+    }
     case R_NOP: e16(0xBF00); break;
     case R_SHLI:
-        ld_vreg(0, a); e_lsl_imm(2, 0, b); st_vreg(d, 2); break;
-    case R_SHRI:
-        ld_vreg(0, a); e_asr_imm(2, 0, b); st_vreg(d, 2); break;
-    case R_LOADD:
-        ld_vreg(1, a);
-        e_lsl_imm(1, 1, 2);
-        if (b)
-            e_add_imm(1, 1, b * 4);
-        e_la(0, data_g);
-        e_add_reg(0, 0, 1);
-        e_ldr_imm(1, 0, 0);
-        st_vreg(d, 1);
+    case R_SHRI: {
+        int src = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        if (op == R_SHLI)
+            e_lsl_imm(rd, src, b);
+        else
+            e_asr_imm(rd, src, b);
+        t2_store_dst(d, rd);
         break;
-    case R_STORED:
-        ld_vreg(1, a);
-        e_lsl_imm(1, 1, 2);
-        if (b)
-            e_add_imm(1, 1, b * 4);
-        e_la(0, data_g);
-        e_add_reg(0, 0, 1);
-        ld_vreg(2, c);
-        e_str_imm(2, 0, 0);
+    }
+    case R_LOADD: {
+        int idxr = t2_reg(a, 0), rd = t2_dst_reg(d, 2), base = 11;
+        if (b) {
+            int off = b * 4;
+            if (off >= 0 && off <= 4095)
+                e_add_imm(3, 11, off);
+            else {
+                e_li(3, (uint32_t)off);
+                e_add_reg(3, 11, 3);
+            }
+            base = 3;
+        }
+        e_ldr_reg_shift(rd, base, idxr, 2);
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
         break;
+    }
+    case R_STORED: {
+        int idxr = t2_reg(a, 0), valr = t2_reg(c, 1), base = 11;
+        if (b) {
+            int off = b * 4;
+            if (off >= 0 && off <= 4095)
+                e_add_imm(3, 11, off);
+            else {
+                e_li(3, (uint32_t)off);
+                e_add_reg(3, 11, 3);
+            }
+            base = 3;
+        }
+        e_str_reg_shift(valr, base, idxr, 2);
+        break;
+    }
     case R_LOADB:
     case R_STOREB: {
         int ok = new_label();
@@ -811,7 +1306,7 @@ static void emit_insn(int fid, int pc)
         e_bcond(3 /* CC: a+idx < dsize */, ok);
         e_bl(L_bounds);
         bind_label(ok);
-        e_la(ARM_SCRATCH0, data_arena);
+        t2_la_data(ARM_SCRATCH0, data_arena);
         e_add_reg(ARM_SCRATCH0, ARM_SCRATCH0, 1);
         if (op == R_LOADB) {
             e_ldrb_imm(2, ARM_SCRATCH0, 0);
@@ -890,10 +1385,8 @@ static void emit_insn(int fid, int pc)
                     op == R_NATIVER ? d : -1);
         break;
     case R_BOUNDS: {
-        int ok = new_label();
-        ld_vreg(0, a);
-        e_li(1, (uint32_t)b);
-        e_cmp(0, 1);
+        int ok = new_label(), ra = t2_reg(a, 0);
+        t2_cmp_imm(ra, b);
         e_bcond(3 /* CC: index < len */, ok);
         e_bl(L_bounds);
         bind_label(ok);
@@ -910,20 +1403,895 @@ static void emit_insn(int fid, int pc)
     }
 }
 
+/* Common entry guard `if (arg0 <cmp> imm) return arg0;` on a register-
+ * argument function: return directly from r0 before the prologue saves any
+ * registers or sets up a frame.  Only an 8-bit positive immediate avoids
+ * clobbering argument registers with a materialisation scratch. */
+static void t2_udiv_magic(uint32_t d, uint32_t *magic, int *shift)
+{
+    int s = 0, i;
+    uint32_t rem = 1, q = 0;
+
+    while ((1u << (s + 1)) <= d)
+        s++;
+    for (i = 0; i < 32 + s; i++) {
+        rem <<= 1;
+        q <<= 1;
+        if (rem >= d) {
+            rem -= d;
+            q |= 1u;
+        }
+    }
+    if (rem)
+        q++;
+    *magic = q;
+    *shift = s;
+}
+
+static int t2_operand_nonnegative(int fid, int pc, int reg)
+{
+    int h, j;
+
+    for (h = func_start[fid]; h < pc; h++) {
+        int exit, bound = -1, bound_reg, bad = 0, pre = h;
+        int found_init = 0, found_bound = 0;
+        if (ir_op(h) != R_JGE || ir_a(h) != reg)
+            continue;
+        exit = ir_c(h);
+        if (exit <= pc || exit >= func_end[fid] || exit - 2 <= h)
+            continue;
+        if (ir_op(exit - 1) != R_JMP || ir_a(exit - 1) != h)
+            continue;
+        if (ir_op(exit - 2) != R_INC ||
+            ir_a(exit - 2) != reg || ir_d(exit - 2) != reg)
+            continue;
+        bound_reg = ir_b(h);
+        if (reg == bound_reg)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            int v = ir_a(j), dst = ir_d(j);
+            if (dst == reg) {
+                if (v == 0)
+                    found_init = 1;
+                else
+                    bad = 1;
+            } else if (dst == bound_reg) {
+                if (found_bound)
+                    bad = 1;
+                else {
+                    found_bound = 1;
+                    bound = v;
+                }
+            }
+            pre = j;
+        }
+        if (bad || !found_init || !found_bound || bound <= 0)
+            continue;
+        for (j = func_start[fid]; j < func_end[fid]; j++) {
+            int op = ir_op(j), target = -1;
+            if (op == R_JMP) target = ir_a(j);
+            else if (op == R_JZ) target = ir_b(j);
+            else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
+            if (target > pre && target < h) {
+                bad = 1;
+                break;
+            }
+            if (target == h && j != exit - 1) {
+                bad = 1;
+                break;
+            }
+            if ((j < h || j >= exit) && target > h && target < exit) {
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
+            continue;
+        for (j = h + 1; j < exit - 2; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound_reg)
+                    bad = 1;
+                else if (v == reg &&
+                         !(op == R_INC && ir_a(j) == reg && ir_d(j) == reg))
+                    bad = 1;
+                if (bad)
+                    break;
+            }
+        }
+        if (!bad)
+            return 1;
+    }
+    return 0;
+}
+
+/* Emit one simple RIR value-producing instruction straight into a chosen
+ * physical destination register.  Used to fuse single-argument ARG copies and
+ * final return producers without bouncing through a frame slot. */
+static int t2_into_supported(int op)
+{
+    switch (op) {
+    case R_CONST: case R_MOV: case R_ADD: case R_SUB: case R_MUL:
+    case R_DIV: case R_LT: case R_GT: case R_EQ: case R_NE:
+    case R_LE: case R_GE:
+    case R_INC: case R_DEC: case R_ADDI: case R_SUBI: case R_MULI:
+    case R_SHLI: case R_SHRI: case R_LOADG:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int t2_src_over(int v, int tmp, int ov_v, int ov_reg)
+{
+    if (ov_v >= 0 && v == ov_v)
+        return ov_reg;
+    if (v >= 0 && v < VREG_IN_REG)
+        return vreg_phys(v);
+    ld_vreg(tmp, v);
+    return tmp;
+}
+
+static void t2_pick_scratch(int dst, int ov_reg, int *s1, int *s2)
+{
+    int arr[4], n = 0, r;
+    for (r = 0; r < 4; r++)
+        if (r != dst && (ov_reg < 0 || r != ov_reg))
+            arr[n++] = r;
+    *s1 = arr[0];
+    *s2 = n > 1 ? arr[1] : arr[0];
+}
+
+static int t2_emit_into_reg(int pc, int dst, int ov_v, int ov_reg)
+{
+    int op = ir_op(pc);
+    int a = ir_a(pc), b = ir_b(pc), c = ir_c(pc), d = ir_d(pc);
+    int s1, s2, ra, rb;
+
+    if (!t2_into_supported(op))
+        return 0;
+    t2_pick_scratch(dst, ov_reg, &s1, &s2);
+    switch (op) {
+    case R_CONST:
+        t2_li(dst, (uint32_t)a);
+        return 1;
+    case R_MOV:
+        if (ov_v >= 0 && a == ov_v)
+            e_mov_w(dst, ov_reg);
+        else if (a >= 0 && a < VREG_IN_REG)
+            e_mov_w(dst, vreg_phys(a));
+        else
+            e_ldr_imm(dst, ARM_SP, 4 * (a - VREG_IN_REG));
+        return 1;
+    case R_ADD:
+    case R_SUB:
+    case R_MUL:
+    case R_DIV:
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        rb = t2_src_over(b, s2, ov_v, ov_reg);
+        if (op == R_ADD) e_add_reg(dst, ra, rb);
+        else if (op == R_SUB) e_sub_reg(dst, ra, rb);
+        else if (op == R_MUL) e_mul(dst, ra, rb);
+        else e_sdiv(dst, ra, rb);
+        return 1;
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE: {
+        int cond = op == R_LT ? 11 : op == R_GT ? 12 : op == R_EQ ? 0 :
+                   op == R_NE ? 1 : op == R_LE ? 13 : 10;
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        rb = t2_src_over(b, s2, ov_v, ov_reg);
+        emit_setcc(cond, dst, ra, rb);
+        return 1;
+    }
+    case R_INC:
+    case R_DEC:
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        e_add_imm(dst, ra, op == R_INC ? 1 : -1);
+        return 1;
+    case R_ADDI:
+    case R_SUBI:
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        if (b >= -4095 && b <= 4095) {
+            if (op == R_ADDI) e_add_imm(dst, ra, b);
+            else e_sub_imm(dst, ra, b);
+        } else {
+            t2_li(s2, (uint32_t)b);
+            if (op == R_ADDI) e_add_reg(dst, ra, s2);
+            else e_sub_reg(dst, ra, s2);
+        }
+        return 1;
+    case R_MULI: {
+        uint32_t bv = (uint32_t)b;
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        if (b == 0)
+            t2_li(dst, 0);
+        else if (b == 1) {
+            if (dst != ra)
+                e_mov_w(dst, ra);
+        } else if (b > 0 && (bv & (bv - 1u)) == 0) {
+            int sh = 0;
+            while ((1u << sh) < bv)
+                sh++;
+            e_lsl_imm(dst, ra, sh);
+        } else {
+            t2_li(s2, bv);
+            e_mul(dst, ra, s2);
+        }
+        return 1;
+    }
+    case R_SHLI:
+    case R_SHRI:
+        ra = t2_src_over(a, s1, ov_v, ov_reg);
+        if (op == R_SHLI) e_lsl_imm(dst, ra, b);
+        else e_asr_imm(dst, ra, b);
+        return 1;
+    case R_LOADG: {
+        int off = a * 4;
+        if (off >= 0 && off <= 4095)
+            e_ldr_imm(dst, 11, off);
+        else {
+            e_li(s1, (uint32_t)off);
+            e_add_reg(s1, 11, s1);
+            e_ldr_imm(dst, s1, 0);
+        }
+        return 1;
+    }
+    default:
+        (void)c; (void)d;
+        return 0;
+    }
+}
+
+/* Conservative forward liveness query for one RIR register, used by the
+ * load/consumer fusion.  A bounded queue keeps stack use small; exceeding it
+ * conservatively reports live. */
+static int t2_reg_live_at(int fid, int pc, int reg)
+{
+    uint16_t queue[256];
+    int head = 0, tail = 0;
+
+    if (pc < func_start[fid] || pc >= func_end[fid])
+        return 0;
+    queue[tail++] = (uint16_t)pc;
+    while (head < tail) {
+        int i = queue[head++], op = ir_op(i), vals[4], f[3], n, k, df;
+        vals[0] = ir_a(i); vals[1] = ir_b(i);
+        vals[2] = ir_c(i); vals[3] = ir_d(i);
+        n = ir_used_fields(op, f);
+        for (k = 0; k < n; k++)
+            if (vals[f[k]] == reg)
+                return 1;
+        df = ir_dest_field(op);
+        if (df >= 0 && vals[df] == reg)
+            continue;
+        if (op == R_RET || op == R_HALT)
+            continue;
+        if (op == R_JMP) {
+            int t = ir_a(i);
+            if (t >= 0 && t < func_end[fid]) {
+                int q, seen = 0;
+                for (q = 0; q < tail; q++)
+                    if (queue[q] == (uint16_t)t) { seen = 1; break; }
+                if (!seen) {
+                    if (tail >= 256)
+                        return 1;
+                    queue[tail++] = (uint16_t)t;
+                }
+            }
+            continue;
+        }
+        {
+            int succ[2], ns = 0, q;
+            if (op == R_JZ)
+                succ[ns++] = ir_b(i);
+            else if (op >= R_JLT && op <= R_JNE_I)
+                succ[ns++] = ir_c(i);
+            if (i + 1 < func_end[fid])
+                succ[ns++] = i + 1;
+            for (q = 0; q < ns; q++) {
+                int t = succ[q], k2, seen = 0;
+                if (t < func_start[fid] || t >= func_end[fid])
+                    continue;
+                for (k2 = 0; k2 < tail; k2++)
+                    if (queue[k2] == (uint16_t)t) { seen = 1; break; }
+                if (!seen) {
+                    if (tail >= 256)
+                        return 1;
+                    queue[tail++] = (uint16_t)t;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Fuse a stack-destination R_LOADA with the next simple instruction that
+ * consumes it, when the loaded temporary is dead afterwards.  The value is
+ * kept in r3 across the consumer instead of round-tripping through its frame
+ * slot. */
+static int t2_try_fused_load(int fid, int pc, int tail_pc)
+{
+    int lim, d, op2, f[3], n, k, uses = 0, d2;
+    int idxr, base, target;
+
+    if (pc + 1 >= func_end[fid] || ir_op(pc) != R_LOADA)
+        return 0;
+    if (pc + 1 == tail_pc || t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    d = ir_d(pc);
+    if (d < VREG_IN_REG)
+        return 0;
+    op2 = ir_op(pc + 1);
+    if (!t2_into_supported(op2))
+        return 0;
+    n = ir_used_fields(op2, f);
+    for (k = 0; k < n; k++) {
+        int vals[4];
+        vals[0] = ir_a(pc + 1); vals[1] = ir_b(pc + 1);
+        vals[2] = ir_c(pc + 1); vals[3] = ir_d(pc + 1);
+        if (vals[f[k]] == d)
+            uses++;
+    }
+    if (uses == 0)
+        return 0;
+    if (t2_reg_live_at(fid, pc + 2, d))
+        return 0;
+
+    lim = ir_c(pc);
+    idxr = t2_reg(ir_b(pc), 1);
+    if (!t2_index_bounded(fid, pc, ir_b(pc), lim)) {
+        int ok = new_label();
+        if (lim >= 0 && lim <= 255) {
+            e32h((uint16_t)(0xF1B0 | (idxr & 0xF)),
+                 (uint16_t)(0x0F00 | (lim & 0xFF)));
+        } else {
+            e_li(2, (uint32_t)lim);
+            e_cmp(idxr, 2);
+        }
+        e_bcond(3 /* CC */, ok);
+        e_bl(L_bounds);
+        bind_label(ok);
+    }
+    base = 11;
+    if (ir_a(pc)) {
+        int off = ir_a(pc) * 4;
+        if (off >= 0 && off <= 4095)
+            e_add_imm(0, 11, off);
+        else {
+            e_li(3, (uint32_t)off);
+            e_add_reg(0, 11, 3);
+        }
+        base = 0;
+    }
+    e_ldr_reg_shift(3, base, idxr, 2);
+    d2 = ir_d(pc + 1);
+    target = t2_dst_reg(d2, 2);
+    if (!t2_emit_into_reg(pc + 1, target, d, 3))
+        return 0;
+    t2_store_dst(d2, target);
+    return 1;
+}
+
+/* Fuse a hoisted-magic constant modulo feeding an immediate ADD:
+ *   d = a % C; dst = other + d
+ * becomes
+ *   q = high32(a * magic) >> sh
+ *   dst = other + a; dst = dst - q*C   (using MLS)
+ * which removes the separate multiply/subtract/add sequence. */
+static int t2_try_fused_mod_add(int fid, int pc, int tail_pc, int *skip_out)
+{
+    int op = ir_op(pc), a, b, d, cval, a2, b2, d2, other, ra, rs, target;
+    uint32_t dabs, magic;
+    int sh;
+
+    if (op != R_MOD || pc + 1 >= func_end[fid] || pc + 1 == tail_pc)
+        return 0;
+    if (!t2_magic_ok || !t2_const_value(fid, pc, ir_b(pc), &cval) ||
+        cval == 0)
+        return 0;
+    dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+    if ((dabs & (dabs - 1u)) == 0)
+        return 0;
+    t2_udiv_magic(dabs, &magic, &sh);
+    if (magic != t2_magic_value ||
+        pc < t2_magic_header || pc > t2_magic_back)
+        return 0;
+    a = ir_a(pc);
+    if (!t2_operand_nonnegative(fid, pc, a))
+        return 0;
+    if (ir_op(pc + 1) != R_ADD || t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    a2 = ir_a(pc + 1);
+    b2 = ir_b(pc + 1);
+    d2 = ir_d(pc + 1);
+    d = ir_d(pc);
+    if (a2 == d)
+        other = b2;
+    else if (b2 == d)
+        other = a2;
+    else
+        return 0;
+    if (other == d || !t2_into_supported(R_ADD))
+        return 0;
+    if (t2_reg_live_at(fid, pc + 2, d))
+        return 0;
+    ra = t2_reg(a, 0);
+    e_umull(2, 3, ra, 0);
+    if (sh)
+        e_lsr_imm(3, 3, sh);
+    if (other >= VREG_IN_REG) {
+        e_ldr_imm(2, ARM_SP, 4 * (other - VREG_IN_REG));
+        rs = 2;
+    } else {
+        rs = vreg_phys(other);
+    }
+    target = t2_dst_reg(d2, 2);
+    e_add_reg(target, rs, ra);
+    e_mls(target, 3, 1, target);       /* r1 still holds hoisted divisor */
+    t2_store_dst(d2, target);
+    *skip_out = pc + 1;
+    return 1;
+}
+
+static int t2_try_fused_arg(int fid, int pc)
+{
+    int op = ir_op(pc), df, d, a, i, vals[4];
+
+    if (!t2_into_supported(op))
+        return 0;
+    if (pc + 2 >= func_end[fid] || ir_op(pc + 1) != R_ARG ||
+        ir_op(pc + 2) != R_CALL)
+        return 0;
+    if (t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    a = ir_a(pc + 1);
+    if (a < 0 || a > 3 || !arg_group_uses_regs(pc + 1, 4))
+        return 0;
+    vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+    vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+    df = ir_dest_field(op);
+    if (df < 0)
+        return 0;
+    d = vals[df];
+    if (ir_b(pc + 1) != d || ir_b(pc + 2) != d)
+        return 0;
+    (void)i;
+    return t2_emit_into_reg(pc, a, -1, -1);
+}
+
+/* Fuse a simple final value producer straight into r0 and skip the final RET;
+ * the emitter falls through to the epilogue. */
+static int t2_tail_ret_fuse(int fid, int *tail_d_out)
+{
+    int last, prev, op, df, d, pc;
+
+    if (fid == main_fid || func_end[fid] - func_start[fid] < 2)
+        return -1;
+    last = func_end[fid] - 1;
+    prev = last - 1;
+    if (ir_op(last) != R_RET || t2_pc_has_branch_target(fid, last))
+        return -1;
+    op = ir_op(prev);
+    if (!t2_into_supported(op))
+        return -1;
+    df = ir_dest_field(op);
+    if (df < 0)
+        return -1;
+    d = ir_d(prev);
+    if (ir_a(last) != d || d < max_argc[fid] || d < 0 || d > 15)
+        return -1;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int o, f[3], n, k, vals[4], df2;
+        if (pc == prev || pc == last)
+            continue;
+        o = ir_op(pc);
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(o, f);
+        for (k = 0; k < n; k++)
+            if (vals[f[k]] == d)
+                return -1;
+        df2 = ir_dest_field(o);
+        if (df2 >= 0 && vals[df2] == d)
+            return -1;
+    }
+    *tail_d_out = d;
+    return prev;
+}
+
+static int t2_fast_entry(int fid)
+{
+    int pc0, pc, op, b;
+
+    if (fid == main_fid || !rcc_reg_args || max_argc[fid] < 1 ||
+        max_argc[fid] > 4)
+        return -1;
+    pc0 = func_start[fid];
+    if (pc0 + 2 >= func_end[fid])
+        return -1;
+    op = ir_op(pc0);
+    if (op < R_JLT_I || op > R_JNE_I || ir_a(pc0) != 0 ||
+        ir_c(pc0) != pc0 + 2)
+        return -1;
+    if (ir_op(pc0 + 1) != R_RET || ir_a(pc0 + 1) != 0)
+        return -1;
+    b = ir_b(pc0);
+    if (b < 0 || b > 255)
+        return -1;
+    for (pc = pc0; pc < func_end[fid]; pc++) {
+        int o = ir_op(pc), t = -1;
+        if (o == R_LOADD || o == R_STORED)
+            return -1;
+        if (o == R_JMP) t = ir_a(pc);
+        else if (o == R_JZ) t = ir_b(pc);
+        else if (o >= R_JLT && o <= R_JNE_I) t = ir_c(pc);
+        if (t == pc0 || t == pc0 + 1)
+            return -1;
+    }
+    return pc0;
+}
+
+/* Minimal 8-byte aligned frame: only RIR 7..15 slots actually touched and
+ * R_LOADL/STOREL spill slots need space.  r11 is the permanent data_g base
+ * and is never saved because generated functions never write it. */
+static int t2_frame_for(int fid)
+{
+    uint16_t used = func_used_mask(fid);
+    int need = 0, maxslot = -1, i, pc;
+
+    for (i = 8; i < 16; i++)
+        if (used & (uint16_t)(1u << i))
+            need = 4 * (i - 7);
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc);
+        if (op == R_LOADL && ir_a(pc) > maxslot)
+            maxslot = ir_a(pc);
+        if (op == R_STOREL && ir_b(pc) > maxslot)
+            maxslot = ir_b(pc);
+    }
+    if (maxslot >= 0) {
+        int slots = 36 + 4 * (maxslot + 1);
+        if (slots > need)
+            need = slots;
+    }
+    return (need + 7) & ~7;
+}
+
+/* True when pc is the target of a later branch in the same function, i.e. a
+ * loop header.  Starting a hot loop on a 4-byte boundary avoids unnecessary
+ * halfword-straddling fetch penalties for 32-bit Thumb-2 instructions. */
+static int t2_is_loop_header(int fid, int pc)
+{
+    int i;
+    for (i = pc + 1; i < func_end[fid]; i++) {
+        int op = ir_op(i), t = -1;
+        if (op == R_JMP) t = ir_a(i);
+        else if (op == R_JZ) t = ir_b(i);
+        else if (op >= R_JLT && op <= R_JNE_I) t = ir_c(i);
+        if (t == pc)
+            return 1;
+    }
+    return 0;
+}
+
+/* Check that every instruction in a canonical loop can be emitted without
+ * clobbering scratch r0, so r0 can hold a hoisted reciprocal magic across
+ * iterations.  Conservative: only direct-register arithmetic/branches. */
+static int t2_magic_loop_safe(int fid, int h, int exit)
+{
+    int j;
+    for (j = h; j < exit - 1; j++) {
+        int op = ir_op(j), a = ir_a(j), b = ir_b(j), d = ir_d(j);
+        int cval;
+        switch (op) {
+        case R_JMP:
+        case R_NOP:
+            break;
+        case R_JZ:
+            if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_JLT: case R_JGE: case R_JGT: case R_JLE:
+        case R_JEQ: case R_JNE:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I:
+        case R_JEQ_I: case R_JNE_I:
+            if (a >= VREG_IN_REG || b < 0 || b > 255) return 0;
+            break;
+        case R_MOV:
+            if (a >= VREG_IN_REG || d >= VREG_IN_REG) return 0;
+            break;
+        case R_CONST:
+            if (d >= VREG_IN_REG) return 0;
+            break;
+        case R_ADD: case R_SUB: case R_MUL:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_DIV: case R_MOD:
+            if (a < 0 || a >= VREG_IN_REG) return 0;
+            if (!t2_const_value(fid, j, b, &cval) && b >= VREG_IN_REG)
+                return 0;
+            break;
+        case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_INC: case R_DEC: case R_SHLI: case R_SHRI:
+            if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_ADDI: case R_SUBI:
+            if (a >= VREG_IN_REG || b < -4095 || b > 4095) return 0;
+            break;
+        case R_MULI:
+            if (a >= VREG_IN_REG) return 0;
+            if (b != 0 && b != 1 &&
+                !(b > 0 && (((uint32_t)b) & (((uint32_t)b) - 1u)) == 0))
+                return 0;
+            break;
+        case R_LOADG:
+            if (d >= VREG_IN_REG) return 0;
+            break;
+        case R_STOREG:
+            if (b >= VREG_IN_REG) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Try to fuse R_CALL result consumption by the following simple instruction
+ * (and possibly the final return producer), keeping the result in r0. */
+static int t2_try_fused_call_result(int fid, int pc, int tail_pc, int *skip_out)
+{
+    int op = ir_op(pc), d, op2, n, f[3], k, uses = 0, d2, target;
+
+    if (op != R_CALL || pc + 1 >= func_end[fid])
+        return 0;
+    if (t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    d = ir_b(pc);
+    op2 = ir_op(pc + 1);
+    if (!t2_into_supported(op2))
+        return 0;
+    n = ir_used_fields(op2, f);
+    for (k = 0; k < n; k++) {
+        int vals[4];
+        vals[0] = ir_a(pc + 1); vals[1] = ir_b(pc + 1);
+        vals[2] = ir_c(pc + 1); vals[3] = ir_d(pc + 1);
+        if (vals[f[k]] == d)
+            uses++;
+    }
+    if (uses == 0)
+        return 0;
+    if (t2_reg_live_at(fid, pc + 2, d))
+        return 0;
+    d2 = ir_d(pc + 1);
+    target = (pc + 1 == tail_pc) ? 0 : t2_dst_reg(d2, 2);
+    e_bl(func_label_for(ir_a(pc)));
+    if (!t2_emit_into_reg(pc + 1, target, d, 0))
+        return 0;
+    if (pc + 1 != tail_pc)
+        t2_store_dst(d2, target);
+    *skip_out = pc + 1;
+    return 1;
+}
+
+static int t2_rot_active, t2_rot_header, t2_rot_exit;
+static int t2_rot_idx, t2_rot_bound;
+
+/* Recognize a canonical `for` loop suitable for bottom-test rotation:
+ *   h: JGE idx,bound,exit
+ *   ... straight-line/if body ...
+ *   exit-2: INC idx
+ *   exit-1: JMP h
+ * with no outside entry and no other branch to the back-edge/header. */
+static int t2_rot_loop_start(int fid, int h, int *exit_out,
+                             int *idx_out, int *bound_out)
+{
+    int exit, idx, bound, j;
+
+    if (ir_op(h) != R_JGE)
+        return 0;
+    exit = ir_c(h);
+    idx = ir_a(h);
+    bound = ir_b(h);
+    if (exit <= h + 3 || exit >= func_end[fid] || idx == bound)
+        return 0;
+    if (ir_op(exit - 1) != R_JMP || ir_a(exit - 1) != h)
+        return 0;
+    if (ir_op(exit - 2) != R_INC ||
+        ir_a(exit - 2) != idx || ir_d(exit - 2) != idx)
+        return 0;
+    for (j = func_start[fid]; j < func_end[fid]; j++) {
+        int op = ir_op(j), t = -1;
+        int in_body = j >= h + 1 && j < exit - 1;
+        if (op == R_JMP) t = ir_a(j);
+        else if (op == R_JZ) t = ir_b(j);
+        else if (op >= R_JLT && op <= R_JNE_I) t = ir_c(j);
+        if (t < 0)
+            continue;
+        if (in_body && t >= h + 1 && t <= j)
+            return 0;                /* rotate the inner loop first */
+        if (j == exit - 1 && t == h)
+            continue;                /* canonical back-edge */
+        if (j < h || j >= exit) {
+            if (t >= h && t < exit)
+                return 0;            /* outside entry */
+        } else {
+            if (t == h || t == exit - 1)
+                return 0;            /* extra header/back-edge target */
+        }
+    }
+    *exit_out = exit;
+    *idx_out = idx;
+    *bound_out = bound;
+    return 1;
+}
+
+static void t2_magic_plan(int fid)
+{
+    int back, h, exit, idx, bound, j;
+
+    t2_magic_ok = 0;
+    t2_magic_header = -1;
+    for (back = func_start[fid]; back < func_end[fid]; back++) {
+        if (ir_op(back) != R_JMP)
+            continue;
+        h = ir_a(back);
+        if (h < func_start[fid] || h >= back)
+            continue;
+        if (!t2_rot_loop_start(fid, h, &exit, &idx, &bound))
+            continue;
+        if (exit - 1 != back)
+            continue;
+        if (!t2_magic_loop_safe(fid, h, exit))
+            continue;
+        {
+            int iv = -1, bv = -1, bad = 0;
+            for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+                int dst = ir_d(j), v = ir_a(j);
+                if (dst == idx) {
+                    if (v == 0) iv = 1; else bad = 1;
+                } else if (dst == bound && bv < 0) {
+                    bv = v;
+                }
+            }
+            if (bad || !iv || bv < 2)
+                continue;
+        }
+        {
+            uint32_t want_dabs = 0, want_magic = 0;
+            int sh, found = 0, badsite = 0;
+            for (j = h; j < exit - 1 && !badsite; j++) {
+                int op = ir_op(j), cval;
+                uint32_t dabs, magic;
+                if (op != R_MOD && op != R_DIV)
+                    continue;
+                if (!t2_const_value(fid, j, ir_b(j), &cval) || cval == 0) {
+                    badsite = 1;
+                    break;
+                }
+                dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+                if ((dabs & (dabs - 1u)) == 0 ||
+                    !t2_operand_nonnegative(fid, j, ir_a(j))) {
+                    badsite = 1;
+                    break;
+                }
+                t2_udiv_magic(dabs, &magic, &sh);
+                if (!found) {
+                    found = 1;
+                    want_dabs = dabs;
+                    want_magic = magic;
+                } else if (dabs != want_dabs) {
+                    badsite = 1;
+                    break;
+                }
+            }
+            if (!badsite && found) {
+                t2_magic_ok = 1;
+                t2_magic_value = want_magic;
+                t2_magic_div = want_dabs;
+                t2_magic_header = h;
+                t2_magic_back = back;
+                return;
+            }
+        }
+    }
+}
+
 static void emit_function(int fid)
 {
-    int pc;
-    uint16_t save = (uint16_t)(func_used_mask(fid) & 0x7f);
+    int pc, skip_arg = -1, skip_load = -1, skip_call = -1, skip_mod = -1, tail_d = -1;
+    uint16_t save = (uint16_t)(func_used_mask(fid) & 0xff);
     int epi = new_label();
-    int frame = frame_for(fid);
-    if (frame < SLOT_BYTES)
-        frame = SLOT_BYTES;
+    int tail_pc = t2_tail_ret_fuse(fid, &tail_d);
+    t2_magic_plan(fid);
+    int frame, fast;
+    if (tail_pc >= 0 && tail_d >= 0 && tail_d < VREG_IN_REG)
+        save &= (uint16_t)~(1u << tail_d);
+    frame = t2_frame_for(fid);
+    fast = t2_fast_entry(fid);
+    {
+        int pushed = 1, r;           /* lr is always pushed too */
+        for (r = 0; r < 8; r++)
+            if (save & (uint16_t)(1u << r))
+                pushed++;
+        if (pushed & 1)              /* keep SP 8-byte aligned */
+            frame += 4;
+    }
     func_epi[fid] = epi;
+    t2_rot_active = 0;
+    if (text_len & 2)
+        e16(0xBF00);
+    bind_label(func_label_for(fid));
+    if (fast >= 0) {
+        int slow = new_label(), op = ir_op(fast);
+        int cond = op == R_JLT_I ? 11 : op == R_JGE_I ? 10 :
+                   op == R_JGT_I ? 12 : op == R_JLE_I ? 13 :
+                   op == R_JEQ_I ? 0 : 1;
+        t2_cmp_imm(0, ir_b(fast));
+        e_bcond(cond, slow);
+        e16(0x4770);                    /* bx lr: return r0 directly */
+        bind_label(slow);
+    }
     emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
-        if (label_off[l] < 0)
+        if (t2_magic_ok && pc == t2_magic_header) {
+            t2_li(0, t2_magic_value);
+            t2_li(1, t2_magic_div);
+        }
+        if ((text_len & 2) &&
+            (t2_is_loop_header(fid, pc) ||
+             (t2_rot_active && pc == t2_rot_header + 1)))
+            e16(0xBF00);
+        if (label_off_get(l) < 0)
             bind_label(l);
+        if (fast >= 0 && pc <= fast + 1)
+            continue;
+        if (pc == skip_arg || pc == skip_load || pc == skip_call ||
+            pc == skip_mod)
+            continue;
+        if (t2_rot_active && pc == t2_rot_exit - 1) {
+            int ra = t2_reg(t2_rot_idx, 0), rb = t2_reg(t2_rot_bound, 1);
+            e_cmp(ra, rb);
+            e_bcond(11 /* LT */, pc_label_for(t2_rot_header + 1));
+            t2_rot_active = 0;
+            continue;
+        }
+        if (!t2_rot_active) {
+            int r_exit = 0, r_idx = 0, r_bound = 0;
+            if (t2_rot_loop_start(fid, pc, &r_exit, &r_idx, &r_bound)) {
+                t2_rot_active = 1;
+                t2_rot_header = pc;
+                t2_rot_exit = r_exit;
+                t2_rot_idx = r_idx;
+                t2_rot_bound = r_bound;
+            }
+        }
+        if (tail_pc >= 0 && pc == tail_pc + 1)
+            continue;
+        if (tail_pc >= 0 && pc == tail_pc) {
+            t2_emit_into_reg(pc, 0, -1, -1);
+            continue;
+        }
+        if (t2_try_fused_arg(fid, pc)) {
+            skip_arg = pc + 1;
+            continue;
+        }
+        if (t2_try_fused_call_result(fid, pc, tail_pc, &skip_call))
+            continue;
+        if (t2_try_fused_load(fid, pc, tail_pc)) {
+            skip_load = pc + 1;
+            continue;
+        }
+        if (t2_try_fused_mod_add(fid, pc, tail_pc, &skip_mod))
+            continue;
         emit_insn(fid, pc);
     }
     emit_epilogue(fid, frame, save);
@@ -1930,6 +3298,7 @@ void rcc_arch_emit_body(void)
     e_str_imm(2, 0, 0);
     if (needs.argv)
         emit_rir_args_copy();
+    e_la(11, data_g);
     e_bl(func_label_for(main_fid));
     e_movs_imm8(0, 0);
     e_svc0();

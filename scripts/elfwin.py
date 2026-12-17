@@ -8,11 +8,12 @@ without a board, which is what issue #39 asks for and what elfwin.py was
 supposed to be.
 
     python scripts/elfwin.py build/user/bin/rcc build/user/bin/hugeir
-    python scripts/elfwin.py build/user/bin/* --grain 64k --guard 4k
+    python scripts/elfwin.py build/user/bin/* --grain 64k --guard 16k --no-stack-area
 
-Defaults come from the RP2040 board (grain 4k, guard 4k) because that is the
-tightest window in the tree; pass --grain/--guard for another board.  Takes a
-raw ELF, which is what the build stages in build/user/bin and build/fs-stage.
+Defaults come from the RP2040 board (grain 4k, stack area separate) because
+that is the tightest window in the tree; pass --grain/--guard and
+--no-stack-area for a port whose stack lives inside the window (x86 PC).  Takes
+a raw ELF, which is what the build stages in build/user/bin and build/fs-stage.
 """
 import argparse
 import os
@@ -87,6 +88,11 @@ def main():
     ap.add_argument("elf", nargs="+")
     ap.add_argument("--grain", default="4k", help="board [window] grain (default 4k)")
     ap.add_argument("--guard", default="4k", help="board window guard (default 4k)")
+    ap.add_argument("--stack-area", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="model a PLAT_STACK_AREA board where the stack is a "
+                         "separate region, not part of the data window "
+                         "(default: on; use --no-stack-area for x86 PC)")
     ap.add_argument("--area", default=None,
                     help="user area PLAT_APP_MAX-PLAT_APP_BASE; when given, "
                          "report whether the window fits (RP2040: 216k)")
@@ -104,12 +110,18 @@ def main():
         span, stack, heap = hints(path)
         raw_size = os.path.getsize(path)
         img = max(span, raw_size)
-        need = img + stack + heap + guard + grow
+        if args.stack_area:
+            # process.c: a separate stack area replaces stack + HEAP_GUARD;
+            # the data window holds only image and heap.
+            need = img + heap + grow
+        else:
+            need = img + stack + heap + guard + grow
         window = max((need + grain - 1) // grain * grain, grain)
         worst = max(worst, window)
+        extra = (f"  stack {kib(stack)} (separate area)" if args.stack_area
+                 else f"  stack {kib(stack)}  guard {kib(guard)}")
         print(f"{path}\n"
-              f"  span {kib(span)}  stack {kib(stack)}  heap {kib(heap)}  "
-              f"guard {kib(guard)}\n"
+              f"  span {kib(span)}{extra}  heap {kib(heap)}\n"
               f"  window {kib(window)}"
               + (f" of {kib(area)} user area -> "
                  f"{'fits' if window <= area else 'TOO BIG'}" if area else ""))

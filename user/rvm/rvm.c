@@ -18,11 +18,16 @@ enum {
     R_BOUNDS, R_PRINTFIXN, R_MOD,
     R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC
+    R_NE, R_LE, R_GE, R_NATIVEC,
+    R_INC_JMP, R_ADD_INC_JMP, R_JGEI_RET, R_JGE_TAIL, R_BAD, R_REFILL
 };
 
-/* Not a real opcode: the decoded cache's one-past-the-end sentinel. */
-#define R_REFILL 0xFF
+/* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP,
+ * R_ADD_INC_JMP and R_JGE_TAIL are fused loop forms, R_JGEI_RET fuses a
+ * base-case return, R_BAD marks an invalid image opcode, and R_REFILL is the
+ * sentinel after the last instruction.  Keeping them in the enum lets the
+ * hot switch cover every possible decoded opcode without a per-instruction
+ * range check. */
 
 enum {
     NAT_GPIO_COUNT, NAT_GPIO_MODE, NAT_GPIO_WRITE, NAT_GPIO_READ,
@@ -50,11 +55,14 @@ typedef struct { uint32_t w0, w1; } IR8;
 /* The instruction array is paged in from the file, so a program is limited by
  * the image, not by how many instructions fit in RAM.  The packed page cache
  * lives on the already-declared 8 KiB stack instead of the data window: its
- * size is PAGE_IR packed 8-byte records per slot. */
-#define PAGE_IR 256
+ * size is PAGE_IR packed 8-byte records per slot.  On the boards each slot is
+ * one decoded chunk (128 records = 1 KiB), so 2 slots cost 2 KiB of stack
+ * instead of 4 KiB; the host keeps its larger multi-page cache. */
 #if defined(__riscv) || defined(__arm__)
+#define PAGE_IR 128
 #define NSLOT   2
 #else
+#define PAGE_IR 256
 #define NSLOT   8
 #endif
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
@@ -66,12 +74,15 @@ static IR8 *cur8;
 /* Two decoded windows of 128 instructions (2 x 129 x 20B, about 5 KiB): 128
  * covers one generated function (~98 IR in hugeir), so call/return sequences
  * reuse a chunk instead of forcing re-decodes.  The extra slot holds R_REFILL;
- * map_chunk() is only entered when execution leaves the active chunk. */
+ * map_chunk() is only entered when execution leaves the active chunk.  One
+ * window lives in .bss and the other on main's 8 KiB stack so the Thumb-1
+ * image stays inside its 32 KiB data window. */
 #ifndef DCHUNK
 #define DCHUNK 128
 #endif
 /* One extra slot per chunk holds the refill sentinel (see R_REFILL). */
-static RIR dcache[2][DCHUNK + 1];
+static RIR dcache0[DCHUNK + 1];
+static RIR *dcache[2];
 static int dbase[2];
 static int dnext;
 static RIR *cur_d;
@@ -81,7 +92,7 @@ static int nir;
 static long arena_off;
 static int cur_lo, cur_hi;
 static int g[GMAX];
-static char strpool[SMAX];
+static char *strpool;
 
 #define AMAX 1024
 static uint8_t arena[AMAX];
@@ -282,13 +293,12 @@ static void print_fix_n(int v, int decimals)
 }
 
 typedef struct {
-    int r[NREG];
-    int spill[NSPILL];
-} Frame;
+    int r[NFRAME][NREG];
+    int spill[NFRAME][NSPILL];
+} FrameStore;
 
-static Frame frames[NFRAME];
+static FrameStore frames;
 static uint32_t frame_ret[NFRAME];
-static uint8_t frame_dst[NFRAME];
 static int argbuf[16];
 static int entry_pc;
 #define FUNCMAX 512
@@ -314,7 +324,7 @@ static inline RIR decode8fast(uint32_t w0, uint32_t w1)
     int raw = (int)(w0 & 0xffu);
 
     if (!(raw & 0x80)) {
-        q.op = raw;
+        q.op = raw > R_NATIVEC ? R_BAD : raw;
         q.a = (int32_t)((uint32_t)w0 << 12) >> 20;
         q.b = (int32_t)w0 >> 20;
         q.c = (int32_t)((uint32_t)w1 << 20) >> 20;
@@ -324,7 +334,7 @@ static inline RIR decode8fast(uint32_t w0, uint32_t w1)
     {
         int op = raw & 0x7f;
         int a = 0, b = 0, c = 0, d = 0;
-        q.op = op;
+        q.op = op > R_NATIVEC ? R_BAD : op;
         switch (op) {
         case R_CONST:
             a = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);
@@ -392,17 +402,112 @@ static int map_chunk(int pc)
         }
         slot = dnext;
         dnext ^= 1;
+        RIR *dc = dcache[slot];
         src = cur8 + (cbase - cur_lo);
         for (int j = 0; j < cnt; j++) {
             IR8 r8 = src[j];
-            dcache[slot][j] = decode8fast(r8.w0, r8.w1);
+            dc[j] = decode8fast(r8.w0, r8.w1);
+        }
+        for (int j = 0; j < cnt; j++) {
+            RIR *q = &dc[j];
+            int op = q->op;
+            if (op == R_JZ || op == R_JMP ||
+                (op >= R_JLT && op <= R_JNE_I)) {
+                int rel = op == R_JMP ? q->a : op == R_JZ ? q->b : q->c;
+                int target = j + 1 + rel;
+                q->d = (unsigned)target < (unsigned)cnt
+                           ? target * (int)sizeof(RIR) : -1;
+            } else if (op == R_CALL || op == R_RET) {
+                q->d = -1;
+            }
+        }
+        /* Fuse hot sequences in one pass.  Interior records stay in place,
+         * so branches targeting an interior instruction still execute it. */
+        for (int j = 0; j + 1 < cnt; j++) {
+            RIR *q = &dc[j];
+            RIR *next = &dc[j + 1];
+            if (q->op == R_ADD) {
+                if (j + 2 < cnt && next->op == R_INC &&
+                    dc[j + 2].op == R_JMP) {
+                    RIR *jmp = &dc[j + 2];
+                    unsigned target = jmp->d >= 0 ? (unsigned)jmp->d : 0xffffu;
+                    q->c = (int)(((unsigned)next->a << 24) |
+                                 ((unsigned)next->d << 16) | target);
+                    q->op = R_ADD_INC_JMP;
+                } else if (next->op == R_RET && next->a == q->d) {
+                    q->c = q->d;
+                    q->d = -2;
+                    q->op = R_RET;
+                }
+            } else if (q->op == R_INC && next->op == R_JMP) {
+                q->c = next->d;
+                q->op = R_INC_JMP;
+            } else if (q->op == R_ARG && next->op == R_CALL) {
+                q->d = ((q->a & 0xf) << 8) | (q->b & 0xf);
+                q->a = next->a;
+                q->b = next->b;
+                q->c = next->c;
+                q->op = R_CALL;
+            } else if (q->op == R_DEC && j + 2 < cnt &&
+                       next->op == R_ARG &&
+                       dc[j + 2].op == R_CALL) {
+                RIR *arg = next;
+                RIR *c = &dc[j + 2];
+                q->d = (int)(0x40000000u |
+                             (((unsigned)q->a & 0xf) << 16) |
+                             (((unsigned)q->d & 0xf) << 12) |
+                             (((unsigned)arg->a & 0xf) << 8) |
+                             ((unsigned)arg->b & 0xf));
+                q->a = c->a;
+                q->b = c->b;
+                q->c = c->c;
+                q->op = R_CALL;
+            } else if (q->op == R_SUBI && q->b >= -32768 &&
+                       q->b <= 32767 && j + 2 < cnt &&
+                       next->op == R_ARG &&
+                       dc[j + 2].op == R_CALL) {
+                RIR *arg = next;
+                RIR *c = &dc[j + 2];
+                unsigned packed = (((unsigned)q->a & 0xf) << 24) |
+                                  (((unsigned)q->d & 0xf) << 28) |
+                                  (((unsigned)q->b & 0xffff) << 8) |
+                                  ((unsigned)c->c & 0xff);
+                q->c = (int)packed;
+                q->d = (int)(0x20000000u |
+                             (((unsigned)arg->a & 0xf) << 8) |
+                             ((unsigned)arg->b & 0xf));
+                q->a = c->a;
+                q->b = c->b;
+                q->op = R_CALL;
+            } else if (q->op == R_JGE_I && next->op == R_RET &&
+                       next->a == q->a) {
+                q->op = R_JGEI_RET;
+            } else if (q->op == R_JGE && j + 3 < cnt &&
+                       next->op == R_ADD &&
+                       dc[j + 2].op == R_INC &&
+                       dc[j + 3].op == R_JMP) {
+                RIR *inc = &dc[j + 2];
+                RIR *jmp = &dc[j + 3];
+                int exit_target = q->d;
+                int exit_rel = q->c;
+                unsigned tail = jmp->d >= 0 ? (unsigned)jmp->d : 0xfffu;
+                q->c = (int)(((unsigned)next->a & 0xf) |
+                             (((unsigned)next->b & 0xf) << 4) |
+                             (((unsigned)next->d & 0xf) << 8) |
+                             (((unsigned)inc->a & 0xf) << 12) |
+                             (((unsigned)inc->d & 0xf) << 16) |
+                             (tail << 20));
+                q->d = (int)(((unsigned)exit_target & 0xffff) |
+                             (((unsigned)exit_rel & 0xffff) << 16));
+                q->op = R_JGE_TAIL;
+            }
         }
         /* Sequential execution runs off the end of the decoded chunk into
-         * this sentinel; the switch default maps the next chunk.  That keeps
+         * this sentinel; the R_REFILL case maps the next chunk.  That keeps
          * a bounds check out of every instruction fetch. */
-        dcache[slot][cnt].op = R_REFILL;
+        dc[cnt].op = R_REFILL;
         dbase[slot] = cbase;
-        cur_d = dcache[slot];
+        cur_d = dc;
     }
     dcur_lo = cbase;
     dcur_hi = cbase + cnt;
@@ -545,16 +650,20 @@ bad:
 }
 
 /* Relative branches stay inside the current decoded chunk in the common
- * case; move the instruction pointer by the same displacement and only go to
- * retarget when the target is outside the chunk. */
-#define JUMP_REL(off) \
+ * case.  The hot loop keeps only ip; pc is reconstructed when a branch leaves
+ * the chunk (or on call/return/refill) instead of being incremented for every
+ * instruction.  map_chunk precomputes an in-chunk target's byte offset in q.d
+ * so the common branch needs no padding/range check.  Out-of-chunk targets
+ * share one slow path that reconstructs pc before retarget. */
+#define JUMP_DECODED(t, rel) \
     { \
-        int jump_t = (off); \
-        pc += jump_t; \
-        if ((unsigned)(pc - dcur_lo) < (unsigned)(dcur_hi - dcur_lo)) { \
-            ip += jump_t; \
+        int jump_d = (t); \
+        if (jump_d >= 0) { \
+            ip = (RIR *)((char *)chunk + jump_d); \
             continue; \
         } \
+        pc = chunk_lo + (rel) + \
+             (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR)); \
         goto retarget; \
     }
 
@@ -563,10 +672,15 @@ int main(int argc, char **argv)
     int m, pc, ret = 0, nframe = 0, rep, reps = 1, i;
     int summary = 0, quiet = 0, verbose;
     int t0, t1;
-    int *regs, *spillp;
     const char *path = 0;
     int ai = 1;
     IR8 pagebuf[NSLOT][PAGE_IR];
+    RIR dcache1[DCHUNK + 1];
+    char strpool_buf[SMAX];
+
+    dcache[0] = dcache0;
+    dcache[1] = dcache1;
+    strpool = strpool_buf;
 
     while (ai < argc) {
         const char *a = argv[ai];
@@ -626,7 +740,7 @@ int main(int argc, char **argv)
 
     t0 = uptime();
     for (rep = 0; rep < reps; rep++) {
-        memset(frames, 0, sizeof frames);
+        memset(&frames, 0, sizeof frames);
         memset(g, 0, sizeof g);
         arena_size = arena_img;
         if (rep > 0 && arena_img > 0) {
@@ -645,10 +759,10 @@ int main(int argc, char **argv)
             }
         }
         nframe = 0;
-        frames[0].r[0] = prog_argc;   /* main(argc, ...) */
-        regs = frames[0].r;
-        spillp = frames[0].spill;
-        RIR *ip;
+        frames.r[0][0] = prog_argc;   /* main(argc, ...) */
+        RIR *ip, *chunk;
+        int chunk_lo, chunk_len;
+        int *r = frames.r[0];
         pc = entry_pc;
         if ((unsigned)pc >= (unsigned)nir) {
             puts("rvm: pc out of range\n");
@@ -658,11 +772,12 @@ int main(int argc, char **argv)
             puts("rvm: image read failed\n");
             return 1;
         }
-        ip = cur_d + (pc - dcur_lo);
+        chunk = cur_d;
+        chunk_lo = dcur_lo;
+        chunk_len = dcur_hi - dcur_lo;
+        ip = chunk + (pc - chunk_lo);
         for (;;) {
             RIR q = *ip++;
-            int *r = regs;
-            pc++;
             switch (q.op) {
             case R_CONST: r[q.d] = q.a; break;
             case R_MOV: r[q.d] = r[q.a]; break;
@@ -722,19 +837,33 @@ int main(int argc, char **argv)
             case R_NE: r[q.d] = r[q.a] != r[q.b]; break;
             case R_LE: r[q.d] = r[q.a] <= r[q.b]; break;
             case R_GE: r[q.d] = r[q.a] >= r[q.b]; break;
-            case R_JZ: if (r[q.a] == 0) JUMP_REL(q.b); break;
-            case R_JMP: JUMP_REL(q.a);
+            case R_JZ: if (r[q.a] == 0) JUMP_DECODED(q.d, q.b); break;
+            case R_JMP: JUMP_DECODED(q.d, q.a);
             case R_RET:
-                ret = r[q.a];
+                if (q.d == -2) {
+                    r[q.c] = r[q.a] + r[q.b];
+                    ret = r[q.c];
+                } else {
+                    ret = r[q.a];
+                }
+            do_ret:
                 if (nframe == 0) goto done;
                 {
-                    int rp = (int)frame_ret[nframe];
-                    int dst = frame_dst[nframe];
+                    unsigned code = frame_ret[nframe];
+                    int cbase = (int)((code >> 12) & 0xffffu);
+                    unsigned off = code & 0xfffu;
+                    int dst = (int)(code >> 28);
                     nframe--;
-                    regs = frames[nframe].r;
-                    spillp = frames[nframe].spill;
-                    frames[nframe].r[dst] = ret;
-                    pc = rp;
+                    r = frames.r[nframe];
+                    frames.r[nframe][dst] = ret;
+                    /* Same-chunk returns resume directly from the packed
+                     * chunk-offset address; cross-chunk returns reconstruct
+                     * pc and go through retarget. */
+                    if (cbase == chunk_lo) {
+                        ip = (RIR *)((char *)chunk + off);
+                        continue;
+                    }
+                    pc = cbase + (int)(off / sizeof(RIR));
                 }
                 goto retarget;
             case R_HALT: goto done;
@@ -757,25 +886,47 @@ int main(int argc, char **argv)
             case R_PRINTN: if (verbose) { int k; for (k = 0; k < q.b; k++) putchar(strpool[q.a + k]); } break;
             case R_PRINTV: if (verbose) putint(r[q.a]); break;
             case R_ARG: argbuf[q.a] = r[q.b]; break;
-            case R_CALL:
+            case R_CALL: {
+                int nargs = q.c;
+                if (q.d >= 0) {
+                    unsigned ud = (unsigned)q.d;
+                    if (ud & 0x40000000u) {
+                        r[(ud >> 12) & 0xf] = r[(ud >> 16) & 0xf] - 1;
+                        ip += 2;
+                    } else if (ud & 0x20000000u) {
+                        unsigned uc = (unsigned)q.c;
+                        nargs = (int)(uc & 0xffu);
+                        r[(uc >> 28) & 0xf] =
+                            r[(uc >> 24) & 0xf] - (int)(int16_t)(uc >> 8);
+                        ip += 2;
+                    } else {
+                        ip++;
+                    }
+                    argbuf[(ud >> 8) & 0xf] = r[ud & 0xf];
+                }
                 if (q.a < 0 || q.a >= nfunc) { puts("rvm: bad call\n"); return 1; }
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
                 nframe++;
-                regs = frames[nframe].r;
-                spillp = frames[nframe].spill;
-                frame_ret[nframe] = (uint32_t)pc;
-                frame_dst[nframe] = (uint8_t)q.b;
-                for (int k = 0; k < q.c && k < 16; k++)
-                    frames[nframe].r[k] = argbuf[k];
+                r = frames.r[nframe];
+                frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
+                    (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
+                    (((unsigned)q.b & 0xf) << 28));
+                if (nargs == 1) {
+                    frames.r[nframe][0] = argbuf[0];
+                } else {
+                    for (int k = 0; k < nargs && k < 16; k++)
+                        frames.r[nframe][k] = argbuf[k];
+                }
                 pc = func_pc[q.a];
                 goto retarget;
+            }
             case R_LOADL:
                 if ((unsigned)q.a >= NSPILL) { puts("spill load out of range\n"); return 1; }
-                r[q.d] = spillp[q.a];
+                r[q.d] = frames.spill[nframe][q.a];
                 break;
             case R_STOREL:
                 if ((unsigned)q.b >= NSPILL) { puts("spill store out of range\n"); return 1; }
-                spillp[q.b] = r[q.a];
+                frames.spill[nframe][q.b] = r[q.a];
                 break;
             case R_LOADD: r[q.d] = g[r[q.a] + q.b]; break;
             case R_STORED: g[r[q.a] + q.b] = r[q.c]; break;
@@ -790,22 +941,44 @@ int main(int argc, char **argv)
                 if (r[q.a] < 0 || r[q.a] >= q.b) { puts("bounds\n"); return 1; }
                 break;
             case R_INC: r[q.d] = r[q.a] + 1; break;
+            case R_INC_JMP:
+                r[q.d] = r[q.a] + 1;
+                if (q.c >= 0) {
+                    ip = (RIR *)((char *)chunk + q.c);
+                    continue;
+                }
+                pc = chunk_lo + ip->a + 1 +
+                     (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
+                goto retarget;
+            case R_ADD_INC_JMP: {
+                unsigned packed = (unsigned)q.c;
+                r[q.d] = r[q.a] + r[q.b];
+                r[(packed >> 16) & 0xffu] =
+                    r[(packed >> 24) & 0xffu] + 1;
+                if ((packed & 0xffffu) != 0xffffu) {
+                    ip = (RIR *)((char *)chunk + (packed & 0xffffu));
+                    continue;
+                }
+                pc = chunk_lo + ip[1].a + 2 +
+                     (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
+                goto retarget;
+            }
             case R_DEC: r[q.d] = r[q.a] - 1; break;
             case R_ADDI: r[q.d] = r[q.a] + q.b; break;
             case R_SUBI: r[q.d] = r[q.a] - q.b; break;
             case R_MULI: r[q.d] = r[q.a] * q.b; break;
-            case R_JLT: if (r[q.a] < r[q.b]) JUMP_REL(q.c); break;
-            case R_JGE: if (r[q.a] >= r[q.b]) JUMP_REL(q.c); break;
-            case R_JGT: if (r[q.a] > r[q.b]) JUMP_REL(q.c); break;
-            case R_JLE: if (r[q.a] <= r[q.b]) JUMP_REL(q.c); break;
-            case R_JEQ: if (r[q.a] == r[q.b]) JUMP_REL(q.c); break;
-            case R_JNE: if (r[q.a] != r[q.b]) JUMP_REL(q.c); break;
-            case R_JLT_I: if (r[q.a] < q.b) JUMP_REL(q.c); break;
-            case R_JGE_I: if (r[q.a] >= q.b) JUMP_REL(q.c); break;
-            case R_JGT_I: if (r[q.a] > q.b) JUMP_REL(q.c); break;
-            case R_JLE_I: if (r[q.a] <= q.b) JUMP_REL(q.c); break;
-            case R_JEQ_I: if (r[q.a] == q.b) JUMP_REL(q.c); break;
-            case R_JNE_I: if (r[q.a] != q.b) JUMP_REL(q.c); break;
+            case R_JLT: if (r[q.a] < r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JGE: if (r[q.a] >= r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JGT: if (r[q.a] > r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JLE: if (r[q.a] <= r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JEQ: if (r[q.a] == r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JNE: if (r[q.a] != r[q.b]) JUMP_DECODED(q.d, q.c); break;
+            case R_JLT_I: if (r[q.a] < q.b) JUMP_DECODED(q.d, q.c); break;
+            case R_JGE_I: if (r[q.a] >= q.b) JUMP_DECODED(q.d, q.c); break;
+            case R_JGT_I: if (r[q.a] > q.b) JUMP_DECODED(q.d, q.c); break;
+            case R_JLE_I: if (r[q.a] <= q.b) JUMP_DECODED(q.d, q.c); break;
+            case R_JEQ_I: if (r[q.a] == q.b) JUMP_DECODED(q.d, q.c); break;
+            case R_JNE_I: if (r[q.a] != q.b) JUMP_DECODED(q.d, q.c); break;
             case R_STOREA_I: {
                 int ix = r[q.b];
                 if (ix < 0 || ix >= (int)(uint16_t)q.d) { puts("bounds\n"); return 1; }
@@ -969,25 +1142,39 @@ int main(int argc, char **argv)
                 if (q.b >= 0) r[q.b] = res;
                 break;
             }
-            default:
-                if (q.op == R_REFILL) {
-                    pc--;       /* the sentinel is not a PC step */
-                    if ((unsigned)pc >= (unsigned)nir) {
-                        puts("rvm: pc out of range\n");
-                        return 1;
-                    }
-                    if (!map_chunk(pc)) {
-                        puts("rvm: image read failed\n");
-                        return 1;
-                    }
-                    ip = cur_d + (pc - dcur_lo);
-                    break;
+            case R_JGEI_RET:
+                if (r[q.a] >= q.b) JUMP_DECODED(q.d, q.c);
+                ret = r[q.a];
+                goto do_ret;
+            case R_JGE_TAIL: {
+                if (r[q.a] >= r[q.b]) {
+                    unsigned ex = (unsigned)q.d;
+                    int exit_target = (int)(int16_t)(ex & 0xffffu);
+                    int exit_rel = (int)(int16_t)(ex >> 16);
+                    JUMP_DECODED(exit_target, exit_rel);
                 }
-                puts("rvm: bad op\n"); return 1;
+                {
+                    unsigned packed = (unsigned)q.c;
+                    r[(packed >> 8) & 0xf] =
+                        r[packed & 0xf] + r[(packed >> 4) & 0xf];
+                    r[(packed >> 16) & 0xf] =
+                        r[(packed >> 12) & 0xf] + 1;
+                    {
+                        unsigned tail = packed >> 20;
+                        if (tail != 0xfffu) {
+                            ip = (RIR *)((char *)chunk + tail);
+                            continue;
+                        }
+                    }
+                }
+                pc = chunk_lo + ip[2].a + 3 +
+                     (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
+                goto retarget;
             }
-            continue;
-        retarget:
-            if ((unsigned)(pc - dcur_lo) >= (unsigned)(dcur_hi - dcur_lo)) {
+            case R_BAD:
+                puts("rvm: bad op\n"); return 1;
+            case R_REFILL:
+                pc = chunk_lo + (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR)) - 1;
                 if ((unsigned)pc >= (unsigned)nir) {
                     puts("rvm: pc out of range\n");
                     return 1;
@@ -996,8 +1183,30 @@ int main(int argc, char **argv)
                     puts("rvm: image read failed\n");
                     return 1;
                 }
+                chunk = cur_d;
+                chunk_lo = dcur_lo;
+                chunk_len = dcur_hi - dcur_lo;
+                ip = chunk + (pc - chunk_lo);
+                break;
+            default:
+                __builtin_unreachable();
             }
-            ip = cur_d + (pc - dcur_lo);
+            continue;
+        retarget:
+            if ((unsigned)(pc - chunk_lo) >= (unsigned)chunk_len) {
+                if ((unsigned)pc >= (unsigned)nir) {
+                    puts("rvm: pc out of range\n");
+                    return 1;
+                }
+                if (!map_chunk(pc)) {
+                    puts("rvm: image read failed\n");
+                    return 1;
+                }
+                chunk = cur_d;
+                chunk_lo = dcur_lo;
+                chunk_len = dcur_hi - dcur_lo;
+            }
+            ip = chunk + (pc - chunk_lo);
         }
 done:
         ;

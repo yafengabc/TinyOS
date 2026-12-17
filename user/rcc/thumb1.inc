@@ -499,7 +499,7 @@ static int32_t br_off(int label)
 {
     if (emit_pass == 2)
         LABEL_SET(label_used, label);
-    return (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    return (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
 }
 
 /* Unconditional transfer: BL has a 16 MB range and writes LR, which every
@@ -524,9 +524,9 @@ static void e_b(int label)
 static void e_bb(int label)
 {
     int32_t d;
-    if (label_off[label] < 0)
+    if (label_off_get(label) < 0)
         die("thumb1: forward short branch");
-    d = (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    d = (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
     if ((d & 1) || d < -2048 || d > 2046)
         die("thumb1: short branch out of range");
     e16((uint16_t)(0xE000 | ((d >> 1) & 0x7FF)));
@@ -569,7 +569,7 @@ static void e_la(int rd, int label)
 
     e16((uint16_t)(0xB400 | (1 << t)));      /* push {rt} */
     here = (uint32_t)(text_len + 4);
-    delta = (int32_t)label_off[label] - (int32_t)here;
+    delta = (int32_t)label_off_get(label) - (int32_t)here;
     e_mov_w(rd, ARM_PC);
     e_li32(t, (uint32_t)delta);
     e_add_reg(rd, rd, t);                    /* high form: any rd */
@@ -582,7 +582,7 @@ static int pc_label_for(int pc)
     if (pc < 0 || pc >= PC_MAX)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
-        int lbl = (int)pc_label[pc];
+        int lbl = PC_LABEL_GET(pc);
         if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
             LABEL_SET(label_seen, lbl);
@@ -666,17 +666,22 @@ static void emit_prologue(int fid, int argc, int frame, uint16_t save)
     bind_label(func_label_for(fid));
     e_push_mask(save & 0x0f);
     e_sub_imm(ARM_SP, ARM_SP, frame);
-    if (fid == main_fid) {
+    if (fid == main_fid && rcc_main_argc) {
         e_la(ARM_SCRATCH0, data_rir_argc);
         e_ldr_imm(ARM_SCRATCH0, ARM_SCRATCH0, 0);
         st_vreg(0, ARM_SCRATCH0);
     }
     if (argc > 0) {
         int n = argc > 12 ? 12 : argc;
-        e_la(ARM_SCRATCH0, data_argbuf);
-        for (i = 0; i < n; i++) {
-            e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
-            st_vreg(i, ARM_SCRATCH1);
+        if (rcc_reg_args && n <= 4) {
+            for (i = 0; i < n; i++)
+                st_vreg(i, i);          /* r0..r3 -> RIR 0..3 */
+        } else {
+            e_la(ARM_SCRATCH0, data_argbuf);
+            for (i = 0; i < n; i++) {
+                e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
+                st_vreg(i, ARM_SCRATCH1);
+            }
         }
     }
 }
@@ -1015,9 +1020,13 @@ static void emit_insn(int fid, int pc)
         break;
     }
     case R_ARG:
-        e_la(0, data_argbuf);
-        ld_vreg(1, b);
-        e_str_imm(1, 0, a * 4);
+        if (arg_group_uses_regs(pc, 4)) {
+            ld_vreg(a, b);              /* r0..r3 */
+        } else {
+            e_la(0, data_argbuf);
+            ld_vreg(1, b);
+            e_str_imm(1, 0, a * 4);
+        }
         break;
     case R_CALL:
         e_bl(func_label_for(a));
@@ -1207,7 +1216,7 @@ static void emit_function(int fid)
     emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
-        if (label_off[l] < 0)
+        if (label_off_get(l) < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }
