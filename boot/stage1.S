@@ -28,7 +28,7 @@
  * reads a fixed number of sectors and the rest of the image is zero padding.
  */
 #define KERNEL_LBA      1
-#define KERNEL_SECTORS  206            /* 103 KiB: 0x10000 .. 0x29c00 */
+#define KERNEL_SECTORS  212            /* 106 KiB: 0x10000 .. 0x2a800 */
 #define KERNEL_SEG      0x1000         /* 0x1000 << 4 == 0x10000 */
 
     .section .text.entry, "ax"

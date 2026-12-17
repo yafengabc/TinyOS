@@ -2067,6 +2067,19 @@ int process_console_reader(void)
     return 0;
 }
 
+const char *process_console_cwd(void)
+{
+    for (int i = 0; i < MAX_THREADS; i++) {
+        if (threads[i].state == ST_WAIT_INPUT && threads[i].proc) {
+            const char *cwd = threads[i].proc->cwd;
+
+            if (cwd && cwd[0])
+                return cwd;
+        }
+    }
+    return process_cwd_str();
+}
+
 /* The job a blocked task is waiting for, or 0.  This is the second thing ^C
  * may aim at: `run spin` is CPU-bound and never reads, so it is not a console
  * reader, but it is what the user is looking at and what ^C has to stop.  A

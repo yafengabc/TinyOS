@@ -4,6 +4,8 @@
 #include "cpu.h"
 #include "heap.h"
 #include "platform.h"
+#include "devfs.h"
+#include "tos.h"
 #include "board_config.h"   /* TOS_HAS_FLASH / TOS_FLASH_BYTES / TOS_LFS_OFFSET */
 #include "tty.h"
 #include "lfs_config.h"   /* must come before lfs.h: defines LFS_NO_* + LFS_MALLOC */
@@ -137,6 +139,9 @@ static uint32_t block_lba(lfs_block_t block, lfs_off_t off)
  * device.  The counters are what showed that, so they stayed and the buffer
  * did not. */
 static struct lfs_io_stats io_stats;
+/* Non-zero while bd_*() is calling tty_poll() from inside a littlefs
+ * operation: Tab completion must not re-enter the filesystem there. */
+static volatile int fs_poll_depth;
 
 static int bd_read(const struct lfs_config *c, lfs_block_t block,
                    lfs_off_t off, void *buffer, lfs_size_t size)
@@ -162,7 +167,9 @@ static int bd_read(const struct lfs_config *c, lfs_block_t block,
      * the receiver then overran).  tty_poll() touches only the console
      * queues - no lock, no filesystem - so draining before the read keeps
      * the window down to something the FIFO absorbs. */
+    fs_poll_depth++;
     tty_poll();
+    fs_poll_depth--;
 
     /* littlefs's own file cache is sector aligned, so most reads do not
      * need the bounce buffer at all.  Skip the extra 4 KiB memcpy when the
@@ -205,7 +212,9 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t block,
 
     io_stats.progs++;
     io_stats.prog_bytes += size;
+    fs_poll_depth++;
     tty_poll();                       /* see bd_read: same window, same fix */
+    fs_poll_depth--;
 
     /* A littlefs prog is sector aligned in the common case (prog_size and
      * the device sector are both 512), and then the read-modify-write below
@@ -228,7 +237,9 @@ static int bd_prog(const struct lfs_config *c, lfs_block_t block,
 static int bd_erase(const struct lfs_config *c, lfs_block_t block)
 {
     (void)c;
+    fs_poll_depth++;
     tty_poll();                       /* see bd_read: an erase is ~20 ms  */
+    fs_poll_depth--;
     uint32_t lba = PLAT_LFS_LBA + ((uint32_t)block * FS_BLOCK_SIZE >> 9);
     uint32_t n = FS_BLOCK_SIZE / 512;
 
@@ -1119,6 +1130,99 @@ int ramdisk_df(uint32_t *total, uint32_t *used)
     r = df_locked(total, used);
     spin_unlock(&fs_lock);
     return r;
+}
+
+/* Tab completion lookup for the tty line editor.  It runs inside tty_poll(),
+ * which is also called from bd_read()/bd_prog()/bd_erase() while littlefs is
+ * mid-operation, so refuse immediately when called from an I/O callback and
+ * use trylock for the (SMP) case where another CPU holds fs_lock.  Holding
+ * fs_lock here may trigger nested bd_* -> tty_poll() calls; tty_poll() has a
+ * reentrancy guard of its own. */
+int ramdisk_tab_complete(const char *dir, const char *prefix,
+                         char *name, int cap, int *isdir)
+{
+    char match[TOS_PATH_MAX];
+    char full[TOS_PATH_MAX];
+    char ent[TOS_PATH_MAX];
+    int matches = 0, is_dir = 0;
+    int plen = (int)strlen(prefix);
+    int ndev, nlfs;
+
+    if (fs_poll_depth > 0)
+        return -2;
+    if (!spin_trylock(&fs_lock))
+        return -2;
+
+    ndev = devfs_dir_count(dir);
+    if (ndev < 0)
+        ndev = 0;
+    for (int i = 0; i < ndev && matches < 2; i++) {
+        if (devfs_dir_name(dir, (uint32_t)i, ent, (int)sizeof ent) <= 0)
+            continue;
+        if (strncmp(ent, prefix, (size_t)plen) != 0)
+            continue;
+        if (matches == 0) {
+            strcpy(match, ent);
+            matches = 1;
+        } else if (strcmp(ent, match) != 0) {
+            matches = 2;
+        }
+    }
+    nlfs = list_count_locked(dir);
+    for (int i = 0; i < nlfs && matches < 2; i++) {
+        const char *e = list_name_locked(dir, (uint32_t)i);
+
+        if (!e || strncmp(e, prefix, (size_t)plen) != 0)
+            continue;
+        if (matches == 0) {
+            strncpy(match, e, sizeof match - 1);
+            match[sizeof match - 1] = '\0';
+            matches = 1;
+        } else if (strcmp(e, match) != 0) {
+            matches = 2;
+        }
+    }
+    if (matches == 1) {
+        int dlen = (int)strlen(dir);
+        int mlen = (int)strlen(match);
+
+        if (dlen <= 0) {
+            matches = 0;
+        } else if (dlen == 1 && dir[0] == '/') {
+            if (1 + mlen >= (int)sizeof full) {
+                matches = 0;
+            } else {
+                full[0] = '/';
+                strcpy(full + 1, match);
+            }
+        } else if (dlen + 1 + mlen >= (int)sizeof full) {
+            matches = 0;
+        } else {
+            strcpy(full, dir);
+            full[dlen] = '/';
+            strcpy(full + dlen + 1, match);
+        }
+        if (matches == 1) {
+            uint32_t sz;
+            uint8_t ty;
+
+            if (devfs_dir_count(full) >= 0)
+                is_dir = 1;
+            else if (stat_locked(full, &sz, &ty) == 0 && ty == TOS_FTYPE_DIR)
+                is_dir = 1;
+        }
+    }
+    spin_unlock(&fs_lock);
+    if (matches == 0)
+        return 0;
+    if (matches > 1)
+        return 2;
+    if ((int)strlen(match) >= cap)
+        return -1;
+    strcpy(name, match);
+    if (isdir)
+        *isdir = is_dir;
+    return 1;
 }
 
 int ramdisk_create(const char *path)

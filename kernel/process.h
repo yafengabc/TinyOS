@@ -164,6 +164,9 @@ regs_t  *process_thread_exit(regs_t *r, int code);
 /* pid of the task blocked reading the console, or 0 when none is.  That is
  * the foreground task as far as the terminal is concerned. */
 int      process_console_reader(void);
+/* cwd of the task blocked reading the console, for tty path completion.
+ * Falls back to the current task's cwd (or "/") when nobody is reading. */
+const char *process_console_cwd(void);
 
 /* Who ^C / ^Z act on: the console reader, else the job a blocked parent
  * waits for, else the task that outranks the shell.  0 when nothing does. */

@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "console.h"
 #include "process.h"
+#include "ramdisk.h"
 #include "string.h"
 #include "../include/tos.h"
 
@@ -34,6 +35,7 @@ static char pending[TTY_LINE_MAX];     /* the line being typed             */
 static int  pending_len;
 static int  pending_cur;                /* insertion point, 0..pending_len */
 static int  g_line_taken;               /* a reader has had a line already */
+static volatile int tty_poll_active;    /* guard against nested tty_poll() */
 
 /* ESC sequence state for the arrow keys.  The cooked path used to drop
  * everything below 32, so ESC [ A arrived as nothing at all; now the
@@ -396,6 +398,106 @@ int tty_hist_count(void) { return 0; }
 int tty_hist_get(int i, char *dst, int max) { (void)i; (void)dst; (void)max; return -1; }
 #endif
 
+/* Minimal path completion for TAB: complete the last path component of the
+ * token ending at the cursor when it has exactly one match.  Directories get
+ * a trailing '/'; quotes and escapes are not parsed (so such tokens keep the
+ * old TAB-inserts-space behaviour), and no/ambiguous match also inserts a
+ * space. */
+static void tab_complete(void)
+{
+    char tok[TTY_LINE_MAX];
+    char full[TOS_PATH_MAX];
+    char dir[TOS_PATH_MAX];
+    char match[TOS_PATH_MAX];
+    const char *cwd, *pat;
+    int start = pending_cur, end = pending_cur;
+    int n, i, slash, patlen, mlen, isdir = 0, r, clen;
+
+    while (start > 0 && pending[start - 1] != ' ' && pending[start - 1] != '\t')
+        start--;
+    while (end < pending_len && pending[end] != ' ' && pending[end] != '\t')
+        end++;
+    if (start == pending_cur || pending_cur != end) {
+        insert_char(' ');
+        return;
+    }
+    n = pending_cur - start;
+    if (n >= (int)sizeof tok) {
+        insert_char(' ');
+        return;
+    }
+    for (i = start; i < end; i++)
+        if (pending[i] == '\'' || pending[i] == '"' || pending[i] == '\\') {
+            insert_char(' ');
+            return;
+        }
+    memcpy(tok, pending + start, (size_t)n);
+    tok[n] = '\0';
+
+    if (tok[0] == '/') {
+        if (n + 1 > (int)sizeof full) {
+            insert_char(' ');
+            return;
+        }
+        memcpy(full, tok, (size_t)n + 1);
+    } else {
+        cwd = process_console_cwd();
+        clen = (int)strlen(cwd);
+        if (clen == 1 && cwd[0] == '/') {
+            if (1 + n + 1 > (int)sizeof full) {
+                insert_char(' ');
+                return;
+            }
+            full[0] = '/';
+            memcpy(full + 1, tok, (size_t)n + 1);
+        } else {
+            if (clen + 1 + n + 1 > (int)sizeof full) {
+                insert_char(' ');
+                return;
+            }
+            memcpy(full, cwd, (size_t)clen);
+            full[clen] = '/';
+            memcpy(full + clen + 1, tok, (size_t)n + 1);
+        }
+    }
+
+    slash = -1;
+    for (i = 0; full[i]; i++)
+        if (full[i] == '/')
+            slash = i;
+    if (slash < 0) {
+        insert_char(' ');
+        return;
+    }
+    pat = full + slash + 1;
+    if (slash == 0) {
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        if (slash >= (int)sizeof dir) {
+            insert_char(' ');
+            return;
+        }
+        memcpy(dir, full, (size_t)slash);
+        dir[slash] = '\0';
+    }
+    patlen = (int)strlen(pat);
+    r = ramdisk_tab_complete(dir, pat, match, (int)sizeof match, &isdir);
+    if (r != 1) {
+        insert_char(' ');
+        return;
+    }
+    mlen = (int)strlen(match);
+    if (mlen < patlen) {
+        insert_char(' ');
+        return;
+    }
+    for (i = patlen; i < mlen; i++)
+        insert_char(match[i]);
+    if (isdir)
+        insert_char('/');
+}
+
 static void tty_char(char c)
 {
     if (c == 3 || c == 26 || c == 28) {
@@ -522,8 +624,8 @@ static void tty_char(char c)
     case 23:                                   /* ^W kill word   */
         delete_word();
         return;
-    case 9:                                    /* TAB: a space   */
-        insert_char(' ');
+    case 9:                                    /* TAB: complete path */
+        tab_complete();
         return;
     default:
         break;
@@ -535,6 +637,11 @@ static void tty_char(char c)
 
 void tty_poll(void)
 {
+    /* Tab completion reads the filesystem, whose block callbacks call
+     * tty_poll() again; the outer poll owns the line buffer. */
+    if (tty_poll_active)
+        return;
+    tty_poll_active = 1;
     /* Drain everything the device has: a burst arriving between two
        drains must be cooked in the same drain, or the echo and the
        answers drift apart.  The bound only guards against a device that
@@ -542,10 +649,12 @@ void tty_poll(void)
        on top of it, so twice that is safely above anything reachable. */
     for (int i = 0; i < 2 * RAW_Q; i++) {
         int c = plat_console_getchar();
+
         if (c < 0)
-            return;
+            break;
         tty_char((char)c);
     }
+    tty_poll_active = 0;
 }
 
 int tty_line_ready(void)

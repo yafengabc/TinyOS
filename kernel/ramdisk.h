@@ -50,6 +50,12 @@ void     ramdisk_io_stats(struct lfs_io_stats *s);
 int      ramdisk_open(const char *path);   /* returns handle, -1 on error */
 int      ramdisk_open_rw(const char *path);/* read-write, no truncation  */
 int      ramdisk_create(const char *path); /* create/truncate for writing */
+/* Tab completion support for the tty line editor: one path component in
+ * `dir` matching `prefix`.  Returns 1 on a unique match (name/isdir filled),
+ * 0 for none, 2 for several, -2 when the filesystem is busy / inside an I/O
+ * callback, -1 on error. */
+int      ramdisk_tab_complete(const char *dir, const char *prefix,
+                              char *name, int cap, int *isdir);
 uint32_t ramdisk_size(int h);
 int      ramdisk_read(int h, void *buf, uint32_t len);
 int      ramdisk_write(int h, const void *buf, uint32_t len);

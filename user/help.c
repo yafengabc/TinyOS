@@ -54,6 +54,6 @@ int main(void)
     puts("  else / fi          optional else branch / end of if\n");
     puts("  while <cond> ... done   loop; break leaves the innermost loop\n");
     puts("\nLine editing: ^A/^E home/end, ^U kill line, ^K kill to end,\n");
-    puts("  ^W kill word, arrows move/history, Backspace, Delete, Tab=space.\n");
+    puts("  ^W kill word, arrows move/history, Backspace, Delete, Tab=complete path.\n");
     return 0;
 }
