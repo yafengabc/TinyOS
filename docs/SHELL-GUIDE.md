@@ -14,7 +14,7 @@ Shell builtins (sh):
   history            list recent commands (up/down recalls them)
   ps                 list tasks (also /proc/ps, /proc/mem, /proc/uptime)
   sleep <ms>         wait without using the CPU
-  rm <file>...       remove files
+  rm [-f] [-r] <file>...  remove files (or directories with -r)
   run <prog> [args] [&]   run a program (cwd, /bin, then /bin/tools)
   nice <n> <prog> .. run at priority n (0 high, 2 low)
   prio <pid> <n>     move a running task to priority n
@@ -69,8 +69,9 @@ shell 里的命令——它改的是调用者的变量，子进程改不了。
 重定向 `>` 先截断已有文件（`create()` 立即提交截断），`>>` 追加到文件末尾或在文件
 不存在时创建。文本工具按常用 Linux 习惯补齐：`cat` 无参数读标准输入并支持多个
 文件；`wc` 接受 `-l/-w/-c` 及组合；`head`/`tail` 接受 `-N` 和 `-n N`；`echo -n`
-不输出末尾换行；`rm -f` 忽略不存在的文件；`grep` 无匹配返回退出码 1；`ls` 支持
-多个目标、`-l`/`-a`/`-la`，只有真正列出 `/bin` 时才显示 applet 别名。
+不输出末尾换行；`rm -f` 忽略不存在的文件，`rm -r`/`-rf` 递归删除目录；`grep`
+无匹配返回退出码 1；`ls` 支持多个目标、`-l`/`-a`/`-la`，只有真正列出 `/bin` 时
+才显示 applet 别名。
 
 名字怎么变成路径，由 `exec()` 决定，和 `open()`/`stat()` 同一套规则：
 
