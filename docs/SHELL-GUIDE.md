@@ -48,8 +48,11 @@ Script syntax (sh):
   while <cond> ... done   loop; break leaves the innermost loop
 
 Line editing: ^A/^E home/end, ^U kill line, ^K kill to end,
-  ^W kill word, arrows move/history, Backspace, Delete, Tab=space.
+  ^W kill word, arrows move/history, Backspace, Delete, Tab=complete path.
 ```
+
+Tab 补全（极简版）：光标前最后一个词按路径补全；唯一匹配时直接把当前目录或绝对路径的
+目录项补上，目录自动加 `/`；无匹配、多个匹配或词里有引号/反斜杠时保持旧行为插入空格。
 
 命令分三类：**内建**（`cd`、`pwd`、`rm`、`ps`、`exit`、`source`、`run`、
 `nice`、`prio`，以及脚本用的 `incr`、`true`、`false`）、**脚本内内建 +
