@@ -23,7 +23,7 @@ Shell builtins (sh):
   exit [code]        shut TinyOS down (end the script, in a script)
 
 Tools in /bin/tools (also `tools <name>`):
-  cat cp dd df du echo flashinfo free grep head kill mkdir rmdir stat tail tee uptime wc wfile
+  cat cp dd df du echo flashinfo free grep head kill mkdir mv rmdir stat tail tee uptime wc wfile
 
 Programs in /bin:
   ls edit help top reboot gpio adc spi i2c pwm uart fb screen splash
@@ -60,13 +60,18 @@ shell 里的命令——它改的是调用者的变量，子进程改不了。
 `msh` 已冻结：源码还在（16 KiB 窗口大小的记录），但默认镜像不再打包它，
 内核直接启动 `/bin/sh`；`sh` 是唯一的 shell，脚本、变量、控制流都在这里。
 
+文件操作工具：`cp <src>... <dst>` 的目标是已有目录时复制到 `<dst>/<basename>`；
+`mv <src>... <dst>` 重命名/移动文件和目录，目标为目录时同样按 basename 放入。
+两者都支持多个源；`cp` 当前只复制普通文件（遇到目录会报错），`mv` 走内核
+`rename` 系统调用，可以整体重命名目录。
+
 名字怎么变成路径，由 `exec()` 决定，和 `open()`/`stat()` 同一套规则：
 
 1. 带 `/` 的按原样解析——`/h2` 是绝对路径，`./h3`、`src/prog`、`../bin/x` 都相对
    当前目录（`cd` 改的就是它）；
-2. 不带 `/` 的先看当前目录，没有才去 `/bin`。所以你在放了新程序的目录里敲
-   `hello` 就跑那个，换个目录再敲 `hello` 仍然是 `/bin/hello`；`./hello` 与
-   `hello` 在这个目录下等价；
+2. 不带 `/` 的先看 `/bin`，没有才在当前目录找。这样留下的数据文件/临时文件
+   不会遮住系统命令（`/tests/helloworld/ls` 不会挡住 `ls`）；当前目录里
+   独有、`/bin` 没有的程序仍然可以裸名运行，`./名字` 始终按当前目录解析；
 3. 前两步都没有时，shell 用原名（`argv[0]` 不变）再 exec `/bin/tools`，由它
    按名字分派 applet。这一步在 shell 里，内核只解析前两步，不认识 applet 的约定。
 
@@ -116,8 +121,13 @@ sleep 因此保住了 `^C`：shell 阻塞在 `wait()`，属于
 | `true` / `false` | 只把 `$?` 置成 0 / 1 |
 
 第一个词里出现 `=` 且左边是标识符才算赋值（`dd of=f bs=1` 不是）。变量名最长
-11 B、值最长 95 B，一共 8 个变量。**没有引号、没有算术表达式、没有布尔运算**：
+11 B、值最长 95 B，一共 8 个变量。**没有算术表达式、没有布尔运算**：
 `incr` 是循环里唯一的算术。这是"简单脚本"，不是第二门语言。
+
+命令行参数支持单引号 `'...'`、双引号 `"..."` 和反斜杠转义（`'ls -l'`、
+`"a b"`、`a\ b` 都是一个参数）：单引号内不做 `$` 展开，双引号内照常展开；
+`|`、`>` 在引号里只是普通字符。因此带空格的文件名可以正常交给 `cat`、`rm`、
+`cp`、`mv`、`ls` 和重定向。
 
 ```
 tos> x=$(cat /proc/uptime)
@@ -171,7 +181,7 @@ while <cond>
 done
 ```
 
-条件只有一个比较，没有 `&&` / `||` / 引号：
+条件只有一个比较，没有 `&&` / `||`（操作数走同一套命令行拆词规则）：
 
 | 形式 | 含义 |
 | --- | --- |

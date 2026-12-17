@@ -100,6 +100,9 @@
  * without an area answers zeroes, which is what `free` uses to decide
  * whether to print the row at all. */
 #define SYS_STACKINFO     59 /* stackinfo(&s) -> 0 or -1                */
+/* Rename/move a file or directory (must not be a device node or contain the
+ * caller's cwd).  Returns 0 or -1. */
+#define SYS_RENAME        60 /* rename(oldpath, newpath) -> 0 or -1     */
 
 /* Longest path the kernel accepts in one syscall, including the NUL.
  *

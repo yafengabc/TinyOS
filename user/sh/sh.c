@@ -165,6 +165,28 @@ static char *skip_space(char *s)
     return s;
 }
 
+/* Copying a PuTTY transcript can include the TinyOS prompt itself before a
+ * command.  Its `>` would otherwise be parsed as a redirection and turn
+ * every pasted line into a junk file named after the command.  Accept a
+ * leading "tos> " or "<cwd> tos> " as a prompt, not as input syntax. */
+static char *strip_prompt(char *s)
+{
+    if (strncmp(s, "tos> ", 5) == 0)
+        return skip_space(s + 5);
+    char *q = s;
+    while (*q && *q != ' ' && *q != '\t')
+        q++;
+    if (q > s && (*q == ' ' || *q == '\t') &&
+        strncmp(q + 1, "tos>", 4) == 0 &&
+        (q[5] == ' ' || q[5] == '\t' || q[5] == '\0'))
+        return skip_space(q + 5);
+    return s;
+}
+
+/* Split one command line in place.  Single and double quotes group text and
+ * are removed; a backslash quotes the next character outside single quotes.
+ * `rm 'ls -l'` and `cp "my file" dir/` therefore reach the program with the
+ * spaces intact. */
 static int split(char *s, char *out[], int max)
 {
     int n = 0;
@@ -173,12 +195,113 @@ static int split(char *s, char *out[], int max)
             s++;
         if (!*s)
             break;
-        out[n++] = s;
-        while (*s && *s != ' ' && *s != '\t')
+        char *start = s;
+        char *dst = s;
+        int quote = 0;
+        while (*s) {
+            char c = *s;
+            if (quote) {
+                if (c == quote) {
+                    quote = 0;
+                    s++;
+                    continue;
+                }
+                if (quote == '"' && c == '\\' && s[1]) {
+                    s++;
+                    c = *s;
+                }
+                *dst++ = c;
+                s++;
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = (unsigned char)c;
+                s++;
+                continue;
+            }
+            if (c == '\\' && s[1]) {
+                s++;
+                *dst++ = *s++;
+                continue;
+            }
+            if (c == ' ' || c == '\t')
+                break;
+            *dst++ = c;
             s++;
-        if (*s)
-            *s++ = '\0';
+        }
+        if (quote) {
+            sh_err("sh: unterminated quote\n");
+            return 0;
+        }
+        int had_sep = (*s != '\0');
+        *dst = '\0';
+        out[n++] = start;
+        if (had_sep)
+            s++;
     }
+    return n;
+}
+
+static char *find_unquoted(char *s, char want)
+{
+    int quote = 0;
+
+    for (; *s; s++) {
+        char c = *s;
+        if (quote) {
+            if (quote == '"' && c == '\\' && s[1]) {
+                s++;
+                continue;
+            }
+            if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = (unsigned char)c;
+            continue;
+        }
+        if (c == '\\' && s[1]) {
+            s++;
+            continue;
+        }
+        if (c == want)
+            return s;
+    }
+    return 0;
+}
+
+/* Redirect targets keep spaces (a filename may contain them) but lose the
+ * shell's quote characters. */
+static int unquote_word(const char *in, char *out, int cap)
+{
+    int n = 0;
+    int quote = 0;
+
+    while (*in) {
+        char c = *in++;
+        if (quote) {
+            if (c == quote) {
+                quote = 0;
+                continue;
+            }
+            if (quote == '"' && c == '\\' && *in)
+                c = *in++;
+        } else {
+            if (c == '\'' || c == '"') {
+                quote = (unsigned char)c;
+                continue;
+            }
+            if (c == '\\' && *in)
+                c = *in++;
+        }
+        if (n >= cap - 1)
+            return -1;
+        out[n++] = c;
+    }
+    if (quote)
+        return -1;
+    out[n] = '\0';
     return n;
 }
 
@@ -213,10 +336,10 @@ static void print_prompt(void)
 /* ---- spawning programs ------------------------------------------------ */
 
 /* True when the name would resolve to something on the paths exec() tries:
- * an explicit path as written, or for a bare name the current directory and
- * /bin.  A program that exists but fails for its own reason (no window or
- * stack, a bad image) must not be retried as a /bin/tools applet - that is
- * how a real "needs a 16 KiB stack; the stack area is full" grew the
+ * an explicit path as written, or for a bare name /bin first and then the
+ * current directory.  A program that exists but fails for its own reason (no
+ * window or stack, a bad image) must not be retried as a /bin/tools applet -
+ * that is how a real "needs a 16 KiB stack; the stack area is full" grew the
  * misleading "tools: unknown applet csc". */
 static int program_exists(const char *name)
 {
@@ -225,19 +348,16 @@ static int program_exists(const char *name)
 
     if (strchr(name, '/'))
         return stat(name, &st) == 0 && st.type == TOS_FTYPE_REG;
-    if (stat(name, &st) == 0 && st.type == TOS_FTYPE_REG)
+    if (snprintf(path, sizeof(path), "/bin/%s", name) < (int)sizeof(path) &&
+        stat(path, &st) == 0 && st.type == TOS_FTYPE_REG)
         return 1;
-    if (snprintf(path, sizeof(path), "/bin/%s", name) >= (int)sizeof(path))
-        return 0;
-    return stat(path, &st) == 0 && st.type == TOS_FTYPE_REG;
+    return stat(name, &st) == 0 && st.type == TOS_FTYPE_REG;
 }
 
 /* exec only spawns a child; the caller decides whether to wait for it.
  *
  * No "bin/" prefix: exec() resolves a relative name against the cwd and looks
- * a bare name up in the current directory first, then /bin.  The prefix only
- * worked because the filesystem ignores the cwd; once exec() follows the same
- * rules as open(), "bin/ls" from /tests would mean /tests/bin/ls. */
+ * a bare name up in /bin first, then the current directory. */
 static int spawn(char *argv[], int argc)
 {
     int pid = exec(argv[0], argv, argc);
@@ -360,6 +480,7 @@ static int run_script(const char *path);
  * device node refuses create() and opens fine on the retry. */
 static int run_redirect(char *cmd, char *target)
 {
+    char path[TOS_PATH_MAX];
     int fd, rc;
 
     target = skip_space(target);
@@ -367,13 +488,17 @@ static int run_redirect(char *cmd, char *target)
         sh_err("sh: nothing after '>'\n");
         return -1;
     }
+    if (unquote_word(target, path, (int)sizeof(path)) < 0) {
+        sh_err("sh: bad redirect target\n");
+        return -1;
+    }
 
-    fd = create(target);
+    fd = create(path);
     if (fd < 0)
-        fd = open(target);
+        fd = open(path);
     if (fd < 0) {
         sh_err("sh: cannot write to ");
-        sh_err(target);
+        sh_err(path);
         sh_err("\n");
         return -1;
     }
@@ -502,14 +627,42 @@ static int capture(const char *text, char *out, int cap)
     return capture_program(av, ac, out, cap);
 }
 
-/* $name, ${name}, $?, $(cmd).  No quoting and no nested $(...) - this is a
- * command language, not an expression language, and every byte of a second
- * parser comes out of the same window the program's heap lives in. */
+/* $name, ${name}, $?, $(cmd).  Single quotes suppress substitution and
+ * double quotes keep grouping; both quote characters stay in the expanded
+ * text for split() to remove.  No nested $(...) - this is a command
+ * language, not an expression language, and every byte of a second parser
+ * comes out of the same window the program's heap lives in. */
 static int expand(const char *in, char *out, int cap, int allow_capture)
 {
     int n = 0;
+    int quote = 0;
 
     while (*in && n < cap - 1) {
+        if (quote == '\'') {
+            out[n++] = *in;
+            if (*in == '\'')
+                quote = 0;
+            in++;
+            continue;
+        }
+        if (*in == '\'') {
+            quote = '\'';
+            out[n++] = *in++;
+            continue;
+        }
+        if (*in == '"') {
+            quote = quote ? 0 : '"';
+            out[n++] = *in++;
+            continue;
+        }
+        if (*in == '\\' && in[1]) {
+            out[n++] = *in++;
+            if (n < cap - 1)
+                out[n++] = *in++;
+            else
+                in++;
+            continue;
+        }
         if (*in != '$') {
             out[n++] = *in++;
             continue;
@@ -648,7 +801,7 @@ static int control_word(const char *w)
  * should end with (`exit`). */
 static int run_command(char *s)
 {
-    char *p = skip_space(s);
+    char *p = strip_prompt(skip_space(s));
     if (!*p || *p == '#')       /* blank line or comment */
         return -1;
 
@@ -672,10 +825,8 @@ static int run_command(char *s)
     /* A redirect is split off first: what is left may still be a pipeline,
      * and `a | b > f` should send the whole pipeline to the file. */
     {
-        char *gt = p;
-        while (*gt && *gt != '>')
-            gt++;
-        if (*gt == '>') {
+        char *gt = find_unquoted(p, '>');
+        if (gt) {
             *gt = '\0';
             return run_redirect(p, gt + 1);
         }
@@ -684,17 +835,15 @@ static int run_command(char *s)
     /* A pipeline is split before tokenising: the '|' separates two command
      * lines, and both halves have to keep their own arguments. */
     {
-        char *bar = p;
-        while (*bar && *bar != '|')
-            bar++;
-        if (*bar == '|') {
+        char *bar = find_unquoted(p, '|');
+        if (bar) {
             *bar = '\0';
             run_pipeline(p, bar + 1);
             return -1;
         }
     }
 
-    int ac = split(s, args, MAX_ARGS);
+    int ac = split(p, args, MAX_ARGS);
     if (ac == 0)
         return -1;
 

@@ -11,7 +11,7 @@
 
 #define TOS_APPLETS(X) \
     X(cat) X(cp) X(dd) X(df) X(du) X(echo) X(flashinfo) X(free) X(grep) \
-    X(head) X(kill) X(mkdir) X(rmdir) X(stat) X(tail) X(tee) \
+    X(head) X(kill) X(mkdir) X(mv) X(rmdir) X(stat) X(tail) X(tee) \
     X(uptime) X(wc) X(wfile)
 
 #endif

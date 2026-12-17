@@ -122,6 +122,10 @@ int  create(const char *path);
  * contains the caller's cwd.  Returns 0 or -1. */
 int  mkdir(const char *path);
 int  rmdir(const char *path);
+/* Rename/move a file or directory.  Fails if either path is a device node,
+ * if the source is open, or if the source directory contains the caller's
+ * cwd.  Returns 0 or -1. */
+int  rename(const char *oldpath, const char *newpath);
 /* Remove a file.  Fails if it is a directory, a device node, or open
  * somewhere (see unlink_locked in kernel/ramdisk.c). */
 int  unlink(const char *path);

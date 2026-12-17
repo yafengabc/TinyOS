@@ -717,6 +717,44 @@ static int unlink_locked(const char *path)
 #endif
 
 #ifndef TOS_LFS_RO
+/* Rename a file or a directory.  littlefs updates the parent entries in
+ * place; an open handle whose recorded path no longer names it would later
+ * write through stale metadata, so open sources/targets are refused just as
+ * unlink refuses them.  A directory cannot be moved into its own subtree. */
+static int rename_locked(const char *oldpath, const char *newpath)
+{
+    struct lfs_info info;
+    uint32_t ph;
+
+    if (!ok)
+        return -1;
+    if (!strcmp(oldpath, newpath))
+        return 0;
+    if (lfs_stat(&lfs, oldpath, &info) < 0)
+        return -1;
+
+    if (info.type == LFS_TYPE_DIR) {
+        size_t on = strlen(oldpath);
+
+        if (strncmp(newpath, oldpath, on) == 0 && newpath[on] == '/')
+            return -1;
+    }
+
+    ph = hash_path(oldpath);
+    for (int i = 0; i < MAX_OPEN; i++)
+        if (openfiles[i].used && openfiles[i].path_hash == ph)
+            return -1;
+    ph = hash_path(newpath);
+    for (int i = 0; i < MAX_OPEN; i++)
+        if (openfiles[i].used && openfiles[i].path_hash == ph)
+            return -1;
+
+    if (lfs_rename(&lfs, oldpath, newpath) < 0)
+        return -1;
+    dent_drop();
+    return 0;
+}
+
 /* A directory is empty when the only entries littlefs reports are "." and
  * "..".  rmdir must not lean on lfs_remove: on littlefs that deletes a
  * directory recursively, which is exactly why unlink() refuses one. */
@@ -1035,6 +1073,22 @@ int ramdisk_rmdir(const char *path)
 
     spin_lock(&fs_lock);
     r = rmdir_locked(path);
+    spin_unlock(&fs_lock);
+    return r;
+#endif
+}
+
+int ramdisk_rename(const char *oldpath, const char *newpath)
+{
+#ifdef TOS_LFS_RO
+    (void)oldpath;
+    (void)newpath;
+    return -1;
+#else
+    int r;
+
+    spin_lock(&fs_lock);
+    r = rename_locked(oldpath, newpath);
     spin_unlock(&fs_lock);
     return r;
 #endif

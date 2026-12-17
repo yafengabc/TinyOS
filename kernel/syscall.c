@@ -155,10 +155,10 @@ static int path_stat(const char *path, uint32_t *size, uint8_t *type)
     return ramdisk_stat(path, size, type);
 }
 
-/* Resolve a program name the way open()/stat() resolve paths, and for a bare
- * name fall back to /bin when the cwd entry is missing or not a regular file.
- * A directory of the same name (the root's /pio directory vs the `pio`
- * command) must not hide the command in /bin. */
+/* Resolve a program name the way open()/stat() resolve paths.  A bare name
+ * prefers /bin (the shipped command wins over a same-named file or a
+ * left-over shell artifact in the cwd), then falls back to the cwd so a
+ * local copy can still be run bare when /bin does not have that name. */
 static int resolve_exec_path(const char *name, char *rpath, int cap)
 {
     if (resolve_path(name, rpath, cap) < 0)
@@ -172,9 +172,13 @@ static int resolve_exec_path(const char *name, char *rpath, int cap)
         if (n + 5 < sizeof(alt)) {
             memcpy(alt, "/bin/", 5);
             memcpy(alt + 5, name, n + 1);
-            if (path_stat(rpath, &size, &type) != 0 ||
-                type != TOS_FTYPE_REG)
+            if (path_stat(alt, &size, &type) == 0 &&
+                type == TOS_FTYPE_REG) {
                 strcpy(rpath, alt);
+            } else if (path_stat(rpath, &size, &type) != 0 ||
+                       type != TOS_FTYPE_REG) {
+                strcpy(rpath, alt);
+            }
         }
     }
     return 0;
@@ -204,12 +208,11 @@ static regs_t *do_exec(regs_t *r, const syscall_t *sc)
 
     /* exec() takes the same paths as open() and stat(): a relative name is
      * joined onto the task's cwd, so `.` and `..` mean what they mean
-     * everywhere else.  A bare name (no '/') is then looked for in the
-     * current directory first and in /bin second - typing `h3` in the
-     * directory that holds it runs ./h3, and the same keystroke anywhere else
-     * still finds the shipped /bin/h3.  The shells used to add /bin
-     * themselves; doing it here gives `run`, script lines and every program
-     * that calls exec() the same order. */
+     * everywhere else.  A bare name (no '/') is looked for in /bin first and
+     * then in the current directory - the shipped command wins, while a
+     * local program with a name not in /bin still runs bare.  Doing it here
+     * gives `run`, script lines and every program that calls exec() the same
+     * order. */
     char rpath[TOS_PATH_MAX];
     char exec_path[TOS_PATH_MAX];
 
@@ -333,6 +336,18 @@ static regs_t *do_exec(regs_t *r, const syscall_t *sc)
     }
 
     int report = strchr(path, '/') != NULL || bdepth > 0;
+    if (!report) {
+        uint32_t esize;
+        uint8_t etype;
+
+        /* A bare name that resolved to an existing file which is not a
+         * loadable image must say so; otherwise a data file shadowing
+         * /bin/ls (or a corrupt copy) makes the command look like it
+         * succeeded silently.  Missing bare names stay quiet so the shell
+         * can continue to the /bin/tools applet fallback. */
+        if (path_stat(rpath, &esize, &etype) == 0)
+            report = 1;
+    }
     int rc = process_exec(r, rpath, argv, final_argc, report);
     /* process_exec() lays the strings out in the new image's initial stack
      * before it returns, so the buffer is dead as soon as it does - on the
@@ -634,6 +649,38 @@ static regs_t *dispatch(regs_t *r)
             return r;
         }
         plat_frame_set_ret(r, (uint32_t)ramdisk_rmdir(path));
+        return r;
+    }
+
+    case SYS_RENAME: {
+        char uold[TOS_PATH_MAX], unew[TOS_PATH_MAX];
+        char oldp[TOS_PATH_MAX], newp[TOS_PATH_MAX];
+        const char *cwd;
+        size_t n;
+
+        if (!copy_user_string(uold, sc.a0, sizeof(uold)) ||
+            !copy_user_string(unew, sc.a1, sizeof(unew)) ||
+            resolve_path(uold, oldp, sizeof(oldp)) < 0 ||
+            resolve_path(unew, newp, sizeof(newp)) < 0) {
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        if (!strcmp(oldp, "/") || !strcmp(newp, "/") ||
+            devfs_dir_count(oldp) >= 0 || devfs_lookup(oldp) ||
+            devfs_dir_count(newp) >= 0 || devfs_lookup(newp)) {
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        /* Renaming a directory that contains the caller's cwd would leave
+         * the task's cwd naming a path that no longer exists. */
+        cwd = process_cwd_str();
+        n = strlen(oldp);
+        if (!strcmp(cwd, oldp) ||
+            (strncmp(cwd, oldp, n) == 0 && cwd[n] == '/')) {
+            plat_frame_set_ret(r, (uint32_t)-1);
+            return r;
+        }
+        plat_frame_set_ret(r, (uint32_t)ramdisk_rename(oldp, newp));
         return r;
     }
 

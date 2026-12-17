@@ -50,6 +50,11 @@ int unlink(const char *path)
     return tos_sys1(SYS_UNLINK, (int)path);
 }
 
+int rename(const char *oldpath, const char *newpath)
+{
+    return tos_sys2(SYS_RENAME, (int)oldpath, (int)newpath);
+}
+
 int readdir_index(int index, char *name, int len)
 {
     return tos_sys3(SYS_READDIR, index, (int)name, len);

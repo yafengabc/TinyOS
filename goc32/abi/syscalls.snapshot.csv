@@ -5,8 +5,8 @@
 # When both trees are present, internal/build/syscallsnapshot_test.go compares
 # the two and fails if they differ.
 #
-#   tinyos_commit: f4536ea091002afb71c585a1b92bc93fb72a7690
-#   tinyos_csv_sha256: acaa615595d93f8e12af91f17d5da58375189a0582623b82696974f310dcf877
+#   tinyos_commit: 713705f0c08ef39f869ba647ec859d1a70e7193a
+#   tinyos_csv_sha256: ebc6a8762e16b0c852ede4b562be062611132b15c52a9a8247cc5cbe957df459
 #
 # Regenerate after changing abi/syscalls.csv:
 #   python scripts/syscalls-snapshot.py
@@ -70,3 +70,4 @@ SYS_MUTEX_LOCK,56
 SYS_MKDIR,57
 SYS_RMDIR,58
 SYS_STACKINFO,59
+SYS_RENAME,60
