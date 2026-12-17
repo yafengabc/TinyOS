@@ -2,13 +2,12 @@
 
 /* wc - count lines, words and bytes.
  *
- *   wc                 count standard input (the pipe case)
- *   wc <file>...       count each named file
+ *   wc [-lwc] [file...]
  *
- * With no arguments it reads fd 0 until EOF, which is what makes it useful
- * at the end of a pipeline: `cat readme.txt | wc` exercises the pipe in both
- * directions.  With arguments it opens each file itself, so `wc readme.txt`
- * reports on the file instead of waiting for a stdin that will never close.
+ * With no file it reads fd 0 until EOF, which is what makes it useful at the
+ * end of a pipeline: `cat readme.txt | wc -l`.  -l, -w and -c select lines,
+ * words and bytes; with none selected all three are printed.  With arguments
+ * it opens each file itself, and reports a total when there is more than one.
  */
 
 struct counts {
@@ -43,32 +42,74 @@ static int count_fd(int fd, struct counts *c)
     return n < 0 ? -1 : 0;
 }
 
-static void report(const char *name, const struct counts *c)
+static void report(const char *name, const struct counts *c,
+                   int show_lines, int show_words, int show_bytes)
 {
-    if (name)
-        printf("%d %d %d %s\n", (int)c->lines, (int)c->words,
-               (int)c->bytes, name);
-    else
-        printf("%d %d %d\n", (int)c->lines, (int)c->words, (int)c->bytes);
+    int first = 1;
+
+    if (show_lines) {
+        printf("%d", (int)c->lines);
+        first = 0;
+    }
+    if (show_words) {
+        if (!first)
+            putchar(' ');
+        printf("%d", (int)c->words);
+        first = 0;
+    }
+    if (show_bytes) {
+        if (!first)
+            putchar(' ');
+        printf("%d", (int)c->bytes);
+    }
+    if (name) {
+        putchar(' ');
+        puts(name);
+    }
+    putchar('\n');
 }
 
 int applet_wc(int argc, char **argv)
 {
+    int show_lines = 0, show_words = 0, show_bytes = 0;
     struct counts c, total;
+    int i = 1, nfiles, rc = 0;
 
-    if (argc < 2) {
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+
+        if (a[0] != '-' || a[1] == '\0')
+            break;
+        if (!strcmp(a, "--")) {
+            i++;
+            break;
+        }
+        for (const char *o = a + 1; *o; o++) {
+            switch (*o) {
+            case 'l': show_lines = 1; break;
+            case 'w': show_words = 1; break;
+            case 'c': show_bytes = 1; break;
+            default:
+                printf("wc: unknown option -%c\n", *o);
+                return 2;
+            }
+        }
+    }
+    if (!show_lines && !show_words && !show_bytes)
+        show_lines = show_words = show_bytes = 1;
+
+    nfiles = argc - i;
+    if (nfiles == 0) {
         if (count_fd(0, &c) < 0) {
             puts("wc: read error\n");
             return 1;
         }
-        report(0, &c);
+        report(0, &c, show_lines, show_words, show_bytes);
         return 0;
     }
 
     total.lines = total.words = total.bytes = 0;
-    int rc = 0;
-
-    for (int i = 1; i < argc; i++) {
+    for (; i < argc; i++) {
         int fd = open(argv[i]);
 
         if (fd < 0) {
@@ -80,7 +121,7 @@ int applet_wc(int argc, char **argv)
             printf("wc: %s: read error\n", argv[i]);
             rc = 1;
         } else {
-            report(argv[i], &c);
+            report(argv[i], &c, show_lines, show_words, show_bytes);
             total.lines += c.lines;
             total.words += c.words;
             total.bytes += c.bytes;
@@ -88,7 +129,7 @@ int applet_wc(int argc, char **argv)
         close(fd);
     }
 
-    if (argc > 2)
-        report("total", &total);
+    if (nfiles > 1)
+        report("total", &total, show_lines, show_words, show_bytes);
     return rc;
 }

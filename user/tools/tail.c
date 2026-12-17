@@ -1,6 +1,6 @@
 /* tail - print the last N lines of a file.
  *
- *   tail [-n N] <file>
+ *   tail [-n N | -N] <file>
  *
  * Files only: finding the tail of a stream would need a seek or a buffer
  * that grows with the file.  The scan remembers the last N+1 line starts
@@ -20,9 +20,21 @@ int applet_tail(int argc, char **argv)
     char buf[256];
     int fd, start;
 
-    if (i + 1 < argc && !strcmp(argv[i], "-n")) {
-        lines = atoi(argv[i + 1]);
-        i += 2;
+    if (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (!strcmp(argv[i], "-n")) {
+            if (i + 1 >= argc) {
+                puts("usage: tail [-n N] <file>\n");
+                return 2;
+            }
+            lines = atoi(argv[i + 1]);
+            i += 2;
+        } else if (!strncmp(argv[i], "-n", 2)) {
+            lines = atoi(argv[i] + 2);
+            i++;
+        } else if (argv[i][1] >= '0' && argv[i][1] <= '9') {
+            lines = atoi(argv[i] + 1);
+            i++;
+        }
     }
     if (lines < 1)
         lines = 1;

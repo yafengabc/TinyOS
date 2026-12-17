@@ -49,37 +49,29 @@ static void print_name(const char *name, int isdir)
     column += len;
 }
 
-/* `ls` lists the current directory; `ls <dir>` chdirs into it first (the
- * child's cwd disappears when ls exits, so the shell is unaffected).
- * `-l` selects the long form, one entry per line. */
-int main(int argc, char **argv)
+/* The small commands are applets in /bin/tools; the long listing shows
+ * them as aliases so `ls -l /bin` still answers "where is du".  This is
+ * only printed when the listed directory really is /bin. */
+static void print_applets(void)
 {
-    const char *target = ".";
-    int long_mode = 0;
+    static const char *const applets[] = {
+#define APPLET_NAME(n) #n,
+        TOS_APPLETS(APPLET_NAME)
+#undef APPLET_NAME
+        NULL
+    };
 
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-l")) {
-            long_mode = 1;
-        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            puts("ls: unknown option ");
-            puts(argv[i]);
-            puts("\n");
-            return 1;
-        } else {
-            target = argv[i];
-        }
-    }
+    for (int i = 0; applets[i]; i++)
+        printf("l  %s -> tools\n", applets[i]);
+}
 
-    struct stat st;
-    if (stat(target, &st) == 0 && st.type != TOS_FTYPE_DIR) {
-        if (long_mode)
-            print_entry(target, &st);
-        else {
-            print_name(target, 0);
-            putchar('\n');
-        }
-        return 0;
-    }
+/* List one directory after chdir()ing into it.  The caller restores the cwd. */
+static int list_dir(const char *target, int long_mode)
+{
+    char name[TOS_PATH_MAX];
+    char cwd[TOS_PATH_MAX];
+    struct stat es;
+    int rc = 0;
 
     if (chdir(target) < 0) {
         puts("ls: cannot access ");
@@ -88,8 +80,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    char name[TOS_PATH_MAX];
-    struct stat es;
+    if (!long_mode)
+        column = 0;
     for (int i = 0;; i++) {
         int n = readdir_index(i, name, sizeof(name));
         if (n <= 0)
@@ -101,23 +93,86 @@ int main(int argc, char **argv)
         else
             print_name(name, es.type == TOS_FTYPE_DIR);
     }
+    if (!long_mode && column != 0) {
+        putchar('\n');
+        column = 0;
+    }
+    if (long_mode && getcwd(cwd, sizeof cwd) > 0 && !strcmp(cwd, "/bin"))
+        print_applets();
+    return rc;
+}
 
-    /* The small commands are applets in /bin/tools; the long listing shows
-     * them as aliases so `ls -l /bin` still answers "where is du".  The
-     * default listing stays the raw directory: scripts count those names, and
-     * `cp -> tools` would change every count. */
-    if (long_mode && stat("tools", &es) == 0 && es.type == TOS_FTYPE_REG) {
-        static const char *const applets[] = {
-#define APPLET_NAME(n) #n,
-            TOS_APPLETS(APPLET_NAME)
-#undef APPLET_NAME
-            NULL
-        };
-        for (int i = 0; applets[i]; i++)
-            printf("l  %s -> tools\n", applets[i]);
+/* `ls [-l] [target...]`: no target lists the current directory.  Each target
+ * is listed in argument order: a regular file prints its own name, a
+ * directory prints its entries.  `-l` selects the long form and may be
+ * combined with `-a` (accepted for scripts; this filesystem has no dot
+ * entries to hide). */
+int main(int argc, char **argv)
+{
+    int long_mode = 0;
+    int i = 1;
+    int rc = 0, printed = 0;
+    char cwd[TOS_PATH_MAX];
+
+    for (; i < argc; i++) {
+        if (argv[i][0] != '-' || argv[i][1] == '\0')
+            break;
+        if (!strcmp(argv[i], "--")) {
+            i++;
+            break;
+        }
+        for (const char *o = argv[i] + 1; *o; o++) {
+            if (*o == 'l') {
+                long_mode = 1;
+            } else if (*o == 'a') {
+                /* accepted; no dot entries exist in this filesystem */
+            } else {
+                printf("ls: unknown option -%c\n", *o);
+                return 1;
+            }
+        }
     }
 
-    if (!long_mode && column != 0)
-        putchar('\n');
-    return 0;
+    if (getcwd(cwd, sizeof cwd) <= 0)
+        strcpy(cwd, "/");
+
+    int ntargets = argc - i;
+    int default_target = ntargets == 0;
+    if (default_target)
+        ntargets = 1;
+
+    for (int k = 0; k < ntargets; k++) {
+        const char *target = default_target ? "." : argv[i + k];
+        struct stat st;
+
+        if (stat(target, &st) != 0) {
+            puts("ls: cannot access ");
+            puts(target);
+            puts("\n");
+            rc = 1;
+            continue;
+        }
+        if (st.type != TOS_FTYPE_DIR) {
+            if (long_mode) {
+                print_entry(target, &st);
+            } else {
+                print_name(target, 0);
+                putchar('\n');
+                column = 0;
+            }
+            printed = 1;
+            continue;
+        }
+        if (ntargets > 1) {
+            if (printed)
+                putchar('\n');
+            printf("%s:\n", target);
+            printed = 1;
+        }
+        if (list_dir(target, long_mode) != 0)
+            rc = 1;
+        if (chdir(cwd) < 0)
+            return 1;
+    }
+    return rc;
 }

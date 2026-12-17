@@ -7,6 +7,7 @@
 TOS_STACK(4 * 1024);
 
 #define MAX_ARGS   8
+#define MAX_PIPE   8
 #define LINE_MAX   256
 /* `source` nests in this process, so the only real limit is the stack. */
 #define MAX_SOURCE 4
@@ -173,6 +174,11 @@ static char *strip_prompt(char *s)
 {
     if (strncmp(s, "tos> ", 5) == 0)
         return skip_space(s + 5);
+    /* The cwd prompt is always an absolute path.  Requiring the leading '/'
+     * keeps a real command such as `echo tos> out` from being mistaken for a
+     * pasted transcript and losing its first two words. */
+    if (*s != '/')
+        return s;
     char *q = s;
     while (*q && *q != ' ' && *q != '\t')
         q++;
@@ -411,81 +417,125 @@ static void run_nice(char *argv[], int argc, int bg, int lvl)
     }
 }
 
-/* A | B: run two programs with a pipe between them.
+/* A | B | C ...: wire N programs with pipes.
  *
  * The shell does the wiring because a child cannot run code between exec()
- * and its first instruction.  It also has to close both of its own copies
- * afterwards: a pipe's EOF means "every write end is gone", and the shell
- * holding one would keep `B` waiting forever. */
-static void run_pipeline(char *left, char *right)
+ * and its first instruction.  It also has to close its own copies as it goes:
+ * a pipe's EOF means "every write end is gone", and the shell holding one
+ * would keep the next program waiting forever. */
+static void run_pipeline(char *line)
 {
-    char *largv[MAX_ARGS], *rargv[MAX_ARGS];
-    int lac, rac, fds[2], lpid = -1, rpid = -1;
+    char *av[MAX_PIPE][MAX_ARGS];
+    int ac[MAX_PIPE];
+    int pids[MAX_PIPE];
+    int nseg = 0, nstarted = 0, in_fd = -1, failed = 0;
+    char *p = line;
 
-    lac = split(left, largv, MAX_ARGS);
-    rac = split(right, rargv, MAX_ARGS);
-    if (lac == 0 || rac == 0) {
-        puts("sh: empty command in a pipeline\n");
-        return;
+    for (;;) {
+        char *bar = find_unquoted(p, '|');
+
+        if (nseg >= MAX_PIPE) {
+            puts("sh: pipeline too long\n");
+            last_status = 2;
+            return;
+        }
+        if (bar)
+            *bar = '\0';
+        ac[nseg] = split(p, av[nseg], MAX_ARGS);
+        if (ac[nseg] == 0) {
+            puts("sh: empty command in a pipeline\n");
+            last_status = 2;
+            return;
+        }
+        nseg++;
+        if (!bar)
+            break;
+        p = bar + 1;
     }
 
-    if (pipe(fds) < 0) {
-        puts("sh: no descriptors left for a pipe\n");
-        return;
-    }
+    for (int i = 0; i < nseg; i++) {
+        int fds[2];
+        int has_next = i + 1 < nseg;
+        int piped_in = in_fd >= 0;
 
-    if (dup2(fds[1], 1) < 0) {
-        puts("sh: cannot connect the pipe to stdout\n");
-        close(fds[0]);
-        close(fds[1]);
-        return;
-    }
-    lpid = spawn(largv, lac);
-    close(1);                   /* restore the console on our side */
-    close(fds[1]);
+        if (has_next && pipe(fds) < 0) {
+            puts("sh: no descriptors left for a pipe\n");
+            failed = 1;
+            break;
+        }
+        if (piped_in) {
+            if (dup2(in_fd, 0) < 0) {
+                puts("sh: cannot connect the pipe to stdin\n");
+                close(in_fd);
+                in_fd = -1;
+                if (has_next) {
+                    close(fds[0]);
+                    close(fds[1]);
+                }
+                failed = 1;
+                break;
+            }
+            close(in_fd);
+            in_fd = -1;
+        }
+        if (has_next) {
+            if (dup2(fds[1], 1) < 0) {
+                puts("sh: cannot connect the pipe to stdout\n");
+                close(fds[0]);
+                close(fds[1]);
+                if (piped_in)
+                    close(0);
+                failed = 1;
+                break;
+            }
+            close(fds[1]);
+        }
+        int pid = spawn(av[i], ac[i]);
 
-    if (lpid < 0) {
-        /* Left side never started: the read end has no writer, so nobody
-         * would ever send EOF to the right side.  Drop it all. */
-        close(fds[0]);
-        last_status = 127;
-        return;
+        if (piped_in)
+            close(0);               /* back to the console for the shell */
+        if (has_next)
+            close(1);
+        if (pid < 0) {
+            if (has_next)
+                close(fds[0]);
+            failed = 1;
+            break;
+        }
+        pids[nstarted++] = pid;
+        if (has_next)
+            in_fd = fds[0];
     }
+    if (in_fd >= 0)
+        close(in_fd);
 
-    if (dup2(fds[0], 0) < 0) {
-        puts("sh: cannot connect the pipe to stdin\n");
-        close(fds[0]);
-        wait(lpid);
-        return;
-    }
-    rpid = spawn(rargv, rac);
-    close(0);
-    close(fds[0]);
-
-    /* Wait for both, in the order they were started: the left one finishing
+    /* Wait for all, in the order they were started: the left one finishing
      * is what gives the right one its EOF. */
-    wait(lpid);
-    if (rpid >= 0) {
-        int rc = wait(rpid);
-        last_status = rc < 0 ? 127 : rc;
+    int rc = 0;
+    for (int i = 0; i < nstarted; i++) {
+        int r = wait(pids[i]);
+
+        rc = r;
     }
+    last_status = failed ? 127 : (rc < 0 ? 127 : rc);
 }
 
 static int run_command(char *s);
 static int run_script(const char *path);
 
-/* `cmd > file` and `cmd > /dev/gpio4`.
+/* `cmd > file`, `cmd >> file` and `cmd > /dev/gpio4`.
  *
- * create() first, open() second.  `>` means truncate for a regular file; a
- * device node refuses create() and opens fine on the retry. */
-static int run_redirect(char *cmd, char *target)
+ * create() truncates (and commits the truncation before returning).  A
+ * device node refuses create() and opens fine on the retry.  `>>` opens an
+ * existing file and seeks to the end, creating it if it does not exist. */
+static int run_redirect(char *cmd, char *target, int append)
 {
     char path[TOS_PATH_MAX];
     int fd, rc;
 
     target = skip_space(target);
     if (!*target) {
-        sh_err("sh: nothing after '>'\n");
+        sh_err(append ? "sh: nothing after '>>'\n" : "sh: nothing after '>'\n");
         return -1;
     }
     if (unquote_word(target, path, (int)sizeof(path)) < 0) {
@@ -493,9 +543,19 @@ static int run_redirect(char *cmd, char *target)
         return -1;
     }
 
-    fd = create(path);
-    if (fd < 0)
+    if (append) {
         fd = open(path);
+        if (fd >= 0 && lseek(fd, 0, SEEK_END) < 0) {
+            close(fd);
+            fd = -1;
+        }
+        if (fd < 0)
+            fd = create(path);
+    } else {
+        fd = create(path);
+        if (fd < 0)
+            fd = open(path);
+    }
     if (fd < 0) {
         sh_err("sh: cannot write to ");
         sh_err(path);
@@ -607,8 +667,12 @@ static int capture(const char *text, char *out, int cap)
     /* The two builtins with an obvious text answer do not need a task.  A
      * program does, and goes through the pipe above. */
     if (!strcmp(av[0], "echo")) {
-        for (int i = 1; i < ac; i++) {
-            if (i > 1)
+        int first = 1;
+
+        if (ac > 1 && !strcmp(av[1], "-n"))
+            first = 2;
+        for (int i = first; i < ac; i++) {
+            if (i > first)
                 app_str(out, &n, cap, " ");
             app_str(out, &n, cap, av[i]);
         }
@@ -827,20 +891,18 @@ static int run_command(char *s)
     {
         char *gt = find_unquoted(p, '>');
         if (gt) {
+            int append = gt[1] == '>';
+
             *gt = '\0';
-            return run_redirect(p, gt + 1);
+            return run_redirect(p, gt + 1 + (append ? 1 : 0), append);
         }
     }
 
-    /* A pipeline is split before tokenising: the '|' separates two command
-     * lines, and both halves have to keep their own arguments. */
-    {
-        char *bar = find_unquoted(p, '|');
-        if (bar) {
-            *bar = '\0';
-            run_pipeline(p, bar + 1);
-            return -1;
-        }
+    /* A pipeline is split before tokenising: the '|' separates command
+     * lines, and every segment has to keep its own arguments. */
+    if (find_unquoted(p, '|')) {
+        run_pipeline(p);
+        return -1;
     }
 
     int ac = split(p, args, MAX_ARGS);
@@ -873,17 +935,40 @@ static int run_command(char *s)
         }
         last_status = 0;
     } else if (!strcmp(args[0], "rm")) {
-        if (ac < 2) {
-            puts("usage: rm <file>...\n");
-            last_status = 1;
+        int i = 1, force = 0;
+
+        for (; i < ac && args[i][0] == '-' && args[i][1] != '\0'; i++) {
+            if (!strcmp(args[i], "--")) {
+                i++;
+                break;
+            }
+            for (const char *o = args[i] + 1; *o; o++) {
+                if (*o == 'f') {
+                    force = 1;
+                } else {
+                    printf("rm: unknown option -%c\n", *o);
+                    last_status = 2;
+                    return -1;
+                }
+            }
+        }
+        if (i >= ac) {
+            if (!force) {
+                puts("usage: rm <file>...\n");
+                last_status = 1;
+            } else {
+                last_status = 0;
+            }
         } else {
             last_status = 0;
-            for (int i = 1; i < ac; i++)
+            for (; i < ac; i++)
                 if (unlink(args[i]) < 0) {
-                    puts("rm: cannot remove ");
-                    puts(args[i]);
-                    puts("\n");
-                    last_status = 1;
+                    if (!force) {
+                        puts("rm: cannot remove ");
+                        puts(args[i]);
+                        puts("\n");
+                        last_status = 1;
+                    }
                 }
         }
     } else if (!strcmp(args[0], "ps")) {
@@ -981,12 +1066,20 @@ static int run_command(char *s)
     } else if (!strcmp(args[0], "sleep") && !bg && script_depth > 0) {
         return builtin_sleep(ac > 1 ? args[1] : "");
     } else if (!strcmp(args[0], "echo") && !bg) {
-        for (int i = 1; i < ac; i++) {
-            if (i > 1)
+        int first = 1;
+        int nl = 1;
+
+        if (ac > 1 && !strcmp(args[1], "-n")) {
+            first = 2;
+            nl = 0;
+        }
+        for (int i = first; i < ac; i++) {
+            if (i > first)
                 putchar(' ');
             puts(args[i]);
         }
-        putchar('\n');
+        if (nl)
+            putchar('\n');
         last_status = 0;
     } else if (!strcmp(args[0], "true")) {
         last_status = 0;

@@ -43,7 +43,8 @@ int main(void)
     puts("  echo 1 > /dev/gpio4  pins and ADC channels are files: write to\n");
     puts("                     drive, cat to read, `gpio dev` for ioctl\n");
     puts("  cmd > file         send stdout to a file or a device\n");
-    puts("  A | B              send A's stdout to B's stdin\n");
+    puts("  cmd >> file        append stdout to a file\n");
+    puts("  A | B | C          send each command's stdout to the next stdin\n");
     puts("  run sh <file>      run a script as a task\n");
     puts("\nScript syntax (sh):\n");
     puts("  name=text          set a variable (also `name=$(prog args)`)\n");

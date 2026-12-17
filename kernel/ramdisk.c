@@ -922,6 +922,16 @@ static int create_locked(const char *path)
         openfiles[h].cache = NULL;
         return -1;
     }
+    /* Commit the truncation before returning.  The shell's `>` creates the
+     * file and then dup2()s the descriptor; fd_clone() reopens the path, and
+     * an uncommitted O_TRUNC would let that new handle see the old size (a
+     * shorter write then left the old tail in place). */
+    if (lfs_file_sync(&lfs, &openfiles[h].f) < 0) {
+        lfs_file_close(&lfs, &openfiles[h].f);
+        kfree(openfiles[h].cache);
+        openfiles[h].cache = NULL;
+        return -1;
+    }
 
     openfiles[h].used = 1;
     openfiles[h].size = (uint32_t)lfs_file_size(&lfs, &openfiles[h].f);

@@ -1,6 +1,6 @@
 /* head - print the first N lines.
  *
- *   head [-n N] [file...]
+ *   head [-n N | -N] [file...]
  *
  * With no file it reads standard input, so it works at the head of a pipe.
  * A line longer than the output buffer is still copied whole; only the line
@@ -39,9 +39,21 @@ int applet_head(int argc, char **argv)
     int i = 1;
     int rc = 0;
 
-    if (i + 1 < argc && !strcmp(argv[i], "-n")) {
-        lines = atoi(argv[i + 1]);
-        i += 2;
+    if (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (!strcmp(argv[i], "-n")) {
+            if (i + 1 >= argc) {
+                puts("usage: head [-n N] [file...]\n");
+                return 2;
+            }
+            lines = atoi(argv[i + 1]);
+            i += 2;
+        } else if (!strncmp(argv[i], "-n", 2)) {
+            lines = atoi(argv[i] + 2);
+            i++;
+        } else if (argv[i][1] >= '0' && argv[i][1] <= '9') {
+            lines = atoi(argv[i] + 1);
+            i++;
+        }
     }
     if (lines < 1)
         lines = 1;

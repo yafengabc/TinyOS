@@ -30,20 +30,21 @@ static int contains_ci(const char *hay, const char *needle)
     return 0;
 }
 
-static void report(const char *line, int lineno, const char *pat, int ci,
-                   int num, int invert, const char *name, int many)
+static int report(const char *line, int lineno, const char *pat, int ci,
+                  int num, int invert, const char *name, int many)
 {
     int hit = ci ? contains_ci(line, pat) : strstr(line, pat) != 0;
 
     if (invert)
         hit = !hit;
     if (!hit)
-        return;
+        return 0;
     if (many)
         printf("%s:", name);
     if (num)
         printf("%d:", lineno);
     printf("%s\n", line);
+    return 1;
 }
 
 static int grep_fd(int fd, const char *pat, int ci, int num, int invert,
@@ -51,7 +52,7 @@ static int grep_fd(int fd, const char *pat, int ci, int num, int invert,
 {
     char in[256];
     char line[512];
-    int len = 0, lineno = 0, n;
+    int len = 0, lineno = 0, n, matched = 0;
 
     while ((n = read(fd, in, sizeof in)) > 0) {
         for (int i = 0; i < n; i++) {
@@ -59,7 +60,7 @@ static int grep_fd(int fd, const char *pat, int ci, int num, int invert,
 
             if (c == '\n') {
                 line[len] = '\0';
-                report(line, ++lineno, pat, ci, num, invert, name, many);
+                matched |= report(line, ++lineno, pat, ci, num, invert, name, many);
                 len = 0;
             } else if (len < (int)sizeof line - 1) {
                 line[len++] = c;
@@ -68,15 +69,15 @@ static int grep_fd(int fd, const char *pat, int ci, int num, int invert,
     }
     if (len > 0) {
         line[len] = '\0';
-        report(line, ++lineno, pat, ci, num, invert, name, many);
+        matched |= report(line, ++lineno, pat, ci, num, invert, name, many);
     }
-    return n < 0 ? 1 : 0;
+    return n < 0 ? -1 : matched;
 }
 
 int applet_grep(int argc, char **argv)
 {
     int ci = 0, num = 0, invert = 0;
-    int i = 1, rc = 0;
+    int i = 1;
     const char *pat;
     int files;
 
@@ -104,20 +105,31 @@ int applet_grep(int argc, char **argv)
     }
     pat = argv[i++];
     files = argc - i;
-    if (files == 0)
-        return grep_fd(0, pat, ci, num, invert, "(stdin)", 0);
+    if (files == 0) {
+        int r = grep_fd(0, pat, ci, num, invert, "(stdin)", 0);
 
-    for (; i < argc; i++) {
-        int fd = open(argv[i]);
-
-        if (fd < 0) {
-            printf("grep: %s: no such file\n", argv[i]);
-            rc = 1;
-            continue;
-        }
-        if (grep_fd(fd, pat, ci, num, invert, argv[i], files > 1))
-            rc = 1;
-        close(fd);
+        return r < 0 ? 1 : (r ? 0 : 1);
     }
-    return rc;
+
+    {
+        int any = 0, err = 0;
+
+        for (; i < argc; i++) {
+            int fd = open(argv[i]);
+
+            if (fd < 0) {
+                printf("grep: %s: no such file\n", argv[i]);
+                err = 1;
+                continue;
+            }
+            int r = grep_fd(fd, pat, ci, num, invert, argv[i], files > 1);
+
+            close(fd);
+            if (r < 0)
+                err = 1;
+            else if (r > 0)
+                any = 1;
+        }
+        return err ? 1 : (any ? 0 : 1);
+    }
 }
