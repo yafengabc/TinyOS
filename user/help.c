@@ -23,7 +23,7 @@ int main(void)
     puts("  history            list recent commands (up/down recalls them)\n");
     puts("  ps                 list tasks (also /proc/ps, /proc/mem, /proc/uptime)\n");
     puts("  sleep <ms>         wait without using the CPU\n");
-    puts("  rm <file>...       remove files\n");
+    puts("  rm [-f] [-r] <file>...  remove files (or directories with -r)\n");
     puts("  run <prog> [args] [&]   run a program (cwd, /bin, then /bin/tools)\n");
     puts("  nice <n> <prog> .. run at priority n (0 high, 2 low)\n");
     puts("  prio <pid> <n>     move a running task to priority n\n");

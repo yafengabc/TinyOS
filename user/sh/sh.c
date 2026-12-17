@@ -574,6 +574,62 @@ static int run_redirect(char *cmd, char *target, int append)
     return rc;
 }
 
+/* Recursively delete a directory (rm -r).  Entry indices shift after a
+ * removal, so each pass re-reads entry 0; the path is resolved before the
+ * chdir and rmdir runs after restoring the caller's cwd. */
+static int remove_tree(const char *path)
+{
+    char cwd[TOS_PATH_MAX];
+    char name[TOS_PATH_MAX];
+    int rc = 0;
+
+    if (!strcmp(path, "/") || !strcmp(path, ".") || !strcmp(path, ".."))
+        return -1;
+    if (getcwd(cwd, sizeof cwd) <= 0)
+        return -1;
+    if (chdir(path) < 0)
+        return -1;
+    for (;;) {
+        struct stat st;
+        int n = readdir_index(0, name, sizeof name);
+
+        if (n <= 0)
+            break;
+        if (stat(name, &st) < 0) {
+            rc = -1;
+            break;
+        }
+        if (st.type == TOS_FTYPE_DIR) {
+            if (remove_tree(name) < 0) {
+                rc = -1;
+                break;
+            }
+        } else if (unlink(name) < 0) {
+            rc = -1;
+            break;
+        }
+    }
+    if (chdir(cwd) < 0)
+        rc = -1;
+    if (rc == 0 && rmdir(path) < 0)
+        rc = -1;
+    return rc;
+}
+
+static int remove_one(const char *path, int force, int recursive)
+{
+    struct stat st;
+
+    if (stat(path, &st) < 0)
+        return force ? 0 : -1;
+    if (st.type == TOS_FTYPE_DIR) {
+        if (!recursive)
+            return -1;
+        return remove_tree(path);
+    }
+    return unlink(path) < 0 ? -1 : 0;
+}
+
 /* ---- substitution ----------------------------------------------------- */
 
 static int expand(const char *in, char *out, int cap, int allow_capture);
@@ -935,7 +991,7 @@ static int run_command(char *s)
         }
         last_status = 0;
     } else if (!strcmp(args[0], "rm")) {
-        int i = 1, force = 0;
+        int i = 1, force = 0, recursive = 0;
 
         for (; i < ac && args[i][0] == '-' && args[i][1] != '\0'; i++) {
             if (!strcmp(args[i], "--")) {
@@ -945,6 +1001,8 @@ static int run_command(char *s)
             for (const char *o = args[i] + 1; *o; o++) {
                 if (*o == 'f') {
                     force = 1;
+                } else if (*o == 'r' || *o == 'R') {
+                    recursive = 1;
                 } else {
                     printf("rm: unknown option -%c\n", *o);
                     last_status = 2;
@@ -954,7 +1012,7 @@ static int run_command(char *s)
         }
         if (i >= ac) {
             if (!force) {
-                puts("usage: rm <file>...\n");
+                puts("usage: rm [-f] [-r] <file>...\n");
                 last_status = 1;
             } else {
                 last_status = 0;
@@ -962,13 +1020,11 @@ static int run_command(char *s)
         } else {
             last_status = 0;
             for (; i < ac; i++)
-                if (unlink(args[i]) < 0) {
-                    if (!force) {
-                        puts("rm: cannot remove ");
-                        puts(args[i]);
-                        puts("\n");
-                        last_status = 1;
-                    }
+                if (remove_one(args[i], force, recursive) < 0) {
+                    puts("rm: cannot remove ");
+                    puts(args[i]);
+                    puts("\n");
+                    last_status = 1;
                 }
         }
     } else if (!strcmp(args[0], "ps")) {
