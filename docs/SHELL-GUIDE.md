@@ -35,7 +35,8 @@ Files, devices and pipes:
   echo 1 > /dev/gpio4  pins and ADC channels are files: write to
                      drive, cat to read, `gpio dev` for ioctl
   cmd > file         send stdout to a file or a device
-  A | B              send A's stdout to B's stdin
+  cmd >> file        append stdout to a file
+  A | B | C          send each command's stdout to the next stdin
   run sh <file>      run a script as a task
 
 Script syntax (sh):
@@ -64,6 +65,12 @@ shell 里的命令——它改的是调用者的变量，子进程改不了。
 `mv <src>... <dst>` 重命名/移动文件和目录，目标为目录时同样按 basename 放入。
 两者都支持多个源；`cp` 当前只复制普通文件（遇到目录会报错），`mv` 走内核
 `rename` 系统调用，可以整体重命名目录。
+
+重定向 `>` 先截断已有文件（`create()` 立即提交截断），`>>` 追加到文件末尾或在文件
+不存在时创建。文本工具按常用 Linux 习惯补齐：`cat` 无参数读标准输入并支持多个
+文件；`wc` 接受 `-l/-w/-c` 及组合；`head`/`tail` 接受 `-N` 和 `-n N`；`echo -n`
+不输出末尾换行；`rm -f` 忽略不存在的文件；`grep` 无匹配返回退出码 1；`ls` 支持
+多个目标、`-l`/`-a`/`-la`，只有真正列出 `/bin` 时才显示 applet 别名。
 
 名字怎么变成路径，由 `exec()` 决定，和 `open()`/`stat()` 同一套规则：
 
@@ -163,8 +170,8 @@ fi
 - 捕获程序的退出码进 `$?`；`$(false)` 得到空串且 `$?=1`。
 - 程序若从 stdin 读（如 `$(wc)`）会读控制台并阻塞；要统计文件内容请用 `A | B`。
 
-`A | B` 仍在：两个程序经另一根 pipe 串起来（`echo abc def | wc` → `1 2 8`），
-和 `$(...)` 的区别是消费者是程序还是脚本自己。
+`A | B | C` 仍在：最多 8 段命令经 pipe 串起来（`echo abc def | wc` → `1 2 8`，
+`ls /bin | grep a | wc -l` 也可以），和 `$(...)` 的区别是消费者是程序还是脚本自己。
 
 ### 1.3 控制语句（只在脚本里）
 
