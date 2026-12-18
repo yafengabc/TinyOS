@@ -35,6 +35,8 @@ type rv32 struct {
 	instIdx  int
 	phiTmp   map[string]int
 	saveOff  int
+	raOff    int
+	leaf     bool
 	epilogue string
 	nFixed   int
 	cur      string
@@ -54,6 +56,7 @@ const (
 )
 
 func EmitRV32(m *Module) (string, error) {
+	rv32TailCallModule(m)
 	// The hottest allocas stay in s0-s11; forwarding must not take their
 	// loads away.
 	forwardDirectLoads(m, rv32RegVarCount, rv32RegVarMinUse)
@@ -263,12 +266,13 @@ func (e *rv32) emitFunc(f *Func) error {
 	leaf := true
 	for _, blk := range f.Blocks {
 		for _, in := range blk.Insts {
-			if in.Op == "call" {
+			if in.Op == "call" && !in.Tail {
 				leaf = false
 				break
 			}
 		}
 	}
+	e.leaf = leaf
 
 	// Pass 2: assign slots.  Permanent values (parameters, values live
 	// across blocks, wide values) keep dedicated slots; short-lived words
@@ -327,6 +331,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	// clobbers ra, so it skips the slot and the save/restore pair.
 	cur = align(cur, 4)
 	raOff := cur
+	e.raOff = raOff
 	if !leaf {
 		cur += 4
 	}
@@ -429,18 +434,25 @@ func (e *rv32) emitFunc(f *Func) error {
 			}
 		}
 	}
-	// Epilogue.
-	e.label(e.epilogue)
-	for _, r := range e.sRegs {
-		e.loadSlot(e.sRegOff[r], r)
+	// Epilogue.  A function whose every return became a tail call has no
+	// path to the epilogue, so do not emit an unreachable copy of it.
+	hasReturn := false
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Op == "ret" || in.Op == "unreachable" {
+				hasReturn = true
+				break
+			}
+		}
+		if hasReturn {
+			break
+		}
 	}
-	if !leaf {
-		e.loadSlot(raOff, "ra")
+	if hasReturn {
+		e.label(e.epilogue)
+		e.emitEpilogueRestore()
+		e.line("ret")
 	}
-	if e.frame > 0 {
-		e.adjustSP(e.frame)
-	}
-	e.line("ret")
 	e.b.WriteString(fmt.Sprintf("\t.size %s, .-%s\n\n", f.Name, f.Name))
 	return nil
 }
@@ -518,6 +530,18 @@ func (e *rv32) slot(name string) int { return e.slots[name] }
 
 // loadSlot/storeSlot handle frame offsets beyond the 12-bit signed immediate
 // of lw/sw. Deep or unoptimised functions easily exceed 2 KiB of slots.
+func (e *rv32) emitEpilogueRestore() {
+	for _, r := range e.sRegs {
+		e.loadSlot(e.sRegOff[r], r)
+	}
+	if !e.leaf {
+		e.loadSlot(e.raOff, "ra")
+	}
+	if e.frame > 0 {
+		e.adjustSP(e.frame)
+	}
+}
+
 // t5/t6 are not used by the instruction emitter itself, so they are safe
 // temporaries even while q0..t4 hold a live 64-bit value.
 func (e *rv32) loadSlot(off int, reg string) {
@@ -626,8 +650,8 @@ func (e *rv32) adjustSP(n int) {
 	// li carries the sign, so a single add is enough. Subtracting the
 	// immediate as well (as this did) turned a negative frame into an
 	// upward move and every >2 KiB frame wrote above the task window.
-	e.line("li q0, %d", n)
-	e.line("add sp, sp, q0")
+	e.line("li t5, %d", n)
+	e.line("add sp, sp, t5")
 }
 
 func (e *rv32) addImm(reg string, imm int) {
@@ -1497,6 +1521,14 @@ func (e *rv32) emitCall(in *Inst) error {
 		} else if err := e.loadVal(v, fmt.Sprintf("a%d", p.reg)); err != nil {
 			return err
 		}
+	}
+	if in.Tail && !in.Indirect && sw == 0 {
+		// Restore the current frame and jump: the callee returns directly to
+		// our caller.  Arguments are in a0-a7, which the restore does not
+		// touch; the callee's result is already in a0 (or a0/a1).
+		e.emitEpilogueRestore()
+		e.line("j %s", name)
+		return nil
 	}
 	if in.Indirect {
 		// a4/a5 may be argument 4/5 here (q0/q1 are those physical

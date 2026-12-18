@@ -447,7 +447,10 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 		if sizeOnly {
 			return u32(encJ(0, rd)), false, nil
 		}
-		return nil, false, a.errf("undefined symbol %q", name)
+		// External target (e.g. a tail call to another translation unit):
+		// leave a JAL relocation for the linker.
+		a.addReloc(obj.RVJal, off, name, 0)
+		return u32(encJ(0, rd)), false, nil
 	}
 	if s.Sec != a.cur {
 		if sizeOnly {

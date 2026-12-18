@@ -244,6 +244,7 @@ type Inst struct {
 	Cases    []Case
 	Callee   string
 	Indirect bool
+	Tail     bool // direct call immediately returned: restore frame and j callee
 	Align    int
 }
 
