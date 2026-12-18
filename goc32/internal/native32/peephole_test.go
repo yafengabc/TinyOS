@@ -26,6 +26,30 @@ func TestPeepholeKillsEverySlotOfARegister(t *testing.T) {
 	}
 }
 
+func TestPeepholeForwardsAcrossUntargetedLabel(t *testing.T) {
+	out := peepholeRV32(funcText(
+		"\tsw a0, 0(sp)\n.Lentry:\n\tlw a0, 0(sp)\n\tret\n"))
+	if strings.Contains(out, "lw a0, 0(sp)") || strings.Contains(out, "sw a0, 0(sp)") {
+		t.Fatalf("fallthrough label blocked slot forwarding:\n%s", out)
+	}
+}
+
+func TestPeepholeClearsStateAtBranchTargetLabel(t *testing.T) {
+	out := peepholeRV32(funcText(
+		"\tsw a0, 0(sp)\n\tbeqz a1, .L1\n.L1:\n\tlw a0, 0(sp)\n\tret\n"))
+	if !strings.Contains(out, "lw a0, 0(sp)") {
+		t.Fatalf("branch target label reused stale slot state:\n%s", out)
+	}
+}
+
+func TestPeepholeClearsStateAfterJumpAtLabel(t *testing.T) {
+	out := peepholeRV32(funcText(
+		"\tsw a0, 0(sp)\n\tj .L2\n.Lskip:\n\tlw a0, 0(sp)\n.L2:\n\tret\n"))
+	if !strings.Contains(out, "lw a0, 0(sp)") {
+		t.Fatalf("unreachable fallthrough reused state across jump:\n%s", out)
+	}
+}
+
 func TestPeepholeKeepsMarkedStores(t *testing.T) {
 	out := peepholeRV32(funcText("\tsw a0, 4(sp) # goc32keep\n\tret\n"))
 	if !strings.Contains(out, "sw a0, 4(sp)") {

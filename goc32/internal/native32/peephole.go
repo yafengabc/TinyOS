@@ -112,6 +112,18 @@ func peepholeRV32Func(lines []string) []string {
 	slotReg := map[int]string{} // frame offset -> register that holds it
 	regSlot := map[string]int{} // register -> frame offset
 	used := map[int]bool{}      // offsets read by a surviving lw
+	jumpTargets := map[string]bool{}
+	for _, line := range lines {
+		if body, _, ok := rv32Body(line); ok {
+			if _, target, ok := rv32BranchTarget(body); ok {
+				jumpTargets[target] = true
+			}
+			continue
+		}
+		if f := strings.Fields(line); len(f) == 2 && f[0] == ".word" {
+			jumpTargets[f[1]] = true
+		}
+	}
 
 	clear := func() {
 		slotReg = map[int]string{}
@@ -136,8 +148,16 @@ func peepholeRV32Func(lines []string) []string {
 
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "\t") {
-			// A label (or a section directive outside the body): nothing
-			// before it is valid on another path.
+			// A branch target can be entered from another path, so forget
+			// cached slots there.  An un-targeted label is only reached by
+			// fallthrough and keeps the straight-line state.
+			if name, ok := rv32BlockName(line); ok {
+				if jumpTargets[name] {
+					clear()
+				}
+				out = append(out, line)
+				continue
+			}
 			clear()
 			out = append(out, line)
 			continue
@@ -153,7 +173,7 @@ func peepholeRV32Func(lines []string) []string {
 			continue
 		}
 		switch fields[0] {
-		case "call", "jal", "jalr", "ret", "tail":
+		case "call", "jal", "jalr", "ret", "tail", "j", "jr", "unreachable":
 			clear()
 			out = append(out, line)
 			continue
