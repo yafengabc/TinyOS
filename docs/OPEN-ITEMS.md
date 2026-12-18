@@ -1002,6 +1002,8 @@ TestPinnedToolchainSources ./...` 全绿，所以影响面仅限这一对一致�
 不要为了让 T0 变绿而删除或放宽 `pinned_test.go`。**已按此完成**（2026-11-22）。
 以后若两侧再次漂移，本地 T0 报告要显式写出这条 FAIL 及基线证据，不能写成"T0 全绿"。
 
+**2026-12-18 再次同步：** `03f4880` 把板端 RIR8/板级窗口更新同步进 TinyOS `user/{csc,rvm,rcc}` 后没有同步回兄弟仓库，导致本地 `TestPinnedToolchainSources` 长期报 6 个文件漂移。已把 TinyOS 侧较新的 `rir8.h` 与 `csc.c` / `rvm.c` / `rcc.c` / 三个 `.inc` 模板同步回 `tinyos-script/src/`（提交 `2893575`），并在那里跑通 `python tools/test.py`（`ALL TESTS PASS`）；TinyOS `go test ./... -count=1` 现已全绿。
+
 
 ## 16. 结构性限制清单（2026-11-23）
 
