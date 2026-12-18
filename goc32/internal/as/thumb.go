@@ -509,19 +509,68 @@ func (a *asm) thumbB(name string, off int, sizeOnly bool) ([]byte, bool, error) 
 	return t32(hw1, hw2), true, nil
 }
 
-// thumbImm12 encodes ADD/SUB/CMP (immediate) T3/T2: the 12-bit immediate is
-// split as i:imm3:imm8, with the opcode base in base.
+// thumbModImmInverse returns the imm12 = i:imm3:imm8 whose ThumbExpandImm
+// value is v, if v is a Thumb-2 modified immediate (ADD/SUB/CMP immediate).
+// Values up to 0xff use the unrotated zero-extended form; the rest are an
+// 8-bit pattern rotated right by 0..31.  The earlier encoder treated imm12 as
+// a plain 12-bit number, which silently encoded 256 as 0.
+func thumbModImmInverse(v uint32) (uint32, bool) {
+	if v <= 0xff {
+		return v, true
+	}
+	for rot := uint32(1); rot < 32; rot++ {
+		u := v<<rot | v>>(32-rot)
+		if u >= 0x80 && u <= 0xff {
+			return rot<<7 | (u & 0x7f), true
+		}
+	}
+	return 0, false
+}
+
+// thumbImm12 encodes ADD/SUB/CMP (immediate) T3/T2: the immediate is a
+// 12-bit Thumb-2 modified immediate split as i:imm3:imm8, with the opcode
+// base in base.
 func (a *asm) thumbImm12(base uint16, s uint16, rn uint32, v int64, rd uint32, extra uint16) ([]byte, bool, error) {
-	if v < 0 || v > 4095 {
+	if v < 0 || v > 0xffffffff {
 		return nil, false, a.errf("immediate %d out of range", v)
 	}
-	u := uint16(v)
-	i := (u >> 11) & 1
-	imm3 := (u >> 8) & 7
-	imm8 := u & 0xff
-	hw1 := base | i<<10 | s | uint16(rn&15)
-	hw2 := imm3<<12 | uint16(rd&15)<<8 | imm8 | extra
+	enc, ok := thumbModImmInverse(uint32(v))
+	if !ok {
+		return nil, false, a.errf("immediate %d is not a Thumb-2 modified immediate", v)
+	}
+	i := (enc >> 11) & 1
+	imm3 := (enc >> 8) & 7
+	imm8 := enc & 0xff
+	hw1 := base | uint16(i)<<10 | s | uint16(rn&15)
+	hw2 := uint16(imm3)<<12 | uint16(rd&15)<<8 | uint16(imm8) | extra
 	return t32(hw1, hw2), false, nil
+}
+
+func thShiftSpec(s string) (typ, amt uint32, err error) {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) != 2 || !strings.HasPrefix(fields[1], "#") {
+		return 0, 0, fmt.Errorf("bad shifted operand %q", s)
+	}
+	switch fields[0] {
+	case "lsl":
+		typ = 0
+	case "lsr":
+		typ = 1
+	case "asr":
+		typ = 2
+	case "ror":
+		typ = 3
+	default:
+		return 0, 0, fmt.Errorf("bad shift %q", fields[0])
+	}
+	v, err := thImm(fields[1])
+	if err != nil {
+		return 0, 0, err
+	}
+	if v < 1 || v > 31 {
+		return 0, 0, fmt.Errorf("shift %d out of range", v)
+	}
+	return typ, uint32(v), nil
 }
 
 func (a *asm) thumbAddSub(mn string, ops []string, off int) ([]byte, bool, error) {
@@ -530,6 +579,37 @@ func (a *asm) thumbAddSub(mn string, ops []string, off int) ([]byte, bool, error
 	rd, err := thReg(ops[0])
 	if err != nil {
 		return nil, false, err
+	}
+	if len(ops) == 4 {
+		// Thumb-2 shifted-register form: adds rd, rn, rm, lsl #k
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s with a shifted register needs Thumb-2", mn)
+		}
+		rn, err := thReg(ops[1])
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := thReg(ops[2])
+		if err != nil {
+			return nil, false, err
+		}
+		typ, amt, err := thShiftSpec(ops[3])
+		if err != nil {
+			return nil, false, err
+		}
+		sbit := uint16(0)
+		if withS {
+			sbit = 0x10
+		}
+		hw := uint16(0xEB00)
+		if isSub {
+			hw = 0xEBA0
+		}
+		imm3 := (amt >> 2) & 7
+		imm2 := amt & 3
+		hw1 := hw | sbit | uint16(rn&15)
+		hw2 := uint16(imm3)<<12 | uint16(rd&15)<<8 | uint16(imm2)<<6 | uint16(typ)<<4 | uint16(rm&15)
+		return t32(hw1, hw2), false, nil
 	}
 	if len(ops) == 2 {
 		// adds rd, #imm / sub sp, #imm

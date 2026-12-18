@@ -37,7 +37,6 @@ type arm struct {
 	instIdx  int
 	paramTgt map[string]string
 	skipInst map[*Inst]bool
-	usedPool bool
 	phiTmp   map[string]int
 	saveOff  int
 	epilogue string
@@ -89,14 +88,14 @@ func (e *arm) symAddr(reg, name string) {
 }
 
 // litLoad materialises a link-time constant (a symbol address or a large
-// integer). On ARMv7-M/ARMv8-M `ldr rX, =expr` uses the pool at the end of the
-// basic block. On ARMv6-M that pool can be more than ldr's 1 KiB reach away
-// inside a large block, so the literal is emitted right here and skipped with
-// a short branch. The .word also carries the same ABS32 relocation, which the
-// kernel patches because TinyOS links these images with -z notext.
+// integer). On ARMv7-M/ARMv8-M it emits `ldr rX, =expr`, which the assembler
+// expands into an inline literal word with a short branch over it; there is
+// no block-end literal pool to place (the .ltorg directive is a no-op in
+// internal/as). On ARMv6-M the inline form is emitted directly. The .word
+// carries an ABS32 relocation, which the kernel patches because TinyOS links
+// these images with -z notext.
 func (e *arm) litLoad(reg, expr string) {
 	if !e.v6m {
-		e.usedPool = true
 		e.line("ldr %s, =%s", reg, expr)
 		return
 	}
@@ -264,7 +263,6 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.saveOff = 0
 	e.outBytes = 0
 	e.frame = 0
-	e.usedPool = false
 	e.brCond, e.skipCmp = planBranchConds(f)
 
 	maxStack := 0
@@ -428,10 +426,6 @@ func (e *arm) emitFunc(f *Func) (err error) {
 				return err
 			}
 		}
-		if e.usedPool {
-			e.b.WriteString("\t.ltorg\n")
-			e.usedPool = false
-		}
 	}
 	e.label(e.epilogue)
 	e.loadSlot(lrOff, "r3")
@@ -518,6 +512,128 @@ func highReg(reg string) bool {
 		return true
 	}
 	return false
+}
+
+// armConst reports an IR value that is known at compile time.
+func armConst(v Value) (uint64, bool) {
+	switch v.Kind {
+	case VInt:
+		return v.U, true
+	case VBool:
+		return v.U & 1, true
+	}
+	return 0, false
+}
+
+// armModImmOK reports whether v is a Thumb-2 modified immediate, matching
+// the assembler's ThumbExpandImm inverse.
+func armModImmOK(v uint32) bool {
+	if v <= 0xff {
+		return true
+	}
+	for rot := uint(1); rot < 32; rot++ {
+		u := v<<rot | v>>(32-rot)
+		if u >= 0x80 && u <= 0xff {
+			return true
+		}
+	}
+	return false
+}
+
+// armCmpImmOK reports whether CMP rn, #c is a single instruction on the
+// target: a Thumb-2 modified immediate on wide cores, an 8-bit immediate with
+// a low register on ARMv6-M.
+func armCmpImmOK(c uint64, rn string, wide bool) bool {
+	if wide {
+		return c <= 0xffffffff && armModImmOK(uint32(c))
+	}
+	return c <= 255 && armLow(rn)
+}
+
+// armSwapCond mirrors a condition for a comparison whose operands were
+// reversed (cmp b, a instead of cmp a, b).
+func armSwapCond(cond string) string {
+	switch cond {
+	case "lt":
+		return "gt"
+	case "gt":
+		return "lt"
+	case "le":
+		return "ge"
+	case "ge":
+		return "le"
+	case "lo":
+		return "hi"
+	case "hi":
+		return "lo"
+	case "ls":
+		return "hs"
+	case "hs":
+		return "ls"
+	}
+	return cond
+}
+
+// cmpOperands returns the two operand texts for a CMP instruction.  A constant
+// that fits the immediate encoding stays an immediate, a constant the loop
+// hoister keeps in a register is compared against that register directly, and
+// a constant on the left is turned into a right-hand constant by swapping the
+// operands (the caller mirrors the condition).
+func (e *arm) cmpOperands(a, b Value) (lhs, rhs string, swapped bool, err error) {
+	ca, oka := armConst(a)
+	cb, okb := armConst(b)
+	if oka && okb {
+		l, err := e.loadValTo(a, "r0")
+		if err != nil {
+			return "", "", false, err
+		}
+		r, err := e.loadValTo(b, "r1")
+		if err != nil {
+			return "", "", false, err
+		}
+		return l, r, false, nil
+	}
+	if oka {
+		l, r, err := e.cmpConstOperand(b, ca)
+		if err != nil {
+			return "", "", false, err
+		}
+		return l, r, true, nil
+	}
+	if okb {
+		l, r, err := e.cmpConstOperand(a, cb)
+		if err != nil {
+			return "", "", false, err
+		}
+		return l, r, false, nil
+	}
+	l, err := e.loadValTo(a, "r0")
+	if err != nil {
+		return "", "", false, err
+	}
+	r, err := e.loadValTo(b, "r1")
+	if err != nil {
+		return "", "", false, err
+	}
+	return l, r, false, nil
+}
+
+func (e *arm) cmpConstOperand(regOp Value, c uint64) (string, string, error) {
+	r, err := e.loadValTo(regOp, "r0")
+	if err != nil {
+		return "", "", err
+	}
+	if armCmpImmOK(c, r, e.wide) {
+		return r, "#" + strconv.FormatUint(c, 10), nil
+	}
+	if hr, ok := e.hoistVal[c]; ok {
+		return r, hr, nil
+	}
+	rb, err := e.loadValTo(Value{Kind: VInt, U: c}, "r1")
+	if err != nil {
+		return "", "", err
+	}
+	return r, rb, nil
 }
 
 // loadSized reads 1, 2 or 4 bytes from a frame offset.  Direct allocas use
@@ -750,6 +866,11 @@ func (e *arm) loadValTo(v Value, scratch string) (string, error) {
 		}
 		if src, ok := e.regAlias[v.Name]; ok {
 			return src, nil
+		}
+	}
+	if c, ok := armConst(v); ok {
+		if hr, ok := e.hoistVal[c]; ok {
+			return hr, nil
 		}
 	}
 	if err := e.loadVal(v, scratch); err != nil {
@@ -1067,6 +1188,51 @@ func (e *arm) emitBin(in *Inst) error {
 	if r, ok := e.alloc[in.Dst]; ok {
 		out = r
 	}
+	// Constant-operand fast paths keep the constant out of a scratch register:
+	// multiply by a shift/add-friendly constant, add/sub with an encodable
+	// immediate, and shifts by a constant.
+	if in.Op == "mul" {
+		if xop, c, ok := armMulConstOperand(in); ok {
+			if handled, err := e.emitMulByConst(in, out, xop, c); err != nil || handled {
+				return err
+			}
+		}
+	}
+	if e.wide && (in.Op == "add" || in.Op == "sub") {
+		if c, ok := armConst(in.Ops[1]); ok && c <= 0xffffffff && armModImmOK(uint32(c)) {
+			rA, err := e.loadValTo(in.Ops[0], "r0")
+			if err != nil {
+				return err
+			}
+			mn := "adds"
+			if in.Op == "sub" {
+				mn = "subs"
+			}
+			e.line("%s %s, %s, #%d", mn, out, rA, c)
+			return e.storeDst(in.Dst, out)
+		}
+		if in.Op == "add" {
+			if c, ok := armConst(in.Ops[0]); ok && c <= 0xffffffff && armModImmOK(uint32(c)) {
+				rB, err := e.loadValTo(in.Ops[1], "r0")
+				if err != nil {
+					return err
+				}
+				e.line("adds %s, %s, #%d", out, rB, c)
+				return e.storeDst(in.Dst, out)
+			}
+		}
+	}
+	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
+		if c, ok := armConst(in.Ops[1]); ok && c < 32 {
+			rA, err := e.loadValTo(in.Ops[0], "r0")
+			if err != nil {
+				return err
+			}
+			mn := map[string]string{"shl": "lsls", "lshr": "lsrs", "ashr": "asrs"}[in.Op]
+			e.line("%s %s, %s, #%d", mn, out, rA, c)
+			return e.storeDst(in.Dst, out)
+		}
+	}
 	rA, err := e.loadValTo(in.Ops[0], "r0")
 	if err != nil {
 		return err
@@ -1159,6 +1325,90 @@ func (e *arm) emitBin(in *Inst) error {
 		return fmt.Errorf("unsupported binop %s", in.Op)
 	}
 	return e.storeDst(in.Dst, out)
+}
+
+// armMulConstOperand finds a constant multiply operand and its value.
+func armMulConstOperand(in *Inst) (Value, uint32, bool) {
+	if c, ok := armConst(in.Ops[1]); ok && c <= 0xffffffff {
+		return in.Ops[0], uint32(c), true
+	}
+	if c, ok := armConst(in.Ops[0]); ok && c <= 0xffffffff {
+		return in.Ops[1], uint32(c), true
+	}
+	return Value{}, 0, false
+}
+
+// armMulPow2 returns k for c == 1<<k.
+func armMulPow2(c uint32) (int, bool) {
+	if c == 0 || c&(c-1) != 0 {
+		return 0, false
+	}
+	k := 0
+	for v := c; v > 1; v >>= 1 {
+		k++
+	}
+	return k, true
+}
+
+// armMulTwoPower decomposes c as 2^a + 2^b or 2^a - 2^b (a > b >= 0).
+func armMulTwoPower(c uint32, sub bool) (int, int, bool) {
+	for a := 1; a < 32; a++ {
+		hi := uint32(1) << a
+		for b := 0; b < a; b++ {
+			lo := uint32(1) << b
+			var v uint32
+			if sub {
+				v = hi - lo
+			} else {
+				v = hi + lo
+			}
+			if v == c {
+				return a, b, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// emitMulByConst strength-reduces x*c into shifts and adds/subs when c is zero,
+// one, a power of two, or the sum/difference of two powers of two.  It reports
+// false when c has no cheap shape, leaving the generic multiply to the caller.
+func (e *arm) emitMulByConst(in *Inst, out string, xop Value, c uint32) (bool, error) {
+	pow2, isPow2 := armMulPow2(c)
+	sumA, sumB, isSum := armMulTwoPower(c, false)
+	diffA, diffB, isDiff := armMulTwoPower(c, true)
+	if c != 0 && c != 1 && !isPow2 && !isSum && !isDiff {
+		return false, nil
+	}
+	x, err := e.loadValTo(xop, "r0")
+	if err != nil {
+		return true, err
+	}
+	switch {
+	case c == 0:
+		e.line("movs %s, #0", out)
+	case c == 1:
+		if out != x {
+			e.line("mov %s, %s", out, x)
+		}
+	case isPow2:
+		e.line("lsls %s, %s, #%d", out, x, pow2)
+	case isSum:
+		if sumB == 0 {
+			e.line("adds %s, %s, %s, lsl #%d", out, x, x, sumA)
+		} else {
+			e.line("lsls r1, %s, #%d", x, sumB)
+			e.line("adds %s, r1, %s, lsl #%d", out, x, sumA)
+		}
+	case isDiff:
+		e.line("lsls r1, %s, #%d", x, diffA)
+		if diffB == 0 {
+			e.line("subs %s, r1, %s", out, x)
+		} else {
+			e.line("subs %s, r1, %s, lsl #%d", out, x, diffB)
+		}
+	}
+	return true, e.storeDst(in.Dst, out)
 }
 
 func (e *arm) emitBin64(in *Inst) error {
@@ -1254,39 +1504,17 @@ func (e *arm) emitICmp(in *Inst) error {
 	if r, ok := e.alloc[in.Dst]; ok {
 		out = r
 	}
-	rA, err := e.loadValTo(in.Ops[0], "r0")
-	if err != nil {
-		return err
-	}
-	rB, err := e.loadValTo(in.Ops[1], "r1")
+	rA, rB, swapped, err := e.cmpOperands(in.Ops[0], in.Ops[1])
 	if err != nil {
 		return err
 	}
 	// cmp sets flags; branch before the first movs, which would clobber them.
-	cond := ""
-	switch in.Pred {
-	case "eq":
-		cond = "eq"
-	case "ne":
-		cond = "ne"
-	case "slt":
-		cond = "lt"
-	case "sgt":
-		cond = "gt"
-	case "sle":
-		cond = "le"
-	case "sge":
-		cond = "ge"
-	case "ult":
-		cond = "lo"
-	case "ugt":
-		cond = "hi"
-	case "ule":
-		cond = "ls"
-	case "uge":
-		cond = "hs"
-	default:
+	cond, ok := armCond(in.Pred)
+	if !ok {
 		return fmt.Errorf("unsupported icmp predicate %s", in.Pred)
+	}
+	if swapped {
+		cond = armSwapCond(cond)
 	}
 	t, done := e.newLabel(), e.newLabel()
 	e.line("cmp %s, %s", rA, rB)
@@ -1575,17 +1803,16 @@ func (e *arm) emitBrCmp(in, cmp *Inst, neg bool) error {
 	if len(cmp.Ops) != 2 {
 		return fmt.Errorf("icmp with %d operands", len(cmp.Ops))
 	}
-	rA, err := e.loadValTo(cmp.Ops[0], "r0")
-	if err != nil {
-		return err
-	}
-	rB, err := e.loadValTo(cmp.Ops[1], "r1")
+	rA, rB, swapped, err := e.cmpOperands(cmp.Ops[0], cmp.Ops[1])
 	if err != nil {
 		return err
 	}
 	cond, ok := armCond(cmp.Pred)
 	if !ok {
 		return fmt.Errorf("unsupported icmp predicate %s", cmp.Pred)
+	}
+	if swapped {
+		cond = armSwapCond(cond)
 	}
 	if neg {
 		cond = invCond(cond)

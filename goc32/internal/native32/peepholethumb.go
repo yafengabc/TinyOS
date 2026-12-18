@@ -31,7 +31,15 @@ func armPeephole(src string, wide bool) string {
 	// following move is only adjacent once that rewrite lands.  Run the
 	// move/ALU folder to a fixed point before the branch peepholes.
 	folded := armFoldToFixpoint(slotted, wide)
-	return armJumpPeephole(folded)
+	peep := armJumpPeephole(folded)
+	if wide {
+		// Rotate while-shaped loops so the body falls through and only the
+		// back edge branches, then move cold branch arms out of line.
+		peep = armRotateLoops(peep, wide)
+		peep = armDeferColdArms(peep, wide)
+		peep = armJumpPeephole(peep)
+	}
+	return peep
 }
 
 // armFoldFixpointRounds bounds the number of fold sweeps.  Every rewrite only
@@ -57,7 +65,7 @@ var armSizeSp = regexp.MustCompile(`^((?:ldrb|ldrh|ldrsb|ldrsh)) (r(?:[0-9]|1[0-
 
 var armMovsImmRe = regexp.MustCompile(`^movs (r(?:[0-9]|1[0-2])), #(-?[0-9]+)$`)
 var armMovRe = regexp.MustCompile(`^mov (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
-var armAlu3Re = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
+var armAlu3Re = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))(, (?:lsl|lsr|asr) #[0-9]+)?$`)
 var armAluImmRe = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), #(-?\d+)$`)
 var armCmpRe = regexp.MustCompile(`^cmp (r(?:[0-9]|1[0-2])), (#-?[0-9]+|r(?:[0-9]|1[0-2]))$`)
 var armStrOpRe = regexp.MustCompile(`^(str|strb|strh) (r(?:[0-9]|1[0-2])), (.+)$`)
@@ -297,9 +305,10 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (st
 	movBody := armStripComment(strings.TrimSpace(movLine))
 
 	var op, rd, rn, last string
+	shift := ""
 	imm := false
 	if m := armAlu3Re.FindStringSubmatch(body); m != nil {
-		op, rd, rn, last = m[1], m[2], m[3], m[4]
+		op, rd, rn, last, shift = m[1], m[2], m[3], m[4], m[5]
 	} else if m := armAluImmRe.FindStringSubmatch(body); m != nil {
 		op, rd, rn, last, imm = m[1], m[2], m[3], m[4], true
 	} else {
@@ -330,7 +339,7 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (st
 	if imm {
 		rebuilt = op + " " + dst + ", " + rn + ", #" + last
 	} else {
-		rebuilt = op + " " + dst + ", " + rn + ", " + last
+		rebuilt = op + " " + dst + ", " + rn + ", " + last + shift
 	}
 	if i := strings.IndexByte(aluLine, '@'); i >= 0 {
 		rebuilt += " " + strings.TrimSpace(aluLine[i:])

@@ -91,6 +91,15 @@ func TestThumb2Encodings(t *testing.T) {
 		{"ldr r8, [sp, #176]", "ddf8b080"},
 		{"str r10, [sp, #132]", "cdf884a0"},
 		{"cmp r10, #1", "baf1010f"},
+		// Modified immediate: cmp r5,#256 is a rotated 0x80, not plain imm12.
+		{"cmp r5, #256", "b5f5807f"},
+		{"cmp r10, #256", "baf5807f"},
+		{"cmp r5, r11", "5d45"},
+		{"cmp r11, r5", "ab45"},
+		{"adds r0, r5, r5, lsl #1", "15eb4500"},
+		{"adds r8, r5, r6, lsl #2", "15eb8608"},
+		{"subs r0, r1, r2, lsl #3", "b1ebc200"},
+		{"adds r2, r1, r0, lsl #4", "11eb0012"},
 		{"movw r1, #4660", "41f23421"},
 		{"movt r1, #43981", "caf6cd31"},
 	}
