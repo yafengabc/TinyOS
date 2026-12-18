@@ -177,6 +177,42 @@ func TestESPImageC6HeaderAndMemory(t *testing.T) {
 	}
 }
 
+func TestESPImageC6XipBlob(t *testing.T) {
+	blob := bytes.Repeat([]byte{0x5A}, 128)
+	img := ESPImage{
+		Entry: 0x40800000,
+		Segments: []ESPSegment{
+			{Addr: 0x40800000, Data: []byte{1, 2, 3, 4}},
+		},
+		FlashMode:     ESPFlashDIO,
+		FlashFreqSize: ESPFlash8MB40MHz,
+		ChipID:        ESPChipC6,
+		XipBlob:       blob,
+		XipOffset:     0x4000,
+		XipVaddrBase:  0x42004000,
+	}
+	out, err := BuildESPImage(img)
+	if err != nil {
+		t.Fatalf("BuildESPImage(C6 XIP): %v", err)
+	}
+	if len(out) != 0x4000+len(blob) {
+		t.Fatalf("length = %d, want %d", len(out), 0x4000+len(blob))
+	}
+	if !bytes.Equal(out[0x4000:], blob) {
+		t.Errorf("XIP blob missing from flash offset 0x4000")
+	}
+
+	/* The C6 window is 0x42000000..0x43000000 (DROM shares it). */
+	img.XipVaddrBase = 0x42804000
+	if _, err := BuildESPImage(img); err != nil {
+		t.Errorf("C6 XIP base above 0x42800000 was rejected: %v", err)
+	}
+	img.XipVaddrBase = 0x43000000
+	if _, err := BuildESPImage(img); err == nil {
+		t.Error("XIP base at the end of the C6 window was accepted")
+	}
+}
+
 func TestESPImageSegmentOrder(t *testing.T) {
 	img := ESPImage{
 		Entry: 0x3FC80000,

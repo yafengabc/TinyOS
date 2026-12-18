@@ -546,6 +546,9 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 		archFlags = append(archFlags,
 			fmt.Sprintf("-DTOS_XIP_MAP_BASE=0x%x", b.Target.XipMapBase),
 			fmt.Sprintf("-DTOS_XIP_CODE_OFFSET=0x%x", b.Target.XipFlashBase))
+		if chip == "esp32c6" {
+			archFlags = append(archFlags, "-DTOS_XIP_C6")
+		}
 	}
 
 	// Process table size (kernel/process.c).  Left undefined on boards that
@@ -1514,10 +1517,21 @@ func (b *Builder) buildKernel() error {
 		}
 
 		if b.Target.FSBacking == "flash" && chip == "esp32c6" {
-			/* ESP32-C6: one flat SRAM image loaded from flash 0x0,
-			 * followed by the littlefs partition at lfs_offset. */
-			img, segs, err := ESPImageFromELFFlat(elfPath, true,
-				ESPChipC6, ESPFlash8MB40MHz)
+			/* ESP32-C6: flat SRAM image or XIP image loaded from flash
+			 * 0x0, followed by the littlefs partition at lfs_offset. */
+			var img []byte
+			var segs []ESPSegment
+			var err error
+			if b.Target.XipFlashBase != 0 {
+				xipVaddr := uint32(espXipVaddrLow) +
+					(b.Target.XipFlashBase - b.Target.XipMapBase)
+				img, segs, err = ESPImageFromELFFor(elfPath, true,
+					b.Target.XipFlashBase, xipVaddr,
+					ESPChipC6, ESPFlash8MB40MHz)
+			} else {
+				img, segs, err = ESPImageFromELFFlat(elfPath, true,
+					ESPChipC6, ESPFlash8MB40MHz)
+			}
 			if err != nil {
 				return err
 			}

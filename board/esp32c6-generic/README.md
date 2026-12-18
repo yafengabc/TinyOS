@@ -26,6 +26,23 @@ RV32IMAC single HP core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console.
 - Software reboot: `LP_AON_SYS_CFG` bit 31 (`0x600B1034`), observed as
   `rst:0x3 (LP_SW_HPSYS)`.
 
+## XIP
+
+The default image is XIP (`xip_flash_base = 0x4000`, `xip_map_base = 0`):
+`.text` and `.rodata` link into the C6 flash window at `0x42004000` and are
+fetched in place through the L1 cache.  Only `.text.boot` (entry stub, MMU
+bring-up, trap vectors/handlers), `.data` and `.bss` stay in SRAM.  This cuts
+kernel SRAM from ~117 KiB to ~48 KiB and gives the user area 432 KiB instead
+of 368 KiB.
+
+The C6 MMU is programmed through SPI0 (`0x60002000`) MMU item registers:
+page size in `SPI_MEM_MMU_POWER_CTRL` (`+0x384`, 0 = 64 KiB), index at
+`+0x380`, content at `+0x37C`; an entry is `(flash_offset >> 16) | 0x200`
+(bit 9 = valid).  `arch/rv32/start.S` disables the cache, writes 64 entries
+covering 4 MiB from flash, invalidates, clears `EXTMEM_L1_CACHE_CTRL`
+(`0x600C8004`) SHUT_IBUS/DBUS bits, and calls `Cache_Enable_ICache(0)`.  The
+C6 boot log prints `[xip] mmu[0]=200 want 200, window: e9 2 2 30`.
+
 ## Build and flash
 
 ```bash
@@ -34,12 +51,13 @@ python scripts/esp-c6/flash.py -p COM11 --build
 python scripts/esp-c6/accept.py -p COM11
 ```
 
-Outputs: `build/tinyos-esp32c6-generic.bin` (kernel image at flash 0),
-`build/tinyos-ramdisk-esp32c6-generic.bin` (littlefs image at flash 0x80000)
-and `build/tinyos-esp32c6-generic-full.bin` (both in one file).
+Outputs: `build/tinyos-esp32c6-generic.bin` (kernel image at flash 0, with
+the XIP blob at 0x4000), `build/tinyos-ramdisk-esp32c6-generic.bin` (littlefs
+at flash 0x80000) and `build/tinyos-esp32c6-generic-full.bin` (both in one
+file).
 
 ## Not implemented yet
 
 GPIO/ADC/SPI/I2C/PWM drivers, USB-Serial/JTAG secondary console, WiFi/BLE,
-XIP execution from flash, flash-size/JEDEC runtime detection, and the board
-carrier wiring (LED/button table is deliberately minimal).
+flash-size/JEDEC runtime detection, and the board carrier wiring (LED/button
+table is deliberately minimal).

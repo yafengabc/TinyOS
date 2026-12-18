@@ -264,11 +264,15 @@ func BuildESPImage(img ESPImage) ([]byte, error) {
 	}
 
 	if len(img.XipBlob) > 0 {
+		xipHigh := uint32(espXipVaddrHigh)
+		if img.ChipID == ESPChipC6 {
+			xipHigh = 0x43000000
+		}
 		if img.XipOffset%4 != 0 {
 			return nil, fmt.Errorf("esp image: XIP offset 0x%x is not 4-byte aligned",
 				img.XipOffset)
 		}
-		if img.XipVaddrBase < espXipVaddrLow || img.XipVaddrBase >= espXipVaddrHigh {
+		if img.XipVaddrBase < espXipVaddrLow || img.XipVaddrBase >= xipHigh {
 			return nil, fmt.Errorf("esp image: XIP vaddr base 0x%x is outside the flash window",
 				img.XipVaddrBase)
 		}
@@ -313,6 +317,15 @@ func espChecksum(segs []ESPSegment) byte {
 // boot stub maps 0x42000000 -> xipOffset and hops in.  Pass xipOffset 0 to
 // refuse such a segment (the qemu targets have none).
 func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint32) ([]byte, []ESPSegment, error) {
+	return ESPImageFromELFFor(path, withSHA256, xipOffset, xipVaddrBase,
+		ESPChipC3, ESPFlash4MB40MHz)
+}
+
+// ESPImageFromELFFor is ESPImageFromELF for a specific chip and flash part.
+// The XIP segments stay in the 0x42000000 window; non-XIP segments must fall
+// inside that chip's ROM-loadable ranges.
+func ESPImageFromELFFor(path string, withSHA256 bool, xipOffset, xipVaddrBase uint32,
+	chipID uint16, flashFreqSize byte) ([]byte, []ESPSegment, error) {
 	f, err := elf.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -323,6 +336,11 @@ func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint3
 		return nil, nil, fmt.Errorf("%s: not a RISC-V ELF32 file", path)
 	}
 
+	ranges, chipName := espLoadable(chipID)
+	xipHigh := uint32(espXipVaddrHigh)
+	if chipID == ESPChipC6 {
+		xipHigh = 0x43000000
+	}
 	var segs []ESPSegment
 	var xip []ESPSegment
 	for _, p := range f.Progs {
@@ -332,7 +350,7 @@ func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint3
 		if p.Vaddr%4 != 0 {
 			return nil, nil, fmt.Errorf("%s: segment at 0x%x is not 4-byte aligned", path, p.Vaddr)
 		}
-		if p.Vaddr >= espXipVaddrLow && p.Vaddr < espXipVaddrHigh {
+		if p.Vaddr >= espXipVaddrLow && p.Vaddr < uint64(xipHigh) {
 			if xipOffset == 0 {
 				return nil, nil, fmt.Errorf("%s: segment at 0x%x is in the flash window but no XIP offset was given",
 					path, p.Vaddr)
@@ -356,16 +374,16 @@ func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint3
 		/* A foreign-board kernel (e.g. the qemu-virt one at 0x80000000)
 		   must be refused for its address space, not for some incidental
 		   length problem: the message should say where the address is. */
-		inC3 := false
-		for _, r := range espC3Loadable {
+		inRange := false
+		for _, r := range ranges {
 			if r.contains(uint32(p.Vaddr), uint32(p.Filesz)) {
-				inC3 = true
+				inRange = true
 				break
 			}
 		}
-		if !inC3 {
-			return nil, nil, fmt.Errorf("%s: segment at 0x%x (%d bytes) is not in ESP32-C3 memory",
-				path, p.Vaddr, p.Filesz)
+		if !inRange {
+			return nil, nil, fmt.Errorf("%s: segment at 0x%x (%d bytes) is not in %s memory",
+				path, p.Vaddr, p.Filesz, chipName)
 		}
 		if p.Filesz%4 != 0 {
 			/* The ROM copies segments a word at a time, so a short
@@ -387,13 +405,15 @@ func ESPImageFromELF(path string, withSHA256 bool, xipOffset, xipVaddrBase uint3
 	}
 
 	img, err := BuildESPImage(ESPImage{
-		Entry:        uint32(f.Entry),
-		Segments:     segs,
-		FlashMode:    ESPFlashDIO,
-		AppendSHA256: withSHA256,
-		XipBlob:      xipBlob(xip, xipVaddrBase),
-		XipOffset:    xipOffset,
-		XipVaddrBase: xipVaddrBase,
+		Entry:         uint32(f.Entry),
+		Segments:      segs,
+		FlashMode:     ESPFlashDIO,
+		FlashFreqSize: flashFreqSize,
+		ChipID:        chipID,
+		AppendSHA256:  withSHA256,
+		XipBlob:       xipBlob(xip, xipVaddrBase),
+		XipOffset:     xipOffset,
+		XipVaddrBase:  xipVaddrBase,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", path, err)

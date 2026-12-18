@@ -134,6 +134,14 @@ _start:
     csrw    mtvec, t0
 
 #if TOS_XIP_CODE_OFFSET
+#ifdef TOS_XIP_C6
+    /* C6: the I/D shared 0x42000000 window is backed by an MSPI MMU whose
+     * item registers are at SPI0 + 0x37C (content) / 0x380 (index).  An
+     * entry is (flash_offset >> 16) | SOC_MMU_VALID (bit 9).  The boot stub
+     * lives in SRAM and must not fetch through the window until the cache is
+     * re-enabled with our mapping. */
+    call    xip_map_window_c6
+#else
     /* Map the IROM window onto the code half of the image.
      *
      * 0x42000000 is pure translation on this chip: one 4-byte MMU entry per
@@ -169,14 +177,19 @@ _start:
     call    xip_map_window
     li      t0, 0x400004d8          /* Cache_Invalidate_ICache_All */
     jalr    ra, t0, 0
+#endif
 
     /* 4. hand the trap vector to the real table before anything can trap.
-     *    This chip runs mtvec in vectored mode, so a stale base sends an
-     *    interrupt to base + 4*code instead of the handler. */
+     *    The ESP cores run mtvec in vectored mode (the C6 must be told with
+     *    mode=1), so a stale base sends an interrupt to base + 4*code
+     *    instead of the handler. */
     .option push
     .option norelax
     la      t0, trap_vectors
     .option pop
+#ifdef TOS_XIP_C6
+    ori     t0, t0, 1
+#endif
     csrw    mtvec, t0
 #endif  /* TOS_XIP_CODE_OFFSET */
 
@@ -702,6 +715,61 @@ __kernel_stack_top:
     .section .text.boot, "ax"
     .align 4
 
+#ifdef TOS_XIP_C6
+/* xip_map_window_c6(): programme the C6 MSPI MMU and bring the L1 cache up.
+ *
+ * SPI0 MMU registers (from the ESP32-C6 register map / esp_hal_cache):
+ *   0x60002384 SPI_MEM_MMU_POWER_CTRL  [4:3] page size (0 = 64 KiB)
+ *   0x60002380 SPI_MEM_MMU_ITEM_INDEX
+ *   0x6000237C SPI_MEM_MMU_ITEM_CONTENT  value | bit9 valid
+ * EXTMEM 0x600C8004: bits 0/1 are SHUT_IBUS/DBUS (0 = enabled).
+ * ROM entry points: Cache_Disable_ICache 0x40000690,
+ * Cache_Invalidate_ICache_All 0x4000064c, Cache_Enable_ICache 0x40000694.
+ *
+ * The loop maps 64 consecutive 64 KiB pages (4 MiB) starting at
+ * TOS_XIP_MAP_BASE, which covers the kernel code/rodata.
+ */
+xip_map_window_c6:
+    mv      s0, ra                  /* ROM calls overwrite ra */
+
+    li      t0, 0x40000690          /* Cache_Disable_ICache */
+    jalr    ra, t0, 0
+
+    li      t0, 0x60002384          /* SPI_MEM_MMU_POWER_CTRL */
+    lw      t1, 0(t0)
+    li      t2, 0xffffffe7          /* clear PAGE_SIZE bits 4:3 */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+
+    li      t0, 0x60002380          /* MMU_ITEM_INDEX */
+    li      t4, 0x6000237c          /* MMU_ITEM_CONTENT */
+    li      t1, (TOS_XIP_MAP_BASE >> 16)
+    ori     t1, t1, 0x200           /* SOC_MMU_VALID (bit 9) */
+    li      t5, 0                   /* entry id */
+    li      t2, 64                  /* pages */
+    li      t3, 1
+1:  sw      t5, 0(t0)
+    sw      t1, 0(t4)
+    add     t5, t5, t3
+    add     t1, t1, t3
+    addi    t2, t2, -1
+    bnez    t2, 1b
+
+    li      t0, 0x4000064c          /* Cache_Invalidate_ICache_All */
+    jalr    ra, t0, 0
+
+    li      t0, 0x600c8004          /* EXTMEM_L1_CACHE_CTRL */
+    lw      t1, 0(t0)
+    andi    t1, t1, -4              /* clear SHUT_IBUS | SHUT_DBUS */
+    sw      t1, 0(t0)
+
+    li      t0, 0x40000694          /* Cache_Enable_ICache(0) */
+    li      a0, 0
+    jalr    ra, t0, 0
+
+    mv      ra, s0
+    ret
+#else
 /* xip_map_window(): point the whole code window at the image.
  *
  * One entry per 64 KiB page; the entry holds the physical address divided by
@@ -721,5 +789,6 @@ xip_map_window:
     addi    t2, t2, -1
     bnez    t2, 1b
     ret
+#endif  /* TOS_XIP_C6 */
 
 #endif  /* TOS_XIP_CODE_OFFSET */

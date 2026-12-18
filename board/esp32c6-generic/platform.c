@@ -633,9 +633,28 @@ uint32_t plat_block_count(void)
 
 /* ---- boot / power ----------------------------------------------------- */
 
+#if TOS_XIP_CODE_OFFSET
+static void xip_report(void)
+{
+    /* SPI0 MMU item 0: index at 0x380, content at 0x37c; valid is bit 9. */
+    mmio_write32(0x60002380u, 0);
+    uint32_t e0 = mmio_read32(0x6000237Cu);
+    uint32_t want = (uint32_t)(TOS_XIP_MAP_BASE >> 16) | 0x200u;
+    const volatile uint8_t *p = (const volatile uint8_t *)0x42000000u;
+
+    kprintf("[xip] mmu[0]=%x want %x, window: %x %x %x %x\n",
+            (unsigned)e0, (unsigned)want,
+            (unsigned)p[0], (unsigned)p[1],
+            (unsigned)p[2], (unsigned)p[3]);
+}
+#endif
+
 void plat_board_early(void)
 {
     plat_console_init();
+#if TOS_XIP_CODE_OFFSET
+    xip_report();
+#endif
 }
 
 extern char trap_vectors[];
