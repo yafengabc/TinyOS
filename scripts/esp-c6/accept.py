@@ -8,11 +8,12 @@ task isolation, the ROM flash block device / littlefs read-write, exec from
 the filesystem, shell scripts, ^C and software reboot.
 
 The USB-Serial/JTAG secondary console is wired through the shared USJ driver
-and appears as usb0 in /proc/dev, but the native USB pair (GPIO12/13) does
-not enumerate on the acceptance host (only the CH343 UART0 port is cabled),
-so its host loop is NOT covered here.
+and appears as usb0 in /proc/dev.  When the native USB pair (GPIO12/13) is
+cabled, pass its CDC port with --usb-port (normally the 303A:1001 port) to
+also verify a host command over USJ and the dual UART0/USB consoles.
 
     scripts/esp-c6/accept.py -p COM11
+    scripts/esp-c6/accept.py -p COM11 --usb-port COM12
     scripts/esp-c6/accept.py -p COM11 --no-reset
 """
 
@@ -28,9 +29,9 @@ BAD = ("KERNEL PANIC", "System halted")
 
 
 class Board:
-    def __init__(self, port, baud=115200):
+    def __init__(self, port, baud=115200, dtr=False):
         self.s = serial.Serial(port, baud, timeout=0.05)
-        self.s.dtr = False
+        self.s.dtr = bool(dtr)
         self.s.rts = False
 
     def reset(self, settle=0.2):
@@ -81,6 +82,9 @@ def main():
     ap.add_argument("-p", "--port", default="COM11")
     ap.add_argument("--no-reset", action="store_true")
     ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--usb-port", default=None,
+                    help="native USB-Serial/JTAG CDC port (303A:1001) for "
+                         "the USJ host/dual-console checks")
     args = ap.parse_args()
 
     b = Board(args.port, baud=args.baud)
@@ -97,6 +101,8 @@ def main():
         ("hello_printf runs", "hello_printf", ("hello from ring 3!",)),
         ("mem reports", "mem", ("checksum=",)),
         ("uptime reports", "uptime", ("uptime:", "tick=1000 Hz", "cpu=")),
+        ("cpuinfo reports 160 MHz", "cat /proc/cpuinfo",
+         ("ESP32-C6", "cpu MHz", "160.000")),
         ("ps has a cpu-time column", "ps", ("cpu", "sh")),
         ("prot rodata: read-only band is not writable", "prot rodata",
          ("store access fault",)),
@@ -135,6 +141,38 @@ def main():
           b.cmd("cat /proc/dev"),
           want=("adc0", "spi0", "i2c0", "pwm0", "usb0",
                 "sck4 mosi5 miso2", "sda6 scl7"))
+
+    if args.usb_port:
+        # The chip reset at start makes the native USB CDC re-enumerate, which
+        # can take a few seconds on Windows; wait for the port to come back.
+        u = None
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            try:
+                u = Board(args.usb_port, baud=args.baud, dtr=True)
+                break
+            except serial.SerialException:
+                time.sleep(0.2)
+        if u is None:
+            results.append(("USJ console echoes a host command", False,
+                            f"could not open {args.usb_port}", [], []))
+        else:
+            # After re-enumeration the first command can race the boot log
+            # already sitting in the USJ endpoint: it stops at the boot prompt
+            # before the command reply.  Retry until the marker comes back.
+            out = ""
+            for _ in range(5):
+                out += u.cmd("echo USB_USJ_OK", timeout=5.0)
+                if "USB_USJ_OK" in out and "tos> " in out:
+                    break
+                time.sleep(0.2)
+            check(results, "USJ console echoes a host command",
+                  out, want=("USB_USJ_OK", "tos>"))
+            # A UART0 command also switches the console sink back to primary;
+            # verify both consoles remain usable with USB attached.
+            check(results, "UART0 works alongside USJ",
+                  b.cmd("echo UART0_STILL_OK"), want=("UART0_STILL_OK", "tos>"))
+            u.close()
 
     check(results, "adc describes 7 channels",
           b.cmd("adc"),
