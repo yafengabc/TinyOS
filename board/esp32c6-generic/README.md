@@ -11,6 +11,11 @@ USB-Serial/JTAG, ADC1, SPI2, I2C and LEDC PWM.
   boot stack/download area at the top of SRAM is left unused; the user area
   stops at `0x4087c000`.
 - Console: UART0 at `0x60000000`, left by the ROM at 115200 8N1 on XTAL.
+- CPU clock: early boot brings up the 480 MHz BBPLL over the analog I2C
+  master and switches `SOC_CLK_SEL` to SPLL. The fixed `/3` HP_ROOT divider
+  gives 160 MHz; `CPU_HS_DIV_NUM=0` keeps CPU at 160 MHz, `AHB_HS_DIV_NUM=3`
+  gives 40 MHz AHB/APB, and the MSPI fast HS divider is set to `/6` (80 MHz)
+  before the root mux moves. `/proc/cpuinfo` reports 160.000 MHz.
 - Tick: TIMG0 T0 at `0x60008000` (XTAL 40 MHz, divided to 1 MHz), source 51
   routed through INTMTX (`0x60010000 + 0xcc`) to CPU line 2.  The C6 PLIC at
   `0x20001000` enables line 2 (`priority=1`, `threshold=1`).
@@ -82,10 +87,11 @@ provide:
 - The analog front end is in the modem power domain, so the driver opens the
   modem APB / I2C-master / LP-APB clock gates in PMU_ACTIVE, latches the modem
   ICG code (IMM update) and enables `FE_APB`/`FE_80M`.
-- The SAR front end is clocked from `PLL_F80M`.  The BOOT ROM leaves the chip
-  on XTAL/40 MHz with BBPLL off, so the driver brings BBPLL (480 MHz) up
-  through the analog I2C master (`0x600AF800`) and powers the HP active
-  bias/regulator (`PMU_HP_ACTIVE_BIAS`, `PMU_HP_ACTIVE_HP_REGULATOR0`).
+- The SAR front end is clocked from `PLL_F80M`.  The board platform's
+  `c6_pll_enable()` brings BBPLL (480 MHz) up at boot through the analog I2C
+  master (`0x600AF800`) and powers the HP active bias/regulator
+  (`PMU_HP_ACTIVE_BIAS`, `PMU_HP_ACTIVE_HP_REGULATOR0`); the ADC driver
+  reuses that PLL and only configures its own SARADC clock mux.
 - SAR power is forced by software (`APB_SARADC_CTRL.XPD_SAR_FORCE = 3`) with
   `saradc2_pwdet_drv` (bit 29) left **clear**.  Forcing SAR power through PWDET
   left every conversion railed at 4081 on this board.

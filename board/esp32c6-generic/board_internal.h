@@ -42,6 +42,13 @@
 #define C6_PCR_SPI2_CONF       (C6_PCR_BASE + 0xC0u)
 #define C6_PCR_SPI2_CLKM       (C6_PCR_BASE + 0xC4u)
 
+/* C6 analog clock helpers implemented in platform.c (shared with drivers):
+ * c6_pll_enable() powers and calibrates the 480 MHz BBPLL (idempotent);
+ * c6_regi2c_write_mask() writes a field in an analog regI2C register. */
+int c6_pll_enable(void);
+void c6_regi2c_write_mask(uint32_t slave, uint32_t reg,
+                          unsigned msb, unsigned lsb, uint32_t data);
+
 /* Board wiring policy for the generic C6 header.  The shared ESP32 drivers
  * (drivers/i2c/bitbang, drivers/spi/gpspi, drivers/pwm/ledc) and the C6
  * chip backends implement the controllers; these are the pads this carrier

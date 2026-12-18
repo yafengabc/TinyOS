@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "board.h"
 #include "board_config.h"
+#include "board_internal.h"
 #include "console.h"
 #include "console_sink.h"
 #include "uart_rx_ring.h"
@@ -230,6 +231,184 @@ int plat_console_set_baud(uint32_t baud)
     return (int)baud;
 }
 
+/* ---- analog clock: BBPLL + regI2C + 160 MHz switch ------------------- */
+
+/* The C6 SAR ADC and the CPU/SPLL clock root share the analog front end.
+ * Keep the BBPLL bring-up and the internal regI2C master in one place so
+ * platform.c can switch the CPU to 160 MHz at boot and the ADC driver can
+ * reuse the same powered/calibrated PLL for PLL_F80M without touching the
+ * analog registers a second time. */
+
+#define MODEM_SYSCON_BASE  0x600A9800u
+#define MODEM_LPCON_BASE   0x600AF000u
+#define I2C_ANA_MST_BASE   0x600AF800u
+#define PMU_BASE           0x600B0000u
+#define PMU_RF_PWC_REG     (PMU_BASE + 0x154u)
+
+#define I2C_ANA_CTRL0      (I2C_ANA_MST_BASE + 0x00u)
+#define I2C_ANA_CTRL1      (I2C_ANA_MST_BASE + 0x04u)
+#define I2C_ANA_CONF0      (I2C_ANA_MST_BASE + 0x18u)
+#define I2C_ANA_CONF1      (I2C_ANA_MST_BASE + 0x1Cu)
+#define I2C_ANA_CONF2      (I2C_ANA_MST_BASE + 0x20u)
+
+#define I2C_ANA_BUSY       (1u << 25)
+#define I2C_ANA_WRITE      (1u << 24)
+#define I2C_ANA_SLAVE_SAR  0x69u
+#define I2C_ANA_SLAVE_BBPLL 0x66u
+
+static int g_c6_pll_ready;
+
+/* The HP analog I2C master (I2C_ANA_MST) is the one the C6 BBPLL/SAR trim
+ * registers live behind; ANA_CONF2 bit11 selects I2C0 vs I2C1 (0 -> I2C1)
+ * and ANA_CONF1 holds the per-slave read enables.  Command layout matches
+ * ESP-IDF regi2c_impl: [7:0] slave, [15:8] reg, [23:16] data, bit24 write,
+ * bit25 busy; read data returns in [23:16]. */
+static uint32_t c6_regi2c_select(uint32_t slave)
+{
+    uint32_t sel_bit = (slave == I2C_ANA_SLAVE_BBPLL) ? (1u << 9) : (1u << 11);
+    uint32_t conf1 = (slave == I2C_ANA_SLAVE_BBPLL) ? 0x00FFFF7Fu
+                                                    : 0x00FFFDFFu;
+
+    mmio_write32(I2C_ANA_CONF1, conf1);
+    return (mmio_read32(I2C_ANA_CONF2) & sel_bit) ? I2C_ANA_CTRL0
+                                                  : I2C_ANA_CTRL1;
+}
+
+static void c6_regi2c_wait(uint32_t ctrl)
+{
+    for (uint32_t i = 0; i < 200000u; i++)
+        if (!(mmio_read32(ctrl) & I2C_ANA_BUSY))
+            break;
+}
+
+static uint32_t c6_regi2c_read_byte(uint32_t slave, uint32_t reg)
+{
+    uint32_t ctrl = c6_regi2c_select(slave);
+
+    c6_regi2c_wait(ctrl);
+    mmio_write32(ctrl, slave | (reg << 8));
+    c6_regi2c_wait(ctrl);
+    return (mmio_read32(ctrl) >> 16) & 0xFFu;
+}
+
+static void c6_regi2c_write_byte(uint32_t slave, uint32_t reg, uint32_t data)
+{
+    uint32_t ctrl = c6_regi2c_select(slave);
+
+    c6_regi2c_wait(ctrl);
+    mmio_write32(ctrl, slave | (reg << 8) | I2C_ANA_WRITE |
+                      ((data & 0xFFu) << 16));
+    c6_regi2c_wait(ctrl);
+}
+
+void c6_regi2c_write_mask(uint32_t slave, uint32_t reg,
+                          unsigned msb, unsigned lsb, uint32_t data)
+{
+    uint32_t cur = c6_regi2c_read_byte(slave, reg);
+    uint32_t mask = ((1u << (msb - lsb + 1u)) - 1u) << lsb;
+
+    cur = (cur & ~mask) | ((data << lsb) & mask);
+    c6_regi2c_write_byte(slave, reg, cur);
+}
+
+/* Power and calibrate the 480 MHz BBPLL.  Returns 1 on success; safe to call
+ * from both early boot (CPU/SPLL root) and the ADC driver (PLL_F80M). */
+int c6_pll_enable(void)
+{
+    uint32_t v;
+    int locked = 0;
+
+    if (g_c6_pll_ready)
+        return 1;
+
+    /* Modem APB / I2C-master / LP-APB clock gates are closed in PMU_ACTIVE
+     * out of reset; programme their ICG maps and latch them (rtc_clk_init). */
+    v = mmio_read32(PMU_BASE + 0x0Cu);          /* HP_ACTIVE_ICG_MODEM */
+    v = (v & ~(3u << 30)) | (2u << 30);         /* ICG code = ACTIVE */
+    mmio_write32(PMU_BASE + 0x0Cu, v);
+
+    v = mmio_read32(MODEM_SYSCON_BASE + 0x0Cu);
+    v |= (6u << 28) | (4u << 24) | (6u << 20) |
+         (4u << 16) | (6u << 12) | (4u << 8);
+    mmio_write32(MODEM_SYSCON_BASE + 0x0Cu, v);
+
+    v = mmio_read32(MODEM_LPCON_BASE + 0x20u);
+    v |= (6u << 28) | (6u << 24) | (6u << 20) | (6u << 16);
+    mmio_write32(MODEM_LPCON_BASE + 0x20u, v);
+
+    mmio_write32(PMU_BASE + 0xDCu, 1u << 31);   /* UPDATE_DIG_ICG_MODEM_EN */
+    mmio_write32(PMU_BASE + 0xD0u, 1u << 28);   /* UPDATE_DIG_ICG_SWITCH */
+
+    /* HP active analog: power the bandgap/bias generator and hand the core
+     * regulator to the PMU with the default dbias (pmu_init defaults). */
+    v = mmio_read32(PMU_BASE + 0x18u);
+    v |= (1u << 25);                            /* XPD_BIAS */
+    v &= ~((0xFu << 26) | (1u << 30) | (1u << 31));
+    mmio_write32(PMU_BASE + 0x18u, v);
+
+    v = mmio_read32(PMU_BASE + 0x28u);
+    v &= ~((0x1Fu << 4) | (0x1Fu << 9) | (1u << 14) | (1u << 15) |
+           (1u << 16) | (1u << 17) | (1u << 18) | (0xFu << 19) |
+           (0xFu << 23) | (0x1Fu << 27));
+    v |= (0xDu << 4) | (0x1Cu << 9) | (1u << 14) | (1u << 15) |
+         (1u << 18) | (25u << 27);
+    mmio_write32(PMU_BASE + 0x28u, v);
+
+    /* Power the internal regI2C bus (SAR/TSENS/BBPLL). */
+    v = mmio_read32(PMU_RF_PWC_REG);
+    v &= ~(1u << 26);                          /* PERIF_I2C_RSTB = 0 */
+    v |= (1u << 27);                           /* XPD_PERIF_I2C = 1 */
+    mmio_write32(PMU_RF_PWC_REG, v);
+    for (volatile uint32_t i = 0; i < 400u; i++)
+        ;
+    v |= (1u << 26);                           /* release reset */
+    mmio_write32(PMU_RF_PWC_REG, v);
+
+    /* Enable the analog I2C mastership clocks. */
+    mmio_write32(MODEM_LPCON_BASE + 0x10u,
+                 mmio_read32(MODEM_LPCON_BASE + 0x10u) | 1u);
+    mmio_write32(MODEM_LPCON_BASE + 0x18u,
+                 mmio_read32(MODEM_LPCON_BASE + 0x18u) | (1u << 2));
+    mmio_write32(I2C_ANA_CONF1, 0x00FFFDFFu);
+
+    /* Power up BBPLL: global BBPLL ICG + XPD_BB_I2C / BBPLL_I2C / BBPLL. */
+    mmio_write32(PMU_BASE + 0xCCu,
+                 (1u << 25) | (1u << 28) | (1u << 29) | (1u << 30));
+
+    /* Start BBPLL self-calibration. */
+    v = mmio_read32(I2C_ANA_CONF0);
+    v = (v & ~(1u << 2)) | (1u << 3);
+    mmio_write32(I2C_ANA_CONF0, v);
+
+    /* 480 MHz from the 40 MHz XTAL (ESP-IDF/esp-hal BBPLL table). */
+    c6_regi2c_write_byte(I2C_ANA_SLAVE_BBPLL, 2, 0x50);
+    c6_regi2c_write_byte(I2C_ANA_SLAVE_BBPLL, 3, 8);
+    c6_regi2c_write_mask(I2C_ANA_SLAVE_BBPLL, 5, 6, 4, 0);
+    c6_regi2c_write_mask(I2C_ANA_SLAVE_BBPLL, 5, 2, 0, 0);
+    c6_regi2c_write_byte(I2C_ANA_SLAVE_BBPLL, 6, 0x73);
+    c6_regi2c_write_mask(I2C_ANA_SLAVE_BBPLL, 9, 1, 0, 2);
+
+    for (uint32_t i = 0; i < 200000u; i++) {
+        if (mmio_read32(I2C_ANA_CONF0) & (1u << 24)) {
+            locked = 1;
+            break;
+        }
+    }
+    for (volatile uint32_t i = 0; i < 2000u; i++)
+        ;
+
+    /* Stop calibration (workaround: calibration can report done early). */
+    v = mmio_read32(I2C_ANA_CONF0);
+    v = (v & ~(1u << 3)) | (1u << 2);
+    mmio_write32(I2C_ANA_CONF0, v);
+    mmio_write32(I2C_ANA_CONF1, 0x00FFFDFFu);
+
+    if (!locked)
+        return 0;
+    g_c6_pll_ready = 1;
+    return 1;
+}
+
 /* ---- clock reporting -------------------------------------------------- */
 
 static uint32_t cpu_hz = 40000000u;
@@ -289,6 +468,56 @@ uint32_t plat_apb_hz(void)
 uint32_t plat_cpu_hz(void)
 {
     return cpu_hz;
+}
+
+/* Switch the C6 from the ROM's XTAL (40 MHz) to 160 MHz CPU with 40 MHz
+ * AHB/APB.  The 480 MHz SPLL is divided by the fixed /3 HP_ROOT divider;
+ * CPU_HS_DIV_NUM = 0 gives div1, AHB_HS_DIV_NUM = 3 gives div4 (40 MHz),
+ * APB_DIV_NUM = 0 gives div1 (40 MHz).  MSPI_FAST_CLK follows SOC_ROOT_CLK,
+ * so its HS divider must be set to /6 (80 MHz) before the root mux moves:
+ * the reset value /4 would put flash at 120 MHz without timing tuning. */
+static void clock_init_160m(void)
+{
+    uint32_t v;
+
+    if (!c6_pll_enable())
+        return;
+
+    /* MSPI fast HS divider: field 5 = /6 = 480/6 = 80 MHz. */
+    v = mmio_read32(PCR_BASE + 0x1Cu);
+    v = (v & ~0xFF00u) | (5u << 8);
+    mmio_write32(PCR_BASE + 0x1Cu, v);
+
+    /* CPU = HP_ROOT / 1; clear the 120 MHz force bit. */
+    v = mmio_read32(PCR_BASE + 0x118u);
+    v &= ~0x0000FF00u;                          /* CPU_HS_DIV_NUM = 0 */
+    v &= ~(1u << 16);                           /* CPU_HS_120M_FORCE = 0 */
+    mmio_write32(PCR_BASE + 0x118u, v);
+
+    /* AHB = HP_ROOT / 4 (field 3) = 40 MHz. */
+    v = mmio_read32(PCR_BASE + 0x11Cu);
+    v = (v & ~0xFF00u) | (3u << 8);
+    mmio_write32(PCR_BASE + 0x11Cu, v);
+
+    /* APB = AHB / 1 (field 0) = 40 MHz; disable auto decrease. */
+    v = mmio_read32(PCR_BASE + 0x120u);
+    v &= ~0x0000FFFFu;                          /* APB_DECREASE=0, APB_DIV=0 */
+    mmio_write32(PCR_BASE + 0x120u, v);
+
+    /* Move the root mux last.  RMW keeps LS_DIV_NUM and the read-only
+     * XTAL-frequency field in bits 30:24. */
+    v = mmio_read32(PCR_BASE + 0x110u);
+    v &= ~(0xFF00u | (3u << 16));
+    v |= (2u << 8) | (1u << 16);                /* HS_DIV=2, source=SPLL */
+    mmio_write32(PCR_BASE + 0x110u, v);
+
+    if (((mmio_read32(PCR_BASE + 0x110u) >> 16) & 3u) == 1u) {
+        /* Keep the ROM's cycle-based delay calibrated for its flash helpers. */
+        ((void (*)(uint32_t))0x40000048u)(160u);
+    }
+    clock_read_frequencies();
+    kprintf("[clk] CPU %u MHz, APB %u MHz (SPLL)\n",
+            (unsigned)(cpu_hz / 1000000u), (unsigned)(apb_hz / 1000000u));
 }
 
 /* ---- watchdogs -------------------------------------------------------- */
@@ -709,6 +938,9 @@ static void xip_report(void)
 void plat_board_early(void)
 {
     plat_console_init();
+    /* Bring the CPU up to 160 MHz before any timing-sensitive work; UART0
+     * stays on the 40 MHz XTAL source, so the console is unaffected. */
+    clock_init_160m();
 #if TOS_XIP_CODE_OFFSET
     xip_report();
 #endif
