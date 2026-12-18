@@ -266,6 +266,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 				txt = armPoolDSE(txt, e.poolLo, e.poolHi)
 				txt = armFoldToFixpoint(txt, e.wide)
 			}
+			txt = armShrinkFrameSpace(txt)
 		}
 		parentB.WriteString(txt)
 		e.b = parentB
