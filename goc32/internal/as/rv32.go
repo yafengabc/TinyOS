@@ -208,6 +208,14 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil || !e.hasSym {
 			return nil, false, a.errf("call needs a symbol")
 		}
+		// A call to a symbol already defined in the current section (notably
+		// self-recursive calls) fits in one JAL instruction; cross-section
+		// calls keep the auipc+jalr pair and RVCall relocation.
+		if e.add == 0 {
+			if s, ok := a.obj.Syms[e.sym]; ok && s.Sec == a.cur && s.Value <= off {
+				return a.rvJump(e.sym, 1, off, sizeOnly)
+			}
+		}
 		a.addReloc(obj.RVCall, off, e.sym, e.add)
 		return out(1<<7|0x17, encI(0, 1, 0, 1, 0x67))
 	case mn == "j":

@@ -64,6 +64,19 @@ func TestRV32Encodings(t *testing.T) {
 	}
 }
 
+func TestRV32SameSectionCallIsJal(t *testing.T) {
+	got := hex(assemble(t, RV32, "\t.text\n\t.globl f\nf:\n\tcall f\n\tret\n"))
+	if got != "ef00000067800000" {
+		t.Fatalf("same-section call = %s, want single JAL", got)
+	}
+	// Forward same-section call keeps the two-word auipc+jalr form so the
+	// sizing and emission passes agree on its size.
+	got = hex(assemble(t, RV32, "\t.text\n\t.globl f\nf:\n\tcall later\n\tret\nlater:\n\tret\n"))
+	if len(got) != 32 {
+		t.Fatalf("forward same-section call size = %d hex digits, want 32:\n%s", len(got), got)
+	}
+}
+
 func TestThumb1Encodings(t *testing.T) {
 	cases := []struct{ insn, want string }{
 		{"push {r4, lr}", "10b5"},
