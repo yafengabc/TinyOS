@@ -251,17 +251,25 @@ func hoistInto(f *Func, regs []string, evictable []hoistSel, extra map[uint64]in
 	}
 	out := make([]hoistSel, 0, n)
 	var evicted []string
-	for i := 0; i < n; i++ {
+	si := 0
+	for i := 0; i < n && si < len(slots); i++ {
 		// Cold candidates (count 0) may only use genuinely free registers:
 		// demoting a loop-only-outside variable just to hold a small divisor
-		// hurts other loops in the same function.
-		if cands[i].count <= 0 && slots[i].evictVar != "" {
-			break
+		// hurts other loops in the same function.  Skip evictable slots when a
+		// genuinely free slot (such as caller-saved r12) follows them.
+		if cands[i].count <= 0 {
+			for si < len(slots) && slots[si].evictVar != "" {
+				si++
+			}
+			if si >= len(slots) {
+				break
+			}
 		}
-		out = append(out, hoistSel{reg: slots[i].reg, val: cands[i].val, sym: cands[i].sym})
-		if slots[i].evictVar != "" {
-			evicted = append(evicted, slots[i].evictVar)
+		out = append(out, hoistSel{reg: slots[si].reg, val: cands[i].val, sym: cands[i].sym})
+		if slots[si].evictVar != "" {
+			evicted = append(evicted, slots[si].evictVar)
 		}
+		si++
 	}
 	return out, evicted
 }
@@ -348,6 +356,14 @@ func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []s
 	for _, e := range evs {
 		evict = append(evict, hoistSel{reg: e.reg, sym: e.name})
 	}
-	sel, evicted := hoistInto(f, free, evict, extra)
+	// r12 is caller-saved, so it is only handed out as the very last slot,
+	// after the normal callee-saved choices and their regVar eviction.  Calls
+	// reload a resident r12 value.  This lets a cold candidate (such as the
+	// divisor for a fused remainder) use it without perturbing the baseline
+	// allocation of the hot candidates.
+	if !used["r12"] {
+		evict = append(evict, hoistSel{reg: "r12"})
+	}
+		sel, evicted := hoistInto(f, free, evict, extra)
 	return sel, evicted
 }

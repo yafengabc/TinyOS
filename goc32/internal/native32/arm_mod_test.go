@@ -81,6 +81,31 @@ func TestArmModAddPlanFusesGuardedLoop(t *testing.T) {
 	if !strings.Contains(asm, "umull") {
 		t.Fatalf("expected unsigned magic multiply in output:\n%s", asm)
 	}
+	if !strings.Contains(asm, "mls ") {
+		t.Fatalf("expected fused remainder mls in output:\n%s", asm)
+	}
+}
+
+func TestHoistColdCandidateSkipsEvictableSlotForR12(t *testing.T) {
+	m, err := ParseModule(guardedRemAddIR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := m.Funcs[0]
+	plan := armPlanModAdd(f, findDirectAllocas(f))
+	sel, evicted := hoistInto(f, []string{"r10"}, []hoistSel{{reg: "r7", sym: "t3"}, {reg: "r12"}}, plan.extra)
+	if len(evicted) != 0 {
+		t.Fatalf("cold divisor must not evict a register variable: %v", evicted)
+	}
+	found := false
+	for _, h := range sel {
+		if h.reg == "r12" && h.val == 7 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected divisor 7 in r12, got %v", sel)
+	}
 }
 
 func TestArmModAddPlanRejectsNegativeStart(t *testing.T) {

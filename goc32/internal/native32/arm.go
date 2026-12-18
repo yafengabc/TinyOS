@@ -433,8 +433,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			cur += 4
 		}
 		for _, h := range e.hoist {
-			if h.reg == "r4" {
-				// r4 is already saved/restored at r4Off in the prologue/epilogue.
+			if h.reg == "r4" || h.reg == "r12" {
+				// r4 is saved/restored at r4Off; r12 is caller-saved and is
+				// reloaded after calls instead of being preserved here.
 				continue
 			}
 			cur = align(cur, 4)
@@ -489,7 +490,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			e.storeSlotReg(e.sRegOff[r], r)
 		}
 		for _, h := range e.hoist {
-			if h.reg != "r4" {
+			if h.reg != "r4" && h.reg != "r12" {
 				e.storeSlotReg(e.sRegOff[h.reg], h.reg)
 			}
 		}
@@ -587,7 +588,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			e.loadSlot(e.sRegOff[r], r)
 		}
 		for _, h := range e.hoist {
-			if h.reg != "r4" {
+			if h.reg != "r4" && h.reg != "r12" {
 				e.loadSlot(e.sRegOff[h.reg], h.reg)
 			}
 		}
@@ -2125,6 +2126,24 @@ func (e *arm) emitPhiCopies(dest, pred string) error {
 	return nil
 }
 
+// reloadCallHoist restores a loop constant resident in caller-saved r12
+// after a call clobbered it.
+func (e *arm) reloadCallHoist() {
+	for _, h := range e.hoist {
+		if h.reg != "r12" {
+			continue
+		}
+		if h.sym != "" {
+			e.litLoad(h.reg, h.sym)
+			continue
+		}
+		e.line("movw %s, #%d", h.reg, h.val&0xffff)
+		if h.val > 0xffff {
+			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
+		}
+	}
+}
+
 func (e *arm) emitCall(in *Inst) error {
 	name := in.Callee
 	if strings.HasPrefix(name, "llvm.") {
@@ -2187,6 +2206,7 @@ func (e *arm) emitCall(in *Inst) error {
 	} else {
 		e.line("bl %s", name)
 	}
+	e.reloadCallHoist()
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
 		if in.Ty.Size() > 4 {
 			off := e.slots[in.Dst]

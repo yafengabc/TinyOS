@@ -73,6 +73,7 @@ var armCmpRe = regexp.MustCompile(`^cmp (r(?:[0-9]|1[0-2])), (#-?[0-9]+|r(?:[0-9
 var armStrOpRe = regexp.MustCompile(`^(str|strb|strh) (r(?:[0-9]|1[0-2])), (.+)$`)
 var armMemBaseRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) (r(?:[0-9]|1[0-2])), \[(r(?:[0-9]|1[0-2]))(, #-?[0-9]+)?\]$`)
 var armUnaryRe = regexp.MustCompile(`^(sxtb|sxth|uxtb|uxth|mvn|mvns) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
+var armMlsRe = regexp.MustCompile(`^mls (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
 
 // armFoldReload removes the extra spill/reload around the two-call pattern
 //
@@ -398,6 +399,24 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (st
 	var op, rd, rn, last string
 	shift := ""
 	imm := false
+	if mm := armMlsRe.FindStringSubmatch(body); mm != nil {
+		cm := armMovRe.FindStringSubmatch(movBody)
+		if cm == nil || cm[2] != mm[1] || cm[1] == mm[1] {
+			return "", false
+		}
+		dst := cm[1]
+		if !armVolatile(mm[1]) || armReadBeforeWrite(after, mm[1]) {
+			return "", false
+		}
+		if !wide && !armLow(dst) {
+			return "", false
+		}
+		rebuilt := "mls " + dst + ", " + mm[2] + ", " + mm[3] + ", " + mm[4]
+		if i := strings.IndexByte(aluLine, '@'); i >= 0 {
+			rebuilt += " " + strings.TrimSpace(aluLine[i:])
+		}
+		return "\t" + rebuilt, true
+	}
 	if m := armAlu3Re.FindStringSubmatch(body); m != nil {
 		op, rd, rn, last, shift = m[1], m[2], m[3], m[4], m[5]
 	} else if m := armAluImmRe.FindStringSubmatch(body); m != nil {
