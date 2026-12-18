@@ -100,6 +100,18 @@ func TestRV32RVCEncodings(t *testing.T) {
 		{"srai s0, s0, 3", "0d84"},
 		{"andi a0, a0, 7", "1d89"},
 		{"addi a0, sp, 16", "0808"},
+		{"nop", "0100"},
+		{"ebreak", "0290"},
+		{"jalr x0, a0, 0", "0285"},
+		{"jalr ra, a1, 0", "8295"},
+		{"li a0, 4096", "0565"},
+		{"li a0, 8197", "09651505"},
+		{"li s1, -131072", "8174"},
+		{"mv a0, zero", "0145"},
+		{"add a0, zero, a1", "2e85"},
+		{"add s2, s2, s3", "4e99"},
+		{"add a0, a1, zero", "2e85"},
+		{"add a0, zero, zero", "0145"},
 	}
 	for _, c := range cases {
 		o, err := Assemble([]byte("\t.text\n\t"+c.insn+"\n"), Opt{Arch: RV32, File: "test.s", RVC: true})
@@ -127,6 +139,49 @@ func TestRV32RVCBranchHelperEncodings(t *testing.T) {
 	}
 	if got := rvCJ(-40); got != 0xbfe1 {
 		t.Errorf("c.j(-40) = %#x want 0xbfe1", got)
+	}
+}
+
+func TestRV32RVCCompressForwardBranches(t *testing.T) {
+	check := func(name, src string, wantLen int, wantKind obj.RelKind) {
+		t.Helper()
+		o, err := Assemble([]byte(src), Opt{Arch: RV32, File: "t.s", RVC: true})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		sec := o.Secs[0]
+		if len(sec.Data) != wantLen {
+			t.Fatalf("%s: size = %d, want %d (%x)", name, len(sec.Data), wantLen, sec.Data)
+		}
+		found := false
+		for _, r := range sec.Relocs {
+			if r.Kind == wantKind {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s: relocs = %+v, want kind %d", name, sec.Relocs, wantKind)
+		}
+	}
+	check("beqz", "\t.text\n\tbeqz a0, later\n\tnop\nlater:\n\tret\n", 6, obj.RVCB)
+	check("bnez", "\t.text\n\tbnez a0, later\n\tnop\nlater:\n\tret\n", 6, obj.RVCB)
+	check("j", "\t.text\n\tj later\n\tnop\nlater:\n\tret\n", 6, obj.RVCJ)
+	check("jal", "\t.text\n\tjal ra, later\n\tnop\nlater:\n\tret\n", 6, obj.RVCJ)
+	// A non-low register cannot use C.BEQZ and must stay 32-bit.
+	check("high-reg beqz", "\t.text\n\tbeqz s2, later\n\tnop\nlater:\n\tret\n", 8, obj.RVBranch)
+}
+
+func TestRV32RVCSameSectionCallUsesCJal(t *testing.T) {
+	o, err := Assemble([]byte("\t.text\n\t.globl f\nf:\n\tcall f\n\tret\n"), Opt{Arch: RV32, File: "t.s", RVC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := o.Secs[0]
+	if got := hex(sec.Data); got != "01208280" {
+		t.Fatalf("RVC self call = %s, want c.jal + c.jr ra", got)
+	}
+	if len(sec.Relocs) != 1 || sec.Relocs[0].Kind != obj.RVCJ {
+		t.Fatalf("RVC self call relocs = %+v, want one RVCJ", sec.Relocs)
 	}
 }
 

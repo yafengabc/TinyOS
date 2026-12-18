@@ -125,6 +125,28 @@ func TestRV32RVCBranchRelaxation(t *testing.T) {
 	}
 }
 
+func TestRVCElfFlag(t *testing.T) {
+	o := obj.New("test")
+	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	text.Add(make([]byte, 4))
+	o.Define("_start", text, 0, true, true)
+	for _, c := range []struct {
+		rvc  bool
+		want uint32
+	}{{true, 1}, {false, 0}} {
+		image, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, RVC: c.rvc, Entry: "_start"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := elf.NewFile(bytes.NewReader(image)); err != nil {
+			t.Fatal(err)
+		}
+		if got := binary.LittleEndian.Uint32(image[36:40]); got != c.want {
+			t.Fatalf("RVC=%v: ELF flags = %#x, want %#x", c.rvc, got, c.want)
+		}
+	}
+}
+
 func TestBSSIsInsideTheLoadSegment(t *testing.T) {
 	o := obj.New("test")
 	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)

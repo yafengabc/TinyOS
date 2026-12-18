@@ -40,6 +40,7 @@ const (
 type Options struct {
 	Machine uint16
 	Thumb   bool
+	RVC     bool
 	Entry   string
 }
 
@@ -476,6 +477,8 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	var flags uint32
 	if machine == EM_ARM {
 		flags = 0x05000200 // EABI version 5, soft-float ABI
+	} else if machine == EM_RISCV && opt.RVC {
+		flags = 1 // EF_RISCV_RVC
 	}
 	entry := globals[opt.Entry].Addr
 

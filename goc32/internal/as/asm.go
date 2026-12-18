@@ -43,23 +43,37 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 		return nil, fmt.Errorf("%s: %w", opt.File, err)
 	}
 	widen := map[int]bool{}
-	for attempt := 0; attempt < 12; attempt++ {
-		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen, rvc: opt.RVC}
+	short := map[int]bool{}
+	for attempt := 0; attempt < 32; attempt++ {
+		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen, short: short, rvc: opt.RVC}
 		if err := a.pass(true); err != nil {
 			return nil, err
 		}
 		if err := a.pass(false); err != nil {
 			return nil, err
 		}
-		if len(a.needWiden) == 0 {
+		if len(a.needWiden) == 0 && len(a.needShort) == 0 {
 			return a.obj, nil
 		}
-		if opt.Arch == Thumb1 {
+		if opt.Arch == Thumb1 && len(a.needWiden) > 0 {
 			return nil, fmt.Errorf("%s: branch out of Thumb-1 range (the M0+ has no 32-bit B): line %d",
 				opt.File, a.needWiden[0])
 		}
+		changed := false
 		for _, n := range a.needWiden {
-			widen[n] = true
+			if !widen[n] {
+				widen[n] = true
+				changed = true
+			}
+		}
+		for _, n := range a.needShort {
+			if !short[n] {
+				short[n] = true
+				changed = true
+			}
+		}
+		if !changed {
+			return nil, fmt.Errorf("%s: branch relaxation did not converge", opt.File)
 		}
 	}
 	return nil, fmt.Errorf("%s: branch relaxation did not converge", opt.File)
@@ -218,7 +232,18 @@ type asm struct {
 
 	widen     map[int]bool
 	needWiden []int
+	short     map[int]bool
+	needShort []int
 	line      int
+}
+
+// requestShort asks the outer layout loop to retry this instruction with the
+// compressed RVC encoding.  Only forward targets need it; backward targets can
+// be sized immediately.
+func (a *asm) requestShort() {
+	if a.emit && !a.short[a.line] {
+		a.needShort = append(a.needShort, a.line)
+	}
 }
 
 // encodeInsn dispatches to the instruction set selected at startup.

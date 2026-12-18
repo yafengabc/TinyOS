@@ -392,7 +392,7 @@ func run(o options) error {
 	if t.Arch == "arm" {
 		machine = ld.EM_ARM
 	}
-	image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", Entry: "_start"})
+	image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", RVC: rvc, Entry: "_start"})
 	if err != nil {
 		return err
 	}

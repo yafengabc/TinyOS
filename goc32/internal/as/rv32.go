@@ -155,7 +155,15 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		return out(encI(0, 1, 0, 0, 0x67))
 	case mn == "ecall":
 		return out(0x00000073)
+	case mn == "ebreak":
+		if a.rvc {
+			return out16(0x9002) // c.ebreak
+		}
+		return out(0x00100073)
 	case mn == "nop":
+		if a.rvc {
+			return out16(0x0001) // c.nop
+		}
 		return out(encI(0, 0, 0, 0, 0x13))
 	case mn == "mv":
 		rd, err := reg(0)
@@ -168,6 +176,9 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		}
 		if a.rvc && rd != 0 && rs != 0 {
 			return out16(0x8002 | uint16(rd)<<7 | uint16(rs)<<2) // c.mv
+		}
+		if a.rvc && rd != 0 && rs == 0 {
+			return out16(0x4001 | uint16(rd)<<7) // c.li rd, 0
 		}
 		return out(encI(0, rs, 0, rd, 0x13))
 	case mn == "seqz" || mn == "snez":
@@ -202,6 +213,21 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		}
 		hi := (sv + 0x800) >> 12
 		lo := sv - hi<<12
+		if a.rvc && rd != 0 && rd != 2 && hi >= -32 && hi <= 31 && hi != 0 {
+			u := uint16(hi) & 0x3f
+			enc := uint16(0x6001) | uint16(rd)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2 // c.lui
+			if lo == 0 {
+				return out16(enc)
+			}
+			b := u16(enc)
+			if rd != 0 && lo >= -32 && lo <= 31 && lo != 0 {
+				u2 := uint16(lo) & 0x3f
+				b = append(b, u16(0x0001|uint16(rd)<<7|(u2>>5&1)<<12|(u2&0x1f)<<2)...) // c.addi
+			} else {
+				b = append(b, u32(encI(int64(lo), rd, 0, rd, 0x13))...)
+			}
+			return b, false, nil
+		}
 		if lo == 0 {
 			return out(uint32(hi&0xfffff)<<12 | rd<<7 | 0x37)
 		}
@@ -265,6 +291,14 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 				return nil, false, err
 			}
 		}
+		if a.rvc && v == 0 && rs != 0 {
+			if rd == 0 {
+				return out16(0x8002 | uint16(rs)<<7) // c.jr
+			}
+			if rd == 1 {
+				return out16(0x9002 | uint16(rs)<<7) // c.jalr
+			}
+		}
 		return out(encI(v, rs, 0, rd, 0x67))
 	case rvBranchF3[mn] != 0 || mn == "beq":
 		f3 := rvBranchF3[mn]
@@ -302,10 +336,21 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil {
 			return nil, false, err
 		}
+		if a.rvc && mn == "add" && rd == rs1 && rd != 0 && rs2 != 0 {
+			return out16(0x9002 | uint16(rd)<<7 | uint16(rs2)<<2) // c.add
+		}
+		if a.rvc && mn == "add" && rd != 0 && (rs1 == 0 || rs2 == 0) {
+			other := rs1
+			if rs1 == 0 {
+				other = rs2
+			}
+			if other == 0 {
+				return out16(0x4001 | uint16(rd)<<7) // c.li rd, 0
+			}
+			return out16(0x8002 | uint16(rd)<<7 | uint16(other)<<2) // c.mv
+		}
 		if a.rvc && rd == rs1 && lowReg(rd) && lowReg(rs2) {
 			switch mn {
-			case "add":
-				return out16(0x9002 | uint16(rd)<<7 | uint16(rs2)<<2) // c.add
 			case "sub", "xor", "or", "and":
 				f2 := map[string]uint16{"sub": 0, "xor": 1, "or": 2, "and": 3}[mn]
 				return out16(0x8c01 | uint16(rd-8)<<7 | f2<<5 | uint16(rs2-8)<<2) // CA ALU
@@ -425,10 +470,23 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 
 func rvLowReg(r uint32) bool { return r >= 8 && r <= 15 }
 
-func rvCJ(off int64) uint16 {
+func rvCJf(off int64, f3 uint16) uint16 {
 	u := uint32(off) & 0xfff
-	return uint16(5<<13 | (u>>11&1)<<12 | (u>>4&1)<<11 | (u>>8&3)<<9 |
-		(u>>10&1)<<8 | (u>>6&1)<<7 | (u>>7&1)<<6 | (u>>1&7)<<3 | (u>>5&1)<<2 | 1)
+	bits := (u>>11&1)<<12 | (u>>4&1)<<11 | (u>>8&3)<<9 |
+		(u>>10&1)<<8 | (u>>6&1)<<7 | (u>>7&1)<<6 | (u>>1&7)<<3 | (u>>5&1)<<2 | 1
+	return f3<<13 | uint16(bits)
+}
+
+func rvCJ(off int64) uint16 { return rvCJf(off, 5) }
+
+func rvCJF3(rd uint32) (uint16, bool) {
+	switch rd {
+	case 0:
+		return 5, true // c.j
+	case 1:
+		return 1, true // c.jal (RV32C)
+	}
+	return 0, false
 }
 
 func rvCB(off int64, rs1, f3 uint32) uint16 {
@@ -444,6 +502,14 @@ func rvCB(off int64, rs1, f3 uint32) uint16 {
 func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bool, error) {
 	s, ok := a.obj.Syms[name]
 	if !ok || s.Sec == nil {
+		if a.short[a.line] {
+			if sizeOnly {
+				if f3, ok := rvCJF3(rd); ok {
+					return u16(rvCJf(0, f3)), false, nil
+				}
+			}
+			return nil, false, a.errf("RVC jump target %s undefined", name)
+		}
 		if sizeOnly {
 			return u32(encJ(0, rd)), false, nil
 		}
@@ -453,6 +519,9 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 		return u32(encJ(0, rd)), false, nil
 	}
 	if s.Sec != a.cur {
+		if a.short[a.line] {
+			return nil, false, a.errf("RVC jump target %s is in another section", name)
+		}
 		if sizeOnly {
 			return u32(0), false, nil
 		}
@@ -460,12 +529,17 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 		return u32(encJ(0, rd)), false, nil
 	}
 	rel := int64(s.Value - off)
-	// Only compress targets already defined earlier in this section (backward
-	// jumps): forward labels are unresolved during the sizing pass, so their
-	// length must not change between passes.
-	if a.rvc && rd == 0 && int(s.Value) <= off && rel >= -2048 && rel <= 2046 && rel%2 == 0 {
+	if f3, ok := rvCJF3(rd); a.rvc && ok && rel >= -2048 && rel <= 2046 && rel%2 == 0 {
+		if s.Value > off && !a.short[a.line] && !sizeOnly {
+			a.requestShort()
+			a.addReloc(obj.RVJal, off, name, 0)
+			return u32(encJ(rel, rd)), false, nil
+		}
 		a.addReloc(obj.RVCJ, off, name, 0)
-		return u16(rvCJ(rel)), false, nil
+		return u16(rvCJf(rel, f3)), false, nil
+	}
+	if a.short[a.line] {
+		return nil, false, a.errf("RVC jump to %s no longer fits", name)
 	}
 	if !sizeOnly && (rel < -(1<<20) || rel >= 1<<20 || rel%2 != 0) {
 		return nil, false, a.errf("jump to %s out of range", name)
@@ -477,12 +551,21 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool) ([]byte, bool, error) {
 	s, ok := a.obj.Syms[name]
 	if !ok || s.Sec == nil {
+		if a.short[a.line] {
+			if sizeOnly {
+				return u16(rvCB(0, rs1, f3)), false, nil
+			}
+			return nil, false, a.errf("RVC branch target %s undefined", name)
+		}
 		if sizeOnly {
 			return u32(encB(0, rs2, rs1, f3)), false, nil
 		}
 		return nil, false, a.errf("undefined symbol %q", name)
 	}
 	if s.Sec != a.cur {
+		if a.short[a.line] {
+			return nil, false, a.errf("RVC branch target %s is in another section", name)
+		}
 		if sizeOnly {
 			return u32(0), false, nil
 		}
@@ -490,10 +573,18 @@ func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool)
 		return u32(encB(0, rs2, rs1, f3)), false, nil
 	}
 	rel := int64(s.Value - off)
-	if a.rvc && int(s.Value) <= off && rs2 == 0 && (f3 == 0 || f3 == 1) &&
-		rvLowReg(rs1) && rel >= -256 && rel <= 254 && rel%2 == 0 {
+	if a.rvc && rs2 == 0 && (f3 == 0 || f3 == 1) && rvLowReg(rs1) &&
+		rel >= -256 && rel <= 254 && rel%2 == 0 {
+		if s.Value > off && !a.short[a.line] && !sizeOnly {
+			a.requestShort()
+			a.addReloc(obj.RVBranch, off, name, 0)
+			return u32(encB(rel, rs2, rs1, f3)), false, nil
+		}
 		a.addReloc(obj.RVCB, off, name, 0)
 		return u16(rvCB(rel, rs1, f3)), false, nil
+	}
+	if a.short[a.line] {
+		return nil, false, a.errf("RVC branch to %s no longer fits", name)
 	}
 	if !sizeOnly && (rel < -4096 || rel > 4094 || rel%2 != 0) {
 		return nil, false, a.errf("branch to %s out of range", name)
