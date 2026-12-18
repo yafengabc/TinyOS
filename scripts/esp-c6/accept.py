@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Real-board acceptance test for the esp32c6-generic bring-up port.
 
-Covers the parts this first port implements: UART0 console, TIMG0+PLIC tick,
-PMP task isolation, the ROM flash block device / littlefs read-write, exec
-from the filesystem, shell scripts, ^C and software reboot.  Board-specific
-peripherals not ported yet (GPIO/UART1/SPI/I2C/PWM/USB-Serial/JTAG) are not
-checked here.
+Covers the parts this port implements: UART0 console, TIMG0+PLIC tick,
+GPIO output/input/pull readback and /dev/gpioN, PMP task isolation, the ROM
+flash block device / littlefs read-write, exec from the filesystem, shell
+scripts, ^C and software reboot.  Board-specific peripherals not ported yet
+(ADC/SPI/I2C/PWM/UART1/USB-Serial/JTAG) are not checked here.
 
     scripts/esp-c6/accept.py -p COM11
     scripts/esp-c6/accept.py -p COM11 --no-reset
@@ -105,6 +105,25 @@ def main():
         ("shell survives everything above", "", ("tos>",)),
     ]:
         check(results, name, b.cmd(line), want=want)
+
+    check(results, "gpio lists all 31 pins", b.cmd("gpio"),
+          want=("gpio: 31 pins, 0..30",))
+    check(results, "gpio output readback follows the pin",
+          b.cmd("gpio mode 4 out") + b.cmd("gpio 4 0") + b.cmd("gpio 4 1") +
+          b.cmd("gpio 4"),
+          want=("gpio 4: out", "wrote 0, reads 0", "wrote 1, reads 1",
+                "gpio 4: 1"))
+    check(results, "gpio pull-up and pull-down read back",
+          b.cmd("gpio mode 4 up") + b.cmd("gpio 4") +
+          b.cmd("gpio mode 4 down") + b.cmd("gpio 4"),
+          want=("gpio 4: up", "gpio 4: 1", "gpio 4: down", "gpio 4: 0"))
+    check(results, "/dev/gpio4 drives and reads back",
+          b.cmd("echo 1 > /dev/gpio4") + b.cmd("cat /dev/gpio4") +
+          b.cmd("echo 0 > /dev/gpio4") + b.cmd("cat /dev/gpio4"),
+          want=("1\r\n", "0\r\n"))
+    check(results, "gpio rejects a pin past 30", b.cmd("gpio 31"),
+          want=("pin 31 is not on this board (0..30)",))
+    b.cmd("gpio mode 4 in")
 
     check(results, "wfile writes to SPI flash", b.cmd("wfile accept.txt abracadabra"),
           want=("accept.txt",))
