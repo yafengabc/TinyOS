@@ -58,6 +58,33 @@ func TestPlanBlockAlloc(t *testing.T) {
 	}
 }
 
+func TestPlanBlockAllocCallSafe(t *testing.T) {
+	i32 := &Type{Kind: KInt, Bits: 32}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	mk := func(op, dst string, ty *Type, args ...Value) *Inst {
+		return &Inst{Op: op, Dst: dst, Ty: ty, Ops: args}
+	}
+	f := &Func{Name: "f", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("add", "before", i32, loc("a"), loc("b")),
+			{Op: "call", Callee: "h", Ty: i32, Dst: "cr", Ops: []Value{loc("before")}},
+			mk("add", "after", i32, loc("e"), loc("before")),
+			{Op: "ret", Ops: []Value{loc("after")}},
+		},
+	}}}
+	if got := planBlockAlloc(f, nil, map[string]string{}, map[string]string{}); len(got) != 0 {
+		t.Fatalf("call block allocated without call-safe regs: %v", got)
+	}
+	alloc := planBlockAllocCallSafe(f, nil, map[string]string{}, map[string]string{}, []string{"s10"})
+	if alloc["before"] != "s10" {
+		t.Fatalf("before = %q, want s10 (%v)", alloc["before"], alloc)
+	}
+	if _, ok := alloc["after"]; ok {
+		t.Fatalf("value not live across call allocated: %v", alloc)
+	}
+}
+
 func TestPlanBlockAllocValueNotAllocated(t *testing.T) {
 	i32 := &Type{Kind: KInt, Bits: 32}
 	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }

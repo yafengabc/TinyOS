@@ -23,16 +23,25 @@ import "sort"
 // paths already handle them better than a register here.
 
 func planBlockAlloc(f *Func, cross map[string]bool, regVar, paramReg map[string]string) map[string]string {
+	return planBlockAllocCallSafe(f, cross, regVar, paramReg, nil)
+}
+
+// planBlockAllocCallSafe extends block-local allocation to blocks containing
+// calls when unused callee-saved registers are available.  Only values whose
+// live range spans a call in the block are placed there; the caller saves and
+// restores the register once for the function.  Blocks without a call keep
+// using caller-saved registers and need no prologue cost.
+func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map[string]string, callSafe []string) map[string]string {
 	alloc := map[string]string{}
 	for _, blk := range f.Blocks {
-		hasCall := false
-		for _, in := range blk.Insts {
+		var callIdx []int
+		for i, in := range blk.Insts {
 			if in.Op == "call" {
-				hasCall = true
-				break
+				callIdx = append(callIdx, i)
 			}
 		}
-		if hasCall {
+		hasCall := len(callIdx) > 0
+		if hasCall && len(callSafe) == 0 {
 			continue
 		}
 		defIdx := map[string]int{}
@@ -76,8 +85,26 @@ func planBlockAlloc(f *Func, cross map[string]bool, regVar, paramReg map[string]
 			}
 			// Only values whose uses would need a copy out of q0 profit:
 			// the stack machine already keeps a value in q0 for free when
-			// every use reads that register.
-			if moveUses[name] == 0 {
+			// every use reads that register.  A call block instead only
+			// allocates values that must survive a call, where q0 is
+			// clobbered regardless of how uses read it.
+			if hasCall {
+				start := defIdx[name]
+				end, ok := last[name]
+				if !ok {
+					continue
+				}
+				across := false
+				for _, c := range callIdx {
+					if start < c && c < end {
+						across = true
+						break
+					}
+				}
+				if !across {
+					continue
+				}
+			} else if moveUses[name] == 0 {
 				continue
 			}
 			switch in.Op {
@@ -115,6 +142,9 @@ func planBlockAlloc(f *Func, cross map[string]bool, regVar, paramReg map[string]
 		var act []active
 		// a0-a3 are in the compressed-register range; a6/a7 are the fallback.
 		avail := []string{"a7", "a6", "a3", "a2", "a1", "a0"}
+		if hasCall {
+			avail = append([]string{}, callSafe...)
+		}
 		for _, v := range ivs {
 			kept := act[:0]
 			for _, a := range act {

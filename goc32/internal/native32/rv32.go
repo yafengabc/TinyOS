@@ -285,9 +285,26 @@ func (e *rv32) emitFunc(f *Func) error {
 	e.aliasVar = map[string]string{}
 	// Block-local values can live in caller-saved registers.  The cross map
 	// does not depend on the slot layout, so the first layout pass only
-	// supplies it.
+	// supplies it.  Blocks with calls may use unused callee-saved registers
+	// for values live across a call; those registers are saved once.
+	freeS := remainingRegs(regs, e.sRegs)
 	first := layoutSlots(f, e.outBytes, 0, nil, false)
-	e.alloc = planBlockAlloc(f, first.cross, e.regVar, e.paramReg)
+	e.alloc = planBlockAllocCallSafe(f, first.cross, e.regVar, e.paramReg, freeS)
+	usedCallSafe := map[string]bool{}
+	freeSSet := map[string]bool{}
+	for _, r := range freeS {
+		freeSSet[r] = true
+	}
+	for _, r := range e.alloc {
+		if freeSSet[r] {
+			usedCallSafe[r] = true
+		}
+	}
+	for _, r := range regs {
+		if usedCallSafe[r] {
+			e.sRegs = append(e.sRegs, r)
+		}
+	}
 	skip := map[string]string{}
 	for name := range e.alloc {
 		skip[name] = "reg"
