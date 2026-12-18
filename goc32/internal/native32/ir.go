@@ -779,6 +779,8 @@ func ParseModule(src string) (*Module, error) {
 		return nil, fmt.Errorf("unterminated function %s", fn.Name)
 	}
 	simplifyModule(m)
+	foldModule(m)
+	simplifyModule(m)
 	dceModule(m)
 	return m, nil
 }
