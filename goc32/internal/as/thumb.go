@@ -179,6 +179,17 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			return one(0xD000 | cond<<8)
 		}
 		rel := s.Value - (off + 4)
+		// Once relaxation marks a branch wide, the emit pass must keep that
+		// width even if the settled layout would now fit the 16-bit form.
+		// Otherwise symbols from the sizing pass no longer match emitted
+		// offsets and every later branch target drifts.
+		if a.widen[a.line] {
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("conditional branch out of range on ARMv6-M")
+			}
+			h1, h2 := thumbCondWide(cond, rel)
+			return t32(h1, h2), false, nil
+		}
 		if rel >= -256 && rel <= 254 && rel%2 == 0 {
 			return one(0xD000 | cond<<8 | uint16(rel>>1)&0xff)
 		}
@@ -678,21 +689,32 @@ func (a *asm) thumbB(name string, off int, sizeOnly bool) ([]byte, bool, error) 
 		return nil, false, a.errf("unconditional branch to another section (%s)", name)
 	}
 	rel := s.Value - (off + 4)
+	wide := func() ([]byte, error) {
+		if a.arch != Thumb2 {
+			return nil, a.errf("branch out of range on ARMv6-M")
+		}
+		u := uint32(rel)
+		hw1 := uint16(0xF000) | uint16(u>>24&1)<<10 | uint16(u>>12&0x3ff)
+		i1 := (u >> 23) & 1
+		i2 := (u >> 22) & 1
+		sbit := (u >> 24) & 1
+		j1 := (^(i1 ^ sbit)) & 1
+		j2 := (^(i2 ^ sbit)) & 1
+		hw2 := uint16(0x9000) | uint16(j1)<<13 | uint16(j2)<<11 | uint16(u>>1&0x7ff)
+		return t32(hw1, hw2), nil
+	}
+	if a.widen[a.line] {
+		b, err := wide()
+		return b, false, err
+	}
 	if rel >= -2048 && rel <= 2046 && rel%2 == 0 {
 		return t16(0xE000 | uint16(rel>>1)&0x7ff), false, nil
 	}
 	if a.arch != Thumb2 {
 		return t16(0xE000), true, nil
 	}
-	u := uint32(rel)
-	hw1 := uint16(0xF000) | uint16(u>>24&1)<<10 | uint16(u>>12&0x3ff)
-	i1 := (u >> 23) & 1
-	i2 := (u >> 22) & 1
-	sbit := (u >> 24) & 1
-	j1 := (^(i1 ^ sbit)) & 1
-	j2 := (^(i2 ^ sbit)) & 1
-	hw2 := uint16(0x9000) | uint16(j1)<<13 | uint16(j2)<<11 | uint16(u>>1&0x7ff)
-	return t32(hw1, hw2), true, nil
+	b, err := wide()
+	return b, true, err
 }
 
 // thumbModImmInverse returns the imm12 = i:imm3:imm8 whose ThumbExpandImm
@@ -996,17 +1018,33 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 			return nil, false, a.errf("literal load from another section (%s)", operand)
 		}
 		if sizeOnly {
-			return t16(0x4800 | uint16(rt)<<8), false, nil
+			if low(rt) {
+				return t16(0x4800 | uint16(rt)<<8), false, nil
+			}
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("ldr literal to %s needs Thumb-2", ops[0])
+			}
+			return t32(0xF8DF, uint16(rt&15)<<12), false, nil
 		}
 		base := (off + 4) &^ 3
 		if s.Value%4 != 0 {
 			return nil, false, a.errf("literal %s is not word aligned", operand)
 		}
-		imm := (s.Value - base) / 4
-		if imm < 0 || imm > 255 {
+		if low(rt) {
+			imm := (s.Value - base) / 4
+			if imm < 0 || imm > 255 {
+				return nil, false, a.errf("literal %s is too far from its ldr", operand)
+			}
+			return t16(0x4800 | uint16(rt)<<8 | uint16(imm)), false, nil
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("ldr literal to %s needs Thumb-2", ops[0])
+		}
+		imm := s.Value - base
+		if imm < 0 || imm > 4095 {
 			return nil, false, a.errf("literal %s is too far from its ldr", operand)
 		}
-		return t16(0x4800 | uint16(rt)<<8 | uint16(imm)), false, nil
+		return t32(0xF8DF, uint16(rt&15)<<12|uint16(imm)), false, nil
 	}
 	if strings.HasPrefix(operand, "[") && strings.HasSuffix(operand, "]") {
 		inner := operand[1 : len(operand)-1]
@@ -1110,6 +1148,36 @@ func (a *asm) thumbLoadStoreReg(mn string, rt uint32, parts []string) ([]byte, b
 // removes the block-end literal pool from the picture entirely, which also
 // removes its range problem.
 func (a *asm) thumbLitEq(rt uint32, exprText string, off int, sizeOnly bool) ([]byte, bool, error) {
+	if !low(rt) {
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("ldr =%s to %s needs Thumb-2", exprText, regName(rt))
+		}
+		// 32-bit LDR literal T2, branch over the inline word, then align.
+		wordOff := alignTo(off+6, 4)
+		base := (off + 4) &^ 3
+		imm := wordOff - base
+		if imm < 0 || imm > 4095 {
+			return nil, false, a.errf("ldr =%s: literal too far", exprText)
+		}
+		bOff := wordOff + 4 - (off + 8)
+		var word []byte
+		e, err := parseExpr(exprText)
+		if err != nil {
+			return nil, false, a.errf("ldr =%s: %v", exprText, err)
+		}
+		if e.hasSym {
+			a.addReloc(obj.Abs32, wordOff, e.sym, e.add)
+			word = u32(uint32(e.add))
+		} else {
+			word = u32(uint32(e.val))
+		}
+		out := make([]byte, 0, wordOff+4-off)
+		out = append(out, t32(0xF8DF, uint16(rt&15)<<12|uint16(imm))...)
+		out = append(out, t16(0xE000|uint16(bOff>>1)&0x7ff)...)
+		out = append(out, make([]byte, wordOff-(off+6))...)
+		out = append(out, word...)
+		return out, false, nil
+	}
 	base := (off + 4) &^ 3
 	wordOff := alignTo(off+4, 4)
 	imm := (wordOff - base) / 4

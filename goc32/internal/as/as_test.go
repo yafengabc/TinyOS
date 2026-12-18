@@ -101,6 +101,8 @@ func TestThumb2Encodings(t *testing.T) {
 		{"cmp r5, r11", "5d45"},
 		{"cmp r11, r5", "ab45"},
 		{"adds r0, r5, r5, lsl #1", "15eb4500"},
+		{"adds r2, r10, r2", "1aeb0202"},
+		{"adds r3, r10, r3", "1aeb0303"},
 		{"adds r8, r5, r6, lsl #2", "15eb8608"},
 		{"subs r0, r1, r2, lsl #3", "b1ebc200"},
 		{"adds r2, r1, r0, lsl #4", "11eb0012"},
@@ -130,6 +132,46 @@ func TestThumb2Encodings(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: got %s want %s", c.insn, got, c.want)
 		}
+	}
+}
+
+func TestThumb2RelaxedBranchStaysWide(t *testing.T) {
+	// A branch marked for widening by an earlier relaxation round must still
+	// emit four bytes after the settled layout would fit the 16-bit form.
+	// Otherwise the emit pass shrinks it, later labels drift from the symbol
+	// table built during sizing, and branch targets land four bytes late.
+	for _, insn := range []string{"beq .L0", "b .L0"} {
+		lines, err := prepare("\t.text\n\t" + insn + "\n.L0:\n\tnop\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &asm{arch: Thumb2, file: "relax.s", lines: lines, widen: map[int]bool{2: true}}
+		if err := a.pass(true); err != nil {
+			t.Fatal(err)
+		}
+		a.emit = true
+		a.line = 2
+		data, need, err := a.encodeInsn(insn, 0, false)
+		if err != nil {
+			t.Fatalf("%s: %v", insn, err)
+		}
+		if len(data) != 4 || need {
+			t.Errorf("%s: widened branch emitted %d bytes (needWiden=%v), want 4", insn, len(data), need)
+		}
+	}
+}
+
+func TestThumb2HighRegisterLiteralLoad(t *testing.T) {
+	// 16-bit LDR literal can only name r0-r7.  A high destination used to
+	// overflow that field and silently load r2 instead.
+	got := assemble(t, Thumb2, "\t.text\n\tnop\n\tldr r10, =0x12345678\n\t.ltorg\n")
+	if len(got) < 12 || hex(got[:12]) != "00bfdff804a001e078563412" {
+		t.Fatalf("high literal load: %s", hex(got))
+	}
+	// Explicit literal labels take the same Thumb-2 form when rt is high.
+	got = assemble(t, Thumb2, "\t.text\n\tldr r10, .Lw\n\t.balign 4\n.Lw:\n\t.word 0x12345678\n")
+	if hex(got) != "dff800a078563412" {
+		t.Fatalf("high literal label load: %s", hex(got))
 	}
 }
 

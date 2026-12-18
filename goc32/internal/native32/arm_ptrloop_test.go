@@ -31,11 +31,15 @@ func TestArmPointerizeWriteLoop(t *testing.T) {
 		"\tadds r0, r0, r5",
 		"\tadds r0, r0, r9",
 		".Lmain_L12:",
-		"\tadds r1, r2, #28",
-		"\tcmp r1, r3",
-		"\tbhs .Lmain_L12_pt",
+		"\tmovw r1, #256",
+		"\tsubs r1, r1, r5",
+		"\tlsrs r1, r1, #5",
+		"\tcmp r1, #0",
+		"\tbeq .Lmain_L12_pt",
 		"\tstmia r2!, {r0}",
 		"\tadds r0, r0, #3",
+		"\tsubs r1, r1, #1",
+		"\tbne .Lmain_L12",
 		".Lmain_L12_ptb:",
 		".Lmain_L12_ptd:",
 		"\tmovw r5, #256",
@@ -74,10 +78,15 @@ func TestArmPointerizeReadLoop(t *testing.T) {
 	for _, want := range []string{
 		"\tlsls r2, r5, #2",
 		"\tmovw r3, #1024",
-		"\tadds r1, r2, #28",
-		"\tbhs .Lmain_L16_pt",
-		"\tldmia r2!, {r1}",
-		"\tadds r6, r6, r1",
+		"\tmovw r1, #256",
+		"\tsubs r1, r1, r5",
+		"\tlsrs r1, r1, #5",
+		"\tcmp r1, #0",
+		"\tbeq .Lmain_L16_pt",
+		"\tldmia r2!, {r0}",
+		"\tadds r6, r6, r0",
+		"\tsubs r1, r1, #1",
+		"\tbne .Lmain_L16",
 		".Lmain_L16_ptb:",
 		".Lmain_L16_ptd:",
 		"\tmovw r5, #256",
@@ -90,8 +99,41 @@ func TestArmPointerizeReadLoop(t *testing.T) {
 	if strings.Contains(got, "[r4, r5, lsl #2]") {
 		t.Errorf("indexed load survived\n%s", got)
 	}
-	if n := strings.Count(got, "\tldmia r2!, {r1}"); n != armPtrUnroll+1 {
+	if n := strings.Count(got, "\tldmia r2!, {r0}"); n != armPtrUnroll+1 {
 		t.Errorf("ldmia count = %d, want %d\n%s", n, armPtrUnroll+1, got)
+	}
+}
+
+func TestArmPointerizeHighBase(t *testing.T) {
+	src := strings.Join([]string{
+		".Lmain_L11:",
+		"\tcmp r5, #33",
+		"\tbge .Lmain_L14",
+		".Lmain_L12:",
+		"\tadds r0, r5, r5, lsl #1",
+		"\tadds r0, r0, r6",
+		"\tstr r0, [r10, r5, lsl #2]",
+		".Lmain_L13:",
+		"\tadds r5, r5, #1",
+		"\tcmp r5, #33",
+		"\tblt .Lmain_L12",
+		".Lmain_L14:",
+	}, "\n")
+	got := armPointerizeLoops(src, true)
+	for _, want := range []string{
+		"\tadds r2, r10, r2",
+		"\tadds r3, r10, r3",
+		"\tmovw r1, #33",
+		"\tsubs r1, r1, r5",
+		"\tlsrs r1, r1, #5",
+		"\tstmia r2!, {r0}",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("high-base pointerized loop missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "[r10, r5, lsl #2]") {
+		t.Errorf("indexed store survived\n%s", got)
 	}
 }
 

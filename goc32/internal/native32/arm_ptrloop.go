@@ -28,7 +28,7 @@ import (
 // with straight-line bodies, an immediately following exit label, and no
 // external latch references are touched.
 
-const armPtrUnroll = 8
+const armPtrUnroll = 32
 
 func armPointerizeLoops(src string, wide bool) string {
 	if !wide {
@@ -149,7 +149,7 @@ func armMatchPtrWriteBody(body []string, iReg string) (tmp, base, j string, s, k
 		return "", "", "", 0, 0, false
 	}
 	base = t2[2]
-	if !armLowReg(base) || armPtrScratch(base) || base == iReg || base == tmp || base == j {
+	if armPtrScratch(base) || base == iReg || base == tmp || base == j {
 		return "", "", "", 0, 0, false
 	}
 	k, ok = armPtrImmTok(t2[5])
@@ -174,7 +174,7 @@ func armMatchPtrReadBody(body []string, iReg string) (tmp, base, acc string, k i
 	tmp = t0[1]
 	base = t0[2]
 	k, ok = armPtrImmTok(t0[5])
-	if !ok || k < 1 || k > 3 || !armLowReg(base) || armPtrScratch(base) {
+	if !ok || k < 1 || k > 3 || armPtrScratch(base) {
 		return "", "", "", 0, false
 	}
 	t1 := armPtrFields(body[1])
@@ -182,7 +182,7 @@ func armMatchPtrReadBody(body []string, iReg string) (tmp, base, acc string, k i
 		return "", "", "", 0, false
 	}
 	acc = t1[1]
-	if !armLowReg(acc) || armPtrScratch(acc) || acc == base || acc == iReg || tmp == acc || tmp == base || tmp == iReg {
+	if !armLowReg(acc) || armPtrScratch(acc) || acc == "r0" || acc == base || acc == iReg || tmp == acc || tmp == base || tmp == iReg || base == "r0" {
 		return "", "", "", 0, false
 	}
 	return tmp, base, acc, k, true
@@ -308,9 +308,15 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	tailBody := mkLabel(F + "_ptb")
 	done := mkLabel(F + "_ptd")
 
-	step := 1 << k
 	rep := make([]string, 0, 48)
 	// p = base + (i << K); end = base + (bound << K)
+	// groups = (bound - i) >> log2(armPtrUnroll), so the hot group loop
+	// needs only subs/bne per group instead of a three-instruction bounds
+	// guard, while the scalar tail finishes the remainder by pointer compare.
+	log2 := 0
+	for 1<<log2 < armPtrUnroll {
+		log2++
+	}
 	rep = append(rep,
 		fmt.Sprintf("\tlsls r2, %s, #%d", iReg, k),
 		fmt.Sprintf("\tadds r2, %s, r2", base),
@@ -325,11 +331,13 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, iReg),
 			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, writeJ))
 	}
-	rep = append(rep, F+":")
 	rep = append(rep,
-		fmt.Sprintf("\tadds r1, r2, #%d", (armPtrUnroll-1)*step),
-		"\tcmp r1, r3",
-		"\tbhs "+tail)
+		fmt.Sprintf("\tmovw r1, #%d", bound),
+		fmt.Sprintf("\tsubs r1, r1, %s", iReg),
+		fmt.Sprintf("\tlsrs r1, r1, #%d", log2),
+		"\tcmp r1, #0",
+		"\tbeq "+tail,
+		F+":")
 	for n := 0; n < armPtrUnroll; n++ {
 		if isWrite {
 			rep = append(rep,
@@ -337,13 +345,13 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 				fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
 		} else {
 			rep = append(rep,
-				"\tldmia r2!, {r1}",
-				fmt.Sprintf("\tadds %s, %s, r1", readAcc, readAcc))
+				"\tldmia r2!, {r0}",
+				fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc))
 		}
 	}
 	rep = append(rep,
-		"\tcmp r2, r3",
-		"\tblo "+F,
+		"\tsubs r1, r1, #1",
+		"\tbne "+F,
 		tail+":",
 		"\tcmp r2, r3",
 		"\tbhs "+done,
@@ -354,8 +362,8 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 			fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
 	} else {
 		rep = append(rep,
-			"\tldmia r2!, {r1}",
-			fmt.Sprintf("\tadds %s, %s, r1", readAcc, readAcc))
+			"\tldmia r2!, {r0}",
+			fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc))
 	}
 	rep = append(rep,
 		"\tcmp r2, r3",
