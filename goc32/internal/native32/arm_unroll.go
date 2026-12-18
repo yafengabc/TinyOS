@@ -164,10 +164,13 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 	if nextLabel != exitT {
 		return nil, 0, false
 	}
-	// Keep tiny and medium loop bodies at a conservative 4x so code growth and
-	// instruction-cache pressure stay modest; larger bodies use 2x.
+	// Tiny loop bodies get 16x unrolling to amortize the counter/compare/branch
+// overhead while keeping code growth and branch distance moderate; medium
+// bodies use 4x and larger ones 2x.
 	factor := 2
-	if len(body) <= 6 {
+	if len(body) <= 4 {
+		factor = 16
+	} else if len(body) <= 6 {
 		factor = 4
 	}
 	if len(body) <= 6 && exitCC == "bge" {
