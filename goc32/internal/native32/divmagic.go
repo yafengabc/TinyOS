@@ -1,5 +1,7 @@
 package native32
 
+import "math/big"
+
 // Constant-divisor magic numbers for Thumb-2 signed division.
 //
 // The algorithm is the classic Hacker's Delight "magics" search (rewritten in
@@ -103,6 +105,81 @@ func armSignedDivMagicQuotient(x int32, m uint32, s uint) int32 {
 		q++
 	}
 	return q
+}
+
+// rv32UnsignedDivMagic returns a magic multiplier valid for the full uint32
+// dividend range (0..0xffffffff).  The effective multiplier is N = M (add
+// false) or N = 2^32 + M (add true), with N = ceil(2^(32+shift) / d); the
+// whole-range exactness bound (Hacker's Delight Figure 10-1) is checked with
+// big integers so the caller can emit either
+//
+//	t = mulhu(x, M); q = t >> shift
+//
+// or the 33-bit "add" form
+//
+//	t = mulhu(x, M); q = (t + ((x - t) >> 1)) >> (shift - 1)
+//
+// (the latter identity is floor(x*(2^32 + M) / 2^(32+shift))).
+func rv32UnsignedDivMagic(d uint32) (m uint32, add bool, shift uint, ok bool) {
+	if d < 2 || d&(d-1) == 0 {
+		return 0, false, 0, false
+	}
+	dd := new(big.Int).SetUint64(uint64(d))
+	one := big.NewInt(1)
+	two32 := new(big.Int).Lsh(big.NewInt(1), 32)
+	maxX := new(big.Int).Sub(two32, one)
+	dminus1 := new(big.Int).Sub(dd, one)
+
+	for s := uint(0); s <= 32; s++ {
+		n := new(big.Int).Lsh(big.NewInt(1), uint(32)+s)
+		num := new(big.Int).Add(n, dminus1)
+		N := new(big.Int).Quo(num, dd)
+		if N.BitLen() > 33 {
+			break
+		}
+		e := new(big.Int).Mul(N, dd)
+		e.Sub(e, n) // N*d - 2^(32+s), in [0, d)
+
+		// R(x) = x*N - floor(x/d)*2^(32+s) is linear between multiples of d;
+		// its maximum is just before the largest multiple and at x=maxX.
+		maxBefore := new(big.Int).Sub(maxX, dminus1)
+		if maxBefore.Sign() >= 0 {
+			qb := new(big.Int).Quo(maxBefore, dd)
+			R := new(big.Int).Mul(qb, e)
+			R.Add(R, new(big.Int).Mul(dminus1, N))
+			if R.Cmp(n) >= 0 {
+				continue
+			}
+		}
+		qEnd := new(big.Int).Quo(maxX, dd)
+		rEnd := new(big.Int).Sub(maxX, new(big.Int).Mul(qEnd, dd))
+		R := new(big.Int).Mul(qEnd, e)
+		R.Add(R, new(big.Int).Mul(rEnd, N))
+		if R.Cmp(n) >= 0 {
+			continue
+		}
+
+		if N.BitLen() <= 32 {
+			return uint32(N.Uint64()), false, s, true
+		}
+		if s >= 1 && N.Cmp(two32) >= 0 {
+			M := new(big.Int).Sub(N, two32)
+			if M.BitLen() <= 32 {
+				return uint32(M.Uint64()), true, s, true
+			}
+		}
+	}
+	return 0, false, 0, false
+}
+
+// rv32UnsignedDivMagicQuotient models the two RV32 sequences above.
+func rv32UnsignedDivMagicQuotient(x uint32, m uint32, add bool, shift uint) uint32 {
+	t := uint32((uint64(x) * uint64(m)) >> 32)
+	if add {
+		t += (x - t) >> 1
+		return t >> (shift - 1)
+	}
+	return t >> shift
 }
 
 // armSignedDivRegOps returns a short shift/add sequence forming d*q from the
