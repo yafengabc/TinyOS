@@ -27,9 +27,9 @@ import (
 // softfloat-min has no feature("softfloat-min") call site: it reaches the C
 // side through featureDefines() (-DTOS_SOFTFLOAT_MIN) and user/softfloat32.c.
 var featureNames = []string{
-	"dma", "exec_mock", "i2c", "kthreads", "ktask_test", "net", "pio",
-	"pwm", "remote_mock", "rir", "scripting", "softfloat-min", "spi", "uart1",
-	"usb_pump", "usb_pump_fallback",
+	"dma", "esp_now", "exec_mock", "i2c", "kthreads", "ktask_test", "net",
+	"pio", "pwm", "remote_mock", "rir", "scripting", "softfloat-min", "spi",
+	"uart1", "usb_pump", "usb_pump_fallback",
 	"wifi",
 }
 

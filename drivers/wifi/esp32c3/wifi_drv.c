@@ -24,10 +24,12 @@ extern uint32_t osi_get_free_heap_size(void);
 extern uint32_t wifi_irq_total(void);
 extern uint32_t wifi_irq_events(void);
 extern void wifi_power_domain_on(void);
+#ifndef TOS_ESP_NOW
 void wifi_crypto_fill(uint32_t *raw);
 void wifi_crypto_selftest(void);
 void wifi_wpa_register(void);
 int wifi_wpa_connected(void);
+#endif
 
 #ifndef WIFI_INIT_CONFIG_MAGIC
 #define WIFI_INIT_CONFIG_MAGIC 0x1F2F3F4F
@@ -72,8 +74,10 @@ static void wifi_init_config(void)
 {
     memset(&cfg, 0, sizeof(cfg));
     cfg.osi_funcs = &g_wifi_osi_funcs;
+#ifndef TOS_ESP_NOW
     /* WPA2 callbacks: PBKDF2/HMAC/AES-CMAC from the C3 ROM accelerators. */
     wifi_crypto_fill(cfg.wpa_crypto_funcs.raw);
+#endif
     cfg.static_rx_buf_num = 4;
     cfg.dynamic_rx_buf_num = 8;
     cfg.tx_buf_type = 1;
@@ -109,7 +113,9 @@ static int wifi_init_once(void)
 {
     int rc;
 
+#ifndef TOS_ESP_NOW
     wifi_crypto_selftest();
+#endif
     wifi_init_config();
 
     /* IDF powers the WiFi/BT domain and pulses the modem reset before
@@ -124,7 +130,9 @@ static int wifi_init_once(void)
     kprintf("[wifi] set_mode rc=%d\n", rc);
     if (rc != 0)
         return rc;
+#ifndef TOS_ESP_NOW
     wifi_wpa_register();
+#endif
     rc = esp_wifi_start();
     kprintf("[wifi] start rc=%d\n", rc);
     if (rc == 0) {
@@ -137,6 +145,13 @@ static int wifi_init_once(void)
          * the shell.  Bump this to 7 when bringing up a new AP. */
         esp_wifi_internal_set_log_level(1);
         g_log_level = 1;
+#ifdef TOS_ESP_NOW
+        {
+            extern void wifi_espnow_start(void);
+
+            wifi_espnow_start();
+        }
+#endif
     }
     return rc;
 }
@@ -236,7 +251,11 @@ static void wifi_try_connect(void)
 
     for (int t = 0; t < 40; t++) {
         rc = esp_wifi_sta_get_ap_info(info);
+#ifdef TOS_ESP_NOW
+        if (rc == 0) {
+#else
         if (rc == 0 && wifi_wpa_connected()) {
+#endif
             kprintf("[wifi] connected %s ch=%u rssi=%d\n",
                     ssid, info[39], (int)(int8_t)info[44]);
             return;

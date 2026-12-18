@@ -1435,10 +1435,12 @@ func (b *Builder) buildKernel() error {
 		if dir == "" {
 			return fmt.Errorf("wifi is enabled but no lib directory is configured (set [wifi] lib_dir or TOS_WIFI_LIB)")
 		}
-		for _, n := range []string{
-			"libnet80211.a", "libpp.a", "libcore.a",
-			"libphy.a", "libcoexist.a",
-		} {
+		libs := []string{"libnet80211.a", "libpp.a", "libcore.a",
+			"libphy.a", "libcoexist.a"}
+		if b.feature("esp_now") {
+			libs = append([]string{"libespnow.a"}, libs...)
+		}
+		for _, n := range libs {
 			objs = append(objs, filepath.Join(dir, n))
 		}
 	}
