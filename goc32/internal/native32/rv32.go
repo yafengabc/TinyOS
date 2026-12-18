@@ -38,6 +38,7 @@ type rv32 struct {
 	epilogue string
 	nFixed   int
 	cur      string
+	curInsts []*Inst
 	loops    []loopCtx
 	inLoop   map[string]bool
 	divQ     map[*Inst]Value
@@ -400,6 +401,7 @@ func (e *rv32) emitFunc(f *Func) error {
 		}
 		e.label(blockLabel(f, blk.Label))
 		e.cur = blk.Label
+		e.curInsts = blk.Insts
 		e.regAlias = map[string]string{}
 		e.aliasVar = map[string]string{}
 		e.lastUse = blockLastUses(blk)
@@ -1490,12 +1492,12 @@ func (e *rv32) emitCall(in *Inst) error {
 		e.line("call %s", name)
 	}
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
-		// A result consumed by the very next instruction can stay in a0 (or
-		// a0/a1) instead of taking the store+load round trip.  A following
-		// call is excluded: its other argument setup may overwrite a0 before
-		// this value is moved to its argument register.
-		if in.Ty.Size() <= 4 && !e.cross[in.Dst] && e.lastUse[in.Dst] == e.instIdx+1 {
-			if n := e.nextInst(); n != nil && n.Op != "call" {
+		// A result consumed later in the same block can stay in a0 instead of
+		// taking the store+load round trip, as long as no intervening call
+		// clobbers a0.  (Blocks containing calls are not block-allocated, so
+		// no non-call instruction writes a0.)
+		if in.Ty.Size() <= 4 && !e.cross[in.Dst] && e.lastUse[in.Dst] > e.instIdx {
+			if e.a0PreservedUntil(e.lastUse[in.Dst]) {
 				e.regAlias[in.Dst] = "a0"
 				return nil
 			}
@@ -1509,6 +1511,23 @@ func (e *rv32) emitCall(in *Inst) error {
 		}
 	}
 	return nil
+}
+
+// a0PreservedUntil reports whether no call in the current block between the
+// current instruction and end can clobber a0.
+func (e *rv32) a0PreservedUntil(end int) bool {
+	if e.curInsts == nil {
+		return false
+	}
+	if end >= len(e.curInsts) {
+		end = len(e.curInsts) - 1
+	}
+	for k := e.instIdx + 1; k <= end; k++ {
+		if e.curInsts[k].Op == "call" {
+			return false
+		}
+	}
+	return true
 }
 
 func words(t *Type) int {
