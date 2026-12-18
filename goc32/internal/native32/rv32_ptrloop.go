@@ -192,10 +192,58 @@ func rv32PointerizeOnce(lines []string) ([]string, bool) {
 		baseReg, sym, ok0 := rv32SplitLa(body[0])
 		tmpReg, idxReg, sh, ok1 := rv32SplitSlli(body[1])
 		addrReg, b2, t2, ok2 := rv32SplitAdd(body[2])
-		if !ok0 || !ok1 || !ok2 || b2 != baseReg || t2 != tmpReg || addrReg == tmpReg || sh < 0 || sh > 3 {
+		if !ok0 || !ok1 || !ok2 || b2 != baseReg || t2 != tmpReg || addrReg == tmpReg ||
+			sh < 0 || sh > 3 {
 			continue
 		}
-		_ = idxReg
+		if sameReg(baseReg, idxReg) || sameReg(tmpReg, idxReg) || sameReg(addrReg, idxReg) {
+			continue
+		}
+		// The rewrite advances a pointer by one element per iteration, so the
+		// index must be a true induction variable: incremented by one exactly
+		// once per loop iteration, never overwritten elsewhere in the body.
+		// An indexed load that stores into the index itself (e.g. a pointer
+		// chase p = a[p]) is not linear and must not be rewritten.
+		incCount := 0
+		idxGood := true
+		checkIdxLine := func(ib string) {
+			if rv32AddiInc(ib, idxReg) {
+				incCount++
+				return
+			}
+			if sameReg(rv32Writes("\t"+ib), idxReg) {
+				idxGood = false
+			}
+		}
+		for _, ib := range body[3:] {
+			checkIdxLine(ib)
+		}
+		for j := bEnd + 1; j <= backIdx; j++ {
+			if strings.TrimSpace(lines[j]) == "" {
+				continue
+			}
+			if ib, _, ok := rv32Body(lines[j]); ok {
+				checkIdxLine(ib)
+			}
+		}
+		if !idxGood || incCount != 1 {
+			continue
+		}
+		// The header guard itself must not modify the index either.
+		headerWritesIdx := false
+		for j := hPos + 1; j < fPos; j++ {
+			if _, _, ok := rv32Body(lines[j]); ok && sameReg(rv32Writes(lines[j]), idxReg) {
+				headerWritesIdx = true
+				break
+			}
+		}
+		if headerWritesIdx {
+			continue
+		}
+		initVal, okInit := rv32FindIdxInit(lines, hPos, idxReg)
+		if !okInit {
+			continue
+		}
 		// Find the memory access through addrReg at offset 0.
 		memIdx := -1
 		memOp := ""
@@ -251,11 +299,18 @@ func rv32PointerizeOnce(lines []string) ([]string, bool) {
 			continue
 		}
 		size := 1 << sh
+		delta := initVal * int64(size)
+		if delta < -2048 || delta > 2047 {
+			continue
+		}
 		// Build the replacement: init pointer before header, drop first three
 		// body instructions, rebase memory access, and advance pointer after it.
-		out := make([]string, 0, len(lines)+3)
+		out := make([]string, 0, len(lines)+4)
 		out = append(out, lines[:hPos]...)
 		out = append(out, "\tla "+ptrReg+", "+sym)
+		if delta != 0 {
+			out = append(out, "\taddi "+ptrReg+", "+ptrReg+", "+strconv.FormatInt(delta, 10))
+		}
 		out = append(out, lines[hPos:fPos+1]...)
 		// body is lines[fPos+1:bEnd], minus the 3 prologue instructions.
 		bodyStart := fPos + 1
@@ -292,6 +347,56 @@ func rv32PointerizeOnce(lines []string) ([]string, bool) {
 		return out, true
 	}
 	return lines, false
+}
+
+// rv32AddiInc reports whether body is `addi reg, reg, 1`.
+func rv32AddiInc(body, reg string) bool {
+	f := strings.Fields(strings.ReplaceAll(body, ",", " "))
+	if len(f) != 4 || f[0] != "addi" || f[1] != reg || f[2] != reg || f[3] != "1" {
+		return false
+	}
+	return true
+}
+
+// rv32FindIdxInit scans straight-line instructions before the loop header for
+// the constant assignment that enters the loop and returns its value.  A label
+// or control transfer before the assignment means the header can be reached
+// with an unknown index value, so the rewrite is rejected.
+func rv32FindIdxInit(lines []string, hPos int, idxReg string) (int64, bool) {
+	for j := hPos - 1; j >= 0 && j >= hPos-32; j-- {
+		line := lines[j]
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if _, isLab := armIsLabelName(line); isLab {
+			return 0, false
+		}
+		body, _, ok := rv32Body(line)
+		if !ok {
+			continue
+		}
+		if reg, val, ok := rv32ParseLi(line); ok {
+			if reg == idxReg {
+				return val, true
+			}
+			continue
+		}
+		fields := strings.Fields(body)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "call", "jal", "jalr", "ret", "tail", "j", "jr", "b", "bl", "blx":
+			return 0, false
+		}
+		if _, _, _, okb := rv32SplitCondBranch(body); okb {
+			return 0, false
+		}
+		if sameReg(rv32Writes(line), idxReg) {
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func rv32SplitLa(body string) (reg, sym string, ok bool) {

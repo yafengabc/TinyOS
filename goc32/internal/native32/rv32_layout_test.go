@@ -93,6 +93,90 @@ func TestRV32PointerizeArrayLoop(t *testing.T) {
 	}
 }
 
+func TestRV32PointerizeRejectsNonLinearIndex(t *testing.T) {
+	// p = chase[p]: the load overwrites the index register, so the address is
+	// not an affine induction and rewriting it to a linear pointer walk would
+	// read unrelated memory.
+	in := []string{
+		"f:",
+		"\tli s9, 1",
+		"\tli s1, 0",
+		"\tla t5, G_chase",
+		"\tli s0, 0",
+		".L1:",
+		"\tadd a0, t0, s6",
+		"\tbge s0, a0, .L4",
+		".L2:",
+		"\tla a4, G_chase",
+		"\tslli a5, s9, 2",
+		"\tadd a0, a4, a5",
+		"\tlw s9, 0(a0)",
+		"\tadd s1, s1, s9",
+		".L3:",
+		"\taddi s0, s0, 1",
+		"\tadd a0, t0, s6",
+		"\tblt s0, a0, .L2",
+		".L4:",
+		"\tret",
+	}
+	got := strings.Join(rv32TryPointerizeFunc(in), "\n")
+	if got != strings.Join(in, "\n") {
+		t.Fatalf("non-linear index loop was rewritten:\n%s", got)
+	}
+}
+
+func TestRV32PointerizeRejectsMissingIndexIncrement(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tli s0, 0",
+		".L1:",
+		"\tslti a4, s0, 16",
+		"\tbeqz a4, .L4",
+		".L2:",
+		"\tla a4, arr",
+		"\tslli a5, s0, 2",
+		"\tadd a0, a4, a5",
+		"\tsw s1, 0(a0)",
+		".L3:",
+		"\tslti a4, s0, 16",
+		"\tbnez a4, .L2",
+		".L4:",
+		"\tret",
+	}
+	got := strings.Join(rv32TryPointerizeFunc(in), "\n")
+	if got != strings.Join(in, "\n") {
+		t.Fatalf("loop without index increment was rewritten:\n%s", got)
+	}
+}
+
+func TestRV32PointerizeNonZeroInit(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tli s0, 1",
+		".L1:",
+		"\tslti a4, s0, 16",
+		"\tbeqz a4, .L4",
+		".L2:",
+		"\tla a4, arr",
+		"\tslli a5, s0, 2",
+		"\tadd a0, a4, a5",
+		"\tsw s1, 0(a0)",
+		".L3:",
+		"\taddi s0, s0, 1",
+		"\tslti a4, s0, 16",
+		"\tbnez a4, .L2",
+		".L4:",
+		"\tret",
+	}
+	got := strings.Join(rv32TryPointerizeFunc(in), "\n")
+	if !strings.Contains(got, "\tla t0, arr\n\taddi t0, t0, 4\n.L1:") {
+		t.Fatalf("pointer init does not account for i=1:\n%s", got)
+	}
+	if !strings.Contains(got, "\tsw s1, 0(t0)") || !strings.Contains(got, "\taddi t0, t0, 4") {
+		t.Fatalf("pointer store not rewritten:\n%s", got)
+	}
+}
+
 func TestRV32HoistLoopConstants(t *testing.T) {
 	in := []string{
 		"f:",
