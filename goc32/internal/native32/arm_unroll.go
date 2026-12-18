@@ -165,10 +165,12 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 		return nil, 0, false
 	}
 	// Tiny bodies amortize the per-iteration counter/compare/branch overhead
-// best with 8x; medium bodies use 4x and larger ones 2x to bound code growth.
+// best with 24x; medium bodies use 4x and larger ones 2x to bound code growth.
+	// 24 copies of a 4-instruction body keep the back edge within the 16-bit
+	// conditional branch range and match what clang chooses for the same loop.
 	factor := 2
 	if len(body) <= 4 {
-		factor = 8
+		factor = 24
 	} else if len(body) <= 6 {
 		factor = 4
 	}

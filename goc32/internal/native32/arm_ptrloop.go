@@ -308,8 +308,8 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	tailBody := mkLabel(F + "_ptb")
 	done := mkLabel(F + "_ptd")
 
-	rep := make([]string, 0, 48)
-	// p = base + (i << K); end = base + (bound << K)
+	rep := make([]string, 0, 96)
+	// p = base + (i << K)
 	// groups = (bound - i) >> log2(armPtrUnroll), so the hot group loop
 	// needs only subs/bne per group instead of a three-instruction bounds
 	// guard, while the scalar tail finishes the remainder by pointer compare.
@@ -317,11 +317,25 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	for 1<<log2 < armPtrUnroll {
 		log2++
 	}
+	// In the common shape the loop index is dead after the prologue and r1/r3
+	// only carry the group counter and the end pointer.  Reuse the index as
+	// the counter and defer the end pointer to the tail so r1/r3 can hold
+	// values for a three-register stmia/ldmia, cutting instructions per element
+	// from two to four per three.
+	grouped := false
+	if isWrite {
+		grouped = writeTmp == "r0" && iReg != "r0"
+	} else {
+		grouped = iReg != "r0"
+	}
 	rep = append(rep,
 		fmt.Sprintf("\tlsls r2, %s, #%d", iReg, k),
-		fmt.Sprintf("\tadds r2, %s, r2", base),
-		fmt.Sprintf("\tmovw r3, #%d", offset),
-		fmt.Sprintf("\tadds r3, %s, r3", base))
+		fmt.Sprintf("\tadds r2, %s, r2", base))
+	if !grouped {
+		rep = append(rep,
+			fmt.Sprintf("\tmovw r3, #%d", offset),
+			fmt.Sprintf("\tadds r3, %s, r3", base))
+	}
 	delta := 0
 	if isWrite {
 		delta = (1 << writeS) + 1
@@ -331,35 +345,80 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, iReg),
 			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, writeJ))
 	}
+	countReg := "r1"
+	if grouped {
+		countReg = iReg
+	}
 	rep = append(rep,
 		fmt.Sprintf("\tmovw r1, #%d", bound),
 		fmt.Sprintf("\tsubs r1, r1, %s", iReg),
-		fmt.Sprintf("\tlsrs r1, r1, #%d", log2),
-		"\tcmp r1, #0",
+		fmt.Sprintf("\tlsrs %s, r1, #%d", countReg, log2),
+		fmt.Sprintf("\tcmp %s, #0", countReg),
 		"\tbeq "+tail,
 		F+":")
-	for n := 0; n < armPtrUnroll; n++ {
-		if isWrite {
-			rep = append(rep,
-				fmt.Sprintf("\tstmia r2!, {%s}", writeTmp),
-				fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
-		} else {
-			rep = append(rep,
-				"\tldmia r2!, {r0}",
-				fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc))
+	if grouped {
+		triples := armPtrUnroll / 3
+		singles := armPtrUnroll % 3
+		for n := 0; n < triples; n++ {
+			if isWrite {
+				rep = append(rep,
+					fmt.Sprintf("\tadds r1, r0, #%d", delta),
+					fmt.Sprintf("\tadds r3, r1, #%d", delta),
+					"\tstmia r2!, {r0, r1, r3}",
+					fmt.Sprintf("\tadds r0, r3, #%d", delta))
+			} else {
+				rep = append(rep,
+					"\tldmia r2!, {r0, r1, r3}",
+					fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc),
+					fmt.Sprintf("\tadds %s, %s, r1", readAcc, readAcc),
+					fmt.Sprintf("\tadds %s, %s, r3", readAcc, readAcc))
+			}
+		}
+		for n := 0; n < singles; n++ {
+			if isWrite {
+				rep = append(rep,
+					"\tstmia r2!, {r0}",
+					fmt.Sprintf("\tadds r0, r0, #%d", delta))
+			} else {
+				rep = append(rep,
+					"\tldmia r2!, {r0}",
+					fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc))
+			}
+		}
+	} else {
+		for n := 0; n < armPtrUnroll; n++ {
+			if isWrite {
+				rep = append(rep,
+					fmt.Sprintf("\tstmia r2!, {%s}", writeTmp),
+					fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
+			} else {
+				rep = append(rep,
+					"\tldmia r2!, {r0}",
+					fmt.Sprintf("\tadds %s, %s, r0", readAcc, readAcc))
+			}
 		}
 	}
 	rep = append(rep,
-		"\tsubs r1, r1, #1",
+		fmt.Sprintf("\tsubs %s, %s, #1", countReg, countReg),
 		"\tbne "+F,
-		tail+":",
+		tail+":")
+	if grouped {
+		rep = append(rep,
+			fmt.Sprintf("\tmovw r3, #%d", offset),
+			fmt.Sprintf("\tadds r3, %s, r3", base))
+	}
+	rep = append(rep,
 		"\tcmp r2, r3",
 		"\tbhs "+done,
 		tailBody+":")
-	if isWrite {
+	if isWrite && !grouped {
 		rep = append(rep,
 			fmt.Sprintf("\tstmia r2!, {%s}", writeTmp),
 			fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
+	} else if isWrite {
+		rep = append(rep,
+			"\tstmia r2!, {r0}",
+			fmt.Sprintf("\tadds r0, r0, #%d", delta))
 	} else {
 		rep = append(rep,
 			"\tldmia r2!, {r0}",

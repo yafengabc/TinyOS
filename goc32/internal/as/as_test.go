@@ -79,6 +79,8 @@ func TestThumb1Encodings(t *testing.T) {
 		// word load/store in pointerized loops.
 		{"stmia r2!, {r0}", "01c2"},
 		{"ldmia r2!, {r1}", "02ca"},
+		{"stmia r2!, {r0, r1, r3}", "0bc2"},
+		{"ldmia r2!, {r0, r1, r3}", "0bca"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb1, "\t.text\n\t"+c.insn+"\n"))

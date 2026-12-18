@@ -25,21 +25,24 @@ func TestArmPointerizeWriteLoop(t *testing.T) {
 	for _, want := range []string{
 		"\tlsls r2, r5, #2",
 		"\tadds r2, r4, r2",
-		"\tmovw r3, #1024",
-		"\tadds r3, r4, r3",
 		"\tlsls r0, r5, #1",
 		"\tadds r0, r0, r5",
 		"\tadds r0, r0, r9",
 		".Lmain_L12:",
 		"\tmovw r1, #256",
 		"\tsubs r1, r1, r5",
-		"\tlsrs r1, r1, #5",
-		"\tcmp r1, #0",
+		"\tlsrs r5, r1, #5",
+		"\tcmp r5, #0",
 		"\tbeq .Lmain_L12_pt",
-		"\tstmia r2!, {r0}",
-		"\tadds r0, r0, #3",
-		"\tsubs r1, r1, #1",
+		"\tadds r1, r0, #3",
+		"\tadds r3, r1, #3",
+		"\tstmia r2!, {r0, r1, r3}",
+		"\tadds r0, r3, #3",
+		"\tsubs r5, r5, #1",
 		"\tbne .Lmain_L12",
+		".Lmain_L12_pt:",
+		"\tmovw r3, #1024",
+		"\tadds r3, r4, r3",
 		".Lmain_L12_ptb:",
 		".Lmain_L12_ptd:",
 		"\tmovw r5, #256",
@@ -52,8 +55,11 @@ func TestArmPointerizeWriteLoop(t *testing.T) {
 	if strings.Contains(got, "[r4, r5, lsl #2]") {
 		t.Errorf("indexed store survived\n%s", got)
 	}
-	if n := strings.Count(got, "\tstmia r2!, {r0}"); n != armPtrUnroll+1 {
-		t.Errorf("stmia count = %d, want %d\n%s", n, armPtrUnroll+1, got)
+	if n := strings.Count(got, "\tstmia r2!, {r0, r1, r3}"); n != armPtrUnroll/3 {
+		t.Errorf("stmia triple count = %d, want %d\n%s", n, armPtrUnroll/3, got)
+	}
+	if n := strings.Count(got, "\tstmia r2!, {r0}"); n != armPtrUnroll%3+1 {
+		t.Errorf("stmia single count = %d, want %d\n%s", n, armPtrUnroll%3+1, got)
 	}
 	if armPointerizeLoops(src, false) != src {
 		t.Errorf("pointerization must stay disabled for Thumb-1")
@@ -77,16 +83,20 @@ func TestArmPointerizeReadLoop(t *testing.T) {
 	got := armPointerizeLoops(src, true)
 	for _, want := range []string{
 		"\tlsls r2, r5, #2",
-		"\tmovw r3, #1024",
 		"\tmovw r1, #256",
 		"\tsubs r1, r1, r5",
-		"\tlsrs r1, r1, #5",
-		"\tcmp r1, #0",
+		"\tlsrs r5, r1, #5",
+		"\tcmp r5, #0",
 		"\tbeq .Lmain_L16_pt",
-		"\tldmia r2!, {r0}",
+		"\tldmia r2!, {r0, r1, r3}",
 		"\tadds r6, r6, r0",
-		"\tsubs r1, r1, #1",
+		"\tadds r6, r6, r1",
+		"\tadds r6, r6, r3",
+		"\tsubs r5, r5, #1",
 		"\tbne .Lmain_L16",
+		".Lmain_L16_pt:",
+		"\tmovw r3, #1024",
+		"\tadds r3, r4, r3",
 		".Lmain_L16_ptb:",
 		".Lmain_L16_ptd:",
 		"\tmovw r5, #256",
@@ -99,8 +109,11 @@ func TestArmPointerizeReadLoop(t *testing.T) {
 	if strings.Contains(got, "[r4, r5, lsl #2]") {
 		t.Errorf("indexed load survived\n%s", got)
 	}
-	if n := strings.Count(got, "\tldmia r2!, {r0}"); n != armPtrUnroll+1 {
-		t.Errorf("ldmia count = %d, want %d\n%s", n, armPtrUnroll+1, got)
+	if n := strings.Count(got, "\tldmia r2!, {r0, r1, r3}"); n != armPtrUnroll/3 {
+		t.Errorf("ldmia triple count = %d, want %d\n%s", n, armPtrUnroll/3, got)
+	}
+	if n := strings.Count(got, "\tldmia r2!, {r0}"); n != armPtrUnroll%3+1 {
+		t.Errorf("ldmia single count = %d, want %d\n%s", n, armPtrUnroll%3+1, got)
 	}
 }
 
@@ -125,8 +138,8 @@ func TestArmPointerizeHighBase(t *testing.T) {
 		"\tadds r3, r10, r3",
 		"\tmovw r1, #33",
 		"\tsubs r1, r1, r5",
-		"\tlsrs r1, r1, #5",
-		"\tstmia r2!, {r0}",
+		"\tlsrs r5, r1, #5",
+		"\tstmia r2!, {r0, r1, r3}",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("high-base pointerized loop missing %q\n%s", want, got)
