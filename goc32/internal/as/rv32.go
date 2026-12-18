@@ -423,6 +423,24 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 	return nil, false, a.errf("unsupported RV32 instruction %q", mn)
 }
 
+func rvLowReg(r uint32) bool { return r >= 8 && r <= 15 }
+
+func rvCJ(off int64) uint16 {
+	u := uint32(off) & 0xfff
+	return uint16(5<<13 | (u>>11&1)<<12 | (u>>4&1)<<11 | (u>>8&3)<<9 |
+		(u>>10&1)<<8 | (u>>6&1)<<7 | (u>>7&1)<<6 | (u>>1&7)<<3 | (u>>5&1)<<2 | 1)
+}
+
+func rvCB(off int64, rs1, f3 uint32) uint16 {
+	u := uint32(off) & 0x1ff
+	ne := uint32(0)
+	if f3 == 1 {
+		ne = 1
+	}
+	return uint16((6+ne)<<13 | (u>>8&1)<<12 | (u>>3&3)<<10 |
+		((rs1-8)&7)<<7 | (u>>6&3)<<5 | (u>>1&3)<<3 | (u>>5&1)<<2 | 1)
+}
+
 func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bool, error) {
 	s, ok := a.obj.Syms[name]
 	if !ok || s.Sec == nil {
@@ -439,6 +457,12 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 		return u32(encJ(0, rd)), false, nil
 	}
 	rel := int64(s.Value - off)
+	// Only compress targets already defined earlier in this section (backward
+	// jumps): forward labels are unresolved during the sizing pass, so their
+	// length must not change between passes.
+	if a.rvc && rd == 0 && int(s.Value) <= off && rel >= -2048 && rel <= 2046 && rel%2 == 0 {
+		return u16(rvCJ(rel)), false, nil
+	}
 	if !sizeOnly && (rel < -(1<<20) || rel >= 1<<20 || rel%2 != 0) {
 		return nil, false, a.errf("jump to %s out of range", name)
 	}
@@ -461,6 +485,10 @@ func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool)
 		return u32(encB(0, rs2, rs1, f3)), false, nil
 	}
 	rel := int64(s.Value - off)
+	if a.rvc && int(s.Value) <= off && rs2 == 0 && (f3 == 0 || f3 == 1) &&
+		rvLowReg(rs1) && rel >= -256 && rel <= 254 && rel%2 == 0 {
+		return u16(rvCB(rel, rs1, f3)), false, nil
+	}
 	if !sizeOnly && (rel < -4096 || rel > 4094 || rel%2 != 0) {
 		return nil, false, a.errf("branch to %s out of range", name)
 	}

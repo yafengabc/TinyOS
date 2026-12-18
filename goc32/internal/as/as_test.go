@@ -118,6 +118,18 @@ func TestRV32RVCEncodings(t *testing.T) {
 	}
 }
 
+func TestRV32RVCBranchHelperEncodings(t *testing.T) {
+	if got := rvCB(-36, 10, 0); got != 0xdd71 {
+		t.Errorf("c.beqz(-36) = %#x want 0xdd71", got)
+	}
+	if got := rvCB(-38, 10, 1); got != 0xfd69 {
+		t.Errorf("c.bnez(-38) = %#x want 0xfd69", got)
+	}
+	if got := rvCJ(-40); got != 0xbfe1 {
+		t.Errorf("c.j(-40) = %#x want 0xbfe1", got)
+	}
+}
+
 func TestRV32RVCAlignFillNop(t *testing.T) {
 	o, err := Assemble([]byte("\t.text\n\taddi sp, sp, -16\n\t.balign 4\n\tret\n"), Opt{Arch: RV32, File: "t.s", RVC: true})
 	if err != nil {
