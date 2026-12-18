@@ -231,10 +231,36 @@ func peepholeRV32Func(lines []string) []string {
 	out = rv32ScheduleLoadUse(out)
 	out = rv32UnrollLoops(out)
 	out = rv32ShrinkFrameSpace(out)
-	aligned := make([]string, 0, len(out)+32)
+	targets := map[string]bool{}
 	for _, line := range out {
-		if _, ok := armIsLabelName(line); ok {
-			aligned = append(aligned, "\t.balign 4")
+		ib, _, ok := rv32Body(line)
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(ib, "j ") {
+			targets[strings.TrimSpace(strings.TrimPrefix(ib, "j "))] = true
+		} else if _, _, tgt, okc := rv32SplitCondBranch(ib); okc {
+			targets[tgt] = true
+		}
+	}
+	aligned := make([]string, 0, len(out)+32)
+	lastInsn := ""
+	for _, line := range out {
+		if name, ok := armIsLabelName(line); ok {
+			// Align branch/jump targets and labels after unconditional
+			// transfers; un-targeted fallthrough labels would only execute
+			// padding NOPs.
+			if targets[name] || strings.HasPrefix(lastInsn, "j ") || lastInsn == "ret" || strings.HasPrefix(lastInsn, "jr ") {
+				aligned = append(aligned, "\t.balign 4")
+			}
+			aligned = append(aligned, line)
+			lastInsn = ""
+			continue
+		}
+		if ib, _, ok := rv32Body(line); ok {
+			lastInsn = ib
+		} else if strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), ".") {
+			lastInsn = ""
 		}
 		aligned = append(aligned, line)
 	}
