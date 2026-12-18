@@ -128,14 +128,29 @@ entry:
 }
 `
 
-func TestInlineSkipsTwoCallSites(t *testing.T) {
+func TestInlineTwoCallSitesWithinBudget(t *testing.T) {
 	m, err := ParseModule(inlineTwoCalls)
 	if err != nil {
 		t.Fatal(err)
 	}
 	InlineSmall(m, 1000)
+	if len(m.Funcs) != 1 {
+		t.Fatalf("small two-call-site helper not inlined: %v", funcNames(m))
+	}
+	if n := countCalls(m, "f"); n != 0 {
+		t.Fatalf("call kept after inline: %d", n)
+	}
+}
+
+func TestInlineSkipsTwoCallSitesOverBudget(t *testing.T) {
+	m, err := ParseModule(inlineTwoCalls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// f has 2 instructions and 2 call sites => estimated 4 > limit 3.
+	InlineSmall(m, 3)
 	if len(m.Funcs) != 2 {
-		t.Fatalf("two-call-site function was inlined: %v", funcNames(m))
+		t.Fatalf("two-call-site function inlined over budget: %v", funcNames(m))
 	}
 }
 

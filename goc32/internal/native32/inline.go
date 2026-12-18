@@ -2,15 +2,15 @@ package native32
 
 import "fmt"
 
-// Single-call-site inlining.
+// Small-helper inlining.
 //
 // The front end emits every static helper as a real function, while clang -O2
-// inlines the ones that are used once in a translation unit.  Those helpers
-// pay a call, a prologue/epilogue and register saves for nothing.  Inlining a
-// function with exactly one call site cannot duplicate code: the body moves to
-// the call site, and the out-of-line copy is dropped once it has no callers and
-// its address is never taken.  Static functions carry internal linkage, so no
-// other translation unit can reference the symbol and the removal is safe.
+// inlines small ones.  A single-call-site helper moves without duplicating
+// code; a multi-call-site helper is inlined only when it is tiny and the total
+// estimated instruction budget still fits in limit.  The out-of-line copy is
+// dropped once it has no callers and its address is never taken.  Static
+// functions carry internal linkage, so no other translation unit can reference
+// the symbol and removal is safe.
 //
 // Only direct calls to translation-unit-local definitions inside the same
 // module are considered.  gocl marks C `static` functions `internal`, and that
@@ -37,6 +37,7 @@ func InlineSmall(m *Module, limit int) {
 		}
 	}
 	in.removeInlinedAway()
+	dseModule(m)
 	dceModule(m)
 }
 
@@ -70,11 +71,22 @@ func (in *irInliner) step() bool {
 				if callee.Variadic || callee.Name == "main" || inlineProtected(callee.Name) {
 					continue
 				}
-				if counts[callee.Name] != 1 || recursive[callee.Name] {
+				n := counts[callee.Name]
+				if n <= 0 || recursive[callee.Name] {
 					continue
 				}
-				if funcInsts(callee) > in.limit {
-					continue
+				size := funcInsts(callee)
+				if n == 1 {
+					if size > in.limit {
+						continue
+					}
+				} else {
+					// Multi-call-site inlining: only tiny helpers and only
+					// while the total duplicated instruction estimate fits
+					// the same budget as a single call site.
+					if n > 4 || size*n > in.limit {
+						continue
+					}
 				}
 				if in.inlineOne(caller, bi, ii, callee) {
 					in.inlined[callee.Name] = true
