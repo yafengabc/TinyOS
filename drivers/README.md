@@ -14,20 +14,39 @@ wifi = drivers/wifi/esp32c3
 Every `*.c` / `*.S` in a listed directory is compiled, and the directory (plus
 `<dir>/include` when it exists) is added to the include path.  Board pin maps,
 clocks, memmap headers and linker scripts stay in `board/<board>/`; drivers
-read them through `platform.h` / the board headers.
+read them through `platform.h` / the board headers.  For the shared ESP32
+I2C/SPI/PWM drivers the port contract is the pin and matrix-selector macros
+in `board/<board>/board_internal.h` (`TOS_I2C_*`, `TOS_SPI_*`,
+`TOS_GPIO_FUNC_*`, `TOS_PWM_PIN_OK`), plus a small per-chip clock/reset
+backend in `drivers/<class>/esp32cN/`.
 
 ## Layout
 
 ```
 drivers/
+  adc/
+    esp32c3/            C3 ADC1 one-shot (digital SARADC)
+    esp32c6/            C6 ADC1 SAR (PMU/BBPLL bring-up, regI2C self-cal)
+    esp32p4/            P4 ADC1 one-shot (LP ADC)
   gpio/
     esp32c3/            GPIO/ADC
-    esp32p4/            GPIO (board/esp32p4-generic: ADC1/PWM/SPI2/I2C)
+    esp32p4/            GPIO (board/esp32p4-generic: ADC1)
+    esp32c6/            GPIO
     rp2040/             GPIO/ADC
     rp2350/             GPIO/ADC
     rp2350rv/           GPIO/ADC (Hazard3)
-  serial/esp32c3/       USB-Serial/JTAG console
+  i2c/bitbang/          shared bit-banged I2C master (C3/C6/P4)
+  pwm/
+    ledc/               shared LEDC PWM core + ledc.h
+    esp32c3/            C3 LEDC clock/reset backend
+    esp32c6/            C6 LEDC clock/reset backend
+    esp32p4/            P4 LEDC clock/reset backend
+  serial/usj/           USB-Serial/JTAG console (C3/C6/P4)
   spi/
+    gpspi/              shared GP-SPI master core + gpspi.h
+    esp32c3/            C3 GP-SPI backend (big-endian word order)
+    esp32c6/            C6 GP-SPI backend (little-endian word order)
+    esp32p4/            P4 GP-SPI backend (little-endian word order)
     rp2350/             SPI + spi.h
     rp2350rv/
   display/st7789/

@@ -46,4 +46,28 @@
 #define P4_HP_RST_EN1       (P4_HP_SYS_CLKRST + 0xC4u)
 #define P4_HP_RST_EN2       (P4_HP_SYS_CLKRST + 0xC8u)
 
+/* Board pin policy for the shared ESP32 peripheral drivers. */
+#define TOS_I2C_SDA_PIN     7
+#define TOS_I2C_SCL_PIN     8
+
+#define TOS_SPI_SCK_PIN     30
+#define TOS_SPI_MOSI_PIN    29
+#define TOS_SPI_MISO_PIN    31
+#define TOS_SPI_SIG_CLK     53u
+#define TOS_SPI_SIG_Q_IN    54u
+#define TOS_SPI_SIG_D_OUT   55u
+
+/* Header/FPC pads, minus USB PHY (24..27) and UART0 (37/38). */
+#define TOS_PWM_PIN_OK(gpio) ((gpio) >= 0 && (gpio) < 55 && \
+                              !((gpio) >= 24 && (gpio) <= 27) && \
+                              (gpio) != 37 && (gpio) != 38)
+
+/* ADC1 channels 0..7 are wired to the left header GPIO16..23. */
+#define TOS_ADC_FIRST_GPIO   16
+
+/* Generic names for the shared SPI/PWM drivers. */
+#define TOS_GPIO_FUNC_OUT(n) P4_GPIO_FUNC_OUT(n)
+#define TOS_GPIO_FUNC_IN(sig) P4_GPIO_FUNC_IN(sig)
+#define TOS_GPIO_IN_SEL_EN   P4_GPIO_IN_SEL_EN
+
 #endif /* TINYOS_BOARD_ESP32P4_INTERNAL_H */

@@ -1,25 +1,29 @@
 #include "platform.h"
+#include "board_internal.h"
 
 #ifdef TOS_I2C
 
-/* I2C master on the ESP32-P4, bit-banged over two GPIOs.
+/* Shared bit-banged I2C master for the ESP32 C3/C6/P4 ports.
  *
- * The P4 has two HP I2C controllers at 0x500C4000/0x500C5000, but they need
- * the command-FIFO protocol and clock configuration on top of the bus.  As
- * on the C3 port, open-drain bit-banging is shorter, easier to trust and
- * shows a missing pull-up as a NACK instead of a wedged state machine.
+ * None of these boards has external I2C pull-ups guaranteed, and the
+ * hardware controllers need their own command-FIFO protocol on top of the
+ * bus; open-drain bit-banging over two GPIOs is short, portable and turns a
+ * missing pull-up into a NACK instead of a wedged state machine.
  *
- * Pins are the board's I2C pads shared by the MIPI DSI and CSI FPC
- * connectors (per the WT9932P4-TINY user guide): SDA = GPIO7, SCL = GPIO8.
- * Both are released as inputs with the internal pull-up for a high level;
- * a low level is an output driving 0.  SCL is released the same way so a
- * slave can stretch the clock, and every wait for SCL high is bounded.
+ * Both lines are open-drain: "high" releases the pad (input with pull-up)
+ * and lets the pull-up bring it up, "low" drives 0.  SCL is released the
+ * same way so a slave can stretch the clock; every wait for SCL high is
+ * bounded, so a shorted bus returns -1 rather than hanging the kernel.
+ *
+ * Port contract (board/<board>/board_internal.h):
+ *   TOS_I2C_SDA_PIN   data pad
+ *   TOS_I2C_SCL_PIN   clock pad
  *
  * Speed: freq_hz is honoured up to 400 kHz by scaling the quarter-bit delay
- * from the measured CPU clock. */
+ * from plat_cpu_hz(). */
 
-#define I2C_SDA_PIN 7
-#define I2C_SCL_PIN 8
+#define I2C_SDA_PIN TOS_I2C_SDA_PIN
+#define I2C_SCL_PIN TOS_I2C_SCL_PIN
 
 #define I2C_STRETCH_LIMIT 200000u
 
@@ -48,6 +52,9 @@ static void scl_low(void)
     plat_gpio_write(I2C_SCL_PIN, 0);
 }
 
+/* Release SCL and wait for it to actually read high: a slave may hold it
+ * down to stretch the clock, and pushing on regardless would corrupt the
+ * byte we are shifting. */
 static int scl_release(void)
 {
     plat_gpio_configure(I2C_SCL_PIN, PLAT_GPIO_IN_PULLUP);
@@ -97,6 +104,7 @@ static int i2c_write_byte(uint8_t b)
         i2c_delay();
     }
 
+    /* Ninth clock: release SDA and sample it. */
     scl_low();
     sda_release();
     i2c_delay();
@@ -123,6 +131,7 @@ static int i2c_read_byte(int ack)
         v = (uint8_t)((v << 1) | (plat_gpio_read(I2C_SDA_PIN) & 1u));
     }
 
+    /* ACK (0) or NACK (1) for the byte just read. */
     scl_low();
     if (ack)
         sda_low();
@@ -188,6 +197,8 @@ int plat_i2c_xfer(int bus, int addr, int freq_hz,
 
     if (rxlen > 0) {
         if (txlen > 0) {
+            /* Repeated START: SDA is already released and SCL is low after
+             * the last ACK, which is exactly the state i2c_start() expects. */
             if (i2c_start() < 0)
                 goto fail;
             if (i2c_write_byte((uint8_t)((addr << 1) | 1)) < 0)

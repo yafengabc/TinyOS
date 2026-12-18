@@ -40,7 +40,7 @@
 #define LP_PERI_CLK_EN       (P4_LP_PERI_BASE + 0x00u)
 #define LP_PERI_RESET_EN     (P4_LP_PERI_BASE + 0x08u)
 #define LP_ADC_CHANNELS      8
-#define ADC_FIRST_GPIO       16
+#define ADC_FIRST_GPIO       TOS_ADC_FIRST_GPIO
 
 static int g_ready;
 static uint8_t g_pad_ready[LP_ADC_CHANNELS];

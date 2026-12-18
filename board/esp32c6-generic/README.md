@@ -1,7 +1,8 @@
 # ESP32-C6 generic bring-up port
 
-First working TinyOS port for the ESP32-C6 (`-target esp32c6-generic`):
-RV32IMAC single HP core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console.
+TinyOS port for the ESP32-C6 (`-target esp32c6-generic`): RV32IMAC single HP
+core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console, native
+USB-Serial/JTAG, ADC1, SPI2, I2C and LEDC PWM.
 
 ## Hardware facts used by the port
 
@@ -16,7 +17,8 @@ RV32IMAC single HP core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console.
 - Interrupts: the C6 reports the routed CPU line as the interrupt number
   (`mcause = 0x80000000 | line`) through the vectored `mtvec` table
   (`mtvec = trap_vectors | 1`); `mideleg` is cleared and `mie` enables the
-  two line bits.  UART0 is source 43 on CPU line 3.
+  three line bits.  UART0 is source 43 on CPU line 3 and USJ is source 48 on
+  CPU line 4.
 - Flash: ROM `esp_rom_spiflash_read/write/erase_sector/config_param`
   (`0x40000150/0x4000014c/0x40000144/0x40000160`); the C6 ROM's
   `erase_sector(sector_index)` really erases, unlike the C3 ROM.  littlefs
@@ -67,6 +69,72 @@ gpio mode 4 up / down       # internal pull-up / pull-down
 echo 1 > /dev/gpio4         # same path through the device node
 ```
 
+## ADC1
+
+`drivers/adc/esp32c6/adc.c` drives the single 12-bit SAR ADC on
+`GPIO0..GPIO6` (channels 0..6), 12 dB attenuation (~0..3.3 V).  `/proc/dev`
+lists `adc0..adc6`, `adc` samples all channels, `adc <ch>` reads one, and
+`/dev/adc0..6` are device nodes.
+
+The C6 needs several non-obvious bring-up steps that a bare ROM boot does not
+provide:
+
+- The analog front end is in the modem power domain, so the driver opens the
+  modem APB / I2C-master / LP-APB clock gates in PMU_ACTIVE, latches the modem
+  ICG code (IMM update) and enables `FE_APB`/`FE_80M`.
+- The SAR front end is clocked from `PLL_F80M`.  The BOOT ROM leaves the chip
+  on XTAL/40 MHz with BBPLL off, so the driver brings BBPLL (480 MHz) up
+  through the analog I2C master (`0x600AF800`) and powers the HP active
+  bias/regulator (`PMU_HP_ACTIVE_BIAS`, `PMU_HP_ACTIVE_HP_REGULATOR0`).
+- SAR power is forced by software (`APB_SARADC_CTRL.XPD_SAR_FORCE = 3`) with
+  `saradc2_pwdet_drv` (bit 29) left **clear**.  Forcing SAR power through PWDET
+  left every conversion railed at 4081 on this board.
+- The offset trim (`INITIAL_CODE`) is in the internal I2C SAR registers
+  (slave `0x69`), not eFuse.  Self-calibration runs at boot on channel `0xF`
+  with `ENCAL_GND` asserted and stores the 12-bit code.
+
+ADC pins must be high-Z for analog sampling (`MCU_SEL=1`, `FUN_IE=0`, no
+pulls); the driver applies that on first use.  A plain digital output can
+still drive the pad and the ADC reads it (useful for `accept.py`).
+
+## SPI2, I2C and PWM
+
+The protocol cores are shared across the ESP32 ports:
+`drivers/i2c/bitbang/i2c.c`, `drivers/spi/gpspi/spi.c` and
+`drivers/pwm/ledc/pwm.c`.  This chip's register/clock backends live in
+`drivers/spi/esp32c6/gpspi_hw.c` and `drivers/pwm/esp32c6/ledc_hw.c`;
+`board/esp32c6-generic/board_internal.h` holds the register/memmap header
+and the pin assignment macros (`TOS_SPI_*`, `TOS_I2C_*`, `TOS_PWM_PIN_OK`).
+
+- **SPI** (`drivers/spi/gpspi/spi.c`, C6 backend
+  `drivers/spi/esp32c6/gpspi_hw.c`): SPI2 at `0x60081000`, master,
+  modes 0..3, divider
+  2..64 from the 40 MHz XTAL source; `mode 4` is the
+  userland "internal loopback" convention (FSPIQ input routed from the MOSI
+  pad, no jumper needed).  Pins: SCK = GPIO4, MOSI = GPIO5, MISO = GPIO2;
+  chip select is a caller-owned GPIO (`spi send/loop` pass it, or `-1`).
+  `spi loopback 0 1000000` returns `55 aa 00 ff`.
+- **I2C** (`drivers/i2c/bitbang/i2c.c`): bit-banged master on SDA = GPIO6,
+  SCL = GPIO7 (open-drain
+  style with internal pull-ups, clock stretching bounded).  `i2c scan 0`
+  probes 0x08..0x77; `i2c read/write` use the same bus.  GPIO6 doubles as
+  ADC1 channel 6, so do not sample `adc 6` while I2C is wired.
+- **PWM** (`drivers/pwm/ledc/pwm.c`, C6 backend
+  `drivers/pwm/esp32c6/ledc_hw.c`): LEDC at `0x60007000`, 6 channels
+  (0..5) on 4 timers
+  (0..3), 20-bit resolution, 40 MHz XTAL source.  Pin -> channel = `gpio % 6`,
+  timer = channel % 4; allowed pins 0..23 except the USB PHY (12/13) and
+  UART0 console (16/17).  `pwm 10 1000 50` / `pwm 10 off`.
+
+## USB-Serial/JTAG secondary console
+
+`platform.c` wires the shared `drivers/serial/usj` driver at `0x6000F000`
+(interrupt mode, source 48 -> CPU line 4) through `console_sink`, so the
+UART0 (CH343) and native USB CDC consoles can both be active.  `usb0` is
+listed in `/proc/dev`.  On this board the native USB pair (GPIO12/13) has not
+enumerated on the test host (only the CH343 port was cabled), so the
+host-side USB loop is **not hardware-verified** yet.
+
 ## Build and flash
 
 ```bash
@@ -82,6 +150,6 @@ file).
 
 ## Not implemented yet
 
-ADC/SPI/I2C/PWM drivers, USB-Serial/JTAG secondary console, WiFi/BLE,
-flash-size/JEDEC runtime detection, and the board carrier wiring (LED/button
-table is deliberately minimal).
+WiFi/BLE (no radio stack on any TinyOS target), flash-size/JEDEC runtime
+detection, and the board carrier wiring (LED/button table is deliberately
+minimal).

@@ -2,7 +2,9 @@
 #include "board.h"
 #include "board_config.h"
 #include "console.h"
+#include "console_sink.h"
 #include "uart_rx_ring.h"
+#include "usj.h"
 
 /* Board: ESP32-C6 (generic 8 MiB module, CH343 UART0 console).
  *
@@ -26,6 +28,15 @@
 #define PCR_BASE        0x60096000u
 #define LP_WDT_BASE     0x600B1C00u
 #define LP_AON_BASE     0x600B1000u
+#define USJ_BASE        0x6000F000u
+
+/* Shared USB-Serial/JTAG driver: see drivers/serial/usj/usj.h.  C6 uses
+ * interrupt mode like the C3: source 48 -> CPU line 4 -> PLIC. */
+static const usj_cfg_t c6_usj_cfg = {
+    USJ_BASE,
+    USJ_CFG_DP_PULLUP | USJ_CFG_PAD_ENABLE,
+    1,
+};
 
 /* ---- UART0 ----------------------------------------------------------- */
 
@@ -85,6 +96,10 @@ static void uart0_rx_drain(void)
 
 void plat_console_init(void)
 {
+    console_sink_reset();
+    /* Bring up the native USB-Serial/JTAG pads. */
+    usj_init(&c6_usj_cfg);
+
     /* The ROM already configured UART0 for 115200 8N1 on XTAL (40 MHz).
      * Drop any stale receive data and mask interrupts until the timer init
      * routes the console line. */
@@ -94,7 +109,7 @@ void plat_console_init(void)
         (void)mmio_read32(UART0_BASE + UART_FIFO_REG);
 }
 
-static void uart_putc_raw(char c)
+void plat_console_primary_putc(char c)
 {
     uint32_t spins;
 
@@ -105,9 +120,30 @@ static void uart_putc_raw(char c)
     mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
 }
 
+void plat_console_primary_tryc(char c)
+{
+    if (uart_tx_count() < (int)UART_TX_KEEP)
+        mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
+}
+
+void plat_console_secondary_putc(char c)
+{
+    usj_putc(c);
+}
+
+int plat_console_secondary_ready(void)
+{
+    return 1;       /* the USJ is always there; no host means the ring drops */
+}
+
+int plat_console_secondary_room(void)
+{
+    return usj_tx_room();
+}
+
 void plat_console_putc(char c)
 {
-    uart_putc_raw(c);
+    console_sink_putc(c);
 }
 
 void plat_console_flush(void)
@@ -118,6 +154,10 @@ void plat_console_flush(void)
         if (uart_tx_count() == 0)
             break;
     }
+    /* Drain the USB packet only while USB is the active console, so a
+     * UART0-only session with no USB host never stalls. */
+    if (console_sink_room() >= 0)
+        usj_flush();
 }
 
 int plat_console_tx_room(void)
@@ -133,6 +173,13 @@ int plat_console_getchar(void)
 
     uart0_rx_drain();
     c = uart_rx_ring_pop(&uart_rxq);
+    if (c >= 0) {
+        console_sink_note(0);        /* somebody is typing on the UART */
+        return c;
+    }
+    c = usj_getchar();
+    if (c >= 0)
+        console_sink_note(1);        /* the host on USB is the reader */
     return c;
 }
 
@@ -280,11 +327,13 @@ static void watchdogs_disable(void)
 #define PLIC_PRI_REG(n)    (PLIC_BASE + 0x10u + 4u * (n))
 #define PLIC_THRESH_REG    (PLIC_BASE + 0x90u)
 
-/* C6 interrupt sources (soc/interrupts.h): UART0=43, TG0_T0=51. */
+/* C6 interrupt sources (soc/interrupts.h): UART0=43, USJ=48, TG0_T0=51. */
 #define UART0_SRC          43u
+#define USJ_SRC            48u
 #define TG0_T0_SRC         51u
 #define CPU_LINE_TICK      2u
 #define CPU_LINE_UART      3u
+#define CPU_LINE_USJ       4u
 
 #define INTMTX_SRC_REG(s)  (INTMTX_BASE + 4u * (s))
 
@@ -429,6 +478,10 @@ void plat_timer_init(uint32_t hz)
     plic_set_line(CPU_LINE_UART);
     uart_rx_irq_setup();
 
+    mmio_write32(INTMTX_SRC_REG(USJ_SRC), CPU_LINE_USJ);
+    plic_set_line(CPU_LINE_USJ);
+    usj_irq_enable();
+
     mmio_write32(T0LOADLO_REG, 0);
     mmio_write32(T0LOADHI_REG, 0);
     mmio_write32(T0ALARMLO_REG, tick_reload);
@@ -440,9 +493,10 @@ void plat_timer_init(uint32_t hz)
     mmio_write32(INT_ENA_REG, 1u);
 
     /* The C6 delivers each routed CPU line as its own interrupt number;
-     * enable the two lines in mie. */
+     * enable the three lines in mie. */
     __asm__ volatile("csrs mie, %0" : : "r"((1u << CPU_LINE_TICK) |
-                                             (1u << CPU_LINE_UART)));
+                                             (1u << CPU_LINE_UART) |
+                                             (1u << CPU_LINE_USJ)));
 }
 
 static volatile uint64_t g_ticks;
@@ -479,12 +533,15 @@ int plat_irq_foreign(uint32_t line)
         uart_rx_ovf_check();
         return 1;
     }
+    /* USJ stays on the generic trap path: tty_poll() drains the packet and
+     * plat_irq_service() acks it. */
     return 0;
 }
 
 void plat_irq_service(uint32_t line)
 {
-    (void)line;
+    if (line == CPU_LINE_USJ)
+        usj_irq_service();
 }
 
 uint32_t plat_uptime_ms(void)

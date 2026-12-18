@@ -2,16 +2,22 @@
 """Real-board acceptance test for the esp32c6-generic bring-up port.
 
 Covers the parts this port implements: UART0 console, TIMG0+PLIC tick,
-GPIO output/input/pull readback and /dev/gpioN, PMP task isolation, the ROM
-flash block device / littlefs read-write, exec from the filesystem, shell
-scripts, ^C and software reboot.  Board-specific peripherals not ported yet
-(ADC/SPI/I2C/PWM/UART1/USB-Serial/JTAG) are not checked here.
+GPIO output/input/pull readback and /dev/gpioN, ADC1 pin readback, SPI2
+internal loopback, I2C bus scan, LEDC PWM configuration, and /dev/adc0, PMP
+task isolation, the ROM flash block device / littlefs read-write, exec from
+the filesystem, shell scripts, ^C and software reboot.
+
+The USB-Serial/JTAG secondary console is wired through the shared USJ driver
+and appears as usb0 in /proc/dev, but the native USB pair (GPIO12/13) does
+not enumerate on the acceptance host (only the CH343 UART0 port is cabled),
+so its host loop is NOT covered here.
 
     scripts/esp-c6/accept.py -p COM11
     scripts/esp-c6/accept.py -p COM11 --no-reset
 """
 
 import argparse
+import re
 import sys
 import time
 
@@ -124,6 +130,53 @@ def main():
     check(results, "gpio rejects a pin past 30", b.cmd("gpio 31"),
           want=("pin 31 is not on this board (0..30)",))
     b.cmd("gpio mode 4 in")
+
+    check(results, "/proc/dev lists the C6 peripherals",
+          b.cmd("cat /proc/dev"),
+          want=("adc0", "spi0", "i2c0", "pwm0", "usb0",
+                "sck4 mosi5 miso2", "sda6 scl7"))
+
+    check(results, "adc describes 7 channels",
+          b.cmd("adc"),
+          want=("adc: 7 channels, 12 bits, 3300 mV reference",))
+    adc_low = (b.cmd("gpio mode 4 out") + b.cmd("gpio 4 0") + b.cmd("adc 4"))
+    adc_high = (b.cmd("gpio 4 1") + b.cmd("adc 4"))
+    b.cmd("gpio mode 4 in")
+    m_low = re.search(r"adc 4:\s+(\d+)", adc_low)
+    m_high = re.search(r"adc 4:\s+(\d+)", adc_high)
+    ok = (m_low is not None and m_high is not None and
+          int(m_low.group(1)) < 200 and int(m_high.group(1)) > 2000)
+    results.append(("adc 4 follows the driven pin", ok, adc_low + adc_high,
+                    [] if ok else ["low<200 and high>2000"], []))
+    dev_adc = b.cmd("cat /dev/adc0")
+    adc_lines = [ln.strip() for ln in dev_adc.splitlines() if ln.strip().isdigit()]
+    results.append(("/dev/adc0 reports a raw code", bool(adc_lines), dev_adc,
+                    [] if adc_lines else ["numeric raw code"], []))
+
+    check(results, "spi describes one bus", b.cmd("spi"),
+          want=("spi: 1 bus(es)",))
+    check(results, "spi internal loopback",
+          b.cmd("spi loopback 0 1000000"),
+          want=("spi: sent 55 aa 00 ff", "spi: recv 55 aa 00 ff",
+                "spi: internal loopback ok"))
+    check(results, "spi send drives a 5-byte transfer",
+          b.cmd("spi send 0 -1 1000000 hello"),
+          want=("spi: sent 5 byte(s)",))
+
+    check(results, "i2c describes one bus", b.cmd("i2c"),
+          want=("i2c: 1 bus(es)",))
+    check(results, "i2c scan completes",
+          b.cmd("i2c scan 0"),
+          want=("i2c: scanning bus 0 at 100000 Hz", "device(s)"))
+
+    check(results, "pwm describes six channels", b.cmd("pwm"),
+          want=("pwm: 6 channels",))
+    check(results, "pwm configures and turns off GP10",
+          b.cmd("pwm 10 1000 50") + b.cmd("pwm 10 off"),
+          want=("pwm: GP10 = 1000 Hz, 50%", "pwm: GP10 off"))
+    check(results, "pwm rejects the USB PHY pins",
+          b.cmd("pwm 12 1000 50"),
+          want=("pwm: cannot set GP12 to 1000 Hz / 50%",))
 
     check(results, "wfile writes to SPI flash", b.cmd("wfile accept.txt abracadabra"),
           want=("accept.txt",))
