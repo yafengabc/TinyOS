@@ -783,6 +783,7 @@ func ParseModule(src string) (*Module, error) {
 	simplifyModule(m)
 	localCSEModule(m)
 	foldModule(m)
+	tailRecModule(m)
 	dceModule(m)
 	return m, nil
 }
