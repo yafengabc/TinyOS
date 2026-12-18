@@ -39,6 +39,10 @@ func armPeephole(src string, wide bool) string {
 		peep = armRotateLoops(peep, wide)
 		peep = armUnrollLoops(peep, wide)
 		peep = armDeferColdArms(peep, wide)
+		// Moving a cold arm out of line can expose a rotated latch whose exit
+		// target is now the immediately following label (the loop's early-exit
+		// subtract block used to sit between them).  Retry after deferral.
+		peep = armUnrollLoops(peep, wide)
 		peep = armJumpPeephole(peep)
 	}
 	return peep

@@ -111,9 +111,10 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 		return nil, 0, false
 	}
 	latchLabel, ok := armIsLabelName(lines[lPos])
-	if !ok || armBranchTargets(lines, latchLabel) != 0 {
+	if !ok {
 		return nil, 0, false
 	}
+	latchRefs := armBranchTargets(lines, latchLabel)
 	// Latch must be exactly: increment; cmp; back branch.
 	var lInsns []string
 	backLine := -1
@@ -172,9 +173,16 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 		factor = 4
 	}
 	if len(body) <= 6 && exitCC == "bge" {
-		if fast, ok := armFastUnroll(lines, F, exitT, body, inc, cmpLine, exitCC, factor, backCC); ok {
+		keepLatch := ""
+		if latchRefs != 0 {
+			keepLatch = latchLabel
+		}
+		if fast, ok := armFastUnroll(lines, F, exitT, body, inc, cmpLine, exitCC, factor, backCC, keepLatch); ok {
 			return fast, backLine, true
 		}
+	}
+	if latchRefs != 0 {
+		return nil, 0, false
 	}
 	rep := make([]string, 0, len(body)*factor+factor*3)
 	for k := 0; k < factor; k++ {
@@ -198,7 +206,7 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 // removes the per-copy cmp/branch pair that the simple form still emits.
 //
 // r3 is used as the guard scratch; the body must not mention it.
-func armFastUnroll(lines []string, F, exitT string, body []string, inc, cmpLine, exitCC string, factor int, backCC string) ([]string, bool) {
+func armFastUnroll(lines []string, F, exitT string, body []string, inc, cmpLine, exitCC string, factor int, backCC, latchLabel string) ([]string, bool) {
 	cf := strings.Fields(cmpLine)
 	if len(cf) != 3 || cf[0] != "cmp" {
 		return nil, false
@@ -264,6 +272,9 @@ func armFastUnroll(lines []string, F, exitT string, body []string, inc, cmpLine,
 		rep = append(rep, "\t"+ib)
 	}
 	rep = append(rep, "\t"+inc, "\t"+cmpLine, "\t"+backCC+" "+tailBody)
+	if latchLabel != "" {
+		rep = append(rep, latchLabel+":", "\t"+inc, "\t"+cmpLine, "\t"+backCC+" "+F)
+	}
 	return rep, true
 }
 
