@@ -26,9 +26,10 @@ tosstudio -cli COM13 put a.bin /a.bin
 
 tosstudio 下载：<https://github.com/yafengabc/tosstudio/releases>。
 
-宿主发送时先试 `xfer put`；如果板子回 `exec: 'xfer' not found`（改名前的
-镜像只有 `rx`），`tosput`/`tosstudio` 自动退回旧命令 `rx /path`，所以旧镜像
-仍然可以被更新。反向的 `get` 只存在于新镜像。
+板子必须运行 `xfer`。如果回 `exec: 'xfer' not found`，说明文件系统镜像过旧
+（常见于 `flash.py --keep-fs` 只更新了内核）；`tosput` 与 `tos deploy` 会直接
+报 “no xfer command / stale filesystem image” 并提示重新烧写 fs，不再退回早已
+移除的旧 `rx` 命令。反向的 `get` 同样只在带 `xfer` 的镜像上提供。
 
 ## 协议
 

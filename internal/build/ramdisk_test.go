@@ -40,9 +40,9 @@ func TestCollectFilesLocalOverride(t *testing.T) {
 		got[f.Name] = string(f.Data)
 	}
 	want := map[string]string{
-		"readme.txt":   "override",
-		"etc/a.conf":   "a",
-		"bin/staged":   "tos",
+		"readme.txt": "override",
+		"etc/a.conf": "a",
+		"bin/staged": "tos",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d files (%v), want %d", len(got), got, len(want))

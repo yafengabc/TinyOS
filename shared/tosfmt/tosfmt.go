@@ -1,6 +1,10 @@
-package lz4tos
+// Package tosfmt reads and writes the LZ4TOS native container format.  It has
+// no third-party dependencies and is its own module so both the TinyOS build
+// (cmd/tos) and goc32 (toscc/rcc) pack byte-compatible envelopes and share a
+// single implementation of the span/stack/heap window derivation.
+package tosfmt
 
-// lz4tos packs a linked ELF into the envelope TinyOS's exec() expects:
+// tosfmt packs a linked ELF into the envelope TinyOS's exec() expects:
 //
 //	0  "LZ4TOS"       6 bytes
 //	6  u16 flags      bit0 = the 12-byte window hint follows (required)
@@ -25,7 +29,7 @@ import (
 )
 
 const (
-	headerSize = 28
+	HeaderSize = 28
 	magic      = "LZ4TOS"
 	hintBit    = 1
 )
@@ -220,36 +224,24 @@ func WindowHint(raw []byte) (Hint, error) {
 	return h, nil
 }
 
-// Pack compresses elfPath into the LZ4TOS envelope at outPath.
-func Pack(elfPath, outPath string) (Result, error) {
-	return PackHeap(elfPath, outPath, 0)
-}
-
-// PackHeap is Pack with a default heap for a program that carries no
-// TOS_HEAP note: a non-zero defaultHeap is written into the envelope
-// only when the ELF itself asks for none.  The kernel reads the hint
-// from this header, so the note inside the image is not touched.
-func PackHeap(elfPath, outPath string, defaultHeap uint32) (Result, error) {
-	raw, err := os.ReadFile(elfPath)
+// Encode compresses raw ELF bytes into a complete LZ4TOS envelope and returns
+// the compressed length.  The span and stack/heap asks come only from the ELF
+// (its PT_LOAD range and .note.tos): exec() decompresses the image, reads the
+// notes back out of it and rejects an envelope header whose values disagree,
+// so they cannot be overridden here.  A default heap for a program that calls
+// malloc without TOS_HEAP is injected as an ELF note before linking (see the
+// TinyOS user build / toscc main).
+func Encode(raw []byte) (envelope []byte, hint Hint, compSize int, err error) {
+	hint, err = WindowHint(raw)
 	if err != nil {
-		return Result{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return Result{}, err
-	}
-	hint, err := WindowHint(raw)
-	if err != nil {
-		return Result{}, fmt.Errorf("window hint: %w", err)
-	}
-	if hint.HeapAsk == 0 {
-		hint.HeapAsk = defaultHeap
+		return nil, Hint{}, 0, fmt.Errorf("window hint: %w", err)
 	}
 	dst := make([]byte, lz4CompressBound(len(raw)))
 	clen := lz4CompressBlock(raw, dst)
 	if clen <= 0 {
-		return Result{}, fmt.Errorf("compression produced no data")
+		return nil, Hint{}, 0, fmt.Errorf("compression produced no data")
 	}
-	hdr := make([]byte, headerSize)
+	hdr := make([]byte, HeaderSize)
 	copy(hdr, magic)
 	hdr[6] = hintBit
 	binary.LittleEndian.PutUint32(hdr[8:], uint32(len(raw)))
@@ -258,9 +250,25 @@ func PackHeap(elfPath, outPath string, defaultHeap uint32) (Result, error) {
 	binary.LittleEndian.PutUint32(hdr[20:], hint.StackAsk)
 	binary.LittleEndian.PutUint32(hdr[24:], hint.HeapAsk)
 
-	out := make([]byte, 0, headerSize+clen)
+	out := make([]byte, 0, HeaderSize+clen)
 	out = append(out, hdr...)
 	out = append(out, dst[:clen]...)
+	return out, hint, clen, nil
+}
+
+// Pack reads elfPath, encodes it and writes the envelope to outPath.
+func Pack(elfPath, outPath string) (Result, error) {
+	raw, err := os.ReadFile(elfPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return Result{}, err
+	}
+	out, hint, clen, err := Encode(raw)
+	if err != nil {
+		return Result{}, err
+	}
 	if err := os.WriteFile(outPath, out, 0o644); err != nil {
 		return Result{}, err
 	}

@@ -17,8 +17,8 @@ import (
 
 	"goc32/internal/as"
 	"goc32/internal/ld"
-	"goc32/internal/lz4tos"
 	"goc32/internal/obj"
+	"tosfmt"
 )
 
 const (
@@ -1428,7 +1428,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	res, err := lz4tos.Pack(tmpName, out)
+	res, err := tosfmt.Pack(tmpName, out)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rcc: pack: %v\n", err)
 		os.Exit(1)

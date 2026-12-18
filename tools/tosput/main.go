@@ -19,6 +19,7 @@ import (
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 	"go.bug.st/serial"
+	"tosxfer"
 )
 
 type uiState struct {
@@ -122,7 +123,7 @@ func main() {
 				defer st.mu.Unlock()
 				return st.cancel
 			}
-			s, err := OpenSender(port, baud, defaultChunk, logf, progress, cancel)
+			s, err := tosxfer.OpenSender(port, baud, tosxfer.DefaultChunk, logf, progress, cancel)
 			if err != nil {
 				logf("open %s: %v", port, err)
 				return
@@ -135,7 +136,7 @@ func main() {
 			})
 			t0 := time.Now()
 			if err := s.SendFile(local, remote); err != nil {
-				if err == errAborted {
+				if err == tosxfer.ErrAborted {
 					logf("aborted by user")
 					s.Abort()
 				} else {

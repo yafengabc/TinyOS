@@ -7,6 +7,7 @@ require (
 	goc/frontend v0.0.0
 	gocl v0.0.0
 	native32 v0.0.0
+	tosfmt v0.0.0
 )
 
 require goa v0.0.0 // indirect
@@ -20,3 +21,5 @@ replace gocl => ./internal/ir
 replace goa => ./internal/goa
 
 replace native32 => ./internal/native32
+
+replace tosfmt => ../shared/tosfmt

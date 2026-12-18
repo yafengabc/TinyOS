@@ -1,4 +1,7 @@
-package main
+// Package tosxfer is the host side of the TinyOS console transfer protocol
+// (the board half is user/xfer.c).  It lives in its own module so cmd/tos and
+// the standalone tosput CLI/GUI share one tested sender implementation.
+package tosxfer
 
 // Sender side of the TinyOS console transfer protocol.
 //
@@ -9,10 +12,6 @@ package main
 //	send "D <seq> <len> <b64>\n"  wait for "ACK <seq>" (or "NAK" -> resend)
 //	...
 //	send "E <crc32hex>\n"         wait for "DONE <crc32hex> <total>"
-//
-// A board old enough to have only the receiver is still accepted: when the
-// shell reports "exec: 'xfer' not found", the command is retried as
-// "rx <path>", which is what that program understood.
 //
 // The chunk size in READY is the protocol version.  The kernel and the user
 // programs are flashed separately (--keep-fs), so a board can easily be
@@ -47,17 +46,18 @@ const (
 	// not the wire, is the transfer's bottleneck); an older image ignores
 	// the requested size and answers READY 1024, which this tool accepts
 	// and then uses.
-	defaultChunk = 4096
-	minChunk     = 64
+	DefaultChunk = 4096
+	MinChunk     = 64
 	readyWait    = 8 * time.Second
-	ackWait    = 4 * time.Second
-	ackRetries = 3
-	promptWait = 5 * time.Second
+	ackWait      = 4 * time.Second
+	ackRetries   = 3
+	promptWait   = 5 * time.Second
 )
 
 var (
 	errTimeout = errors.New("timeout")
-	errAborted = errors.New("aborted")
+	// ErrAborted is returned when the cancel callback asks to stop.
+	ErrAborted = errors.New("aborted")
 )
 
 // Sender owns the port and the line protocol.
@@ -99,8 +99,8 @@ func OpenSender(name string, baud, chunk int,
 	progress func(int64, int64),
 	cancel func() bool) (*Sender, error) {
 
-	if chunk < minChunk {
-		chunk = defaultChunk
+	if chunk < MinChunk {
+		chunk = DefaultChunk
 	}
 
 	mode := &serial.Mode{
@@ -194,12 +194,12 @@ const rxBlock = 4096
 const rxTimeout = 4 * time.Millisecond
 
 // fill reads one more block into s.rx.  It returns errTimeout when the
-// deadline passed with nothing new, errAborted when the user cancelled.
+// deadline passed with nothing new, ErrAborted when the user cancelled.
 func (s *Sender) fill(deadline time.Time) error {
 	var buf [rxBlock]byte
 
 	if s.cancel != nil && s.cancel() {
-		return errAborted
+		return ErrAborted
 	}
 	_ = s.port.SetReadTimeout(rxTimeout)
 	n, err := s.port.Read(buf[:])
@@ -277,7 +277,7 @@ func (s *Sender) drainPrompt() error {
 	}
 	if _, err := s.readUntil("tos> ", promptWait); err == nil {
 		return nil
-	} else if err == errAborted {
+	} else if err == ErrAborted {
 		return err
 	}
 	// One more try with a fresh newline before giving up.
@@ -288,18 +288,12 @@ func (s *Sender) drainPrompt() error {
 	return errors.New("no shell prompt (is the board running TinyOS?)")
 }
 
-// starts the board-side program and waits for its READY.  A shell line
-// containing "not found" means this image predates the command (the shell
-// reports exec failures itself), which is how the caller detects a board
-// that still has only the receiver.
-var errNoSuchCommand = errors.New("no such program")
-
-func (s *Sender) startTransfer(command, remotePath string, wait time.Duration,
-	requestChunk bool) (int, error) {
-	line := fmt.Sprintf("%s %s", command, remotePath)
-	if requestChunk {
-		line += fmt.Sprintf(" %d", s.chunk)
-	}
+// starts "xfer put" on the board and waits for its READY.  A shell line
+// containing "not found" means the filesystem image predates xfer; that is a
+// stale fs (flash without --keep-fs) and is a hard error.  The old rx
+// receiver and its fallback were removed long ago and are not spoken here.
+func (s *Sender) startTransfer(remotePath string, wait time.Duration) (int, error) {
+	line := fmt.Sprintf("xfer put %s %d", remotePath, s.chunk)
 	if _, err := s.port.Write([]byte(line + "\n")); err != nil {
 		return 0, err
 	}
@@ -307,7 +301,7 @@ func (s *Sender) startTransfer(command, remotePath string, wait time.Duration,
 	for time.Now().Before(deadline) {
 		line, err := s.line(wait)
 		if err != nil {
-			if err == errAborted {
+			if err == ErrAborted {
 				return 0, err
 			}
 			continue
@@ -320,7 +314,7 @@ func (s *Sender) startTransfer(command, remotePath string, wait time.Duration,
 					"(stale filesystem image): flash without --keep-fs")
 			}
 			v, err := strconv.Atoi(f[1])
-			if err != nil || v < minChunk || v > s.chunk {
+			if err != nil || v < MinChunk || v > s.chunk {
 				return 0, fmt.Errorf("board's xfer speaks %s-byte chunks, this tool asked "+
 					"for at most %d (stale filesystem image): flash without --keep-fs",
 					f[1], s.chunk)
@@ -331,7 +325,8 @@ func (s *Sender) startTransfer(command, remotePath string, wait time.Duration,
 			s.maxLine = v*4/3 + 64
 			return v, nil
 		case strings.Contains(line, "not found") || strings.Contains(line, "unknown applet"):
-			return 0, errNoSuchCommand
+			return 0, fmt.Errorf("board has no xfer command (stale filesystem image? "+
+				"flash the fs without --keep-fs): %s", line)
 		case strings.HasPrefix(line, "ERR"):
 			return 0, fmt.Errorf("board: %s", line)
 		}
@@ -361,14 +356,7 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 	if err := s.drainPrompt(); err != nil {
 		return err
 	}
-	chunk, err := s.startTransfer("xfer put", remotePath, readyWait, true)
-	if err == errNoSuchCommand {
-		// An image from before the rename: it has user/rx.c and no xfer.
-		// The protocol is the same, only the program name differs - and it
-		// predates the chunk argument, so do not send one.
-		s.logf("board has no xfer; falling back to the legacy rx receiver")
-		chunk, err = s.startTransfer("rx", remotePath, readyWait, false)
-	}
+	chunk, err := s.startTransfer(remotePath, readyWait)
 	if err != nil {
 		return err
 	}
@@ -386,7 +374,7 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 		ok := false
 		for attempt := 0; attempt < ackRetries && !ok; attempt++ {
 			if s.cancel != nil && s.cancel() {
-				return errAborted
+				return ErrAborted
 			}
 			payload := []byte(fmt.Sprintf("D %d %d %s\n", seq, n, enc.EncodeToString(block)))
 			if os.Getenv("TOSPUT_DEBUG") != "" {
@@ -399,7 +387,7 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 			for time.Now().Before(deadline) {
 				resp, err := s.line(ackWait)
 				if err != nil {
-					if err == errAborted {
+					if err == ErrAborted {
 						return err
 					}
 					break // retry the chunk
@@ -434,7 +422,7 @@ func (s *Sender) SendFile(localPath, remotePath string) error {
 	for time.Now().Before(deadline) {
 		line, err := s.line(ackWait)
 		if err != nil {
-			if err == errAborted {
+			if err == ErrAborted {
 				return err
 			}
 			continue

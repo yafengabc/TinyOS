@@ -60,10 +60,10 @@ type Config struct {
 	// Kernel trimming.  Each one is a compile-time switch: the code (and,
 	// for the .bss ones, the memory) is not in the image when it is off.  The
 	// defaults are the full feature set, so an old config keeps its image.
-	HistBytes  int  // command history pool; 0 = no recall
-	ProcLite   bool // /proc keeps ps+uptime, drops mem/dev/lfs/stack/cpuinfo
-	DevNodes   bool // /dev device classes and the GPIO/ADC syscalls
-	Panel      bool // text mirror on a pixel panel (needs DevNodes to start)
+	HistBytes int  // command history pool; 0 = no recall
+	ProcLite  bool // /proc keeps ps+uptime, drops mem/dev/lfs/stack/cpuinfo
+	DevNodes  bool // /dev device classes and the GPIO/ADC syscalls
+	Panel     bool // text mirror on a pixel panel (needs DevNodes to start)
 	// PanelSet records that the config file named `panel=`.  Without it the
 	// builder derives the default from the board's `peripherals` list: a
 	// board with no `lcd` peripheral must not compile the mirror in (it

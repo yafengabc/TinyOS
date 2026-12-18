@@ -50,6 +50,11 @@ usage:
                             edit the build config with a small ncurses-style
                             menu; -print just writes the canonical file text to
                             stdout
+  tos deploy <file.c|file.elf|file.tos> [-name N] [-config <file>] [-opt -O2]
+                            build one user program with the same flags, runtime
+                            and linker script as 'tos build', LZ4TOS-pack it, and
+                            optionally push it over serial:
+                            -port COMx [-remote /tests/N | /bin/N] [-no-push]
   tos espimg <elf> <out.bin>
                             package a linked ELF as an ESP32-C3 boot image,
                             ready to be written at flash offset 0 (-sha=false
@@ -185,6 +190,12 @@ func main() {
 		b.QEMU = os.Getenv("TOS_QEMU")
 		if err := b.Run(*headless, *debug); err != nil {
 			fmt.Fprintln(os.Stderr, "\ntos:", err)
+			os.Exit(1)
+		}
+
+	case "deploy":
+		if err := runDeploy(root, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "\ntos deploy:", err)
 			os.Exit(1)
 		}
 

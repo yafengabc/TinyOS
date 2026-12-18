@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"tosxfer"
 )
 
 // guiBuild reports whether this binary was linked as tosput-gui.exe: the
@@ -27,11 +29,11 @@ func runCli() int {
 	if len(os.Args) > 1 && os.Args[1] == "-cli" {
 		off = 2
 	}
-	chunk := defaultChunk
+	chunk := tosxfer.DefaultChunk
 	baud := 115200
 	for len(os.Args) > off+2 && (os.Args[off] == "-chunk" || os.Args[off] == "-baud") {
 		if os.Args[off] == "-chunk" {
-			if n, err := strconv.Atoi(os.Args[off+1]); err == nil && n >= minChunk {
+			if n, err := strconv.Atoi(os.Args[off+1]); err == nil && n >= tosxfer.MinChunk {
 				chunk = n
 			}
 		} else if n, err := strconv.Atoi(os.Args[off+1]); err == nil && n > 0 {
@@ -64,7 +66,7 @@ func runCli() int {
 		}
 	}
 
-	s, err := OpenSender(port, baud, chunk, logf, progress, nil)
+	s, err := tosxfer.OpenSender(port, baud, chunk, logf, progress, nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open:", err)
 		return 1

@@ -1905,49 +1905,13 @@ func (b *Builder) buildUser() ([]string, error) {
 		filepath.Join(b.Root, "arch", b.Target.Arch),
 	}
 
-	// User programs are position independent: the kernel relocates them to
-	// the board's APP_BASE, so one binary runs on QEMU and on real hardware.
-	// -fPIC (not just -fPIE) is needed because the linker rejects GOT-free
-	// absolute references against local symbols in a shared-style link.
-	grain, _, _ := b.Target.WindowGeometry()
-	userPIEFlags := append([]string{"-fPIC", fmt.Sprintf("-DTOS_APP_GRAIN=%d", grain)},
-		b.userDefines()...)
-
-	// User code uses the target's ISA, as the kernel does.  A board whose
-	// protection map can cover one code run with several entries needs user
-	// code without the C extension (RISC-V allows an access only when a single
-	// PMP entry covers all of it, and RVC lets a 32-bit instruction start at
-	// page_end-2).  The board states the policy with `[user] rvc` - "no" for
-	// all programs, "auto" to fall back per program - and nothing here names a
-	// board or a chip.  checkCodePages() below is the invariant either way.
-	rvcMode := b.userRVCMode()
-	isaNoC := b.userISANoC()
-	if rvcMode != "" && isaNoC == nil {
-		return nil, fmt.Errorf("[user] rvc is set but %s has no C extension to remove",
-			b.Target.March)
-	}
-	autoRVC := rvcMode == "auto"
-	if rvcMode == "no" {
-		userPIEFlags = append(userPIEFlags, isaNoC...)
-	}
-	userCFlags := append([]string{}, userPIEFlags...)
-	// clang's -fstack-usage leaves a .su next to every object and
-	// checkUserStack() reads it after the link.  zig cc does not promise
-	// those files; the check skips an object that has none.
-	if !strings.Contains(strings.ToLower(filepath.Base(b.TC.CC[0])), "zig") {
-		userCFlags = append(userCFlags, "-fstack-usage")
-	}
-	// A VLA's frame is only known at run time, so the compiler cannot check
-	// it against the stack the program gets - and a VLA bigger than the stack
-	// crosses the guard hole in one `sub sp, sp, #N`.  Refuse the declaration
-	// in the C front end (toscc does the same).  A fixed buffer or
-	// TOS_HEAP + malloc keeps the frame visible.
-	userCFlags = append(userCFlags, "-Wvla", "-Werror=vla")
-	// The kernel opt is in ccFlags() for every C file, so a user-level
-	// override has to come after it.  A per-program user/<name>/opt file is
-	// appended even later and still wins (that is what msh/py rely on).
-	if uo := b.userOptFlag(); uo != "" {
-		userCFlags = append(userCFlags, uo)
+	// PIC/app grain, RVC policy, stack-usage, VLA error and optimization are
+	// shared with the single-program deploy build (userdeploy.go).  A
+	// per-program user/<name>/opt file is appended later by compileUserTree
+	// for directory programs and still wins (that is what msh/py rely on).
+	userCFlags, isaNoC, autoRVC, err := b.userCompileFlags("")
+	if err != nil {
+		return nil, err
 	}
 
 	// crt0 is per architecture, not per board: an esp32c3 user binary is
@@ -1962,23 +1926,10 @@ func (b *Builder) buildUser() ([]string, error) {
 	// section, so --gc-sections drops the unused ones and the image does not
 	// grow.  softfloat-min only changes which semantics softfloat32.c is
 	// compiled with (see TOS_SOFTFLOAT_MIN there).
-	common := []string{"crt0_" + b.Target.Arch + ".S", "lib.c", "syscall.c",
-		"heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c",
-		"softfloat32.c"}
-
-	// Kernel threads are an experimental kernel feature with a small
-	// user-space shim (thread.c).  featureDefines() supplies TOS_KTHREADS
-	// to both the kernel and every program, so the API exists exactly when
-	// the kernel can honour it.
-	if b.feature("kthreads") {
-		common = append(common, "thread.c")
-	}
-
-	// The numeric runtimes are size-sensitive and not on any hot kernel path;
-	// -Oz saves ~20% over the tree default (-O2) without changing semantics.
-	sizeOpt := map[string]bool{
-		"softfloat32.c": true, "floatprint.c": true, "fix16.c": true,
-	}
+	// The common runtime list and the -Oz numeric-source set are shared with
+	// BuildUserProgram (userdeploy.go).
+	common := b.userRuntimeSources()
+	sizeOpt := userSizeOpt
 	entries, err := os.ReadDir(udir)
 	if err != nil {
 		return nil, err

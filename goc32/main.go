@@ -28,10 +28,10 @@ import (
 	"goc/frontend"
 	"goc32/internal/as"
 	"goc32/internal/ld"
-	"goc32/internal/lz4tos"
 	"goc32/internal/obj"
 	"gocl"
 	"native32"
+	"tosfmt"
 )
 
 //go:embed tinyos/goc/usys.h tinyos/goc/syscall_rv32.S tinyos/goc/syscall_arm.S
@@ -189,12 +189,13 @@ func run(o options) error {
 	}
 	native32.ResetFrames()
 	heapUsed = false
+	heapNoteSeen = false
 	if o.packOnly {
 		if len(o.inputs) != 1 {
 			return fmt.Errorf("-pack takes exactly one ELF")
 		}
 		out := outputPath(o.out, o.inputs[0], ".tos")
-		res, err := lz4tos.Pack(o.inputs[0], out)
+		res, err := tosfmt.Pack(o.inputs[0], out)
 		if err != nil {
 			return err
 		}
@@ -253,7 +254,7 @@ func run(o options) error {
 					out = filepath.Join(o.out, filepath.Base(out))
 				}
 			}
-			text, err := compileOne(src, t, incs, defs, o, 0)
+			text, err := compileOne(src, t, incs, defs, o, 0, false)
 			if err != nil {
 				return err
 			}
@@ -282,8 +283,8 @@ func run(o options) error {
 	incs = append([]string{shim}, incs...)
 
 	var objs []*obj.Object
-	build := func(src string, inline int) error {
-		text, err := compileOne(src, t, incs, defs, o, inline)
+	build := func(src string, inline int, scanHeap bool) error {
+		text, err := compileOne(src, t, incs, defs, o, inline, scanHeap)
 		if err != nil {
 			return err
 		}
@@ -307,7 +308,7 @@ func run(o options) error {
 		filepath.Join(tos, "user", "syscall.c"),
 		filepath.Join(tos, "user", "heap.c"),
 	} {
-		if err := build(src, 0); err != nil {
+		if err := build(src, 0, false); err != nil {
 			return err
 		}
 	}
@@ -316,7 +317,7 @@ func run(o options) error {
 	// (user/pt.h), so they need no object.  The linker's reachability pass
 	// drops thread.c when the program does not call into it.
 	if hasDefine(defs, "TOS_KTHREADS") {
-		if err := build(filepath.Join(tos, "user", "thread.c"), 0); err != nil {
+		if err := build(filepath.Join(tos, "user", "thread.c"), 0, false); err != nil {
 			return err
 		}
 	}
@@ -326,7 +327,7 @@ func run(o options) error {
 	// static function from another translation unit.
 	programInline := inlineLimit(t)
 	for _, src := range inputs {
-		if err := build(src, programInline); err != nil {
+		if err := build(src, programInline, true); err != nil {
 			return err
 		}
 	}
@@ -338,7 +339,23 @@ func run(o options) error {
 		return err
 	}
 	if t.Arch == "arm" {
-		if err := build(filepath.Join(tos, "user", "aeabi.c"), 0); err != nil {
+		if err := build(filepath.Join(tos, "user", "aeabi.c"), 0, false); err != nil {
+			return err
+		}
+	}
+
+	// A user program that calls a heap API but declares no TOS_HEAP note gets
+	// the same default ask the clang build reserves.  The request has to be an
+	// ELF note: exec() reads asked_heap from .note.tos and rejects an envelope
+	// whose header carries a different value, so it cannot be patched into the
+	// LZ4TOS header after linking.  A user-supplied note (including TOS_HEAP(0))
+	// is detected above and wins.
+	if heapUsed && !heapNoteSeen {
+		notePath := filepath.Join(tmp, "tos_default_heap.S")
+		if err := os.WriteFile(notePath, []byte(defaultHeapNoteAsm(defaultHeapAsk)), 0o644); err != nil {
+			return err
+		}
+		if err := buildAsm(notePath, arch, o, defs, &objs); err != nil {
 			return err
 		}
 	}
@@ -351,7 +368,7 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	hint, err := lz4tos.WindowHint(image)
+	hint, err := tosfmt.WindowHint(image)
 	if err != nil {
 		return err
 	}
@@ -364,11 +381,7 @@ func run(o options) error {
 		return err
 	}
 	out := outputPath(o.out, inputs[0], ".tos")
-	heap := uint32(0)
-	if heapUsed {
-		heap = defaultHeapAsk
-	}
-	res, err := lz4tos.PackHeap(elf, out, heap)
+	res, err := tosfmt.Pack(elf, out)
 	if err != nil {
 		return err
 	}
@@ -607,7 +620,7 @@ func buildConfigDefines(tos, target string, o options) []string {
 // assembly text. File-scope __asm__ blocks (user/aeabi.c's divmod helpers) are
 // lifted out of the token stream and appended verbatim: they are already
 // assembly and the assembler will consume them in the same object.
-func compileOne(src string, t target, incs, defs []string, o options, inlineLimit int) (string, error) {
+func compileOne(src string, t target, incs, defs []string, o options, inlineLimit int, scanHeap bool) (string, error) {
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		return "", err
@@ -659,7 +672,9 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	if inlineLimit > 0 {
 		native32.InlineSmall(m, inlineLimit)
 	}
-	noteHeapUse(m)
+	if scanHeap {
+		scanProgramHeap(m)
+	}
 	asmText, err := emitModule(m, t)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", src, err)
@@ -730,11 +745,24 @@ var heapAPI = map[string]bool{
 	"thread_create": true,
 }
 
-// heapUsed is set by compileOne when an input module calls a heap API;
-// run() resets it before compiling.
-var heapUsed bool
+// heapUsed and heapNoteSeen describe the program's own translation units.
+// The runtime C sources are built with scanHeap=false: heap.c's malloc
+// implementation calls sbrk, but that is how the allocator works, not evidence
+// that the program itself needs a heap window.  run() resets both per build.
+var (
+	heapUsed     bool
+	heapNoteSeen bool
+)
 
-func noteHeapUse(m *native32.Module) {
+func scanProgramHeap(m *native32.Module) {
+	for _, g := range m.Globals {
+		// TOS_HEAP() emits the tos_heap_note global into .note.tos; the native
+		// back ends prefix IR globals with G_.  Its presence wins, including an
+		// explicit TOS_HEAP(0).
+		if strings.Contains(g.Name, "tos_heap_note") {
+			heapNoteSeen = true
+		}
+	}
 	for _, f := range m.Funcs {
 		for _, b := range f.Blocks {
 			for _, in := range b.Insts {
@@ -744,6 +772,21 @@ func noteHeapUse(m *native32.Module) {
 			}
 		}
 	}
+}
+
+// defaultHeapNoteAsm is the .note.tos payload for TOS_HEAP(bytes), matching the
+// C macro in user/lib.h: namesz=7 (the name includes its NUL), descsz=4,
+// ntype=2 (heap), the "TinyOS" name padded to four bytes, then the u32 value.
+func defaultHeapNoteAsm(bytes int) string {
+	return fmt.Sprintf(
+		"\t.section .note.tos,\"a\",%%note\n"+
+			"\t.balign 4\n"+
+			"\t.word 7\n"+
+			"\t.word 4\n"+
+			"\t.word 2\n"+
+			"\t.byte 84,105,110,121,79,83,0\n"+
+			"\t.balign 4\n"+
+			"\t.word %d\n", bytes)
 }
 
 func emitModule(m *native32.Module, t target) (string, error) {
