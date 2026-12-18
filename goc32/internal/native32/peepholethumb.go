@@ -37,6 +37,7 @@ func armPeephole(src string, wide bool) string {
 		// Rotate while-shaped loops so the body falls through and only the
 		// back edge branches, then move cold branch arms out of line.
 		peep = armRotateLoops(peep, wide)
+		peep = armUnrollLoops(peep, wide)
 		peep = armDeferColdArms(peep, wide)
 		peep = armJumpPeephole(peep)
 	}
