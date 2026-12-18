@@ -961,6 +961,9 @@ func (e *rv32) emitBin(in *Inst) error {
 	if r, ok := e.alloc[in.Dst]; ok {
 		out = r
 	}
+	if handled, err := e.emitConstDiv(in, out); handled {
+		return err
+	}
 	r0, err := e.loadValTo(in.Ops[0], "q0")
 	if err != nil {
 		return err

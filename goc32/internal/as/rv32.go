@@ -92,7 +92,8 @@ var rvRType = map[string][2]uint32{
 	"add": {0, 0}, "sub": {0x20, 0}, "sll": {0, 1}, "slt": {0, 2},
 	"sltu": {0, 3}, "xor": {0, 4}, "srl": {0, 5}, "sra": {0x20, 5},
 	"or": {0, 6}, "and": {0, 7},
-	"mul": {1, 0}, "div": {1, 4}, "divu": {1, 5}, "rem": {1, 6}, "remu": {1, 7},
+	"mul": {1, 0}, "mulh": {1, 1}, "mulhsu": {1, 2}, "mulhu": {1, 3},
+	"div": {1, 4}, "divu": {1, 5}, "rem": {1, 6}, "remu": {1, 7},
 }
 
 var rvIType = map[string]uint32{

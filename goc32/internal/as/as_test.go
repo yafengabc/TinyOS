@@ -48,6 +48,9 @@ func TestRV32Encodings(t *testing.T) {
 		{"sw ra, 12(sp)", "23261100"},
 		{"ret", "67800000"},
 		{"mul a0, a1, a2", "3385c502"},
+		{"mulh a0, a1, a2", "3395c502"},
+		{"mulhsu a0, a1, a2", "33a5c502"},
+		{"mulhu a0, a1, a2", "33b5c502"},
 		{"seqz a0, a1", "13b51500"},
 		{"ecall", "73000000"},
 		// li falls back to lui+addi when the immediate does not fit in 12 bits.
