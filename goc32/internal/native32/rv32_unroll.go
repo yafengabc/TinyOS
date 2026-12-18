@@ -314,11 +314,18 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 			"\tbnez q0, "+tail,
 		)
 	} else if cond.boundImm != "" {
-		rep = append(rep,
-			fmt.Sprintf("\taddi q0, %s, %d", cond.idxReg, factor-1),
-			fmt.Sprintf("\tslti q0, q0, %s", cond.boundImm),
-			"\tbeqz q0, "+tail,
-		)
+		if lim, ok := rv32UnrollImmGuard(cond.boundImm, factor); ok {
+			rep = append(rep,
+				fmt.Sprintf("\tslti q0, %s, %d", cond.idxReg, lim),
+				"\tbeqz q0, "+tail,
+			)
+		} else {
+			rep = append(rep,
+				fmt.Sprintf("\taddi q0, %s, %d", cond.idxReg, factor-1),
+				fmt.Sprintf("\tslti q0, q0, %s", cond.boundImm),
+				"\tbeqz q0, "+tail,
+			)
+		}
 	} else {
 		rep = append(rep,
 			fmt.Sprintf("\tsub q0, %s, %s", cond.boundReg, cond.idxReg),
@@ -423,6 +430,20 @@ func rv32UnrollPtrFoldBody(body []string, cond rv32UnrollCond) *rv32UnrollPtrFol
 	}
 	_ = cond
 	return pf
+}
+
+// rv32UnrollImmGuard folds `idx + (factor-1) < bound` into
+// `idx < bound-(factor-1)` when both fit signed 12-bit immediates.
+func rv32UnrollImmGuard(bound string, factor int) (int64, bool) {
+	b, err := strconv.ParseInt(bound, 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	lim := b - int64(factor-1)
+	if lim < -2048 || lim > 2047 {
+		return 0, false
+	}
+	return lim, true
 }
 
 func splitArgs2(s string) []string {

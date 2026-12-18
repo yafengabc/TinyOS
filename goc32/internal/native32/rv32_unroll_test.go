@@ -58,8 +58,8 @@ func TestRV32UnrollSetupHeader(t *testing.T) {
 		!strings.Contains(out, "\taddi t0, t0, 64\n") {
 		t.Fatalf("pointer offsets not folded for the group:\n%s", out)
 	}
-	if !strings.Contains(out, "\taddi q0, s0, 15\n\tslti q0, q0, 256\n\tbeqz q0, .L11_ut\n") {
-		t.Fatalf("missing immediate-bound group guard:\n%s", out)
+	if !strings.Contains(out, "\tslti q0, s0, 241\n\tbeqz q0, .L11_ut\n") {
+		t.Fatalf("missing folded immediate-bound group guard:\n%s", out)
 	}
 	if !strings.Contains(out, ".L11_ub:\n\tsw a0, 0(t0)\n") ||
 		!strings.Contains(out, "\tbnez q0, .L11_ub\n") {
