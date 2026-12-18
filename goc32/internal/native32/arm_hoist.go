@@ -120,6 +120,80 @@ func armLoopHotSyms(f *Func) map[string]int {
 	return counts
 }
 
+// armLoopHotMagic counts the magic multipliers that constant signed division
+// in cyclic blocks will materialise.  They are loop-invariant like any other
+// large constant, but exist only after the division lowering, so the ordinary
+// IR constant scan cannot see them.
+func armLoopHotMagic(f *Func) map[uint64]int {
+	counts := map[uint64]int{}
+	for _, b := range armCyclicBlocks(f) {
+		for _, in := range b.Insts {
+			if in.Op != "sdiv" && in.Op != "srem" || len(in.Ops) != 2 {
+				continue
+			}
+			c, ok := armConst(in.Ops[1])
+			if !ok || c > 0x7fffffff {
+				continue
+			}
+			m, _, ok := armSignedDivMagic(uint32(c))
+			if !ok || uint64(m) <= hoistMinConst || uint64(m) > hoistMaxConst {
+				continue
+			}
+			counts[uint64(m)]++
+		}
+	}
+	return counts
+}
+
+type hoistCand struct {
+	sym   string
+	val   uint64
+	count int
+}
+
+// armHoistCands collects every value worth a residence register, hottest
+// first.  Ties prefer constants over symbol addresses so that a symbol and a
+// constant seen equally often do not depend on map iteration order.
+func armHoistCands(f *Func, extra map[uint64]int) []hoistCand {
+	var cands []hoistCand
+	for v, c := range armLoopHotConsts(f) {
+		cands = append(cands, hoistCand{val: v, count: c})
+	}
+	addConst := func(v uint64, c int) {
+		for i := range cands {
+			if cands[i].sym == "" && cands[i].val == v {
+				if c > cands[i].count {
+					cands[i].count = c
+				}
+				return
+			}
+		}
+		cands = append(cands, hoistCand{val: v, count: c})
+	}
+	for v, c := range armLoopHotMagic(f) {
+		addConst(v, c)
+	}
+	for v, c := range extra {
+		addConst(v, c)
+	}
+	for s, c := range armLoopHotSyms(f) {
+		cands = append(cands, hoistCand{sym: s, count: c})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].count != cands[j].count {
+			return cands[i].count > cands[j].count
+		}
+		if (cands[i].sym == "") != (cands[j].sym == "") {
+			return cands[i].sym == ""
+		}
+		if cands[i].sym != "" {
+			return cands[i].sym < cands[j].sym
+		}
+		return cands[i].val < cands[j].val
+	})
+	return cands
+}
+
 // selectHoist picks up to one distinct hot constant per free reserved high
 // register.  used is the set of registers the function already saves
 // (planRegVars' sRegs); r10/r11 are only usable on Thumb-2 and must not collide.
@@ -143,41 +217,137 @@ func selectHoistWith(f *Func, wide bool, used map[string]bool, allowR4 bool) []h
 	if allowR4 && !used["r4"] {
 		regs = append(regs, "r4")
 	}
-	if len(regs) == 0 {
-		return nil
-	}
-
-	type cand struct {
-		sym   string
-		val   uint64
-		count int
-	}
-	var cands []cand
-	for v, c := range armLoopHotConsts(f) {
-		cands = append(cands, cand{val: v, count: c})
-	}
-	for s, c := range armLoopHotSyms(f) {
-		cands = append(cands, cand{sym: s, count: c})
-	}
-	if len(cands) == 0 {
-		return nil
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].count != cands[j].count {
-			return cands[i].count > cands[j].count
-		}
-		if (cands[i].sym == "") != (cands[j].sym == "") {
-			return cands[i].sym == ""
-		}
-		if cands[i].sym != "" {
-			return cands[i].sym < cands[j].sym
-		}
-		return cands[i].val < cands[j].val
-	})
-
-	out := make([]hoistSel, 0, len(regs))
-	for i := 0; i < len(cands) && i < len(regs); i++ {
-		out = append(out, hoistSel{reg: regs[i], val: cands[i].val, sym: cands[i].sym})
-	}
+	out, _ := hoistInto(f, regs, nil, nil)
 	return out
+}
+
+// hoistInto assigns the hottest candidates to regs.  evictable lists the
+// register variables (reg -> variable name) whose variable is never referenced
+// from a cyclic block; those registers are used only after the genuinely free
+// ones, and the returned evicted set tells the caller to demote the variables
+// back to stack slots.
+func hoistInto(f *Func, regs []string, evictable []hoistSel, extra map[uint64]int) ([]hoistSel, []string) {
+	cands := armHoistCands(f, extra)
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	type slot struct {
+		reg      string
+		evictVar string
+	}
+	var slots []slot
+	for _, r := range regs {
+		slots = append(slots, slot{reg: r})
+	}
+	for _, e := range evictable {
+		slots = append(slots, slot{reg: e.reg, evictVar: e.sym})
+	}
+	if len(slots) == 0 {
+		return nil, nil
+	}
+	n := len(cands)
+	if n > len(slots) {
+		n = len(slots)
+	}
+	out := make([]hoistSel, 0, n)
+	var evicted []string
+	for i := 0; i < n; i++ {
+		// Cold candidates (count 0) may only use genuinely free registers:
+		// demoting a loop-only-outside variable just to hold a small divisor
+		// hurts other loops in the same function.
+		if cands[i].count <= 0 && slots[i].evictVar != "" {
+			break
+		}
+		out = append(out, hoistSel{reg: slots[i].reg, val: cands[i].val, sym: cands[i].sym})
+		if slots[i].evictVar != "" {
+			evicted = append(evicted, slots[i].evictVar)
+		}
+	}
+	return out, evicted
+}
+
+// armVarUseCounts tallies VLocal references per alloca in cyclic blocks and in
+// the whole function.
+func armVarUseCounts(f *Func) (map[string]int, map[string]int) {
+	cyc := map[string]int{}
+	total := map[string]int{}
+	isCyc := map[*Block]bool{}
+	for _, b := range armCyclicBlocks(f) {
+		isCyc[b] = true
+	}
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			note := func(name string) {
+				total[name]++
+				if isCyc[b] {
+					cyc[name]++
+				}
+			}
+			for _, op := range in.Ops {
+				if op.Kind == VLocal {
+					note(op.Name)
+				}
+			}
+			for _, c := range in.Cases {
+				if c.Val.Kind == VLocal {
+					note(c.Val.Name)
+				}
+			}
+		}
+	}
+	return cyc, total
+}
+
+// selectHoistAlloc is the allocation-aware entry used by emitFunc.  Besides
+// the free high registers (and r4 on small frames) it may reclaim registers
+// held by regVars that are only used outside loops: a measurement timestamp
+// living in r7 costs one loop-invariant constant its residence slot, while
+// spilling the timestamp costs only a handful of loads in straight-line code.
+// It returns the chosen residences and the names of demoted regVars.
+func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []string, used map[string]bool, allowR4 bool, extra map[uint64]int) ([]hoistSel, []string) {
+	if !wide {
+		return nil, nil
+	}
+	var free []string
+	seen := map[string]bool{}
+	addFree := func(r string) {
+		if !used[r] && !seen[r] {
+			seen[r] = true
+			free = append(free, r)
+		}
+	}
+	for _, r := range []string{"r10", "r11"} {
+		addFree(r)
+	}
+	if allowR4 {
+		addFree("r4")
+	}
+	// Registers that planRegVars did not need are callee-saved and free too.
+	for _, r := range regOrder {
+		addFree(r)
+	}
+	cyc, total := armVarUseCounts(f)
+	type ev struct {
+		reg  string
+		name string
+		n    int
+	}
+	var evs []ev
+	for name, reg := range regVar {
+		if cyc[name] == 0 {
+			evs = append(evs, ev{reg, name, total[name]})
+		}
+	}
+	sort.Slice(evs, func(i, j int) bool {
+		if evs[i].n != evs[j].n {
+			return evs[i].n < evs[j].n
+		}
+		return evs[i].name < evs[j].name
+	})
+	var evict []hoistSel
+	for _, e := range evs {
+		evict = append(evict, hoistSel{reg: e.reg, sym: e.name})
+	}
+	sel, evicted := hoistInto(f, free, evict, extra)
+	return sel, evicted
 }

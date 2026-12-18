@@ -41,6 +41,9 @@ type arm struct {
 	instIdx  int
 	paramTgt map[string]string
 	skipInst map[*Inst]bool
+	nonneg   map[string]map[string]bool
+	modAdd   map[*Inst]*Inst
+	modSkip  map[*Inst]bool
 	phiTmp   map[string]int
 	saveOff  int
 	epilogue string
@@ -49,6 +52,9 @@ type arm struct {
 	seq      int
 	v6m      bool
 	wide     bool
+	needR4   bool
+	body     int
+	pushRegs []string
 	brCond   map[string]armBranch
 	skipCmp  map[*Inst]bool
 }
@@ -273,6 +279,12 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.saveOff = 0
 	e.outBytes = 0
 	e.frame = 0
+	e.body = 0
+	e.needR4 = false
+	e.pushRegs = nil
+	e.modAdd = map[*Inst]*Inst{}
+	e.modSkip = map[*Inst]bool{}
+	e.nonneg = map[string]map[string]bool{}
 	e.brCond, e.skipCmp = planBranchConds(f)
 
 	maxStack := 0
@@ -293,6 +305,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// prologue can store it before it is used.
 	r4Off := cur
 	e.direct = findDirectAllocas(f)
+	modPlan := armPlanModAdd(f, e.direct)
+	e.nonneg = modPlan.nonneg
+	e.modAdd = modPlan.fused
 	regs := []string{"r5", "r6", "r7"}
 	if e.wide {
 		// Thumb-2 encodes r8-r11 as ALU operands and in the 32-bit
@@ -311,7 +326,26 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// upper bound on the final frame.
 	first := layoutSlots(f, e.outBytes, 4, nil, true)
 	allowR4 := e.wide && first.end <= 3900
-	e.hoist = selectHoistWith(f, e.wide, usedHigh, allowR4)
+	var evictedVars []string
+	e.hoist, evictedVars = selectHoistAlloc(f, e.wide, e.regVar, regs, usedHigh, allowR4, modPlan.extra)
+	if len(evictedVars) > 0 {
+		evSet := map[string]bool{}
+		for _, v := range evictedVars {
+			evSet[v] = true
+			delete(e.regVar, v)
+		}
+		stillUsed := map[string]bool{}
+		for _, r := range e.regVar {
+			stillUsed[r] = true
+		}
+		var kept []string
+		for _, r := range e.sRegs {
+			if stillUsed[r] {
+				kept = append(kept, r)
+			}
+		}
+		e.sRegs = kept
+	}
 	e.hoistVal = map[uint64]string{}
 	e.hoistSym = map[string]string{}
 	for _, h := range e.hoist {
@@ -347,35 +381,94 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.gepFuse = e.findFusedGEPs(f)
 	cur = L.end
 	e.sRegOff = map[string]int{}
-	for _, r := range e.sRegs {
-		cur = align(cur, 4)
-		e.sRegOff[r] = cur
-		cur += 4
-	}
-	for _, h := range e.hoist {
-		if h.reg == "r4" {
-			// r4 is already saved/restored at r4Off in the prologue/epilogue.
-			continue
+
+	// Thumb-2 PUSH/POP can save low callee-saved registers and LR in one
+	// 16-bit instruction.  For small functions whose saved registers all fit
+	// r4-r7, keep the locals in a frame below the pushed block and return with
+	// a single POP {..., pc}.  fib is the motivating case: two instructions
+	// for the whole prologue/epilogue instead of eight.
+	var pushList []string
+	lrOff := 0
+	pushOK := e.wide && !f.Variadic && L.end <= 4096
+	if pushOK {
+		seen := map[string]bool{}
+		for _, r := range e.sRegs {
+			if r < "r4" || r > "r7" {
+				pushOK = false
+				break
+			}
+			seen[r] = true
 		}
+		for _, h := range e.hoist {
+			if h.reg < "r4" || h.reg > "r7" {
+				pushOK = false
+				break
+			}
+			seen[h.reg] = true
+		}
+		if pushOK {
+			for _, r := range []string{"r4", "r5", "r6", "r7"} {
+				if seen[r] {
+					pushList = append(pushList, r)
+				}
+			}
+			pushList = append(pushList, "lr")
+		}
+	}
+	if pushOK {
+		body := align(L.end, 4)
+		pushBytes := 4 * len(pushList)
+		if (body+pushBytes)%8 != 0 {
+			body += 4
+		}
+		e.body = body
+		e.frame = body + pushBytes
+		e.pushRegs = pushList
+		e.needR4 = false
+		noteFrame(f.Name, e.frame)
+	} else {
+		for _, r := range e.sRegs {
+			cur = align(cur, 4)
+			e.sRegOff[r] = cur
+			cur += 4
+		}
+		for _, h := range e.hoist {
+			if h.reg == "r4" {
+				// r4 is already saved/restored at r4Off in the prologue/epilogue.
+				continue
+			}
+			cur = align(cur, 4)
+			e.sRegOff[h.reg] = cur
+			cur += 4
+		}
+		// lr save slot below the vararg area; the area must end at sp+frame so
+		// the caller's stack arguments continue it.
 		cur = align(cur, 4)
-		e.sRegOff[h.reg] = cur
+		lrOff = cur
 		cur += 4
+		if f.Variadic {
+			cur = align(cur, 8)
+			e.saveOff = cur
+			cur += 4 * 4
+		}
+		e.frame = align(cur, 8)
+		if e.frame < 8 {
+			e.frame = 8
+		}
+		e.body = e.frame
+		noteFrame(f.Name, e.frame)
+
+		// r4 is only touched when a slot offset leaves the Thumb-2 SP-relative
+		// range, on ARMv6-M (which uses it to load high registers), or when it
+		// holds a hoisted value.  A small leaf/recursive function such as fib
+		// otherwise paid two memory accesses per call for nothing.
+		e.needR4 = !e.wide || e.frame > 4095
+		for _, h := range e.hoist {
+			if h.reg == "r4" {
+				e.needR4 = true
+			}
+		}
 	}
-	// lr save slot below the vararg area; the area must end at sp+frame so
-	// the caller's stack arguments continue it.
-	cur = align(cur, 4)
-	lrOff := cur
-	cur += 4
-	if f.Variadic {
-		cur = align(cur, 8)
-		e.saveOff = cur
-		cur += 4 * 4
-	}
-	e.frame = align(cur, 8)
-	if e.frame < 8 {
-		e.frame = 8
-	}
-	noteFrame(f.Name, e.frame)
 
 	e.b.WriteString("\t.section .text." + sanitize(f.Name) + ",\"ax\",%progbits\n")
 	if !f.Private && !strings.HasPrefix(f.Name, ".") {
@@ -384,14 +477,21 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.b.WriteString("\t.type " + f.Name + ",%function\n")
 	e.b.WriteString("\t.thumb_func\n")
 	e.label(sanitize(f.Name))
-	e.adjustSP(-e.frame)
-	e.line("str r4, [sp, #%d]", r4Off)
-	for _, r := range e.sRegs {
-		e.storeSlotReg(e.sRegOff[r], r)
-	}
-	for _, h := range e.hoist {
-		if h.reg != "r4" {
-			e.storeSlotReg(e.sRegOff[h.reg], h.reg)
+	if len(e.pushRegs) > 0 {
+		e.line("push {%s}", strings.Join(e.pushRegs, ", "))
+		e.adjustSP(-e.body)
+	} else {
+		e.adjustSP(-e.body)
+		if e.needR4 {
+			e.line("str r4, [sp, #%d]", r4Off)
+		}
+		for _, r := range e.sRegs {
+			e.storeSlotReg(e.sRegOff[r], r)
+		}
+		for _, h := range e.hoist {
+			if h.reg != "r4" {
+				e.storeSlotReg(e.sRegOff[h.reg], h.reg)
+			}
 		}
 	}
 	if f.Variadic {
@@ -437,8 +537,10 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// fourth AAPCS argument, so using it earlier silently replaced that
 	// parameter with the return address (this broke every 4-argument call,
 	// including tos_sys3's syscall number/arg bundle).
-	e.line("mov r3, lr")
-	e.storeSlotReg(lrOff, "r3")
+	if len(e.pushRegs) == 0 {
+		e.line("mov r3, lr")
+		e.storeSlotReg(lrOff, "r3")
+	}
 	// Build hoisted loop constants once.  Their old register values were
 	// spilled above; the epilogue restores them, so calls and back edges keep
 	// the residence valid for the whole function.
@@ -468,18 +570,33 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		}
 	}
 	e.label(e.epilogue)
-	e.loadSlot(lrOff, "r3")
-	for _, r := range e.sRegs {
-		e.loadSlot(e.sRegOff[r], r)
-	}
-	for _, h := range e.hoist {
-		if h.reg != "r4" {
-			e.loadSlot(e.sRegOff[h.reg], h.reg)
+	if len(e.pushRegs) > 0 {
+		e.adjustSP(e.body)
+		pop := make([]string, 0, len(e.pushRegs))
+		for _, r := range e.pushRegs {
+			if r == "lr" {
+				pop = append(pop, "pc")
+			} else {
+				pop = append(pop, r)
+			}
 		}
+		e.line("pop {%s}", strings.Join(pop, ", "))
+	} else {
+		e.loadSlot(lrOff, "r3")
+		for _, r := range e.sRegs {
+			e.loadSlot(e.sRegOff[r], r)
+		}
+		for _, h := range e.hoist {
+			if h.reg != "r4" {
+				e.loadSlot(e.sRegOff[h.reg], h.reg)
+			}
+		}
+		if e.needR4 {
+			e.line("ldr r4, [sp, #%d]", r4Off)
+		}
+		e.adjustSP(e.body)
+		e.line("bx r3")
 	}
-	e.line("ldr r4, [sp, #%d]", r4Off)
-	e.adjustSP(e.frame)
-	e.line("bx r3")
 	e.b.WriteString(fmt.Sprintf("\t.size %s, .-%s\n\n", f.Name, f.Name))
 	return nil
 }
@@ -956,7 +1073,7 @@ func (e *arm) loadPair(v Value, lo, hi string) error {
 func (e *arm) emitInst(in *Inst) error {
 	// A comparison (and the xor that negates it) consumed directly by a
 	// branch is emitted at the branch; do not materialise a boolean slot.
-	if e.skipCmp[in] {
+	if e.skipCmp[in] || e.modSkip[in] {
 		return nil
 	}
 	switch in.Op {

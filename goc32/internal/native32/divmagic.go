@@ -59,6 +59,38 @@ func armSignedDivMagic(d uint32) (uint32, uint, bool) {
 	return q2 + 1, p - 32, true
 }
 
+// armUnsignedDivMagic returns a magic multiplier and shift for positive d
+// (1 < d < 2^31, not a power of two) such that for every non-negative int32
+// x (0 <= x <= 2^31-1):
+//
+//	q = (uint64(x) * uint64(m)) >> (32 + s)
+//
+// is exactly floor(x/d).  This is the simple "round-up" magic used by rcc's
+// Thumb-2 backend; restricting x to the signed non-negative range gives enough
+// slack that the +1 rounding error in m never pushes a quotient over an
+// integer boundary.
+func armUnsignedDivMagic(d uint32) (uint32, uint, bool) {
+	if d < 2 || d > 0x7fffffff || d&(d-1) == 0 {
+		return 0, 0, false
+	}
+	s := uint(0)
+	for uint64(1)<<(s+1) <= uint64(d) {
+		s++
+	}
+	n := uint64(1) << (32 + s)
+	q := (n + uint64(d) - 1) / uint64(d)
+	if q > 0xffffffff {
+		return 0, 0, false
+	}
+	return uint32(q), s, true
+}
+
+// armUnsignedDivMagicQuotient is the reference model for the unsigned magic
+// sequence, used by tests.
+func armUnsignedDivMagicQuotient(x uint32, m uint32, s uint) uint32 {
+	return uint32((uint64(x) * uint64(m)) >> (32 + s))
+}
+
 // armSignedDivMagicQuotient is a reference model of the emitted sequence,
 // used by tests to validate the magic numbers.
 func armSignedDivMagicQuotient(x int32, m uint32, s uint) int32 {
@@ -88,6 +120,135 @@ func armSignedDivRegOps(d uint32) (op string, a int, ok bool) {
 // emitSignedConstDiv emits a constant-divisor signed division or remainder
 // with a magic multiply.  It returns handled=false when the divisor is not
 // eligible and the caller should keep the SDIV path.
+// armNonnegValue reports whether v is a load from a direct alloca that the
+// current block's induction analysis proved non-negative.
+func (e *arm) armNonnegValue(v Value) bool {
+	if v.Kind != VLocal {
+		return false
+	}
+	d := e.defInst[v.Name]
+	if d == nil || d.Op != "load" || len(d.Ops) != 1 {
+		return false
+	}
+	p := d.Ops[0]
+	if p.Kind != VLocal || !e.direct[p.Name] {
+		return false
+	}
+	safe := e.nonneg[e.cur]
+	return safe != nil && safe[p.Name]
+}
+
+// emitUnsignedConstDiv emits a constant-divisor sdiv/srem for a non-negative
+// dividend using the unsigned magic multiply (no sign correction).
+func (e *arm) emitUnsignedConstDiv(in *Inst, d, m uint32, shift uint) error {
+	x, err := e.loadValTo(in.Ops[0], "r3")
+	if err != nil {
+		return err
+	}
+	if x == "r0" || x == "r1" || x == "r2" {
+		e.line("mov r3, %s", x)
+		x = "r3"
+	}
+	mReg := ""
+	if hr, ok := e.hoistVal[uint64(m)]; ok && hr != "r0" && hr != "r1" && hr != "r2" && hr != x {
+		mReg = hr
+	}
+	if in.Op == "sdiv" {
+		if mReg != "" {
+			e.line("umull r1, r0, %s, %s", mReg, x)
+		} else {
+			e.li("r1", uint64(m))
+			e.line("umull r2, r0, r1, %s", x)
+		}
+		if shift > 0 {
+			e.line("lsr r0, r0, #%d", shift)
+		}
+		return e.storeDst(in.Dst, "r0")
+	}
+	if mReg != "" {
+		e.line("umull r0, r2, %s, %s", mReg, x)
+	} else {
+		e.li("r1", uint64(m))
+		e.line("umull r0, r2, r1, %s", x)
+	}
+	if shift > 0 {
+		e.line("lsr r2, r2, #%d", shift)
+	}
+	if dr, ok := e.hoistVal[uint64(d)]; ok && dr != "r0" && dr != "r2" && dr != x {
+		e.line("mls r0, r2, %s, %s", dr, x)
+	} else if op, a, ok := armSignedDivRegOps(d); ok {
+		if op == "rsb" {
+			e.line("rsb r1, r2, r2, lsl #%d", a)
+		} else {
+			e.line("adds r1, r2, r2, lsl #%d", a)
+		}
+		e.line("subs r0, %s, r1", x)
+	} else {
+		e.li("r1", uint64(d))
+		e.line("mls r0, r2, r1, %s", x)
+	}
+	return e.storeDst(in.Dst, "r0")
+}
+
+// emitFusedUnsignedModAdd emits `other + (x % d)` directly as
+// `other + x - q*d` using the unsigned magic quotient.  Both the magic and the
+// divisor must already reside in registers (the hoist pass schedules them for
+// hot fused sites); otherwise it declines and the caller emits the remainder
+// and the add separately.
+func (e *arm) emitFusedUnsignedModAdd(in, add *Inst, d, m uint32, shift uint) (bool, error) {
+	hrM, ok := e.hoistVal[uint64(m)]
+	if !ok {
+		return false, nil
+	}
+	hrD, ok := e.hoistVal[uint64(d)]
+	if !ok || hrD == hrM {
+		return false, nil
+	}
+	var other Value
+	if add.Ops[0].Kind == VLocal && add.Ops[0].Name == in.Dst {
+		other = add.Ops[1]
+	} else {
+		other = add.Ops[0]
+	}
+	x, err := e.loadValTo(in.Ops[0], "r3")
+	if err != nil {
+		return true, err
+	}
+	if x == "r0" || x == "r1" || x == "r2" {
+		e.line("mov r3, %s", x)
+		x = "r3"
+	}
+	otherReg, err := e.loadValTo(other, "r1")
+	if err != nil {
+		return true, err
+	}
+	if hrM == x || hrM == otherReg || hrD == x || hrD == otherReg {
+		return false, nil
+	}
+	// Pick two distinct low scratch registers that do not hold x or other.
+	avail := make([]string, 0, 3)
+	for _, r := range []string{"r0", "r1", "r2"} {
+		if r != x && r != otherReg {
+			avail = append(avail, r)
+		}
+	}
+	if len(avail) < 2 && x != "r3" {
+		avail = append(avail, "r3")
+	}
+	if len(avail) < 2 {
+		return false, nil
+	}
+	lo, hi := avail[0], avail[1]
+	e.line("umull %s, %s, %s, %s", lo, hi, hrM, x)
+	if shift > 0 {
+		e.line("lsr %s, %s, #%d", hi, hi, shift)
+	}
+	e.line("add %s, %s, %s", lo, otherReg, x)
+	e.line("mls %s, %s, %s, %s", lo, hi, hrD, lo)
+	e.modSkip[add] = true
+	return true, e.storeDst(add.Dst, lo)
+}
+
 func (e *arm) emitSignedConstDiv(in *Inst, out string) (bool, error) {
 	if !e.wide || out != "r0" {
 		return false, nil
@@ -98,6 +259,18 @@ func (e *arm) emitSignedConstDiv(in *Inst, out string) (bool, error) {
 	c, ok := armConst(in.Ops[1])
 	if !ok || c > 0x7fffffff {
 		return false, nil
+	}
+	if e.armNonnegValue(in.Ops[0]) {
+		if m, shift, ok := armUnsignedDivMagic(uint32(c)); ok {
+			if in.Op == "srem" {
+				if add := e.modAdd[in]; add != nil {
+					if handled, err := e.emitFusedUnsignedModAdd(in, add, uint32(c), m, shift); handled {
+						return true, err
+					}
+				}
+			}
+			return true, e.emitUnsignedConstDiv(in, uint32(c), m, shift)
+		}
 	}
 	m, shift, ok := armSignedDivMagic(uint32(c))
 	if !ok {
@@ -111,12 +284,18 @@ func (e *arm) emitSignedConstDiv(in *Inst, out string) (bool, error) {
 		e.line("mov r3, %s", x)
 		x = "r3"
 	}
-	e.li("r1", uint64(m))
+	mReg := ""
+	if hr, ok := e.hoistVal[uint64(m)]; ok && hr != x {
+		mReg = hr
+	} else {
+		e.li("r1", uint64(m))
+		mReg = "r1"
+	}
 	if m&0x80000000 != 0 {
 		// t = mulhs(x, M) + x
-		e.line("smmla r0, r1, %s, %s", x, x)
+		e.line("smmla r0, %s, %s, %s", mReg, x, x)
 	} else {
-		e.line("smmul r0, r1, %s", x)
+		e.line("smmul r0, %s, %s", mReg, x)
 	}
 	if shift > 0 {
 		e.line("asrs r2, r0, #%d", shift)

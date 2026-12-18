@@ -26,6 +26,7 @@ var armInvert = map[string]string{
 func armPeephole(src string, wide bool) string {
 	thr := armThreadBlocks(armShrinkTrampolines(src, wide), wide)
 	slotted := armSlotForward(thr)
+	slotted = armFoldReload(slotted)
 	// A fold can expose a fresh copy for a later sweep: materializing a small
 	// constant into an immediate ALU consumes the original ALU line, so the
 	// following move is only adjacent once that rewrite lands.  Run the
@@ -71,6 +72,95 @@ var armCmpRe = regexp.MustCompile(`^cmp (r(?:[0-9]|1[0-2])), (#-?[0-9]+|r(?:[0-9
 var armStrOpRe = regexp.MustCompile(`^(str|strb|strh) (r(?:[0-9]|1[0-2])), (.+)$`)
 var armMemBaseRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) (r(?:[0-9]|1[0-2])), \[(r(?:[0-9]|1[0-2]))(, #-?[0-9]+)?\]$`)
 var armUnaryRe = regexp.MustCompile(`^(sxtb|sxth|uxtb|uxth|mvn|mvns) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
+
+// armFoldReload removes the extra spill/reload around the two-call pattern
+//
+//	str rX, [sp, #A]   ; second call result
+//	ldr rX, [sp, #B]   ; first call result clobbers the register
+//	ldr rY, [sp, #A]   ; reload second result
+//
+// by saving rX in rY before the clobber.  The following add can then consume
+// the second result directly, and pool DSE deletes the now-unread store.  It
+// also folds the copy+load+adds into a load of B and a commutative adds:
+//
+//	mov rT, rA; ldr rA, [sp, #B]; adds rD, rA, rT
+//	-> ldr rT, [sp, #B]; adds rD, rA, rT
+func armFoldReload(src string) string {
+	cur := src
+	for i := 0; i < 3; i++ {
+		nxt := armFoldReloadOnce(cur)
+		if nxt == cur {
+			break
+		}
+		cur = nxt
+	}
+	return cur
+}
+
+func armFoldReloadOnce(src string) string {
+	lines := strings.Split(src, "\n")
+	type lineInfo struct {
+		kind int // 1=word sp op, 2=mov, 3=adds, 0/other=not interesting
+		op   string
+		reg  string
+		reg2 string
+		off  int
+	}
+	info := make([]lineInfo, len(lines))
+	for i, line := range lines {
+		body := armStripComment(strings.TrimSpace(line))
+		if body == "" || !strings.HasPrefix(line, "\t") || strings.HasPrefix(body, ".") {
+			continue
+		}
+		if m := armWordSp.FindStringSubmatch(body); m != nil {
+			info[i] = lineInfo{kind: 1, op: m[1], reg: m[2], off: armPoolOffset(m[3])}
+			continue
+		}
+		if m := armMovRe.FindStringSubmatch(body); m != nil && m[1] != m[2] {
+			info[i] = lineInfo{kind: 2, op: "mov", reg: m[1], reg2: m[2]}
+			continue
+		}
+		if m := armAlu3Re.FindStringSubmatch(body); m != nil && m[1] == "adds" && m[5] == "" {
+			info[i] = lineInfo{kind: 3, op: "adds", reg: m[2], reg2: m[3] + "," + m[4]}
+		}
+	}
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); {
+		// Pattern 1: str rX,[A]; ldr rX,[B]; ldr rY,[A]
+		if i+2 < len(lines) {
+			a, b, c := info[i], info[i+1], info[i+2]
+			if a.kind == 1 && b.kind == 1 && c.kind == 1 &&
+				a.op == "str" && b.op == "ldr" && c.op == "ldr" &&
+				a.reg == b.reg && c.reg != a.reg && a.off != b.off && a.off == c.off {
+				out = append(out, lines[i])
+				out = append(out, "\tmov "+c.reg+", "+a.reg)
+				out = append(out, lines[i+1])
+				i += 3
+				continue
+			}
+		}
+		// Pattern 2: mov rT,rA; ldr rA,[B]; adds rD, rA, rT (either order)
+		if i+2 < len(lines) {
+			a, b, c := info[i], info[i+1], info[i+2]
+			if a.kind == 2 && b.kind == 1 && b.op == "ldr" && c.kind == 3 &&
+				a.reg2 == b.reg {
+				regT, regA := a.reg, a.reg2
+				parts := strings.Split(c.reg2, ",")
+				if len(parts) == 2 &&
+					((parts[0] == regA && parts[1] == regT) || (parts[0] == regT && parts[1] == regA)) {
+					out = append(out, "\tldr "+regT+", [sp, #"+strconv.Itoa(b.off)+"]")
+					out = append(out, "\tadds "+c.reg+", "+regA+", "+regT)
+					i += 3
+					continue
+				}
+			}
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	return strings.Join(out, "\n")
+}
+
 var armAddR4 = regexp.MustCompile(`^add r4, sp, #(-?[0-9]+)$`)
 var armR4Word = regexp.MustCompile(`^(str|ldr) (r(?:[0-9]|1[0-2])), \[r4\]$`)
 var armR4Sized = regexp.MustCompile(`^(strb|ldrb|ldrsb|strh|ldrh|ldrsh) (r(?:[0-9]|1[0-2])), \[r4\]$`)

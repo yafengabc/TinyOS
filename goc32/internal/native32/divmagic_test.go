@@ -49,6 +49,83 @@ func TestArmSignedDivMagicQuotients(t *testing.T) {
 	}
 }
 
+func TestArmUnsignedDivMagicKnown(t *testing.T) {
+	cases := []struct {
+		d     uint32
+		m     uint32
+		shift uint
+	}{
+		{3, 0xaaaaaaab, 1},
+		{5, 0xcccccccd, 2},
+		{7, 0x92492493, 2},
+		{10, 0xcccccccd, 3},
+	}
+	for _, c := range cases {
+		m, s, ok := armUnsignedDivMagic(c.d)
+		if !ok || m != c.m || s != c.shift {
+			t.Errorf("unsigned magic(%d) = %#x,%d,%v want %#x,%d", c.d, m, s, ok, c.m, c.shift)
+		}
+	}
+	for _, d := range []uint32{0, 1, 2, 4, 8, 0x80000000, 0xffffffff} {
+		if _, _, ok := armUnsignedDivMagic(d); ok {
+			t.Errorf("unsigned magic(%d) should be rejected", d)
+		}
+	}
+}
+
+func TestArmUnsignedDivMagicQuotients(t *testing.T) {
+	divs := []uint32{3, 5, 6, 7, 9, 10, 11, 13, 100, 255, 1000, 1000000007, 0x7fffffff}
+	xs := []uint32{0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 100, 1 << 20,
+		1<<31 - 2, 1<<31 - 1, 12345679, 0x7ffffff0}
+	for _, d := range divs {
+		m, s, ok := armUnsignedDivMagic(d)
+		if !ok {
+			t.Fatalf("no unsigned magic for %d", d)
+		}
+		for _, x := range xs {
+			if got, want := armUnsignedDivMagicQuotient(x, m, s), x/d; got != want {
+				t.Fatalf("x=%d d=%d: got q=%d want %d (m=%#x s=%d)", x, d, got, want, m, s)
+			}
+			// Signed-nonnegative inputs only: x <= 2^31-1.
+			if int64(x) <= 0x7fffffff {
+				xi := int32(x)
+				if got, want := armUnsignedDivMagicQuotient(x, m, s), uint32(xi/int32(d)); got != want {
+					t.Fatalf("signed x=%d d=%d: got %d want %d", xi, d, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestArmUnsignedDivMagicSweep(t *testing.T) {
+	state := uint32(98765)
+	next := func() uint32 {
+		state = state*1664525 + 1013904223
+		return state & 0x7fffffff
+	}
+	for _, d := range []uint32{3, 7, 11, 97, 65537, 999999937} {
+		m, s, _ := armUnsignedDivMagic(d)
+		for i := 0; i < 200000; i++ {
+			x := next()
+			if got, want := armUnsignedDivMagicQuotient(x, m, s), x/d; got != want {
+				t.Fatalf("d=%d x=%d got %d want %d", d, x, got, want)
+			}
+		}
+		for k := uint32(0); k < 2000; k++ {
+			x := k * d
+			for _, off := range []uint32{0, 1, 2, d - 1} {
+				v := x + off
+				if v > 0x7fffffff {
+					continue
+				}
+				if got, want := armUnsignedDivMagicQuotient(v, m, s), v/d; got != want {
+					t.Fatalf("d=%d x=%d got %d want %d", d, v, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestArmSignedDivMagicSweep(t *testing.T) {
 	// Deterministic sweep around multiples for several divisors plus random
 	// values.

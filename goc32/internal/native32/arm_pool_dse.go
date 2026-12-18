@@ -17,15 +17,13 @@ import (
 // overwritten or the block ends.
 //
 // The pass is deliberately conservative. It only understands plain
-// `str/ldr rN, [sp, #off]` accesses inside the pool range. A run that contains
-// a call (bl/blx) is skipped entirely: the stack survives the call and a store
-// can be reloaded only after a later call (the classic two-call expression
-// spill), and outgoing argument stores sit next to the call. A run that
-// touches a pool offset through a byte/halfword access, an r4-rematerialised
-// address, a double/multi-word op or any other sp addressing form is also left
-// untouched, as are stores carrying an annotation (for example @ goc32keep).
-// Offsets outside the pool (allocas, outgoing arguments, saved registers) are
-// never modified.
+// `str/ldr rN, [sp, #off]` accesses inside the pool range. Calls are allowed
+// between accesses (pool slots are never address-taken and survive a call). A
+// run that touches a pool offset through a byte/halfword access, an
+// r4-rematerialised address, a double/multi-word op or any other sp addressing
+// form is left untouched, as are stores carrying an annotation (for example
+// @ goc32keep). Offsets outside the pool (allocas, outgoing arguments, saved
+// registers) are never modified.
 func armPoolDSE(src string, lo, hi int) string {
 	if hi <= lo {
 		return src
@@ -54,15 +52,10 @@ func armPoolDSE(src string, lo, hi int) string {
 			if body == "" {
 				continue
 			}
-			// A call returns and the caller's stack slots persist across it.
-			// Liveness would have to follow the call chain to tell a cross-call
-			// spill from a dead temporary, so do not rewrite such a run at all.
-			if fs := strings.Fields(body); len(fs) > 0 {
-				switch strings.TrimSuffix(fs[0], ".w") {
-				case "bl", "blx":
-					return
-				}
-			}
+			// Pool words are block-local temporaries, never address-taken, and
+			// the outgoing argument area lies below the pool range. A call
+			// returns to the same sp and cannot observe these slots, so the
+			// liveness scan can continue across bl/blx.
 			// Annotated accesses (e.g. @ goc32keep outgoing arguments) are read
 			// by the callee or through a pointer the scan cannot see; leave the
 			// whole block alone.
