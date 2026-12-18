@@ -75,6 +75,10 @@ func TestThumb1Encodings(t *testing.T) {
 		{"add r3, sp, #80", "14ab"},
 		{"add sp, #112", "1cb0"},
 		{"sub sp, #16", "84b0"},
+		// Single-register LDMIA/STMIA with writeback act as post-increment
+		// word load/store in pointerized loops.
+		{"stmia r2!, {r0}", "01c2"},
+		{"ldmia r2!, {r1}", "02ca"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb1, "\t.text\n\t"+c.insn+"\n"))
