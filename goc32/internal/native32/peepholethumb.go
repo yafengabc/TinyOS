@@ -44,6 +44,7 @@ func armPeephole(src string, wide bool) string {
 		// subtract block used to sit between them).  Retry after deferral.
 		peep = armUnrollLoops(peep, wide)
 		peep = armJumpPeephole(peep)
+		peep = armShrinkWrapEarlyReturn(peep)
 	}
 	return peep
 }
