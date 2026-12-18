@@ -40,6 +40,7 @@ type rv32 struct {
 	cur      string
 	loops    []loopCtx
 	inLoop   map[string]bool
+	divQ     map[*Inst]Value
 }
 
 type loopCtx struct{ brk, cont string }
@@ -55,7 +56,7 @@ func EmitRV32(m *Module) (string, error) {
 	// The hottest allocas stay in s0-s11; forwarding must not take their
 	// loads away.
 	forwardDirectLoads(m, rv32RegVarCount, rv32RegVarMinUse)
-	e := &rv32{m: m}
+	e := &rv32{m: m, divQ: rv32PairConstDivRem(m)}
 	e.b.WriteString("\t.text\n")
 	for _, g := range m.Globals {
 		e.emitGlobal(g)

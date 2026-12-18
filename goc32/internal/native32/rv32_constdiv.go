@@ -29,6 +29,13 @@ func (e *rv32) emitConstDiv(in *Inst, out string) (bool, error) {
 		return false, nil
 	}
 	op := in.Op
+	if op == "urem" || op == "srem" {
+		if q, ok := e.divQ[in]; ok {
+			if handled, err := e.emitRemViaQuotient(in, out, q); handled || err != nil {
+				return handled, err
+			}
+		}
+	}
 
 	if op == "udiv" || op == "urem" {
 		d := uint32(in.Ops[1].U)
