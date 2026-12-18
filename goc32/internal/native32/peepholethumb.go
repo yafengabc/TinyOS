@@ -24,7 +24,31 @@ var armInvert = map[string]string{
 }
 
 func armPeephole(src string, wide bool) string {
-	return armJumpPeephole(armFoldMoves(armSlotForward(armThreadBlocks(armShrinkTrampolines(src, wide), wide)), wide))
+	thr := armThreadBlocks(armShrinkTrampolines(src, wide), wide)
+	slotted := armSlotForward(thr)
+	// A fold can expose a fresh copy for a later sweep: materializing a small
+	// constant into an immediate ALU consumes the original ALU line, so the
+	// following move is only adjacent once that rewrite lands.  Run the
+	// move/ALU folder to a fixed point before the branch peepholes.
+	folded := armFoldToFixpoint(slotted, wide)
+	return armJumpPeephole(folded)
+}
+
+// armFoldFixpointRounds bounds the number of fold sweeps.  Every rewrite only
+// removes instructions or retargets operands, so the text is monotone and
+// converges after a couple of rounds; the cap is purely defensive.
+const armFoldFixpointRounds = 4
+
+func armFoldToFixpoint(src string, wide bool) string {
+	cur := src
+	for i := 0; i < armFoldFixpointRounds; i++ {
+		nxt := armFoldMoves(cur, wide)
+		if nxt == cur {
+			break
+		}
+		cur = nxt
+	}
+	return cur
 }
 
 var armWordSp = regexp.MustCompile(`^(str|ldr) (r(?:[0-9]|1[0-2])), \[sp(?:, #(-?[0-9]+))?\]$`)
@@ -34,6 +58,7 @@ var armSizeSp = regexp.MustCompile(`^((?:ldrb|ldrh|ldrsb|ldrsh)) (r(?:[0-9]|1[0-
 var armMovsImmRe = regexp.MustCompile(`^movs (r(?:[0-9]|1[0-2])), #(-?[0-9]+)$`)
 var armMovRe = regexp.MustCompile(`^mov (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
 var armAlu3Re = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
+var armAluImmRe = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), #(-?\d+)$`)
 var armCmpRe = regexp.MustCompile(`^cmp (r(?:[0-9]|1[0-2])), (#-?[0-9]+|r(?:[0-9]|1[0-2]))$`)
 var armStrOpRe = regexp.MustCompile(`^(str|strb|strh) (r(?:[0-9]|1[0-2])), (.+)$`)
 var armMemBaseRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) (r(?:[0-9]|1[0-2])), \[(r(?:[0-9]|1[0-2]))(, #-?[0-9]+)?\]$`)
@@ -176,6 +201,15 @@ func armFoldMoves(src string, wide bool) string {
 		line := lines[i]
 		body := armStripComment(strings.TrimSpace(line))
 		if strings.HasPrefix(line, "\t") {
+			// ALU result immediately copied from a scratch register into its
+			// home register: retarget the ALU destination and drop the move.
+			if i+1 < len(lines) {
+				if nl, ok := armCoalesceHomeCopy(line, lines[i+1], lines[i+2:], wide); ok {
+					out = append(out, nl)
+					i++
+					continue
+				}
+			}
 			if m := armMovsImmRe.FindStringSubmatch(body); m != nil {
 				reg := m[1]
 				imm, _ := strconv.Atoi(m[2])
@@ -241,6 +275,67 @@ func armFoldMoves(src string, wide bool) string {
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
+}
+
+// armCoalesceHomeCopy folds the emitter's scratch-to-home copy shape:
+//
+//	adds r0, rN, rM      ->   adds rX, rN, rM
+//	mov  rX, r0
+//
+// It is the Thumb counterpart of the RV32 copy retargeting: the stack-machine
+// emitter writes an ALU result into a volatile scratch and then copies it to
+// the register that owns the value.  Only an immediate `mov` (not `movs`) is
+// folded, because `movs` rewrites the flags a later branch may read.
+//
+// The source operands are copied verbatim.  When rX is also a source, the
+// instruction reads the old rX before writing its result, which matches the
+// original ALU-then-move order.  Folding is refused when the scratch is read
+// after the copy before being redefined, or when an ARMv6-M destination is a
+// high register the compact ALU encoding cannot target.
+func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (string, bool) {
+	body := armStripComment(strings.TrimSpace(aluLine))
+	movBody := armStripComment(strings.TrimSpace(movLine))
+
+	var op, rd, rn, last string
+	imm := false
+	if m := armAlu3Re.FindStringSubmatch(body); m != nil {
+		op, rd, rn, last = m[1], m[2], m[3], m[4]
+	} else if m := armAluImmRe.FindStringSubmatch(body); m != nil {
+		op, rd, rn, last, imm = m[1], m[2], m[3], m[4], true
+	} else {
+		return "", false
+	}
+
+	cm := armMovRe.FindStringSubmatch(movBody)
+	if cm == nil || cm[2] != rd || cm[1] == rd {
+		return "", false
+	}
+	dst := cm[1]
+
+	// Only the emitter's volatile scratch -> home copies are in scope; this
+	// keeps the rule away from moves between allocated registers.
+	if !armVolatile(rd) {
+		return "", false
+	}
+	if !wide && !armLow(dst) {
+		return "", false
+	}
+	// The scratch must be dead after the move: a later read before its next
+	// definition needs the value the ALU wrote into rd.
+	if armReadBeforeWrite(after, rd) {
+		return "", false
+	}
+
+	var rebuilt string
+	if imm {
+		rebuilt = op + " " + dst + ", " + rn + ", #" + last
+	} else {
+		rebuilt = op + " " + dst + ", " + rn + ", " + last
+	}
+	if i := strings.IndexByte(aluLine, '@'); i >= 0 {
+		rebuilt += " " + strings.TrimSpace(aluLine[i:])
+	}
+	return "\t" + rebuilt, true
 }
 
 // armSlotForward tracks word-sized sp-relative stores within a basic block and

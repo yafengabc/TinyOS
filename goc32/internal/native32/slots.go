@@ -50,6 +50,14 @@ type slotLayout struct {
 	slotTy  map[string]*Type
 	cross   map[string]bool
 	end     int
+	// poolLo/poolHi bound the per-block temporary pool.  Only block-local,
+	// scalar, non-phi values live there: anything crossing a block, a phi, a
+	// parameter or an alloca gets a permanent slot outside this range, so a
+	// pool word is dead at a block boundary and its stores need no memory
+	// backing when no load follows within the block.  In unique-slot mode the
+	// range is empty (poolHi == poolLo).
+	poolLo int
+	poolHi int
 }
 
 func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bool) *slotLayout {
@@ -294,10 +302,13 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	// The pool is the hot set, so it goes near the bottom of the frame where
 	// Thumb and RVC have a short load/store offset.
 	poolBase := align(cur, 4)
+	L.poolLo = poolBase
 	if uniqueMode {
 		cur = poolBase
+		L.poolHi = poolBase
 	} else {
 		cur = poolBase + maxNext*4
+		L.poolHi = cur
 	}
 
 	if !thumb {

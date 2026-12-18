@@ -14,10 +14,14 @@ import (
 
 type arm struct {
 	m        *Module
-	b        strings.Builder
+	b        *strings.Builder
 	fn       *Func
 	frame    int
 	outBytes int
+	poolLo   int
+	poolHi   int
+	hoist    []hoistSel
+	hoistVal map[uint64]string
 	slots    map[string]int
 	slotTy   map[string]*Type
 	allocas  map[string]int
@@ -52,7 +56,7 @@ type armBranch struct {
 }
 
 func EmitARM(m *Module, cpu string) (string, error) {
-	e := &arm{m: m}
+	e := &arm{m: m, b: &strings.Builder{}}
 	// ARMv6-M has no MOVW/MOVT and only a 1 KiB PC-relative literal-load
 	// range, so a huge basic block can put the next pool out of reach. Take
 	// the inline-literal path there; ARMv7-M/ARMv8-M keep the compact pools.
@@ -75,7 +79,9 @@ func EmitARM(m *Module, cpu string) (string, error) {
 		}
 	}
 	e.b.WriteString("\t.section .note.GNU-stack,\"\",%progbits\n")
-	return armPeephole(e.b.String(), e.wide), nil
+	// Each function was already peepholed (and pool-DSE'd) in emitFunc, using
+	// its own frame layout; the header/global data need no instruction passes.
+	return e.b.String(), nil
 }
 
 func (e *arm) symAddr(reg, name string) {
@@ -111,8 +117,8 @@ func (e *arm) litInline(reg, expr string) {
 	e.label(fmt.Sprintf(".Llitend%d", n))
 }
 
-func (e *arm) line(f string, a ...interface{}) { fmt.Fprintf(&e.b, "\t"+f+"\n", a...) }
-func (e *arm) label(l string)                  { fmt.Fprintf(&e.b, "%s:\n", l) }
+func (e *arm) line(f string, a ...interface{}) { fmt.Fprintf(e.b, "\t"+f+"\n", a...) }
+func (e *arm) label(l string)                  { fmt.Fprintf(e.b, "%s:\n", l) }
 
 func (e *arm) emitGlobal(g *Global) {
 	if g.Ty == nil {
@@ -227,7 +233,28 @@ func (e *arm) emitInit(t *Type, v Value) {
 	}
 }
 
-func (e *arm) emitFunc(f *Func) error {
+func (e *arm) emitFunc(f *Func) (err error) {
+	// Emit into a per-function buffer so the block-local pool dead-store pass
+	// can rewrite exactly this function's text using its own frame offsets.
+	parentB := e.b
+	var fb strings.Builder
+	e.b = &fb
+	defer func() {
+		txt := fb.String()
+		if err == nil {
+			// Run the existing peepholes first: store->load forwarding and copy
+			// folding remove real loads, which exposes the leftover stores as
+			// dead. The block-local pool DSE then collects them, and a final fold
+			// pass can fuse the ALU/move pairs that a removed store separated.
+			txt = armPeephole(txt, e.wide)
+			if e.poolHi > e.poolLo {
+				txt = armPoolDSE(txt, e.poolLo, e.poolHi)
+				txt = armFoldToFixpoint(txt, e.wide)
+			}
+		}
+		parentB.WriteString(txt)
+		e.b = parentB
+	}()
 	e.fn = f
 	e.slots = map[string]int{}
 	e.slotTy = map[string]*Type{}
@@ -266,6 +293,15 @@ func (e *arm) emitFunc(f *Func) error {
 		regs = append(regs, "r8", "r9", "r10", "r11")
 	}
 	e.regVar, e.sRegs = planRegVars(f, regs, 3)
+	usedHigh := map[string]bool{}
+	for _, r := range e.sRegs {
+		usedHigh[r] = true
+	}
+	e.hoist = selectHoist(f, e.wide, usedHigh)
+	e.hoistVal = map[uint64]string{}
+	for _, h := range e.hoist {
+		e.hoistVal[h.val] = h.reg
+	}
 	e.regAlias = map[string]string{}
 	e.aliasVar = map[string]string{}
 	first := layoutSlots(f, e.outBytes, 4, nil, true)
@@ -280,12 +316,18 @@ func (e *arm) emitFunc(f *Func) error {
 	e.phiTmp = L.phiTmp
 	e.slotTy = L.slotTy
 	e.cross = L.cross
+	e.poolLo, e.poolHi = L.poolLo, L.poolHi
 	e.paramTgt, e.skipInst = findParamStores(f, e.direct, e.regVar)
 	cur = L.end
 	e.sRegOff = map[string]int{}
 	for _, r := range e.sRegs {
 		cur = align(cur, 4)
 		e.sRegOff[r] = cur
+		cur += 4
+	}
+	for _, h := range e.hoist {
+		cur = align(cur, 4)
+		e.sRegOff[h.reg] = cur
 		cur += 4
 	}
 	// lr save slot below the vararg area; the area must end at sp+frame so
@@ -315,6 +357,9 @@ func (e *arm) emitFunc(f *Func) error {
 	e.line("str r4, [sp, #%d]", r4Off)
 	for _, r := range e.sRegs {
 		e.storeSlotReg(e.sRegOff[r], r)
+	}
+	for _, h := range e.hoist {
+		e.storeSlotReg(e.sRegOff[h.reg], h.reg)
 	}
 	if f.Variadic {
 		for i := 0; i < 4; i++ {
@@ -361,6 +406,15 @@ func (e *arm) emitFunc(f *Func) error {
 	// including tos_sys3's syscall number/arg bundle).
 	e.line("mov r3, lr")
 	e.storeSlotReg(lrOff, "r3")
+	// Build hoisted loop constants once.  Their old register values were
+	// spilled above; the epilogue restores them, so calls and back edges keep
+	// the residence valid for the whole function.
+	for _, h := range e.hoist {
+		e.line("movw %s, #%d", h.reg, h.val&0xffff)
+		if h.val > 0xffff {
+			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
+		}
+	}
 	e.epilogue = fmt.Sprintf(".Lret_%s", sanitize(f.Name))
 	for _, blk := range f.Blocks {
 		e.label(blockLabel(f, blk.Label))
@@ -383,6 +437,9 @@ func (e *arm) emitFunc(f *Func) error {
 	e.loadSlot(lrOff, "r3")
 	for _, r := range e.sRegs {
 		e.loadSlot(e.sRegOff[r], r)
+	}
+	for _, h := range e.hoist {
+		e.loadSlot(e.sRegOff[h.reg], h.reg)
 	}
 	e.line("ldr r4, [sp, #%d]", r4Off)
 	e.adjustSP(e.frame)
@@ -646,24 +703,31 @@ func (e *arm) li(reg string, v uint64) {
 		e.line("movs %s, #%d", reg, v)
 		return
 	}
-	// A byte shifted into place costs two Thumb-1 instructions (4 bytes),
-	// much less than an inline literal (12 bytes) or a pool word plus load.
-	if sh, ok := armShiftedByte(v); ok {
-		e.line("movs %s, #%d", reg, v>>sh)
-		e.line("lsls %s, %s, #%d", reg, reg, sh)
-		return
-	}
-	// Thumb-2 has MOVW/MOVT, which build a 32-bit constant without touching
-	// the literal pool: four bytes up to 16 bits, eight bytes above that
-	// (the same as an ldr plus its pool word, but no pool pressure).  Thumb-1
-	// has neither, so those targets keep the literal.
+	// Thumb-2 has MOVW/MOVT: one 32-bit instruction per 16-bit half.  For a
+	// shifted-byte value the Thumb-1 fallback is two 16-bit instructions that
+	// occupy the same four bytes as one MOVW but cost an extra issue slot, so
+	// prefer MOVW on wide cores (e.g. 256 was `movs #128; lsls #1`).
 	if e.wide {
+		// A loop constant kept in a callee-saved register costs one MOV copy
+		// instead of MOVW+MOVT on every use.
+		if hr, ok := e.hoistVal[v]; ok && hr != reg {
+			e.line("mov %s, %s", reg, hr)
+			return
+		}
 		if v <= 0xffff {
 			e.line("movw %s, #%d", reg, v)
 			return
 		}
 		e.line("movw %s, #%d", reg, v&0xffff)
 		e.line("movt %s, #%d", reg, (v>>16)&0xffff)
+		return
+	}
+	// Thumb-1 has neither MOVW nor MOVT.  A byte shifted into place costs two
+	// 16-bit instructions (4 bytes), much less than an inline literal (12
+	// bytes) or a pool word plus load.
+	if sh, ok := armShiftedByte(v); ok {
+		e.line("movs %s, #%d", reg, v>>sh)
+		e.line("lsls %s, %s, #%d", reg, reg, sh)
 		return
 	}
 	e.litLoad(reg, fmt.Sprintf("%d", v))
