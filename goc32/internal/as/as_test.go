@@ -102,6 +102,24 @@ func TestThumb2Encodings(t *testing.T) {
 		{"adds r2, r1, r0, lsl #4", "11eb0012"},
 		{"movw r1, #4660", "41f23421"},
 		{"movt r1, #43981", "caf6cd31"},
+		// Long multiply / multiply-accumulate / shift forms (clang enc4.s).
+		{"umull r1, r2, r0, r1", "a0fb0112"},
+		{"smull r1, r2, r0, r1", "80fb0112"},
+		{"mla r3, r1, r2, r0", "01fb0203"},
+		{"mls r3, r1, r2, r0", "01fb1203"},
+		{"smmla r1, r1, r0, r0", "51fb0001"},
+		{"smmul r1, r0, r1", "50fb01f1"},
+		{"smmul r8, r9, r10", "59fb0af8"},
+		{"rsb r1, r1, r1, lsl #3", "c1ebc101"},
+		{"rsbs r4, r5, r6, lsl #2", "d5eb8604"},
+		// Register-offset loads/stores.
+		{"ldr r2, [r0, r5, lsl #2]", "50f82520"},
+		{"str r2, [r0, r5, lsl #2]", "40f82520"},
+		{"ldr r2, [r0, r5]", "50f80520"},
+		{"ldrb r2, [r0, r5]", "10f80520"},
+		{"strb r2, [r0, r5]", "00f80520"},
+		{"ldrh r2, [r0, r5, lsl #1]", "30f81520"},
+		{"strh r2, [r0, r5, lsl #1]", "20f81520"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))

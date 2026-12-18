@@ -22,6 +22,10 @@ type arm struct {
 	poolHi   int
 	hoist    []hoistSel
 	hoistVal map[uint64]string
+	hoistSym map[string]string
+	defInst  map[string]*Inst
+	gepFuse  map[*Inst]armGEPAddr
+	gepAddr  map[string]armGEPAddr
 	slots    map[string]int
 	slotTy   map[string]*Type
 	allocas  map[string]int
@@ -84,6 +88,12 @@ func EmitARM(m *Module, cpu string) (string, error) {
 }
 
 func (e *arm) symAddr(reg, name string) {
+	if hr, ok := e.hoistSym[name]; ok {
+		if reg != hr {
+			e.line("mov %s, %s", reg, hr)
+		}
+		return
+	}
 	e.litLoad(reg, name)
 }
 
@@ -295,14 +305,24 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	for _, r := range e.sRegs {
 		usedHigh[r] = true
 	}
-	e.hoist = selectHoist(f, e.wide, usedHigh)
+	// r4 is free for a hoisted value as long as every slot stays within the
+	// Thumb-2 SP-relative range, so loadSlot/storeSlot never need it as an
+	// address scratch.  The first layout includes every slot, which is an
+	// upper bound on the final frame.
+	first := layoutSlots(f, e.outBytes, 4, nil, true)
+	allowR4 := e.wide && first.end <= 3900
+	e.hoist = selectHoistWith(f, e.wide, usedHigh, allowR4)
 	e.hoistVal = map[uint64]string{}
+	e.hoistSym = map[string]string{}
 	for _, h := range e.hoist {
-		e.hoistVal[h.val] = h.reg
+		if h.sym != "" {
+			e.hoistSym[h.sym] = h.reg
+		} else {
+			e.hoistVal[h.val] = h.reg
+		}
 	}
 	e.regAlias = map[string]string{}
 	e.aliasVar = map[string]string{}
-	first := layoutSlots(f, e.outBytes, 4, nil, true)
 	e.alloc = planARMBlockAlloc(f, first.cross, e.regVar)
 	skip := map[string]string{}
 	for name := range e.alloc {
@@ -316,6 +336,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.cross = L.cross
 	e.poolLo, e.poolHi = L.poolLo, L.poolHi
 	e.paramTgt, e.skipInst = findParamStores(f, e.direct, e.regVar)
+	e.defInst = map[string]*Inst{}
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Dst != "" {
+				e.defInst[in.Dst] = in
+			}
+		}
+	}
+	e.gepFuse = e.findFusedGEPs(f)
 	cur = L.end
 	e.sRegOff = map[string]int{}
 	for _, r := range e.sRegs {
@@ -324,6 +353,10 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		cur += 4
 	}
 	for _, h := range e.hoist {
+		if h.reg == "r4" {
+			// r4 is already saved/restored at r4Off in the prologue/epilogue.
+			continue
+		}
 		cur = align(cur, 4)
 		e.sRegOff[h.reg] = cur
 		cur += 4
@@ -357,7 +390,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		e.storeSlotReg(e.sRegOff[r], r)
 	}
 	for _, h := range e.hoist {
-		e.storeSlotReg(e.sRegOff[h.reg], h.reg)
+		if h.reg != "r4" {
+			e.storeSlotReg(e.sRegOff[h.reg], h.reg)
+		}
 	}
 	if f.Variadic {
 		for i := 0; i < 4; i++ {
@@ -408,6 +443,10 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// spilled above; the epilogue restores them, so calls and back edges keep
 	// the residence valid for the whole function.
 	for _, h := range e.hoist {
+		if h.sym != "" {
+			e.litLoad(h.reg, h.sym)
+			continue
+		}
 		e.line("movw %s, #%d", h.reg, h.val&0xffff)
 		if h.val > 0xffff {
 			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
@@ -419,6 +458,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		e.cur = blk.Label
 		e.regAlias = map[string]string{}
 		e.aliasVar = map[string]string{}
+		e.gepAddr = map[string]armGEPAddr{}
 		e.lastUse = blockLastUses(blk)
 		for i, in := range blk.Insts {
 			e.instIdx = i
@@ -433,7 +473,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		e.loadSlot(e.sRegOff[r], r)
 	}
 	for _, h := range e.hoist {
-		e.loadSlot(e.sRegOff[h.reg], h.reg)
+		if h.reg != "r4" {
+			e.loadSlot(e.sRegOff[h.reg], h.reg)
+		}
 	}
 	e.line("ldr r4, [sp, #%d]", r4Off)
 	e.adjustSP(e.frame)
@@ -959,6 +1001,12 @@ func (e *arm) emitInst(in *Inst) error {
 			}
 			return e.storeDst(in.Dst, dst)
 		}
+		if v := in.Ops[0]; v.Kind == VLocal {
+			if g, ok := e.gepAddr[v.Name]; ok {
+				delete(e.gepAddr, v.Name)
+				return e.emitGEPLoad(in, g, dst)
+			}
+		}
 		base, err := e.loadValTo(in.Ops[0], "r0")
 		if err != nil {
 			return err
@@ -1030,6 +1078,12 @@ func (e *arm) emitInst(in *Inst) error {
 			}
 			e.storeSized(e.allocas[v.Name], sz, "r0")
 			return nil
+		}
+		if v := in.Ops[1]; v.Kind == VLocal {
+			if g, ok := e.gepAddr[v.Name]; ok {
+				delete(e.gepAddr, v.Name)
+				return e.emitGEPStore(in, g)
+			}
 		}
 		sz := in.Ty.Size()
 		if sz == 1 || sz == 2 || sz == 4 {
@@ -1107,6 +1161,10 @@ func (e *arm) emitInst(in *Inst) error {
 }
 
 func (e *arm) emitGEP(in *Inst) error {
+	if g, ok := e.gepFuse[in]; ok {
+		e.gepAddr[in.Dst] = g
+		return nil
+	}
 	base, err := e.loadValTo(in.Ops[0], "r0")
 	if err != nil {
 		return err
@@ -1188,6 +1246,11 @@ func (e *arm) emitBin(in *Inst) error {
 	if r, ok := e.alloc[in.Dst]; ok {
 		out = r
 	}
+	if in.Op == "sdiv" || in.Op == "srem" {
+		if handled, err := e.emitSignedConstDiv(in, out); handled {
+			return err
+		}
+	}
 	// Constant-operand fast paths keep the constant out of a scratch register:
 	// multiply by a shift/add-friendly constant, add/sub with an encodable
 	// immediate, and shifts by a constant.
@@ -1266,30 +1329,51 @@ func (e *arm) emitBin(in *Inst) error {
 		}
 		e.line("muls %s, %s", out, rB)
 	case "sdiv", "udiv", "srem", "urem":
+		if e.wide {
+			/* Thumb-2 SDIV/UDIV take any registers.  Pick a scratch that is
+			 * distinct from both inputs and the destination; the remainder is
+			 * dividend - quotient * divisor via a single MLS. */
+			divOp := "udiv"
+			if in.Op == "sdiv" || in.Op == "srem" {
+				divOp = "sdiv"
+			}
+			q := ""
+			for _, cand := range []string{"r2", "r3", "r0", "r1"} {
+				if cand != rA && cand != rB && cand != out {
+					q = cand
+					break
+				}
+			}
+			if q == "" {
+				return fmt.Errorf("no scratch register for division")
+			}
+			e.line("%s %s, %s, %s", divOp, q, rA, rB)
+			if in.Op == "sdiv" || in.Op == "udiv" {
+				if out != q {
+					e.line("mov %s, %s", out, q)
+				}
+				break
+			}
+			mout := out
+			if mout == rA || mout == rB {
+				for _, cand := range []string{"r3", "r0", "r1", "r2"} {
+					if cand != rA && cand != rB && cand != q {
+						mout = cand
+						break
+					}
+				}
+			}
+			e.line("mls %s, %s, %s, %s", mout, q, rB, rA)
+			if mout != out {
+				e.line("mov %s, %s", out, mout)
+			}
+			break
+		}
 		if rA != "r0" {
 			e.line("mov r0, %s", rA)
 		}
 		if rB != "r1" {
 			e.line("mov r1, %s", rB)
-		}
-		/* Operands are now in r0/r1, so r2 is a safe scratch.  On Thumb-2 the core
-		 * has UDIV/SDIV; on ARMv6-M fall back to the EABI helpers. */
-		if e.wide {
-			divOp := "udiv"
-			if in.Op == "sdiv" || in.Op == "srem" {
-				divOp = "sdiv"
-			}
-			e.line("%s r2, r0, r1", divOp)
-			if in.Op == "sdiv" || in.Op == "udiv" {
-				if out != "r2" {
-					e.line("mov %s, r2", out)
-				}
-				break
-			}
-			/* remainder = dividend - quotient * divisor */
-			e.line("mul r2, r2, r1")
-			e.line("subs %s, r0, r2", out)
-			break
 		}
 		switch in.Op {
 		case "sdiv":

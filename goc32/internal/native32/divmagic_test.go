@@ -1,0 +1,78 @@
+package native32
+
+import "testing"
+
+func TestArmSignedDivMagicKnown(t *testing.T) {
+	cases := []struct {
+		d     uint32
+		m     uint32
+		shift uint
+	}{
+		{3, 0x55555556, 0},
+		{5, 0x66666667, 1},
+		{7, 0x92492493, 2},
+		{10, 0x66666667, 2},
+	}
+	for _, c := range cases {
+		m, s, ok := armSignedDivMagic(c.d)
+		if !ok || m != c.m || s != c.shift {
+			t.Errorf("magic(%d) = %#x,%d,%v want %#x,%d", c.d, m, s, ok, c.m, c.shift)
+		}
+	}
+	for _, d := range []uint32{0, 1, 2, 4, 8, 0x80000000, 0xffffffff} {
+		if _, _, ok := armSignedDivMagic(d); ok {
+			t.Errorf("magic(%d) should be rejected", d)
+		}
+	}
+}
+
+func TestArmSignedDivMagicQuotients(t *testing.T) {
+	divs := []uint32{3, 5, 6, 7, 9, 10, 11, 13, 100, 255, 1000, 1000000007, 0x7fffffff}
+	xs := []int32{0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, -4, -6, -7, -8, 14, -14, 15, -15,
+		1 << 30, -(1 << 30), 1<<31 - 1, -1 << 31, -1<<31 + 1, 12345679, -12345679}
+	for _, d := range divs {
+		m, s, ok := armSignedDivMagic(d)
+		if !ok {
+			t.Fatalf("no magic for %d", d)
+		}
+		for _, x := range xs {
+			want := x / int32(d)
+			if got := armSignedDivMagicQuotient(x, m, s); got != want {
+				t.Fatalf("x=%d d=%d: got q=%d want %d (m=%#x s=%d)", x, d, got, want, m, s)
+			}
+			// Also verify the remainder is x - q*d.
+			q := armSignedDivMagicQuotient(x, m, s)
+			if r := x - q*int32(d); r != x%int32(d) {
+				t.Fatalf("x=%d d=%d: got rem=%d want %d", x, d, r, x%int32(d))
+			}
+		}
+	}
+}
+
+func TestArmSignedDivMagicSweep(t *testing.T) {
+	// Deterministic sweep around multiples for several divisors plus random
+	// values.
+	state := uint32(12345)
+	next := func() int32 {
+		state = state*1664525 + 1013904223
+		return int32(state)
+	}
+	for _, d := range []uint32{3, 7, 11, 97, 65537, 999999937} {
+		m, s, _ := armSignedDivMagic(d)
+		for i := 0; i < 200000; i++ {
+			x := next()
+			if got, want := armSignedDivMagicQuotient(x, m, s), x/int32(d); got != want {
+				t.Fatalf("d=%d x=%d got %d want %d", d, x, got, want)
+			}
+		}
+		for k := int32(-2000); k <= 2000; k++ {
+			x := k * int32(d)
+			for _, off := range []int32{-2, -1, 0, 1, 2} {
+				v := x + off
+				if got, want := armSignedDivMagicQuotient(v, m, s), v/int32(d); got != want {
+					t.Fatalf("d=%d x=%d got %d want %d", d, v, got, want)
+				}
+			}
+		}
+	}
+}

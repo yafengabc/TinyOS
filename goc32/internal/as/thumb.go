@@ -320,6 +320,148 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			return one(0x4280 | uint16(rm)<<3 | uint16(rn))
 		}
 		return one(0x4500 | uint16((rn&8)<<4) | uint16(rm&15)<<3 | uint16(rn&7))
+	case "umull", "smull":
+		if len(ops) != 4 {
+			return nil, false, a.errf("%s takes four registers", mn)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		rdlo, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		rdhi, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := reg(2)
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := reg(3)
+		if err != nil {
+			return nil, false, err
+		}
+		/* Verified against clang: umull r1,r2,r0,r1 = fba0 1201,
+		   smull r1,r2,r0,r1 = fb80 1201. */
+		hw1 := uint16(0xFBA0)
+		if mn == "smull" {
+			hw1 = 0xFB80
+		}
+		return t32(hw1|uint16(rn&15), uint16(rdlo&15)<<12|uint16(rdhi&15)<<8|uint16(rm&15)), false, nil
+	case "mla", "mls":
+		if len(ops) != 4 {
+			return nil, false, a.errf("%s takes four registers", mn)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		rd, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := reg(2)
+		if err != nil {
+			return nil, false, err
+		}
+		ra, err := reg(3)
+		if err != nil {
+			return nil, false, err
+		}
+		/* mla r3,r1,r2,r0 = fb01 0302; mls = fb01 0312. */
+		op := uint16(0)
+		if mn == "mls" {
+			op = 0x10
+		}
+		return t32(0xFB00|uint16(rn&15), uint16(ra&15)<<12|uint16(rd&15)<<8|op|uint16(rm&15)), false, nil
+	case "smmul":
+		if len(ops) != 3 {
+			return nil, false, a.errf("%s takes three registers", mn)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		rd, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := reg(2)
+		if err != nil {
+			return nil, false, err
+		}
+		/* smmul r1,r0,r1 = fb50 f101. */
+		return t32(0xFB50|uint16(rn&15), 0xF000|uint16(rd&15)<<8|uint16(rm&15)), false, nil
+	case "smmla":
+		if len(ops) != 4 {
+			return nil, false, a.errf("%s takes four registers", mn)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		rd, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := reg(2)
+		if err != nil {
+			return nil, false, err
+		}
+		ra, err := reg(3)
+		if err != nil {
+			return nil, false, err
+		}
+		/* smmla r1,r1,r0,r0 = fb51 0100. */
+		return t32(0xFB50|uint16(rn&15), uint16(ra&15)<<12|uint16(rd&15)<<8|uint16(rm&15)), false, nil
+	case "rsb", "rsbs":
+		// RSB rd, rn, rm[, lsl #k] -> rd = rm - rn.
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		if len(ops) != 3 && len(ops) != 4 {
+			return nil, false, a.errf("%s takes three or four operands", mn)
+		}
+		rd, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := reg(2)
+		if err != nil {
+			return nil, false, err
+		}
+		var typ, amt uint32
+		if len(ops) == 4 {
+			typ, amt, err = thShiftSpec(ops[3])
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		sbit := uint16(0)
+		if mn == "rsbs" {
+			sbit = 0x10
+		}
+		imm3 := (amt >> 2) & 7
+		imm2 := amt & 3
+		/* rsb r1,r1,r1,lsl #3 = ebc1 01c1. */
+		hw1 := 0xEBC0 | sbit | uint16(rn&15)
+		hw2 := uint16(imm3)<<12 | uint16(rd&15)<<8 | uint16(imm2)<<6 | uint16(typ)<<4 | uint16(rm&15)
+		return t32(hw1, hw2), false, nil
 	case "and", "ands", "orr", "orrs", "eor", "eors":
 		rd, err := reg(0)
 		if err != nil {
@@ -822,6 +964,13 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 		}
 		return t16(0x4800 | uint16(rt)<<8 | uint16(imm)), false, nil
 	}
+	if strings.HasPrefix(operand, "[") && strings.HasSuffix(operand, "]") {
+		inner := operand[1 : len(operand)-1]
+		parts := strings.Split(inner, ",")
+		if len(parts) >= 2 && !strings.HasPrefix(strings.TrimSpace(parts[1]), "#") {
+			return a.thumbLoadStoreReg(mn, rt, parts)
+		}
+	}
 	base, v, err := memThumb(operand)
 	if err != nil {
 		return nil, false, err
@@ -874,6 +1023,42 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 		"ldrh": 0xF8B0, "strh": 0xF8A0,
 	}[mn]
 	return t32(w|uint16(base&15), uint16(rt&15)<<12|uint16(v)), false, nil
+}
+
+// thumbLoadStoreReg encodes the Thumb-2 register-offset form [Rn, Rm, lsl #k].
+// The shift is encoded in imm2 (0-3) and only LDR/STR (word) allow a non-zero
+// shift; byte and halfword forms carry imm2=0.  Encodings verified against
+// clang: ldr r2,[r0,r5,lsl #2] = f850 2025, strb = f800 2025,
+// ldrb = f810 2025, ldrh = f830 2015.
+func (a *asm) thumbLoadStoreReg(mn string, rt uint32, parts []string) ([]byte, bool, error) {
+	if a.arch != Thumb2 {
+		return nil, false, a.errf("%s with a register offset needs Thumb-2", mn)
+	}
+	rn, err := thReg(parts[0])
+	if err != nil {
+		return nil, false, err
+	}
+	rm, err := thReg(parts[1])
+	if err != nil {
+		return nil, false, err
+	}
+	shift := uint32(0)
+	if len(parts) >= 3 {
+		typ, amt, err := thShiftSpec(strings.Join(parts[2:], ","))
+		if err != nil {
+			return nil, false, err
+		}
+		if typ != 0 || amt > 3 {
+			return nil, false, a.errf("%s register offset supports only lsl #0-3", mn)
+		}
+		shift = amt
+	}
+	w := map[string]uint16{
+		"ldr": 0xF850, "str": 0xF840,
+		"ldrb": 0xF810, "strb": 0xF800,
+		"ldrh": 0xF830, "strh": 0xF820,
+	}[mn]
+	return t32(w|uint16(rn&15), uint16(rt&15)<<12|uint16(shift)<<4|uint16(rm&15)), false, nil
 }
 
 // thumbLitEq expands `ldr rX, =expr` into the same inline literal used on
