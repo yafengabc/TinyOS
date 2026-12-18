@@ -142,9 +142,16 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		}
 		return b, false, nil
 	}
+	out16 := func(v uint16) ([]byte, bool, error) {
+		return []byte{byte(v), byte(v >> 8)}, false, nil
+	}
+	lowReg := func(r uint32) bool { return r >= 8 && r <= 15 }
 
 	switch {
 	case mn == "ret":
+		if a.rvc {
+			return out16(0x8082) // c.jr ra
+		}
 		return out(encI(0, 1, 0, 0, 0x67))
 	case mn == "ecall":
 		return out(0x00000073)
@@ -158,6 +165,9 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		rs, err := reg(1)
 		if err != nil {
 			return nil, false, err
+		}
+		if a.rvc && rd != 0 && rs != 0 {
+			return out16(0x8002 | uint16(rd)<<7 | uint16(rs)<<2) // c.mv
 		}
 		return out(encI(0, rs, 0, rd, 0x13))
 	case mn == "seqz" || mn == "snez":
@@ -183,6 +193,10 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 			return nil, false, err
 		}
 		sv := int32(v)
+		if a.rvc && rd != 0 && sv >= -32 && sv <= 31 {
+			u := uint16(sv) & 0x3f
+			return out16(0x4001 | uint16(rd)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2) // c.li
+		}
 		if sv >= -2048 && sv <= 2047 {
 			return out(encI(int64(sv), 0, 0, rd, 0x13))
 		}
@@ -288,6 +302,9 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil {
 			return nil, false, err
 		}
+		if a.rvc && mn == "add" && rd == rs1 && lowReg(rd) && lowReg(rs2) {
+			return out16(0x9002 | uint16(rd)<<7 | uint16(rs2)<<2) // c.add
+		}
 		return out(encR(spec[0], rs2, rs1, spec[1], rd, 0x33))
 	}
 	if f3, ok := rvIType[mn]; ok {
@@ -302,6 +319,10 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		v, err := imm(2)
 		if err != nil {
 			return nil, false, err
+		}
+		if a.rvc && mn == "addi" && rd == rs1 && rd != 0 && v >= -32 && v <= 31 && v != 0 {
+			u := uint16(v) & 0x3f
+			return out16(0x0001 | uint16(rd)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2) // c.addi
 		}
 		return out(encI(v, rs1, f3, rd, 0x13))
 	}
@@ -337,6 +358,10 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil {
 			return nil, false, a.errf("%v", err)
 		}
+		if a.rvc && mn == "lw" && lowReg(rd) && lowReg(base) && moff >= 0 && moff <= 124 && moff%4 == 0 {
+			u := uint16(moff >> 2)
+			return out16(0x4000 | (u>>3&7)<<10 | uint16(base-8)<<7 | (u>>2&1)<<6 | (u>>6&1)<<5 | uint16(rd-8)<<2) // c.lw
+		}
 		return out(encI(moff, base, f3, rd, 0x03))
 	}
 	if f3, ok := rvStoreF3[mn]; ok {
@@ -347,6 +372,10 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		moff, base, err := rvMem(ops[1])
 		if err != nil {
 			return nil, false, a.errf("%v", err)
+		}
+		if a.rvc && mn == "sw" && lowReg(rs2) && lowReg(base) && moff >= 0 && moff <= 124 && moff%4 == 0 {
+			u := uint16(moff >> 2)
+			return out16(0xC000 | (u>>3&7)<<10 | uint16(base-8)<<7 | (u>>2&1)<<6 | (u>>6&1)<<5 | uint16(rs2-8)<<2) // c.sw
 		}
 		return out(encS(moff, rs2, base, f3))
 	}

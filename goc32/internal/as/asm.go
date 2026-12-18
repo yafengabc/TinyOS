@@ -31,6 +31,7 @@ const (
 type Opt struct {
 	Arch Arch
 	File string
+	RVC  bool // allow RV32C compressed encodings (targets with C extension)
 }
 
 // Assemble turns assembly text into one object.  It runs the usual two passes
@@ -43,7 +44,7 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 	}
 	widen := map[int]bool{}
 	for attempt := 0; attempt < 12; attempt++ {
-		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen}
+		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen, rvc: opt.RVC}
 		if err := a.pass(true); err != nil {
 			return nil, err
 		}
@@ -202,6 +203,7 @@ func prepare(src string) ([]srcLine, error) {
 type asm struct {
 	arch  Arch
 	file  string
+	rvc   bool
 	lines []srcLine
 
 	obj  *obj.Object

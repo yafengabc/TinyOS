@@ -294,7 +294,7 @@ func run(o options) error {
 		if o.verbose {
 			fmt.Printf("  as  %s (%d bytes)\n", src, len(text))
 		}
-		ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src})
+		ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src, RVC: t.Arch == "rv32" && t.Name != "rv32nc"})
 		if err != nil {
 			return err
 		}

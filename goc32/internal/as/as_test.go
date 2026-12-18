@@ -77,6 +77,34 @@ func TestRV32SameSectionCallIsJal(t *testing.T) {
 	}
 }
 
+func TestRV32RVCEncodings(t *testing.T) {
+	cases := []struct{ insn, want string }{
+		{"ret", "8280"},
+		{"addi sp, sp, -16", "4111"},
+		{"mv s2, a0", "2a89"},
+		{"li s0, 0", "0144"},
+		{"li a1, 2", "8945"},
+		{"add s0, s0, a1", "2e94"},
+		{"sw a3, 0(a0)", "14c1"},
+		{"lw a0, 0(s0)", "0840"},
+	}
+	for _, c := range cases {
+		o, err := Assemble([]byte("\t.text\n\t"+c.insn+"\n"), Opt{Arch: RV32, File: "test.s", RVC: true})
+		if err != nil {
+			t.Fatalf("%s: %v", c.insn, err)
+		}
+		var out []byte
+		for _, s := range o.Secs {
+			if s.Flags&obj.SHF_ALLOC != 0 && s.Type != obj.SHT_NOBITS && len(out) == 0 {
+				out = append(out, s.Data...)
+			}
+		}
+		if got := hex(out); got != c.want {
+			t.Errorf("%s RVC: got %s want %s", c.insn, got, c.want)
+		}
+	}
+}
+
 func TestThumb1Encodings(t *testing.T) {
 	cases := []struct{ insn, want string }{
 		{"push {r4, lr}", "10b5"},
