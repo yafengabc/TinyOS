@@ -44,10 +44,17 @@ type rv32 struct {
 
 type loopCtx struct{ brk, cont string }
 
+const (
+	// RV32 has twelve callee-saved integer registers (s0-s11), all of which
+	// the trap frame / ABI preserves across calls and blocks.
+	rv32RegVarCount  = 12
+	rv32RegVarMinUse = 4
+)
+
 func EmitRV32(m *Module) (string, error) {
-	// s0-s7 are the allocas that can stay in registers; forwarding must not
-	// take their loads away.
-	forwardDirectLoads(m, 8, 4)
+	// The hottest allocas stay in s0-s11; forwarding must not take their
+	// loads away.
+	forwardDirectLoads(m, rv32RegVarCount, rv32RegVarMinUse)
 	e := &rv32{m: m}
 	e.b.WriteString("\t.text\n")
 	for _, g := range m.Globals {
@@ -266,8 +273,9 @@ func (e *rv32) emitFunc(f *Func) error {
 	// share a per-block pool.  Alloca pointers are rematerialised as
 	// sp+offset unless a phi copies them.
 	e.direct = findDirectAllocas(f)
-	regs := []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"}
-	e.regVar, e.sRegs = planRegVars(f, regs, 5)
+	regs := []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+		"s8", "s9", "s10", "s11"}
+	e.regVar, e.sRegs = planRegVars(f, regs, rv32RegVarMinUse)
 	var usedParams []string
 	e.paramReg, usedParams = planParamRegs(f, remainingRegs(regs, e.sRegs), 3)
 	e.sRegs = append(e.sRegs, usedParams...)
