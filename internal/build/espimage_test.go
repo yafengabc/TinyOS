@@ -142,6 +142,41 @@ func TestESPImageSHA256(t *testing.T) {
 	}
 }
 
+func TestESPImageC6HeaderAndMemory(t *testing.T) {
+	img := ESPImage{
+		Entry: 0x40800000,
+		Segments: []ESPSegment{
+			{Addr: 0x40800000, Data: []byte{1, 2, 3, 4}},
+			{Addr: 0x4080f000, Data: []byte{5, 6, 7, 8}},
+		},
+		FlashMode:     ESPFlashDIO,
+		FlashFreqSize: ESPFlash8MB40MHz,
+		ChipID:        ESPChipC6,
+		AppendSHA256:  true,
+	}
+	out, err := BuildESPImage(img)
+	if err != nil {
+		t.Fatalf("BuildESPImage(C6): %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(out[12:]); got != ESPChipC6 {
+		t.Errorf("chip id = %d, want %d", got, ESPChipC6)
+	}
+	if out[3] != ESPFlash8MB40MHz {
+		t.Errorf("flash size/freq = 0x%x, want 0x%x", out[3], ESPFlash8MB40MHz)
+	}
+	if out[23] != 1 {
+		t.Errorf("hash-appended = %d, want 1", out[23])
+	}
+
+	/* A C3-linked kernel must be refused by name, not silently packed for C6. */
+	img.Segments[0].Addr = 0x40380000
+	img.Segments[1].Addr = 0x40381000
+	img.Entry = 0x40380000
+	if _, err := BuildESPImage(img); err == nil || !strings.Contains(err.Error(), "ESP32-C6 memory") {
+		t.Fatalf("foreign address error = %v, want ESP32-C6 memory", err)
+	}
+}
+
 func TestESPImageSegmentOrder(t *testing.T) {
 	img := ESPImage{
 		Entry: 0x3FC80000,

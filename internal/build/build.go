@@ -1513,6 +1513,51 @@ func (b *Builder) buildKernel() error {
 				relName(b.Root, out))
 		}
 
+		if b.Target.FSBacking == "flash" && chip == "esp32c6" {
+			/* ESP32-C6: one flat SRAM image loaded from flash 0x0,
+			 * followed by the littlefs partition at lfs_offset. */
+			img, segs, err := ESPImageFromELFFlat(elfPath, true,
+				ESPChipC6, ESPFlash8MB40MHz)
+			if err != nil {
+				return err
+			}
+			out := filepath.Join(b.BuildDir, "tinyos-"+b.Target.Name+".bin")
+			if err := os.WriteFile(out, img, 0o644); err != nil {
+				return err
+			}
+			b.logf("      %s (%d bytes, %d segment(s))\n", relName(b.Root, out), len(img), len(segs))
+
+			fs, err := os.ReadFile(b.fsImage())
+			if err != nil {
+				return err
+			}
+			fsOff := uint32(0x80000)
+			if b.BoardConfig != nil && b.BoardConfig.LFSOffset > 0 {
+				fsOff = uint32(b.BoardConfig.LFSOffset)
+			}
+			if uint32(len(img)) > fsOff {
+				return fmt.Errorf("target %s: kernel image (%d bytes) overlaps the filesystem at 0x%x",
+					b.Target.Name, len(img), fsOff)
+			}
+			full := make([]byte, int(fsOff)+len(fs))
+			for i := range full {
+				full[i] = 0xff
+			}
+			copy(full, img)
+			copy(full[fsOff:], fs)
+			fullPath := filepath.Join(b.BuildDir, "tinyos-"+b.Target.Name+"-full.bin")
+			if err := os.WriteFile(fullPath, full, 0o644); err != nil {
+				return err
+			}
+			b.logf("      %s (%d bytes = kernel 0x%x..0x%x + fs 0x%x..0x%x)\n",
+				relName(b.Root, fullPath), len(full), 0, len(img),
+				fsOff, fsOff+uint32(len(fs)))
+			b.logf("      burn: esptool --chip esp32c6 write-flash 0x0 %s\n",
+				relName(b.Root, out))
+			b.logf("      or one shot: esptool --chip esp32c6 write-flash 0x0 %s\n",
+				relName(b.Root, fullPath))
+		}
+
 		if b.Target.FSBacking == "flash" && chip == "esp32c3" {
 			xipVaddr := uint32(espXipVaddrLow) +
 				(b.Target.XipFlashBase - b.Target.XipMapBase)
@@ -1562,6 +1607,8 @@ func (b *Builder) buildKernel() error {
 		switch {
 		case chip == "esp32c3":
 			// The linear flash image was written above; it has no UF2.
+		case chip == "esp32c6":
+			// Flat SRAM image at flash 0x0, written above.
 		case chip == "esp32p4":
 			// The flat image at flash 0x2000 was written above.
 		case chip == "rp2040":

@@ -1,0 +1,45 @@
+# ESP32-C6 generic bring-up port
+
+First working TinyOS port for the ESP32-C6 (`-target esp32c6-generic`):
+RV32IMAC single HP core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console.
+
+## Hardware facts used by the port
+
+- SRAM: one window at `0x40800000..0x40880000`; the kernel is linked at
+  `0x40800000` and the ROM image at flash offset 0 copies it there.  The ROM
+  boot stack/download area at the top of SRAM is left unused; the user area
+  stops at `0x4087c000`.
+- Console: UART0 at `0x60000000`, left by the ROM at 115200 8N1 on XTAL.
+- Tick: TIMG0 T0 at `0x60008000` (XTAL 40 MHz, divided to 1 MHz), source 51
+  routed through INTMTX (`0x60010000 + 0xcc`) to CPU line 2.  The C6 PLIC at
+  `0x20001000` enables line 2 (`priority=1`, `threshold=1`).
+- Interrupts: the C6 reports the routed CPU line as the interrupt number
+  (`mcause = 0x80000000 | line`) through the vectored `mtvec` table
+  (`mtvec = trap_vectors | 1`); `mideleg` is cleared and `mie` enables the
+  two line bits.  UART0 is source 43 on CPU line 3.
+- Flash: ROM `esp_rom_spiflash_read/write/erase_sector/config_param`
+  (`0x40000150/0x4000014c/0x40000144/0x40000160`); the C6 ROM's
+  `erase_sector(sector_index)` really erases, unlike the C3 ROM.  littlefs
+  lives at flash `0x80000` (8 MiB part, 1920 4 KiB blocks).
+- Watchdogs: TIMG0 WDT (`0x60008048`) and LP_WDT (`0x600B1C00`) are cleared
+  and the LP super-watchdog auto-feed is enabled at boot.
+- Software reboot: `LP_AON_SYS_CFG` bit 31 (`0x600B1034`), observed as
+  `rst:0x3 (LP_SW_HPSYS)`.
+
+## Build and flash
+
+```bash
+go run ./cmd/tos build -target esp32c6-generic
+python scripts/esp-c6/flash.py -p COM11 --build
+python scripts/esp-c6/accept.py -p COM11
+```
+
+Outputs: `build/tinyos-esp32c6-generic.bin` (kernel image at flash 0),
+`build/tinyos-ramdisk-esp32c6-generic.bin` (littlefs image at flash 0x80000)
+and `build/tinyos-esp32c6-generic-full.bin` (both in one file).
+
+## Not implemented yet
+
+GPIO/ADC/SPI/I2C/PWM drivers, USB-Serial/JTAG secondary console, WiFi/BLE,
+XIP execution from flash, flash-size/JEDEC runtime detection, and the board
+carrier wiring (LED/button table is deliberately minimal).

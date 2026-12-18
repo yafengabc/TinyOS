@@ -47,6 +47,7 @@ type target struct {
 var targets = map[string]target{
 	"rv32":    {Name: "rv32", Arch: "rv32", IRArch: "riscv32"},
 	"esp32c3": {Name: "esp32c3", Arch: "rv32", IRArch: "riscv32"},
+	"esp32c6": {Name: "esp32c6", Arch: "rv32", IRArch: "riscv32"},
 	"rv32nc":  {Name: "rv32nc", Arch: "rv32", IRArch: "riscv32"},
 	"arm":     {Name: "arm", Arch: "arm", IRArch: "armel", CPU: "cortex-m3"},
 	"rp2040":  {Name: "rp2040", Arch: "arm", IRArch: "armel", CPU: "cortex-m0plus"},
@@ -182,7 +183,7 @@ func main() {
 func usage() {
 	fmt.Printf(`usage: %s [options] file.c|dir ...
 
-  -target NAME   rv32 (default), esp32c3, rv32nc, arm, rp2040, rp2350
+  -target NAME   rv32 (default), esp32c3, esp32c6, rv32nc, arm, rp2040, rp2350
   -tos DIR       TinyOS checkout (default: find user/lib.c walking up)
   -o FILE        output .tos / .s / .ll / .i (default: <base>.tos)
   -I DIR         extra include directory (repeatable)

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Real-board acceptance test for the esp32c6-generic bring-up port.
+
+Covers the parts this first port implements: UART0 console, TIMG0+PLIC tick,
+PMP task isolation, the ROM flash block device / littlefs read-write, exec
+from the filesystem, shell scripts, ^C and software reboot.  Board-specific
+peripherals not ported yet (GPIO/UART1/SPI/I2C/PWM/USB-Serial/JTAG) are not
+checked here.
+
+    scripts/esp-c6/accept.py -p COM11
+    scripts/esp-c6/accept.py -p COM11 --no-reset
+"""
+
+import argparse
+import sys
+import time
+
+import serial
+
+MARK = b"tos> "
+BAD = ("KERNEL PANIC", "System halted")
+
+
+class Board:
+    def __init__(self, port, baud=115200):
+        self.s = serial.Serial(port, baud, timeout=0.05)
+        self.s.dtr = False
+        self.s.rts = False
+
+    def reset(self, settle=0.2):
+        self.s.rts = True
+        time.sleep(0.15)
+        self.s.reset_input_buffer()
+        self.s.rts = False
+        time.sleep(settle)
+
+    def close(self):
+        self.s.close()
+
+    def read_until_prompt(self, timeout=15.0):
+        buf = bytearray()
+        end = time.time() + timeout
+        while time.time() < end:
+            chunk = self.s.read(512)
+            if chunk:
+                buf += chunk
+                if buf.endswith(MARK):
+                    break
+        return buf.decode("utf-8", "replace")
+
+    def boot(self, timeout=25.0):
+        self.reset()
+        return self.read_until_prompt(timeout)
+
+    def cmd(self, line, timeout=15.0):
+        self.s.write(line.encode() + b"\r\n")
+        return self.read_until_prompt(timeout)
+
+    def ctrl(self, ch, timeout=4.0):
+        self.s.write(bytes([ch]))
+        return self.read_until_prompt(timeout)
+
+
+def check(results, name, out, want=(), avoid=()):
+    text = out if isinstance(out, str) else out.decode("utf-8", "replace")
+    bad = [m for m in BAD if m in text]
+    missing = [w for w in want if w not in text]
+    ok = not bad and not missing
+    results.append((name, ok, text, missing, bad))
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-p", "--port", default="COM11")
+    ap.add_argument("--no-reset", action="store_true")
+    ap.add_argument("--baud", type=int, default=115200)
+    args = ap.parse_args()
+
+    b = Board(args.port, baud=args.baud)
+    results = []
+
+    boot = b.read_until_prompt(3.0) if args.no_reset else b.boot()
+    check(results, "boot: banner + filesystem + prompt", boot,
+          want=("ESP-ROM:esp32c6", "TinyOS - a tiny multi-platform operating system",
+                "arena", "tick self-check", "TinyOS shell"))
+
+    for name, line, want in [
+        ("ls lists the programs", "ls", ("bin/", "readme.txt")),
+        ("hello runs", "hello", ("hello from ring 3!",)),
+        ("hello_printf runs", "hello_printf", ("hello from ring 3!",)),
+        ("mem reports", "mem", ("checksum=",)),
+        ("uptime reports", "uptime", ("uptime:", "tick=1000 Hz", "cpu=")),
+        ("ps has a cpu-time column", "ps", ("cpu", "sh")),
+        ("prot rodata: read-only band is not writable", "prot rodata",
+         ("store access fault",)),
+        ("prot heap: past the break is unclaimed", "prot heap",
+         ("store access fault",)),
+        ("prot stack: under the stack is the guard hole", "prot stack",
+         ("store access fault",)),
+        ("prot null: address zero is unmapped", "prot null",
+         ("load access fault",)),
+        ("crash: an illegal instruction only kills its task", "crash",
+         ("illegal instruction", "tos>")),
+        ("shell survives everything above", "", ("tos>",)),
+    ]:
+        check(results, name, b.cmd(line), want=want)
+
+    check(results, "wfile writes to SPI flash", b.cmd("wfile accept.txt abracadabra"),
+          want=("accept.txt",))
+    check(results, "cat reads it back", b.cmd("cat accept.txt"),
+          want=("abracadabra",))
+
+    b.cmd("cat /bin/hello > acc_h")
+    check(results, "exec: ./name runs from the cwd", b.cmd("./acc_h"),
+          want=("hello from ring 3!",))
+    check(results, "exec: bare name finds the cwd copy", b.cmd("acc_h"),
+          want=("hello from ring 3!",))
+    check(results, "the cwd copy can be removed", b.cmd("rm acc_h"),
+          want=("tos>",))
+
+    check(results, "wfile writes a script", b.cmd("wfile s.sh hello"),
+          want=("s.sh",))
+    check(results, "source runs the command file", b.cmd("source s.sh"),
+          want=("hello from ring 3!",))
+    check(results, "source names the file it cannot open", b.cmd("source nosuch"),
+          want=("sh: cannot open nosuch",))
+    check(results, "the boot script parses", b.cmd("run sh etc/rc"),
+          want=("tos>",))
+
+    b.s.write(b"cat\r\n")
+    time.sleep(0.6)
+    out = b.ctrl(0x03)
+    check(results, "^C kills the task blocked on the console", out, want=("tos>",))
+
+    after_reset = b.boot()
+    check(results, "the write survived a reset", after_reset, want=("TinyOS shell",))
+    check(results, "the file is still there after a reset", b.cmd("cat accept.txt"),
+          want=("abracadabra",))
+
+    out = b.cmd("reboot", timeout=25.0)
+    check(results, "reboot resets the chip", out,
+          want=("reboot: resetting the machine", "reboot requested by pid",
+                "LP_SW_HPSYS", "TinyOS - a tiny multi-platform operating system",
+                "TinyOS shell"))
+    check(results, "the filesystem survives a reboot", b.cmd("cat accept.txt"),
+          want=("abracadabra",))
+
+    b.close()
+
+    width = max(len(r[0]) for r in results)
+    failed = 0
+    for name, ok, text, missing, bad in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {name:<{width}}")
+        if not ok:
+            failed += 1
+            for m in missing:
+                print(f"        missing: {m!r}")
+            for m in bad:
+                print(f"        unexpected: {m!r}")
+            print("        --- output ---")
+            for line in text.splitlines()[-12:]:
+                print("        " + line)
+    print(f"\n{len(results) - failed}/{len(results)} passed")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

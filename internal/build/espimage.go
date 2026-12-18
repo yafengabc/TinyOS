@@ -40,6 +40,7 @@ import (
 const (
 	ESPImageMagic = 0xE9
 	ESPChipC3     = 5
+	ESPChipC6     = 13
 	ESPChipP4     = 0x12
 
 	/* Byte 2: 0 = QIO, 1 = QOUT, 2 = DIO, 3 = DOUT.  DIO is what every
@@ -49,6 +50,8 @@ const (
 	/* Byte 3: high nibble = size (2 = 4 MiB), low nibble = frequency
 	   (0 = 40 MHz). */
 	ESPFlash4MB40MHz = 0x20
+	/* 8 MiB, 40 MHz (3 << 4 | 0), the ESP32-C6 module's part. */
+	ESPFlash8MB40MHz = 0x30
 	/* 16 MiB, 80 MHz (4 << 4 | 0xF), what the P4 devkit reports. */
 	ESPFlash16MB80MHz = 0x4F
 
@@ -130,9 +133,20 @@ var espP4Loadable = []addrRange{
 	{0x4FF00000, 0x4FFC0000, "HP L2MEM"},
 }
 
+/* ESP32-C6: one flat SRAM image loaded from flash 0x0 (no XIP in v1).  The
+ * HP core's IRAM and DRAM share the 0x40800000..0x40880000 window, so a
+ * single range covers code, rodata and data; RTC memory is separate. */
+var espC6Loadable = []addrRange{
+	{0x40800000, 0x40880000, "SRAM"},
+	{0x50000000, 0x50004000, "RTC memory"},
+}
+
 func espLoadable(chip uint16) ([]addrRange, string) {
-	if chip == ESPChipP4 {
+	switch chip {
+	case ESPChipP4:
 		return espP4Loadable, "ESP32-P4"
+	case ESPChipC6:
+		return espC6Loadable, "ESP32-C6"
 	}
 	return espC3Loadable, "ESP32-C3"
 }
