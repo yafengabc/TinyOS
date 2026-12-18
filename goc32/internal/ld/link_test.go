@@ -147,6 +147,30 @@ func TestRVCElfFlag(t *testing.T) {
 	}
 }
 
+func TestTrimSections(t *testing.T) {
+	o := obj.New("test")
+	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	text.Add(make([]byte, 16))
+	o.Define("_start", text, 0, true, true)
+	full, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, Trim: true, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trimmed) >= len(full) {
+		t.Fatalf("trimmed size %d >= full size %d", len(trimmed), len(full))
+	}
+	if got := binary.LittleEndian.Uint32(trimmed[32:]); got != 0 {
+		t.Fatalf("e_shoff = %#x after trim", got)
+	}
+	if _, err := elf.NewFile(bytes.NewReader(trimmed)); err != nil {
+		t.Fatalf("trimmed ELF no longer parses: %v", err)
+	}
+}
+
 func TestBSSIsInsideTheLoadSegment(t *testing.T) {
 	o := obj.New("test")
 	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)

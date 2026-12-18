@@ -41,6 +41,7 @@ type Options struct {
 	Machine uint16
 	Thumb   bool
 	RVC     bool
+	Trim    bool
 	Entry   string
 }
 
@@ -663,7 +664,51 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	}
 	sh(shstrIdx, nameOff(".shstrtab"), 3, 0, 0, shstrFileOff, uint32(len(shstr)), 0, 0, 1, 0)
 	copy(buf[shstrFileOff:], shstr)
+	if opt.Trim {
+		buf = trimELF(buf)
+	}
 	return buf, nil
+}
+
+// trimELF drops the section header table and everything after the last file
+// backed PT_LOAD byte.  The TinyOS loader uses program headers only; this
+// saves the per-program section table and shstrtab bytes from every .tos.
+func trimELF(buf []byte) []byte {
+	if len(buf) < 52 || string(buf[:4]) != "\x7fELF" || buf[4] != 1 || buf[5] != 1 {
+		return buf
+	}
+	shoff := uint64(binary.LittleEndian.Uint32(buf[32:]))
+	shentsize := uint64(binary.LittleEndian.Uint16(buf[46:]))
+	shnum := uint64(binary.LittleEndian.Uint16(buf[48:]))
+	if shoff == 0 || shnum == 0 || shentsize == 0 || shoff > uint64(len(buf)) {
+		return buf
+	}
+	phoff := uint64(binary.LittleEndian.Uint32(buf[28:]))
+	phentsize := uint64(binary.LittleEndian.Uint16(buf[42:]))
+	phnum := uint64(binary.LittleEndian.Uint16(buf[44:]))
+	if phentsize < 32 || phnum == 0 || phoff+phentsize*phnum > uint64(len(buf)) {
+		return buf
+	}
+	keep := uint64(0)
+	for i := uint64(0); i < phnum; i++ {
+		o := phoff + i*phentsize
+		poff := uint64(binary.LittleEndian.Uint32(buf[o+4:]))
+		filesz := uint64(binary.LittleEndian.Uint32(buf[o+16:]))
+		if poff > uint64(len(buf)) || poff+filesz > uint64(len(buf)) {
+			return buf
+		}
+		if poff+filesz > keep {
+			keep = poff + filesz
+		}
+	}
+	if keep == 0 || keep > shoff || keep < 52 {
+		return buf
+	}
+	binary.LittleEndian.PutUint32(buf[32:], 0) // e_shoff
+	binary.LittleEndian.PutUint16(buf[46:], 0) // e_shentsize
+	binary.LittleEndian.PutUint16(buf[48:], 0) // e_shnum
+	binary.LittleEndian.PutUint16(buf[50:], 0) // e_shstrndx
+	return buf[:keep]
 }
 
 // relaxRV32Calls shrinks every RVCall pair whose target is in JAL range into
