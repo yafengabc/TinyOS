@@ -440,7 +440,19 @@ func (a *asm) doDirective(text string, define bool) error {
 			a.cur.Align = n
 		}
 		if a.emit {
-			a.put(make([]byte, pad))
+			fill := make([]byte, pad)
+			if a.cur != nil && a.cur.Flags&obj.SHF_EXECINSTR != 0 && pad > 0 {
+				if a.rvc {
+					for i := 0; i+1 < pad; i += 2 {
+						fill[i], fill[i+1] = 0x01, 0x00 // c.nop
+					}
+				} else {
+					for i := 0; i+3 < pad; i += 4 {
+						fill[i], fill[i+1], fill[i+2], fill[i+3] = 0x13, 0x00, 0x00, 0x00 // nop
+					}
+				}
+			}
+			a.put(fill)
 		}
 		a.advance(pad)
 	case ".globl", ".global":

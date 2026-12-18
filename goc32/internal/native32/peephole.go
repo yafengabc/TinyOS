@@ -230,7 +230,15 @@ func peepholeRV32Func(lines []string) []string {
 	out = rv32HoistLoopInvariants(out)
 	out = rv32ScheduleLoadUse(out)
 	out = rv32UnrollLoops(out)
-	return rv32ShrinkFrameSpace(out)
+	out = rv32ShrinkFrameSpace(out)
+	aligned := make([]string, 0, len(out)+32)
+	for _, line := range out {
+		if _, ok := armIsLabelName(line); ok {
+			aligned = append(aligned, "\t.balign 4")
+		}
+		aligned = append(aligned, line)
+	}
+	return aligned
 }
 
 // rv32FuseSetcc removes the materialisation of a boolean that is only tested

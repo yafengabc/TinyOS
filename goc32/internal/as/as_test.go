@@ -108,6 +108,22 @@ func TestRV32RVCEncodings(t *testing.T) {
 	}
 }
 
+func TestRV32RVCAlignFillNop(t *testing.T) {
+	o, err := Assemble([]byte("\t.text\n\taddi sp, sp, -16\n\t.balign 4\n\tret\n"), Opt{Arch: RV32, File: "t.s", RVC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []byte
+	for _, s := range o.Secs {
+		if s.Flags&obj.SHF_ALLOC != 0 && s.Type != obj.SHT_NOBITS && len(out) == 0 {
+			out = append(out, s.Data...)
+		}
+	}
+	if got := hex(out); got != "411101008280" {
+		t.Fatalf("RVC align fill = %s, want 411101008280", got)
+	}
+}
+
 func TestThumb1Encodings(t *testing.T) {
 	cases := []struct{ insn, want string }{
 		{"push {r4, lr}", "10b5"},
