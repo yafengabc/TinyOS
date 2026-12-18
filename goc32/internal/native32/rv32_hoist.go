@@ -136,6 +136,18 @@ func allLiveMasks(n int, mask uint8) []uint8 {
 	return out
 }
 
+// rv32SplitHoistAtom recognises a loop-invariant materialisation into one of
+// the block-local scratch registers: `li qX, imm` or `la qX, sym`.
+func rv32SplitHoistAtom(body string) (reg, key string, ok bool) {
+	if reg, imm, ok := rv32SplitLi(body); ok {
+		return reg, "i:" + imm, true
+	}
+	if reg, sym, ok := rv32SplitLa(body); ok && (reg == "q0" || reg == "q1") {
+		return reg, "a:" + sym, true
+	}
+	return "", "", false
+}
+
 func rv32SplitLi(body string) (reg, imm string, ok bool) {
 	f := strings.Fields(body)
 	if len(f) != 3 || f[0] != "li" {
@@ -313,8 +325,8 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 				hasCall = true
 				break
 			}
-			if _, imm, ok := rv32SplitLi(ib); ok {
-				counts[imm]++
+			if _, key, ok := rv32SplitHoistAtom(ib); ok {
+				counts[key]++
 			}
 		}
 		if hasCall || len(counts) == 0 {
@@ -326,25 +338,25 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 		}
 		// Pick the most frequent constants that fit in free registers.
 		type cand struct {
-			imm string
+			key string
 			n   int
 		}
 		var cands []cand
-		for imm, n := range counts {
-			cands = append(cands, cand{imm, n})
+		for key, n := range counts {
+			cands = append(cands, cand{key, n})
 		}
 		sort.Slice(cands, func(i, j int) bool {
 			if cands[i].n != cands[j].n {
 				return cands[i].n > cands[j].n
 			}
-			return cands[i].imm < cands[j].imm
+			return cands[i].key < cands[j].key
 		})
 		if len(cands) > len(free) {
 			cands = cands[:len(free)]
 		}
 		chosen := map[string]string{}
 		for k, c := range cands {
-			chosen[c.imm] = free[k]
+			chosen[c.key] = free[k]
 		}
 		// Rewrite the loop body, block by block (scratch q0/q1 do not live
 		// across labels).
@@ -363,8 +375,8 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 				newLoop = append(newLoop, lines[j])
 				continue
 			}
-			if reg, imm, ok := rv32SplitLi(ib); ok {
-				if t, yes := chosen[imm]; yes {
+			if reg, key, ok := rv32SplitHoistAtom(ib); ok {
+				if t, yes := chosen[key]; yes {
 					active[reg] = t
 					changed = true
 					continue
@@ -405,7 +417,11 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 		out := make([]string, 0, len(lines)+len(cands))
 		out = append(out, lines[:hPos]...)
 		for k, c := range cands {
-			out = append(out, "\tli "+free[k]+", "+c.imm)
+			if strings.HasPrefix(c.key, "a:") {
+				out = append(out, "\tla "+free[k]+", "+strings.TrimPrefix(c.key, "a:"))
+			} else {
+				out = append(out, "\tli "+free[k]+", "+strings.TrimPrefix(c.key, "i:"))
+			}
 		}
 		out = append(out, newLoop...)
 		out = append(out, lines[backIdx+1:]...)

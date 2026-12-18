@@ -216,6 +216,46 @@ func TestRV32HoistLoopDoesNotClobberOuterLiveReg(t *testing.T) {
 	}
 }
 
+func TestRV32HoistLoopLaAndInvariantEmits(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tli t0, 4000000",
+		"\tli s5, 0",
+		"\tli s9, 1",
+		"\tli s0, 0",
+		"\tli s1, 0",
+		".Lhead:",
+		"\tadd a0, t0, s5",
+		"\tbge s0, a0, .Lexit",
+		".Lbody:",
+		"\tla q0, G_chase",
+		"\tslli q1, s9, 2",
+		"\tadd q0, q0, q1",
+		"\tlw s9, 0(q0)",
+		"\tadd s1, s1, s9",
+		".Llatch:",
+		"\taddi s0, s0, 1",
+		"\tadd a0, t0, s5",
+		"\tblt s0, a0, .Lbody",
+		".Lexit:",
+		"\tret",
+	}
+	got := strings.Join(rv32HoistLoopConstants(in), "\n")
+	got = strings.Join(rv32HoistLoopInvariants(strings.Split(got, "\n")), "\n")
+	head := strings.Index(got, ".Lhead:")
+	if head < 0 ||
+		!strings.Contains(got[:head], "\tla t1, G_chase\n") ||
+		!strings.Contains(got[:head], "\tadd t2, t0, s5\n") {
+		t.Fatalf("la/bound not hoisted before header:\n%s", got)
+	}
+	if strings.Contains(got, "\tla q0") || strings.Contains(got, "\tadd a0, t0, s5") {
+		t.Fatalf("loop still contains hoisted instructions:\n%s", got)
+	}
+	if !strings.Contains(got, "\tbge s0, t2, .Lexit") || !strings.Contains(got, "\tblt s0, t2, .Lbody") {
+		t.Fatalf("condition branches not retargeted:\n%s", got)
+	}
+}
+
 func TestRV32HoistLoopConstants(t *testing.T) {
 	in := []string{
 		"f:",
