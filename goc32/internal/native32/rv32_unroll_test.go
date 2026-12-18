@@ -67,6 +67,30 @@ func TestRV32UnrollSetupHeader(t *testing.T) {
 	}
 }
 
+func TestRV32UnrollSizeLevels(t *testing.T) {
+	body := "\tbge s0, t1, .L4\n" +
+		".L2:\n" +
+		"\tadd s1, s1, s0\n" +
+		".L3:\n" +
+		"\taddi s0, s0, 1\n" +
+		"\tblt s0, t1, .L2\n" +
+		".L4:\n" +
+		"\tret\n"
+	count := func(opt EmitOptions) int {
+		out := peepholeRV32Opt(funcText(body), opt)
+		return strings.Count(out, "\tadd s1, s1, s0\n")
+	}
+	if got := count(EmitOptions{}); got != 17 {
+		t.Fatalf("default unroll body count = %d, want 17", got)
+	}
+	if got := count(EmitOptions{SizeLevel: 1}); got != 5 {
+		t.Fatalf("-Os unroll body count = %d, want 5", got)
+	}
+	if got := count(EmitOptions{SizeLevel: 2}); got != 1 {
+		t.Fatalf("-Oz unroll body count = %d, want 1 (rolled loop)", got)
+	}
+}
+
 func TestRV32UnrollPointerFoldRejectsUnsafeUses(t *testing.T) {
 	src := "f:\n" +
 		".L1:\n" +

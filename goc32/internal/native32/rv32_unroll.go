@@ -23,6 +23,15 @@ import (
 // referenced latch is left alone.
 
 func rv32UnrollLoops(lines []string) []string {
+	return rv32UnrollLoopsLimit(lines, 16)
+}
+
+// rv32UnrollLoopsLimit is rv32UnrollLoops with a maximum group factor; zero
+// leaves every loop rolled for size-oriented builds.
+func rv32UnrollLoopsLimit(lines []string, maxFactor int) []string {
+	if maxFactor <= 0 {
+		return lines
+	}
 	labels := map[string]bool{}
 	for _, l := range lines {
 		if name, ok := armIsLabelName(l); ok {
@@ -66,7 +75,7 @@ func rv32UnrollLoops(lines []string) []string {
 			out = append(out, lines[i])
 			continue
 		}
-		if rep, consumed, ok := rv32TryUnroll(lines, hEnd, F, hIns, labels); ok {
+		if rep, consumed, ok := rv32TryUnroll(lines, hEnd, F, hIns, labels, maxFactor); ok {
 			out = append(out, lines[i:hEnd+1]...)
 			out = append(out, rep...)
 			i = consumed
@@ -91,7 +100,7 @@ type rv32UnrollCond struct {
 	idxReg    string
 }
 
-func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map[string]bool) ([]string, int, bool) {
+func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map[string]bool, maxFactor int) ([]string, int, bool) {
 	if rv32BranchTargets(lines, F) != 1 {
 		return nil, 0, false
 	}
@@ -253,6 +262,9 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 	}
 	if factor == 0 {
 		return nil, 0, false
+	}
+	if maxFactor > 0 && factor > maxFactor {
+		factor = maxFactor
 	}
 	pf := rv32UnrollPtrFoldBody(body, cond)
 	if pf != nil {

@@ -55,7 +55,18 @@ const (
 	rv32RegVarMinUse = 4
 )
 
+// EmitOptions selects optional RV32 back-end tradeoffs.
+type EmitOptions struct {
+	// SizeLevel is 0 for the default speed-oriented pipeline, 1 for -Os
+	// (loop unrolling capped at 4x) and 2 for -Oz (no loop unrolling).
+	SizeLevel int
+}
+
 func EmitRV32(m *Module) (string, error) {
+	return EmitRV32Opt(m, EmitOptions{})
+}
+
+func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 	rv32TailCallModule(m)
 	// The hottest allocas stay in s0-s11; forwarding must not take their
 	// loads away.
@@ -71,7 +82,7 @@ func EmitRV32(m *Module) (string, error) {
 		}
 	}
 	e.b.WriteString("\t.section .note.GNU-stack,\"\",@progbits\n")
-	return rv32RenameScratch(peepholeRV32(e.b.String())), nil
+	return rv32RenameScratch(peepholeRV32Opt(e.b.String(), opt)), nil
 }
 
 func (e *rv32) line(f string, a ...interface{}) {

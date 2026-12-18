@@ -98,6 +98,7 @@ type options struct {
 	noBuildDefs  bool
 	rvcSet       bool
 	rvc          bool
+	sizeLevel    int
 	inputs       []string
 }
 
@@ -157,6 +158,12 @@ func main() {
 			o.rvcSet, o.rvc = true, true
 		case "-no-rvc":
 			o.rvcSet, o.rvc = true, false
+		case "-O2":
+			o.sizeLevel = 0
+		case "-Os":
+			o.sizeLevel = 1
+		case "-Oz":
+			o.sizeLevel = 2
 		case "-h", "-help", "--help":
 			usage()
 			return
@@ -185,6 +192,9 @@ func usage() {
   -rvc           force RV32C compressed encodings on (RV32 targets; default on,
                  off for rv32nc)
   -no-rvc        force RV32C compressed encodings off (RV32 targets)
+  -O2            default speed-oriented RV32 pipeline
+  -Os            cap RV32 loop unrolling at 4x for smaller code
+  -Oz            disable RV32 loop unrolling for smallest code
   -S             emit assembly only
   -ir            emit the gocl IR only
   -E             preprocess only
@@ -243,7 +253,7 @@ func run(o options) error {
 		if err != nil {
 			return fmt.Errorf("%s: IR parse: %w", o.inputs[0], err)
 		}
-		asmText, err := emitModule(m, t)
+		asmText, err := emitModule(m, t, o)
 		if err != nil {
 			return err
 		}
@@ -703,7 +713,7 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	if scanHeap {
 		scanProgramHeap(m)
 	}
-	asmText, err := emitModule(m, t)
+	asmText, err := emitModule(m, t, o)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", src, err)
 	}
@@ -817,11 +827,11 @@ func defaultHeapNoteAsm(bytes int) string {
 			"\t.word %d\n", bytes)
 }
 
-func emitModule(m *native32.Module, t target) (string, error) {
+func emitModule(m *native32.Module, t target, o options) (string, error) {
 	if t.Arch == "arm" {
 		return native32.EmitARM(m, t.CPU)
 	}
-	return native32.EmitRV32(m)
+	return native32.EmitRV32Opt(m, native32.EmitOptions{SizeLevel: o.sizeLevel})
 }
 
 func extractShim(dir string) (string, error) {

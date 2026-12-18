@@ -39,6 +39,10 @@ var rv32NoDest = map[string]bool{
 }
 
 func peepholeRV32(src string) string {
+	return peepholeRV32Opt(src, EmitOptions{})
+}
+
+func peepholeRV32Opt(src string, opt EmitOptions) string {
 	lines := strings.Split(src, "\n")
 	var out []string
 	for i := 0; i < len(lines); {
@@ -50,7 +54,7 @@ func peepholeRV32(src string) string {
 			if j < len(lines) {
 				j++
 			}
-			out = append(out, peepholeRV32Func(lines[i:j])...)
+			out = append(out, peepholeRV32FuncOpt(lines[i:j], opt)...)
 			i = j
 			continue
 		}
@@ -99,6 +103,10 @@ func rv32Writes(line string) string {
 }
 
 func peepholeRV32Func(lines []string) []string {
+	return peepholeRV32FuncOpt(lines, EmitOptions{})
+}
+
+func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	lines = rv32ThreadBlocksFunc(lines)
 	largeFrame := false
 	for _, line := range lines {
@@ -249,7 +257,14 @@ func peepholeRV32Func(lines []string) []string {
 	out = rv32HoistLoopConstants(out)
 	out = rv32HoistLoopInvariants(out)
 	out = rv32ScheduleLoadUse(out)
-	out = rv32UnrollLoops(out)
+	switch {
+	case opt.SizeLevel >= 2:
+		// Keep the loops rolled for minimum code size.
+	case opt.SizeLevel == 1:
+		out = rv32UnrollLoopsLimit(out, 4)
+	default:
+		out = rv32UnrollLoops(out)
+	}
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
 	for _, line := range out {
