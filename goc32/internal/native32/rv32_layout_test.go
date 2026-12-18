@@ -256,6 +256,46 @@ func TestRV32HoistLoopLaAndInvariantEmits(t *testing.T) {
 	}
 }
 
+func TestRV32HoistInvariantInPlaceWhenTRegBusy(t *testing.T) {
+	// All t registers are busy in the loop body (t1..t6 constants/scratch);
+	// t0 is used only by the invariant bound add, so it can be updated in
+	// place before the header and the loop bound becomes a direct compare.
+	in := []string{
+		"f:",
+		"\tli t0, 3000000",
+		"\tli t1, 10",
+		"\tli t4, 1321528399",
+		"\tli t5, 3435973837",
+		"\tli t6, 613566757",
+		"\tli s5, 0",
+		"\tli s6, 0",
+		".Lhead:",
+		"\tadd a0, t0, s5",
+		"\tbgeu s6, a0, .Lexit",
+		".Lbody:",
+		"\tmulhu t2, s6, t6",
+		"\tadd t3, t2, t1",
+		"\tmul a4, s6, t5",
+		"\tadd a4, a4, t4",
+		".Llatch:",
+		"\taddi s6, s6, 1",
+		"\tadd a0, t0, s5",
+		"\tbltu s6, a0, .Lbody",
+		".Lexit:",
+		"\tret",
+	}
+	got := strings.Join(rv32HoistLoopInvariants(in), "\n")
+	if !strings.Contains(got, "\tadd t0, t0, s5\n.Lhead:") {
+		t.Fatalf("invariant expression not updated in place into t0:\n%s", got)
+	}
+	if strings.Contains(got, "\tadd a0, t0, s5") {
+		t.Fatalf("bound add still inside loop:\n%s", got)
+	}
+	if !strings.Contains(got, "\tbgeu s6, t0, .Lexit") || !strings.Contains(got, "\tbltu s6, t0, .Lbody") {
+		t.Fatalf("branches not retargeted to t0:\n%s", got)
+	}
+}
+
 func TestRV32HoistLoopConstants(t *testing.T) {
 	in := []string{
 		"f:",

@@ -147,6 +147,49 @@ func rv32HoistLoopInvariants(lines []string) []string {
 	return lines
 }
 
+func rv32LICMLoopExit(lines []string, lp rv32LICMLoop) (int, bool) {
+	hLast := ""
+	for j := lp.hPos + 1; j < lp.fPos; j++ {
+		if ib, _, ok := rv32Body(lines[j]); ok {
+			hLast = ib
+		}
+	}
+	if hLast == "" {
+		return 0, false
+	}
+	_, _, exitT, ok := rv32SplitCondBranch(hLast)
+	if !ok || exitT == "" {
+		return 0, false
+	}
+	for i, l := range lines {
+		if name, ok := armIsLabelName(l); ok && name == exitT {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func rv32HoistTRegBit(reg string) int {
+	if len(reg) == 2 && reg[0] == 't' && reg[1] >= '0' && reg[1] <= '6' {
+		return int(reg[1] - '0')
+	}
+	return -1
+}
+
+// rv32InPlaceHoistSourceFree reports whether reg appears in the loop only in
+// the invariant expression occurrences and their rewritten branches.
+func rv32InPlaceHoistSourceFree(lines []string, hPos, backIdx int, occ, br map[int]bool, reg string) bool {
+	for j := hPos; j <= backIdx; j++ {
+		if occ[j] || br[j] {
+			continue
+		}
+		if body, _, ok := rv32Body(lines[j]); ok && rv32HasReg(body, reg) {
+			return false
+		}
+	}
+	return true
+}
+
 func rv32PureLICMOp(op string) bool {
 	switch op {
 	case "add", "sub", "and", "or", "xor", "mul",
@@ -248,13 +291,37 @@ func rv32HoistInvariantOnce(lines []string, live []uint8) ([]string, bool) {
 			if !valid {
 				continue
 			}
+			// Removing the occurrence definitions is safe when every other read
+			// of the destination is preceded by a write in the same basic
+			// block (the emitter's scratch register pattern).  Resetting
+			// `defined` at labels and occurrences keeps this conservative.
+			defined := false
 			for j := lp.hPos; j <= lp.backIdx && valid; j++ {
 				line := lines[j]
-				if occ[j] || br[j] {
+				if _, ok := armIsLabelName(line); ok {
+					defined = false
 					continue
 				}
-				if body, _, ok := rv32Body(line); ok && rv32ReadsReg(body, c.dest) {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				body, _, ok := rv32Body(line)
+				if !ok {
+					continue
+				}
+				if occ[j] {
+					defined = false
+					continue
+				}
+				if br[j] {
+					continue
+				}
+				if rv32ReadsReg(body, c.dest) && !defined {
 					valid = false
+					break
+				}
+				if sameReg(rv32Writes(line), c.dest) {
+					defined = true
 				}
 			}
 			// Source operands must be immediates or registers never written
@@ -285,10 +352,37 @@ func rv32HoistInvariantOnce(lines []string, live []uint8) ([]string, bool) {
 				continue
 			}
 			free := rv32PickTRegs(lines, live, lp.hPos, lp.backIdx, 1)
-			if len(free) == 0 {
-				continue
+			tReg := ""
+			if len(free) > 0 {
+				tReg = free[0]
+			} else {
+				// No untouched t register is free.  An invariant source t
+				// register that is used only by this expression inside the
+				// loop can be updated in place before the header, provided
+				// its old value is dead at loop exit.
+				exitPos, okExit := rv32LICMLoopExit(lines, lp)
+				if !okExit {
+					continue
+				}
+				_, ops := rv32Operands(c.body)
+				for _, tok := range ops[1:] {
+					bit := rv32HoistTRegBit(tok)
+					if bit < 0 {
+						continue
+					}
+					if exitPos >= 0 && exitPos < len(live) && live[exitPos]&(1<<uint(bit)) != 0 {
+						continue
+					}
+					if !rv32InPlaceHoistSourceFree(lines, lp.hPos, lp.backIdx, occ, br, tok) {
+						continue
+					}
+					tReg = tok
+					break
+				}
+				if tReg == "" {
+					continue
+				}
 			}
-			tReg := free[0]
 			expr := "\t" + rv32ReplaceReg(c.body, c.dest, tReg)
 			out := make([]string, 0, len(lines)+1)
 			for idx, line := range lines {
