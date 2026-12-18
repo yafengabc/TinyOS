@@ -227,6 +227,7 @@ func peepholeRV32Func(lines []string) []string {
 	out = rv32DropJumps(rv32InvertBranches(out))
 	out = rv32TryPointerizeFunc(out)
 	out = rv32HoistLoopConstants(out)
+	out = rv32UnrollLoops(out)
 	return rv32ShrinkFrameSpace(out)
 }
 

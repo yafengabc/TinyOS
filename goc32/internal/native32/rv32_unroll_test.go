@@ -1,0 +1,79 @@
+package native32
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestRV32UnrollDirectHeader(t *testing.T) {
+	src := "f:\n" +
+		".L1:\n" +
+		"\tbge s0, t1, .L4\n" +
+		".L2:\n" +
+		"\tadd s1, s1, s0\n" +
+		".L3:\n" +
+		"\taddi s0, s0, 1\n" +
+		"\tblt s0, t1, .L2\n" +
+		".L4:\n" +
+		"\tret\n"
+	out := strings.Join(rv32UnrollLoops(strings.Split(src, "\n")), "\n")
+	if n := strings.Count(out, "\tadd s1, s1, s0\n"); n != 17 {
+		t.Fatalf("want 16x body plus scalar tail, got %d:\n%s", n, out)
+	}
+	if strings.Count(out, "\tsub q0, t1, s0\n") != 1 {
+		t.Fatalf("missing group guard:\n%s", out)
+	}
+	if strings.Count(out, "\tj .L2\n") != 1 {
+		t.Fatalf("missing group back edge:\n%s", out)
+	}
+	if strings.Count(out, "\tbge s0, t1, .L4\n") != 2 {
+		t.Fatalf("want header and tail exit checks:\n%s", out)
+	}
+	if !strings.Contains(out, ".L2_ut:\n\tbge s0, t1, .L4\n") ||
+		!strings.Contains(out, ".L2_ub:\n\tadd s1, s1, s0\n") {
+		t.Fatalf("scalar tail missing:\n%s", out)
+	}
+}
+
+func TestRV32UnrollSetupHeader(t *testing.T) {
+	src := "f:\n" +
+		".L10:\n" +
+		"\tslti q0, s0, 256\n" +
+		"\tbeqz q0, .L13\n" +
+		".L11:\n" +
+		"\tsw a0, 0(t0)\n" +
+		"\taddi t0, t0, 4\n" +
+		".L12:\n" +
+		"\taddi s0, s0, 1\n" +
+		"\tslti q0, s0, 256\n" +
+		"\tbnez q0, .L11\n" +
+		".L13:\n" +
+		"\tret\n"
+	out := strings.Join(rv32UnrollLoops(strings.Split(src, "\n")), "\n")
+	if n := strings.Count(out, "\tsw a0, 0(t0)\n"); n != 17 {
+		t.Fatalf("want 16x body plus scalar tail, got %d:\n%s", n, out)
+	}
+	if !strings.Contains(out, "\taddi q0, s0, 15\n\tslti q0, q0, 256\n\tbeqz q0, .L11_ut\n") {
+		t.Fatalf("missing immediate-bound group guard:\n%s", out)
+	}
+	if !strings.Contains(out, ".L11_ub:\n\tsw a0, 0(t0)\n") ||
+		!strings.Contains(out, "\tbnez q0, .L11_ub\n") {
+		t.Fatalf("scalar tail missing:\n%s", out)
+	}
+}
+
+func TestRV32UnrollSkipsCallBody(t *testing.T) {
+	src := "f:\n" +
+		".L1:\n" +
+		"\tbge s0, t1, .L4\n" +
+		".L2:\n" +
+		"\tcall helper\n" +
+		".L3:\n" +
+		"\taddi s0, s0, 1\n" +
+		"\tblt s0, t1, .L2\n" +
+		".L4:\n" +
+		"\tret\n"
+	if out := strings.Join(rv32UnrollLoops(strings.Split(src, "\n")), "\n"); out != src {
+		t.Fatalf("loop with call must not be unrolled:\n%s", out)
+	}
+}
