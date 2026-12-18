@@ -39,6 +39,7 @@ type rv32 struct {
 	nFixed   int
 	cur      string
 	loops    []loopCtx
+	inLoop   map[string]bool
 }
 
 type loopCtx struct{ brk, cont string }
@@ -234,6 +235,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	e.nFixed = len(f.Params)
 	e.saveOff = 0
 	e.loops = nil
+	e.inLoop = rv32LoopLabels(f)
 	e.outBytes = 0
 	e.frame = 0
 
@@ -432,6 +434,56 @@ func sanitize(s string) string {
 
 func blockLabel(f *Func, name string) string {
 	return fmt.Sprintf(".L%s_%s", sanitize(f.Name), sanitize(name))
+}
+
+// rv32LoopLabels marks blocks that can reach themselves through at least one
+// CFG edge.  Constant-multiply strength reduction skips non-power-of-two
+// shapes in loops: the later hoist pass keeps such a constant in a register
+// for the whole loop, where MUL is one instruction and shift/add is longer.
+func rv32LoopLabels(f *Func) map[string]bool {
+	succ := map[string][]string{}
+	for i, blk := range f.Blocks {
+		var outs []string
+		term := false
+		for _, in := range blk.Insts {
+			switch in.Op {
+			case "br":
+				outs = append(outs, in.Labels...)
+				term = true
+			case "switch":
+				outs = append(outs, in.Labels...)
+				for _, c := range in.Cases {
+					outs = append(outs, c.Dest)
+				}
+				term = true
+			case "ret", "unreachable":
+				term = true
+			}
+		}
+		if !term && i+1 < len(f.Blocks) {
+			outs = append(outs, f.Blocks[i+1].Label)
+		}
+		succ[blk.Label] = outs
+	}
+	loops := map[string]bool{}
+	for _, start := range f.Blocks {
+		seen := map[string]bool{}
+		stack := append([]string{}, succ[start.Label]...)
+		for len(stack) > 0 {
+			n := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if n == start.Label {
+				loops[start.Label] = true
+				break
+			}
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			stack = append(stack, succ[n]...)
+		}
+	}
+	return loops
 }
 
 func (e *rv32) slot(name string) int { return e.slots[name] }
@@ -963,6 +1015,13 @@ func (e *rv32) emitBin(in *Inst) error {
 	}
 	if handled, err := e.emitConstDiv(in, out); handled {
 		return err
+	}
+	if in.Op == "mul" {
+		if xop, c, ok := rv32MulConstOperand(in); ok {
+			if handled, err := e.emitMulByConst(in, out, xop, c); err != nil || handled {
+				return err
+			}
+		}
 	}
 	r0, err := e.loadValTo(in.Ops[0], "q0")
 	if err != nil {
