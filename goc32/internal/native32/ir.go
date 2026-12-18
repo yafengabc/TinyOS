@@ -703,6 +703,24 @@ func parseGEPAt(s string, i int) (Value, int, error) {
 }
 
 func ParseModule(src string) (*Module, error) {
+	m, err := parseModuleRaw(src)
+	if err != nil {
+		return nil, err
+	}
+	simplifyModule(m)
+	foldModule(m)
+	simplifyModule(m)
+	localCSEModule(m)
+	globalCVNModule(m)
+	foldModule(m)
+	tailRecModule(m)
+	dseModule(m)
+	mem2regModule(m)
+	dceModule(m)
+	return m, nil
+}
+
+func parseModuleRaw(src string) (*Module, error) {
 	m := &Module{}
 	namedTypes = map[string]*Type{}
 	lines := strings.Split(src, "\n")
@@ -778,14 +796,6 @@ func ParseModule(src string) (*Module, error) {
 	if fn != nil {
 		return nil, fmt.Errorf("unterminated function %s", fn.Name)
 	}
-	simplifyModule(m)
-	foldModule(m)
-	simplifyModule(m)
-	localCSEModule(m)
-	foldModule(m)
-	tailRecModule(m)
-	dseModule(m)
-	dceModule(m)
 	return m, nil
 }
 

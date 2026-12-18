@@ -4,7 +4,8 @@ import "testing"
 
 func testDSEStores(t *testing.T, body string) (stores, loads int) {
 	t.Helper()
-	f := parseSingleFunc(t, body)
+	ir := "define i32 @f(i32 %x) {\nentry:\n" + body + "}\n"
+	f := parsePass(t, ir, func(m *Module) { dseModule(m); dceModule(m) })
 	for _, in := range f.Blocks[0].Insts {
 		switch in.Op {
 		case "store":
@@ -44,14 +45,24 @@ func TestDSEKeepsStoreReadBetween(t *testing.T) {
 }
 
 func TestDSECallDoesNotInvalidateDirectAlloca(t *testing.T) {
-	stores, _ := testDSEStores(t, `
+	ir := `declare i32 @g(i32)
+define i32 @f(i32 %x) {
+entry:
   %a = alloca i32, align 4
   store i32 %x, ptr %a, align 4
   %c = call i32 @g(i32 %x)
   store i32 %c, ptr %a, align 4
   %v = load i32, ptr %a, align 4
   ret i32 %v
-`)
+}
+`
+	f := parsePass(t, ir, func(m *Module) { dseModule(m); dceModule(m) })
+	stores := 0
+	for _, in := range f.Blocks[0].Insts {
+		if in.Op == "store" {
+			stores++
+		}
+	}
 	if stores != 1 {
 		t.Fatalf("stores=%d, want 1", stores)
 	}
