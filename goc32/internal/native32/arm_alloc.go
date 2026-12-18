@@ -16,6 +16,13 @@ import "sort"
 // division helpers and a few intrinsics, so blocks containing those keep their
 // slots.  r3 is not used: every internal branch materialises its target there
 // for the range-independent Thumb-1 jump.
+//
+// GEP (address) values are eligible like any other 4-byte definition.  They
+// only win r2 when they have a costly use (a store address or a second binary
+// operand), which is exactly the case where the address would otherwise be
+// spilled and reloaded across the value computation; a GEP used solely as a
+// load base has moveUses==0 and stays in its natural register.  Blocks whose
+// indexing could itself borrow r2 are excluded by armBlockClobbersR2.
 func planARMBlockAlloc(f *Func, cross map[string]bool, regVar map[string]string) map[string]string {
 	alloc := map[string]string{}
 	for _, blk := range f.Blocks {
@@ -66,7 +73,7 @@ func planARMBlockAlloc(f *Func, cross map[string]bool, regVar map[string]string)
 			}
 			switch in.Op {
 			case "alloca", "phi", "call",
-				"getelementptr", "select", "unreachable",
+				"select", "unreachable",
 				"trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr":
 				continue
 			case "load":

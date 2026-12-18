@@ -57,3 +57,43 @@ func TestPlanARMBlockAlloc(t *testing.T) {
 		t.Fatalf("wide block allocated: %v", got)
 	}
 }
+
+func TestPlanARMBlockAllocGEP(t *testing.T) {
+	i32 := &Type{Kind: KInt, Bits: 32}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	arr := Value{Kind: VGlobal, Name: "a"}
+	mk := func(op, dst string, ty *Type, args ...Value) *Inst {
+		return &Inst{Op: op, Dst: dst, Ty: ty, Ops: args}
+	}
+
+	// A GEP used as a store address is live across the value computation
+	// (mul/add).  It should occupy r2 instead of being spilled and reloaded.
+	fw := &Func{Name: "store", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("getelementptr", "addr", i32, arr, loc("i")),
+			mk("mul", "t3", i32, loc("i"), loc("three")),
+			mk("add", "val", i32, loc("t3"), loc("j")),
+			{Op: "store", Ty: i32, Ops: []Value{loc("val"), loc("addr")}},
+			{Op: "ret"},
+		},
+	}}}
+	alloc := planARMBlockAlloc(fw, nil, map[string]string{})
+	if alloc["addr"] != "r2" {
+		t.Fatalf("store-address GEP = %q, want r2 (%v)", alloc["addr"], alloc)
+	}
+
+	// A GEP used only as a load base is already in the load's base register
+	// and has no costly use, so it must not take an extra r2 copy.
+	fl := &Func{Name: "load", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("getelementptr", "addr", i32, arr, loc("i")),
+			mk("load", "v", i32, loc("addr")),
+			{Op: "ret", Ops: []Value{loc("v")}},
+		},
+	}}}
+	if got := planARMBlockAlloc(fl, nil, map[string]string{}); len(got) != 0 {
+		t.Fatalf("load-base GEP should not be allocated: %v", got)
+	}
+}
