@@ -22,10 +22,10 @@ func TestArmUnrollSimpleRotatedLoop(t *testing.T) {
 	out := armUnrollLoops(src, true)
 	// Fast unroll: eight body copies plus one scalar tail copy, and no
 // per-copy compares inside the unrolled group.
-	if strings.Count(out, "str r0, [r4, r5, lsl #2]") != 25 {
-		t.Fatalf("want 24x body plus scalar tail:\n%s", out)
+	if strings.Count(out, "str r0, [r4, r5, lsl #2]") != 5 {
+		t.Fatalf("want 4x body plus scalar tail:\n%s", out)
 	}
-	if strings.Count(out, "\tadds r3, r5, #23\n") != 1 {
+	if strings.Count(out, "\tadds r3, r5, #3\n") != 1 {
 		t.Fatalf("missing full-group guard:\n%s", out)
 	}
 	if strings.Count(out, "\tcmp r5, #256\n") != 4 {
@@ -58,8 +58,8 @@ func TestArmUnrollKeepsOverflowLatch(t *testing.T) {
 		"\tsubs r6, r6, r10\n" +
 		"\tb .L3\n"
 	out := armUnrollLoops(src, true)
-	if strings.Count(out, "\tbge .L5\n") != 25 {
-		t.Fatalf("want 24x group plus scalar tail early-exit checks:\n%s", out)
+	if strings.Count(out, "\tbge .L5\n") != 5 {
+		t.Fatalf("want 4x group plus scalar tail early-exit checks:\n%s", out)
 	}
 	if !strings.Contains(out, ".L3:\n\tadds r5, r5, #1\n\tcmp r5, r11\n\tblt .L2\n") {
 		t.Fatalf("overflow latch label must be preserved:\n%s", out)
