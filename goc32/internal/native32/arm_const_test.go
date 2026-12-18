@@ -58,6 +58,34 @@ func TestArmMulShape(t *testing.T) {
 	}
 }
 
+func TestArmMulConstThumb1AvoidsShiftedAddSub(t *testing.T) {
+	ir := `
+define i32 @f(i32 %x) {
+entry:
+  %a = mul i32 %x, 5
+  %b = mul i32 %x, 10
+  %c = mul i32 %x, 14
+  %ab = add i32 %a, %b
+  %r = add i32 %ab, %c
+  ret i32 %r
+}
+`
+	m, err := ParseModule(ir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitARM(m, "cortex-m0plus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(asm, "\n") {
+		tr := strings.TrimSpace(line)
+		if (strings.HasPrefix(tr, "adds ") || strings.HasPrefix(tr, "subs ")) && strings.Contains(tr, "lsl #") {
+			t.Fatalf("Thumb-1 must not use shifted-register add/sub: %s\n%s", tr, asm)
+		}
+	}
+}
+
 func TestArmCoalesceShiftedRegHome(t *testing.T) {
 	src := "f:\n" +
 		"\tadds r0, r5, r5, lsl #1\n" +

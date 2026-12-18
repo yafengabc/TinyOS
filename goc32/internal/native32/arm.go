@@ -1597,17 +1597,29 @@ func (e *arm) emitMulByConst(in *Inst, out string, xop Value, c uint32) (bool, e
 		e.line("lsls %s, %s, #%d", out, x, pow2)
 	case isSum:
 		if sumB == 0 {
-			e.line("adds %s, %s, %s, lsl #%d", out, x, x, sumA)
-		} else {
+			if e.wide {
+				e.line("adds %s, %s, %s, lsl #%d", out, x, x, sumA)
+			} else {
+				e.line("lsls r1, %s, #%d", x, sumA)
+				e.line("adds %s, r1, %s", out, x)
+			}
+		} else if e.wide {
 			e.line("lsls r1, %s, #%d", x, sumB)
 			e.line("adds %s, r1, %s, lsl #%d", out, x, sumA)
+		} else {
+			e.line("lsls r1, %s, #%d", x, sumB)
+			e.line("lsls r2, %s, #%d", x, sumA)
+			e.line("adds %s, r1, r2", out)
 		}
 	case isDiff:
 		e.line("lsls r1, %s, #%d", x, diffA)
 		if diffB == 0 {
 			e.line("subs %s, r1, %s", out, x)
-		} else {
+		} else if e.wide {
 			e.line("subs %s, r1, %s, lsl #%d", out, x, diffB)
+		} else {
+			e.line("lsls r2, %s, #%d", x, diffB)
+			e.line("subs %s, r1, r2", out)
 		}
 	}
 	return true, e.storeDst(in.Dst, out)
