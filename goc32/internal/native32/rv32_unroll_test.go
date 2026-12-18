@@ -50,8 +50,13 @@ func TestRV32UnrollSetupHeader(t *testing.T) {
 		".L13:\n" +
 		"\tret\n"
 	out := strings.Join(rv32UnrollLoops(strings.Split(src, "\n")), "\n")
-	if n := strings.Count(out, "\tsw a0, 0(t0)\n"); n != 17 {
+	if n := strings.Count(out, "\tsw a0, "); n != 17 {
 		t.Fatalf("want 16x body plus scalar tail, got %d:\n%s", n, out)
+	}
+	if !strings.Contains(out, "\tsw a0, 0(t0)\n") ||
+		!strings.Contains(out, "\tsw a0, 60(t0)\n") ||
+		!strings.Contains(out, "\taddi t0, t0, 64\n") {
+		t.Fatalf("pointer offsets not folded for the group:\n%s", out)
 	}
 	if !strings.Contains(out, "\taddi q0, s0, 15\n\tslti q0, q0, 256\n\tbeqz q0, .L11_ut\n") {
 		t.Fatalf("missing immediate-bound group guard:\n%s", out)
@@ -59,6 +64,24 @@ func TestRV32UnrollSetupHeader(t *testing.T) {
 	if !strings.Contains(out, ".L11_ub:\n\tsw a0, 0(t0)\n") ||
 		!strings.Contains(out, "\tbnez q0, .L11_ub\n") {
 		t.Fatalf("scalar tail missing:\n%s", out)
+	}
+}
+
+func TestRV32UnrollPointerFoldRejectsUnsafeUses(t *testing.T) {
+	src := "f:\n" +
+		".L1:\n" +
+		"\tbge s0, t1, .L4\n" +
+		".L2:\n" +
+		"\taddi t0, t0, 4\n" +
+		"\tsw t0, 0(s1)\n" +
+		".L3:\n" +
+		"\taddi s0, s0, 1\n" +
+		"\tblt s0, t1, .L2\n" +
+		".L4:\n" +
+		"\tret\n"
+	out := strings.Join(rv32UnrollLoops(strings.Split(src, "\n")), "\n")
+	if strings.Contains(out, "\tsw t0, 4(s1)\n") {
+		t.Fatalf("unsafe pointer increment was offset-folded:\n%s", out)
 	}
 }
 

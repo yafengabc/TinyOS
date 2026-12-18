@@ -2,6 +2,7 @@ package native32
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -253,6 +254,41 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 	if factor == 0 {
 		return nil, 0, false
 	}
+	pf := rv32UnrollPtrFoldBody(body, cond)
+	if pf != nil {
+		for _, ib := range append(append([]string{}, hIns...), lIns...) {
+			if rv32HasReg(ib, pf.ptr) {
+				pf = nil
+				break
+			}
+		}
+	}
+	if pf != nil {
+		if sameReg(pf.ptr, cond.idxReg) ||
+			(cond.boundReg != "" && sameReg(pf.ptr, cond.boundReg)) ||
+			(cond.setupDst != "" && sameReg(pf.ptr, cond.setupDst)) {
+			pf = nil
+		}
+	}
+	if pf != nil {
+		total := int64(factor) * int64(pf.step)
+		if total < -2048 || total > 2047 {
+			pf = nil
+		}
+	}
+	if pf != nil {
+		for _, off := range pf.memOff {
+			if off < -2048 || off > 2047 {
+				pf = nil
+				break
+			}
+			hi := int64(off) + int64(factor-1)*int64(pf.step)
+			if hi < -2048 || hi > 2047 {
+				pf = nil
+				break
+			}
+		}
+	}
 	mkLabel := func(base string) string {
 		for n := 0; ; n++ {
 			name := base
@@ -291,10 +327,24 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 		)
 	}
 	for k := 0; k < factor; k++ {
-		for _, ib := range body {
+		for bi, ib := range body {
+			if pf != nil {
+				if bi == pf.incIdx {
+					continue
+				}
+				if off, ok := pf.memOff[bi]; ok {
+					op, val, base, _, _ := rv32SplitMem(ib)
+					noff := int64(off) + int64(k)*int64(pf.step)
+					rep = append(rep, fmt.Sprintf("\t%s %s, %d(%s)", op, val, noff, base))
+					continue
+				}
+			}
 			rep = append(rep, "\t"+ib)
 		}
 		rep = append(rep, "\t"+incLine)
+	}
+	if pf != nil {
+		rep = append(rep, fmt.Sprintf("\taddi %s, %s, %d", pf.ptr, pf.ptr, factor*pf.step))
 	}
 	rep = append(rep, "\tj "+F)
 	// Scalar tail.
@@ -315,6 +365,64 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 		rep = append(rep, "\t"+cond.setupLine, fmt.Sprintf("\tbnez %s, %s", cond.setupDst, tailBody))
 	}
 	return rep, backLine, true
+}
+
+type rv32UnrollPtrFold struct {
+	ptr    string
+	step   int
+	incIdx int
+	memOff map[int]int
+}
+
+func rv32ParseAddiImm(insn string) (rd, rs string, imm int, ok bool) {
+	f := strings.Fields(strings.ReplaceAll(insn, ",", " "))
+	if len(f) != 4 || f[0] != "addi" {
+		return "", "", 0, false
+	}
+	v, err := strconv.Atoi(f[3])
+	if err != nil {
+		return "", "", 0, false
+	}
+	return f[1], f[2], v, true
+}
+
+func rv32UnrollPtrFoldBody(body []string, cond rv32UnrollCond) *rv32UnrollPtrFold {
+	pf := &rv32UnrollPtrFold{incIdx: -1, memOff: map[int]int{}}
+	for i, ib := range body {
+		rd, rs, imm, ok := rv32ParseAddiImm(ib)
+		if ok && sameReg(rd, rs) && imm != 0 {
+			if pf.ptr != "" {
+				return nil
+			}
+			pf.ptr, pf.step, pf.incIdx = rd, imm, i
+		}
+	}
+	if pf.ptr == "" {
+		return nil
+	}
+	for i, ib := range body {
+		if i == pf.incIdx {
+			continue
+		}
+		if _, val, base, off, okm := rv32SplitMem(ib); okm && sameReg(base, pf.ptr) {
+			if sameReg(val, pf.ptr) || i > pf.incIdx {
+				return nil
+			}
+			if _, dup := pf.memOff[i]; dup {
+				return nil
+			}
+			pf.memOff[i] = off
+			continue
+		}
+		if rv32HasReg(ib, pf.ptr) {
+			return nil
+		}
+	}
+	if len(pf.memOff) == 0 {
+		return nil
+	}
+	_ = cond
+	return pf
 }
 
 func splitArgs2(s string) []string {
