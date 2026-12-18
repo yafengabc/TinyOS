@@ -20,14 +20,22 @@ func TestArmUnrollSimpleRotatedLoop(t *testing.T) {
 		".L4:\n" +
 		"\tbx lr\n"
 	out := armUnrollLoops(src, true)
-	if strings.Count(out, "str r0, [r4, r5, lsl #2]") != 4 {
-		t.Fatalf("body not unrolled 4x:\n%s", out)
+	// Fast unroll: eight body copies plus one scalar tail copy, and no
+// per-copy compares inside the unrolled group.
+	if strings.Count(out, "str r0, [r4, r5, lsl #2]") != 9 {
+		t.Fatalf("want 8x body plus scalar tail:\n%s", out)
 	}
-	if strings.Count(out, "\tcmp r5, #256\n") != 5 {
-		t.Fatalf("want header cmp + four latch cmps:\n%s", out)
+	if strings.Count(out, "\tadds r3, r5, #7\n") != 1 {
+		t.Fatalf("missing full-group guard:\n%s", out)
 	}
-	if strings.Count(out, "\tbge .L4\n") != 4 || strings.Count(out, "\tblt .L2\n") != 1 {
+	if strings.Count(out, "\tcmp r5, #256\n") != 4 {
+		t.Fatalf("want header + group post + tail header + tail post cmps:\n%s", out)
+	}
+	if strings.Count(out, "\tbge .L4\n") != 2 || strings.Count(out, "\tblt .L2\n") != 1 {
 		t.Fatalf("exit/back branches missing:\n%s", out)
+	}
+	if strings.Count(out, "\tbge .L2_ut\n") != 1 || strings.Count(out, "\tblt .L2_ub\n") != 1 {
+		t.Fatalf("guard/tail branches missing:\n%s", out)
 	}
 }
 

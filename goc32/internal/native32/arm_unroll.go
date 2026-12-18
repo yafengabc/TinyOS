@@ -1,6 +1,10 @@
 package native32
 
-import "strings"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 // armUnrollLoops doubles simple rotated counted loops:
 //
@@ -159,10 +163,18 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 	if nextLabel != exitT {
 		return nil, 0, false
 	}
-	// Small bodies get 4x; larger ones 2x to keep code growth bounded.
-	factor := 4
-	if len(body) > 6 {
-		factor = 2
+	// Tiny bodies amortize the per-iteration counter/compare/branch overhead
+// best with 8x; medium bodies use 4x and larger ones 2x to bound code growth.
+	factor := 2
+	if len(body) <= 4 {
+		factor = 8
+	} else if len(body) <= 6 {
+		factor = 4
+	}
+	if len(body) <= 6 && exitCC == "bge" {
+		if fast, ok := armFastUnroll(lines, F, exitT, body, inc, cmpLine, exitCC, factor, backCC); ok {
+			return fast, backLine, true
+		}
 	}
 	rep := make([]string, 0, len(body)*factor+factor*3)
 	for k := 0; k < factor; k++ {
@@ -177,6 +189,82 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 		}
 	}
 	return rep, backLine, true
+}
+
+// armFastUnroll emits a grouped unroll: one guard checks that a full group
+// of factor iterations stays below the bound, then the body repeats factor
+// times with only the counter increment between copies.  When fewer than a
+// full group remain, a scalar tail loop finishes the last iterations.  This
+// removes the per-copy cmp/branch pair that the simple form still emits.
+//
+// r3 is used as the guard scratch; the body must not mention it.
+func armFastUnroll(lines []string, F, exitT string, body []string, inc, cmpLine, exitCC string, factor int, backCC string) ([]string, bool) {
+	cf := strings.Fields(cmpLine)
+	if len(cf) != 3 || cf[0] != "cmp" {
+		return nil, false
+	}
+	iReg := strings.TrimSuffix(cf[1], ",")
+	bound := cf[2]
+	if iReg == "r3" || bound == "r3" {
+		return nil, false
+	}
+	incf := strings.Fields(inc)
+	if len(incf) != 4 || strings.TrimSuffix(incf[1], ",") != iReg {
+		return nil, false
+	}
+	// Bound immediates must stay encodable after the guard; the guard relies
+	// on the original signed exit compare (bge) and a non-negative index step.
+	if strings.HasPrefix(bound, "#") {
+		v, err := strconv.Atoi(strings.TrimPrefix(bound, "#"))
+		if err != nil || v < 0 {
+			return nil, false
+		}
+	}
+	for _, ib := range body {
+		if armHasReg(ib, "r3") {
+			return nil, false
+		}
+	}
+	labels := map[string]bool{}
+	for _, l := range lines {
+		if name, ok := armIsLabelName(l); ok {
+			labels[name] = true
+		}
+	}
+	mkLabel := func(base string) string {
+		for n := 0; ; n++ {
+			name := base
+			if n > 0 {
+				name = fmt.Sprintf("%s%d", base, n)
+			}
+			if !labels[name] {
+				labels[name] = true
+				return name
+			}
+		}
+	}
+	tail := mkLabel(F + "_ut")
+	tailBody := mkLabel(F + "_ub")
+
+	rep := make([]string, 0, len(body)*factor+factor+16)
+	rep = append(rep,
+		fmt.Sprintf("\tadds r3, %s, #%d", iReg, factor-1),
+		"\tcmp r3, "+bound,
+		"\t"+exitCC+" "+tail,
+	)
+	for k := 0; k < factor; k++ {
+		for _, ib := range body {
+			rep = append(rep, "\t"+ib)
+		}
+		rep = append(rep, "\t"+inc)
+	}
+	rep = append(rep, "\t"+cmpLine, "\t"+backCC+" "+F)
+	rep = append(rep, tail+":", "\t"+cmpLine, "\t"+exitCC+" "+exitT, tailBody+":")
+	for _, ib := range body {
+		rep = append(rep, "\t"+ib)
+	}
+	rep = append(rep, "\t"+inc, "\t"+cmpLine, "\t"+backCC+" "+tailBody)
+	return rep, true
 }
 
 func armUnrollIncByOne(insn string) bool {
