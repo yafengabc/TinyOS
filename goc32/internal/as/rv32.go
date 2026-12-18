@@ -302,8 +302,14 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil {
 			return nil, false, err
 		}
-		if a.rvc && mn == "add" && rd == rs1 && lowReg(rd) && lowReg(rs2) {
-			return out16(0x9002 | uint16(rd)<<7 | uint16(rs2)<<2) // c.add
+		if a.rvc && rd == rs1 && lowReg(rd) && lowReg(rs2) {
+			switch mn {
+			case "add":
+				return out16(0x9002 | uint16(rd)<<7 | uint16(rs2)<<2) // c.add
+			case "sub", "xor", "or", "and":
+				f2 := map[string]uint16{"sub": 0, "xor": 1, "or": 2, "and": 3}[mn]
+				return out16(0x8c01 | uint16(rd-8)<<7 | f2<<5 | uint16(rs2-8)<<2) // CA ALU
+			}
 		}
 		return out(encR(spec[0], rs2, rs1, spec[1], rd, 0x33))
 	}
@@ -320,9 +326,26 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 		if err != nil {
 			return nil, false, err
 		}
-		if a.rvc && mn == "addi" && rd == rs1 && rd != 0 && v >= -32 && v <= 31 && v != 0 {
+		if a.rvc && mn == "addi" {
+			if rd == rs1 && rd != 0 && v >= -32 && v <= 31 && v != 0 {
+				u := uint16(v) & 0x3f
+				return out16(0x0001 | uint16(rd)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2) // c.addi
+			}
+			if rd == 2 && rs1 == 2 && v != 0 && v >= -512 && v <= 496 && v%16 == 0 {
+				u := uint32(v) & 0x3ff
+				enc := uint16(0x6101) | uint16(u>>9&1)<<12 | uint16(u>>4&1)<<6 |
+					uint16(u>>6&1)<<5 | uint16(u>>8&1)<<4 | uint16(u>>7&1)<<3 | uint16(u>>5&1)<<2
+				return out16(enc) // c.addi16sp
+			}
+			if rs1 == 2 && lowReg(rd) && v >= 4 && v <= 1020 && v%4 == 0 {
+				u := uint32(v)
+				enc := uint16(rd-8)<<2 | uint16(u>>4&3)<<11 | uint16(u>>6&0xf)<<7 | uint16(u>>2&3)<<5
+				return out16(enc) // c.addi4spn
+			}
+		}
+		if a.rvc && mn == "andi" && rd == rs1 && lowReg(rd) && v >= -32 && v <= 31 {
 			u := uint16(v) & 0x3f
-			return out16(0x0001 | uint16(rd)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2) // c.addi
+			return out16(0x8801 | uint16(rd-8)<<7 | (u>>5&1)<<12 | (u&0x1f)<<2) // c.andi
 		}
 		return out(encI(v, rs1, f3, rd, 0x13))
 	}
@@ -346,6 +369,18 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 			f3 = 5
 		} else if mn == "srai" {
 			f3, f7 = 5, 0x20
+		}
+		if a.rvc && rd == rs1 && v >= 1 && v <= 31 {
+			if mn == "slli" && rd != 0 {
+				return out16(0x0002 | uint16(rd)<<7 | uint16(v)<<2) // c.slli
+			}
+			if (mn == "srli" || mn == "srai") && lowReg(rd) {
+				base := uint16(0x8001)
+				if mn == "srai" {
+					base = 0x8401
+				}
+				return out16(base | uint16(rd-8)<<7 | uint16(v)<<2) // c.srli/c.srai
+			}
 		}
 		return out(f7<<25 | uint32(v&0x1f)<<20 | rs1<<15 | f3<<12 | rd<<7 | 0x13)
 	}

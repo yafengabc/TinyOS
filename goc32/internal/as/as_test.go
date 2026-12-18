@@ -90,6 +90,16 @@ func TestRV32RVCEncodings(t *testing.T) {
 		{"sw ra, 12(sp)", "06c6"},
 		{"lw ra, 12(sp)", "b240"},
 		{"lw ra, 28(sp)", "f240"},
+		{"addi sp, sp, -48", "7971"},
+		{"sub a0, a0, a1", "0d8d"},
+		{"xor a2, a2, a3", "358e"},
+		{"or a4, a4, a5", "5d8f"},
+		{"and s0, s0, s1", "658c"},
+		{"slli s0, s0, 3", "0e04"},
+		{"srli s0, s0, 3", "0d80"},
+		{"srai s0, s0, 3", "0d84"},
+		{"andi a0, a0, 7", "1d89"},
+		{"addi a0, sp, 16", "0808"},
 	}
 	for _, c := range cases {
 		o, err := Assemble([]byte("\t.text\n\t"+c.insn+"\n"), Opt{Arch: RV32, File: "test.s", RVC: true})
