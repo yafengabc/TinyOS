@@ -115,7 +115,7 @@ toscc 的 RV32 日常优化链已经完整可用，且 **RV32C 基础指令 + �
 | ESP32-C3 COM4 | PASS | 多轮 fair + diff 一致；上次刷写/回归已清理 `/tests` 临时文件 |
 | Pico 2 Hazard3 RV32 SMP | PASS（运行时） | `toscc -target rv32` fair/diff/misc 全部校验一致；`accept33` 运行时 17/17；boot banner 未采集（仅 USB CDC） |
 | Pico 2 Cortex-M33 ARM SMP | PASS（修复后） | `diff_const`/`diff_misc`/probe 与 clang 一致；`accept33` 运行时 17/17；boot banner 未采集 |
-| ESP32-C6 COM11 | PASS（port + XIP + GPIO + ADC/SPI/I2C/PWM + 160 MHz，10 min T4） | `a862d4c` 全 SRAM 初版；`859525b` XIP（.text/.rodata 在 flash 0x42004000，kernel SRAM 48 KiB / tasks 432 KiB）；`b58971e` GPIO 驱动（31 脚）；`c246c8c` ADC1/SPI2/I2C/PWM/USB-Serial/JTAG 驱动，并把 I2C/SPI/PWM 公共核心抽到 `drivers/`（C3/C6/P4 共用，板级只定义引脚）；`1355457` 系统时钟切到 160 MHz（SPLL 480/3，AHB/APB 40 MHz，MSPI 80 MHz，ADC 复用 BBPLL）；UART0 shell、PLIC tick、ROM flash littlefs 读写、PMP/异常、reboot 均在 COM11 实测；`accept.py` 44/44；T4 10 分钟 soak 283 cycles 0 错误 0 泄漏；USJ 主机回环未枚举、WiFi/BLE 未移植 |
+| ESP32-C6 COM11 | PASS（port + XIP + GPIO + ADC/SPI/I2C/PWM + 160 MHz，10 min T4） | `a862d4c` 全 SRAM 初版；`859525b` XIP（.text/.rodata 在 flash 0x42004000，kernel SRAM 48 KiB / tasks 432 KiB）；`b58971e` GPIO 驱动（31 脚）；`c246c8c` ADC1/SPI2/I2C/PWM/USB-Serial/JTAG 驱动，并把 I2C/SPI/PWM 公共核心抽到 `drivers/`（C3/C6/P4 共用，板级只定义引脚）；`1355457` 系统时钟切到 160 MHz（SPLL 480/3，AHB/APB 40 MHz，MSPI 80 MHz，ADC 复用 BBPLL）；UART0 shell、PLIC tick、ROM flash littlefs 读写、PMP/异常、reboot 均在 COM11 实测；`accept.py` 45/45（`--usb-port COM12` 47/47）；T4 10 分钟 soak 283 cycles 0 错误 0 泄漏；USJ 原生 USB 主机命令/双控制台/`xfer` 6/6 已实测（`e37398a`）；WiFi/BLE 未移植 |
 | ESP32-P4 / ATK / RP2040 | NOT RUN | 当前未接板或未纳入本轮实测 |
 | T4 soak（10/30 min） | C6 PASS 10 min；其他 NOT RUN | ESP32-C6 COM11 10 分钟 soak 283 cycles（0 errors/resets/泄漏）；SMP 10/30 min 代际 soak 本轮未跑 |
 
@@ -128,7 +128,7 @@ toscc 的 RV32 日常优化链已经完整可用，且 **RV32C 基础指令 + �
 > .text/.rodata 在 flash 0x42004000 原地执行，kernel SRAM 从 ~117 KiB 降到 48 KiB，任务区 432 KiB；
 > UART0 shell、TIMG0+PLIC 1 kHz tick、ROM flash littlefs 读写、PMP/异常、reboot 均在 COM11 实测；
 > C3 COM4 accept 43/43 回归通过。GPIO 驱动已移植（`b58971e`，验收见 `docs/acceptance/2026-12-18-esp32c6-gpio-b58971e.md`）：GPIO0..30，`accept.py` 32/32；ADC/SPI/I2C/PWM 及 C3/C6/P4 公共驱动已移植（`c246c8c`，验收见 `docs/acceptance/2026-12-18-esp32c6-peripherals-c246c8c.md`）：`accept.py` 44/44；
-> 10 分钟 T4 soak 283 cycles、0 errors/resets/泄漏。USJ 主机侧回环（未枚举原生 USB）与 WiFi/BLE 仍 NOT RUN/待做。
+> 10 分钟 T4 soak 283 cycles、0 errors/resets/泄漏。USJ 原生 USB 主机命令/双控制台/`xfer` 6/6 已实测；WiFi/BLE 仍 NOT RUN/待做。
 
 
 当前只有芯片识别证据（COM11，ESP32-C6 QFN40 rev0.1，160 MHz），仓库中

@@ -137,9 +137,11 @@ and the pin assignment macros (`TOS_SPI_*`, `TOS_I2C_*`, `TOS_PWM_PIN_OK`).
 `platform.c` wires the shared `drivers/serial/usj` driver at `0x6000F000`
 (interrupt mode, source 48 -> CPU line 4) through `console_sink`, so the
 UART0 (CH343) and native USB CDC consoles can both be active.  `usb0` is
-listed in `/proc/dev`.  On this board the native USB pair (GPIO12/13) has not
-enumerated on the test host (only the CH343 port was cabled), so the
-host-side USB loop is **not hardware-verified** yet.
+listed in `/proc/dev`.  The native USB pair (GPIO12/13) enumerates as
+`303A:1001` (COM12 on the test host); boot log, host commands, dual
+UART0+USB consoles and `xfer` 1024..65536 B put/get have been verified
+on hardware (`scripts/esp-c6/accept.py --usb-port COM12`,
+`scripts/esp-c3/transtest.py COM12 --dtr --no-reset`).
 
 ## Build and flash
 
@@ -147,6 +149,7 @@ host-side USB loop is **not hardware-verified** yet.
 go run ./cmd/tos build -target esp32c6-generic
 python scripts/esp-c6/flash.py -p COM11 --build
 python scripts/esp-c6/accept.py -p COM11
+python scripts/esp-c6/accept.py -p COM11 --usb-port COM12
 ```
 
 Outputs: `build/tinyos-esp32c6-generic.bin` (kernel image at flash 0, with
