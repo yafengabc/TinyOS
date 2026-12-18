@@ -188,15 +188,43 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		return (v + a - 1) / a * a
 	}
 
-	addr := uint32(0)
-	for i := range text {
-		addr = align(addr, 4)
-		text[i].sec.OutAddr = addr
-		addr += uint32(text[i].sec.Size)
+	// RV32 calls start as an auipc+jalr pair (8 bytes) because the assembler
+	// cannot know a cross-section target.  Once the sections are placed, any
+	// call whose target fits in the 21-bit JAL range is rewritten to a single
+	// 4-byte jal.  Shrinking by 4 bytes preserves all instruction alignment;
+	// repeat the layout until no more calls become reachable.
+	textEnd := uint32(0)
+	for attempt := 0; ; attempt++ {
+		addr := uint32(0)
+		for i := range text {
+			addr = align(addr, 4)
+			text[i].sec.OutAddr = addr
+			addr += uint32(text[i].sec.Size)
+		}
+		textEnd = addr
+		if opt.Machine != EM_RISCV {
+			break
+		}
+		for _, o := range objs {
+			for _, s := range o.Syms {
+				if s.Sec != nil {
+					s.Addr = s.Sec.OutAddr + uint32(s.Value)
+				}
+			}
+		}
+		changed, err := relaxRV32Calls(text, resolve)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			break
+		}
+		if attempt >= 32 {
+			return nil, fmt.Errorf("RV32 call relaxation did not converge")
+		}
 	}
-	textEnd := addr
 
-	addr = align(addr, 16)
+	addr := align(textEnd, 16)
 	roStart := addr
 	for i := range ro {
 		addr = align(addr, uint32(max1(ro[i].sec.Align)))
@@ -346,6 +374,33 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				f3 := (i0 >> 12) & 7
 				off := S + r.Addend - P
 				if err := put32(p.sec, r.Off, encB(off, rs2, rs1, f3)); err != nil {
+					return nil, err
+				}
+			case obj.RVCJ:
+				i0, err := get16(p.sec, r.Off)
+				if err != nil {
+					return nil, err
+				}
+				f3 := uint16(i0>>13) & 7
+				off := S + r.Addend - P
+				if off < -2048 || off > 2046 || off%2 != 0 {
+					return nil, fmt.Errorf("%s: RVC jump to %s out of range", p.o.Path, r.Sym)
+				}
+				if err := put16(p.sec, r.Off, encCJ(off, f3)); err != nil {
+					return nil, err
+				}
+			case obj.RVCB:
+				i0, err := get16(p.sec, r.Off)
+				if err != nil {
+					return nil, err
+				}
+				f3 := uint32((i0 >> 13) & 7)
+				rs1 := uint32((i0 >> 7) & 7)
+				off := S + r.Addend - P
+				if off < -256 || off > 254 || off%2 != 0 {
+					return nil, fmt.Errorf("%s: RVC branch to %s out of range", p.o.Path, r.Sym)
+				}
+				if err := put16(p.sec, r.Off, encCB(off, rs1, f3)); err != nil {
 					return nil, err
 				}
 			case obj.ARMBl:
@@ -608,6 +663,82 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	return buf, nil
 }
 
+// relaxRV32Calls shrinks every RVCall pair whose target is in JAL range into
+// one 4-byte RVJal.  It updates section data, relocations and symbol offsets
+// in place and reports whether any call changed.
+func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error)) (bool, error) {
+	changed := false
+	for _, p := range text {
+		sec := p.sec
+		if len(sec.Relocs) == 0 {
+			continue
+		}
+		relax := map[int]bool{}
+		var callOffs []int
+		for _, r := range sec.Relocs {
+			if r.Kind != obj.RVCall {
+				continue
+			}
+			s, err := resolve(p.o, r.Sym)
+			if err != nil {
+				return false, err
+			}
+			delta := int64(s.Addr) + r.Addend - (int64(sec.OutAddr) + int64(r.Off))
+			if delta < -(1<<20) || delta >= 1<<20 || delta%2 != 0 {
+				continue
+			}
+			relax[r.Off] = true
+			callOffs = append(callOffs, r.Off)
+		}
+		if len(relax) == 0 {
+			continue
+		}
+		changed = true
+		sort.Ints(callOffs)
+		relocs := append([]obj.Reloc(nil), sec.Relocs...)
+		sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].Off < relocs[j].Off })
+		var data []byte
+		newRelocs := make([]obj.Reloc, 0, len(relocs))
+		oldPos := 0
+		for _, r := range relocs {
+			if r.Off < oldPos || r.Off > len(sec.Data) {
+				return false, fmt.Errorf("%s: overlapping relocation at %d in %s", p.o.Path, r.Off, sec.Name)
+			}
+			data = append(data, sec.Data[oldPos:r.Off]...)
+			newOff := len(data)
+			if relax[r.Off] {
+				if r.Off+8 > len(sec.Data) {
+					return false, fmt.Errorf("%s: call relocation at %d outside %s", p.o.Path, r.Off, sec.Name)
+				}
+				data = append(data, u32(encJ(0, 1))...)
+				oldPos = r.Off + 8
+				r.Kind = obj.RVJal
+			} else {
+				oldPos = r.Off
+			}
+			r.Off = newOff
+			newRelocs = append(newRelocs, r)
+		}
+		data = append(data, sec.Data[oldPos:]...)
+		sec.Data = data
+		sec.Size = len(data)
+		sec.Relocs = newRelocs
+		for _, sym := range p.o.Syms {
+			if sym.Sec != sec {
+				continue
+			}
+			shift := 0
+			for _, off := range callOffs {
+				if off < sym.Value {
+					shift += 4
+				}
+			}
+			sym.Value -= shift
+		}
+	}
+	return changed, nil
+}
+
 func max1(n int) int {
 	if n < 1 {
 		return 1
@@ -631,6 +762,13 @@ func get32(s *obj.Sec, off int) (uint32, error) {
 		return 0, fmt.Errorf("relocation at %d outside %s", off, s.Name)
 	}
 	return binary.LittleEndian.Uint32(s.Data[off:]), nil
+}
+
+func get16(s *obj.Sec, off int) (uint16, error) {
+	if off < 0 || off+2 > len(s.Data) {
+		return 0, fmt.Errorf("relocation at %d outside %s", off, s.Name)
+	}
+	return binary.LittleEndian.Uint16(s.Data[off:]), nil
 }
 
 func put32(s *obj.Sec, off int, v uint32) error {
@@ -658,6 +796,18 @@ func encB(off int64, rs2, rs1, f3 uint32) uint32 {
 	u := uint32(off)
 	return (u>>12&1)<<31 | (u>>5&0x3f)<<25 | rs2<<20 | rs1<<15 | f3<<12 |
 		(u>>1&0xf)<<8 | (u>>11&1)<<7 | 0x63
+}
+
+func encCJ(off int64, f3 uint16) uint16 {
+	u := uint32(off) & 0xfff
+	return f3<<13 | uint16((u>>11&1)<<12|(u>>4&1)<<11|(u>>8&3)<<9|
+		(u>>10&1)<<8|(u>>6&1)<<7|(u>>7&1)<<6|(u>>1&7)<<3|(u>>5&1)<<2) | 1
+}
+
+func encCB(off int64, rs1, f3 uint32) uint16 {
+	u := uint32(off) & 0x1ff
+	return uint16(f3<<13 | (u>>8&1)<<12 | (u>>3&3)<<10 | rs1<<7 |
+		(u>>6&3)<<5 | (u>>1&3)<<3 | (u>>5&1)<<2 | 1)
 }
 
 func encThumbBL(off int64) (uint16, uint16, error) {

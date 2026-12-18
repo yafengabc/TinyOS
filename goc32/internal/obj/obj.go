@@ -35,6 +35,8 @@ const (
 	RVCall                  // auipc ra, %pcrel_hi(S+A) ; jalr ra, ra, %pcrel_lo
 	RVJal                   // jal rd, S+A (J-type immediate)
 	RVBranch                // b<c>, S+A (B-type immediate)
+	RVCJ                    // c.j/c.jal S+A (RVC CJ-type immediate)
+	RVCB                    // c.beqz/c.bnez S+A (RVC CB-type immediate)
 	ARMBl                   // bl S+A (Thumb BL, PC relative)
 )
 

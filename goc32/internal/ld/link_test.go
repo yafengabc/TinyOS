@@ -3,6 +3,7 @@ package ld
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"testing"
 
 	"goc32/internal/obj"
@@ -13,6 +14,117 @@ import (
 // [p_vaddr+p_filesz, p_vaddr+p_memsz), so any byte of .bss outside that range
 // kept whatever the window held before and every static variable started life
 // with a random value.
+// TestRV32CallRelaxation checks that a cross-section call is rewritten from an
+// auipc+jalr pair to a single JAL when its target is in range, and that the
+// following bytes, symbols and an internal jump crossing the call move with it.
+func TestRV32CallRelaxation(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	entry.Add([]byte{
+		0x13, 0x00, 0x00, 0x00, // target: nop
+		0x17, 0x01, 0x00, 0x00, // off 4: auipc ra, 0
+		0x67, 0x80, 0x00, 0x00, // off 8: jalr ra, 0(ra)
+		0x6f, 0x00, 0x00, 0x00, // off 12: j target
+		0x11, 0x22, 0x33, 0x44, // off 16: bytes after the jump
+	})
+	o.Define("_start", entry, 0, true, true)
+	o.Define("target", entry, 0, false, false)
+	o.Define("after", entry, 16, false, false)
+	entry.Relocs = append(entry.Relocs,
+		obj.Reloc{Off: 4, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 12, Kind: obj.RVJal, Sym: "target"},
+	)
+
+	foo := o.Sec(".text.foo", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	foo.Add(make([]byte, 8))
+	o.Define("foo", foo, 0, true, true)
+
+	image, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := f.Section(".text").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 24 {
+		t.Fatalf(".text size = %d, want 24 after relaxation", len(data))
+	}
+	if got, want := binary.LittleEndian.Uint32(data[4:]), encJ(12, 1); got != want {
+		t.Fatalf("relaxed call = %#x, want %#x", got, want)
+	}
+	if got, want := binary.LittleEndian.Uint32(data[8:]), encJ(-8, 0); got != want {
+		t.Fatalf("internal jump = %#x, want %#x", got, want)
+	}
+	if got := data[12:16]; !bytes.Equal(got, []byte{0x11, 0x22, 0x33, 0x44}) {
+		t.Fatalf("bytes after jump = %x, want 11223344", got)
+	}
+	if entry.Size != 16 || len(entry.Relocs) != 2 || entry.Relocs[0].Kind != obj.RVJal || entry.Relocs[0].Off != 4 || entry.Relocs[1].Off != 8 {
+		t.Fatalf("entry after relax: size=%d relocs=%+v", entry.Size, entry.Relocs)
+	}
+	if o.Syms["after"].Value != 12 || o.Syms["after"].Addr != 12 {
+		t.Fatalf("after symbol = value %d addr %d, want 12/12", o.Syms["after"].Value, o.Syms["after"].Addr)
+	}
+	if o.Syms["foo"].Addr != 16 {
+		t.Fatalf("foo addr = %d, want 16", o.Syms["foo"].Addr)
+	}
+}
+
+// TestRV32RVCBranchRelaxation checks that compressed jumps and branches are
+// re-encoded with their final offsets after a call shrinks the section.
+func TestRV32RVCBranchRelaxation(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	entry.Add([]byte{
+		0x01, 0x00, // off 0: target c.nop
+		0x17, 0x01, 0x00, 0x00, // off 2: auipc ra, 0
+		0x67, 0x80, 0x00, 0x00, // off 6: jalr ra, 0(ra)
+		0x01, 0xa0, // off 10: c.j target
+		0x01, 0xc1, // off 12: c.beqz a0, target
+		0x34, 0x12, // off 14: sentinel
+	})
+	o.Define("_start", entry, 0, true, true)
+	o.Define("target", entry, 0, false, false)
+	entry.Relocs = append(entry.Relocs,
+		obj.Reloc{Off: 2, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 10, Kind: obj.RVCJ, Sym: "target"},
+		obj.Reloc{Off: 12, Kind: obj.RVCB, Sym: "target"},
+	)
+
+	foo := o.Sec(".text.foo", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	foo.Add(make([]byte, 8))
+	o.Define("foo", foo, 0, true, true)
+
+	image, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := f.Section(".text").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 20 {
+		t.Fatalf(".text size = %d, want 20 after relaxation", len(data))
+	}
+	if got, want := binary.LittleEndian.Uint16(data[6:]), encCJ(-6, 5); got != want {
+		t.Fatalf("c.j = %#x, want %#x", got, want)
+	}
+	if got, want := binary.LittleEndian.Uint16(data[8:]), encCB(-8, 2, 6); got != want {
+		t.Fatalf("c.beqz = %#x, want %#x", got, want)
+	}
+	if got := data[10:12]; !bytes.Equal(got, []byte{0x34, 0x12}) {
+		t.Fatalf("sentinel = %x, want 3412", got)
+	}
+}
+
 func TestBSSIsInsideTheLoadSegment(t *testing.T) {
 	o := obj.New("test")
 	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)

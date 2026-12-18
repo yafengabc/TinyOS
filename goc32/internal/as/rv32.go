@@ -461,11 +461,13 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 	// jumps): forward labels are unresolved during the sizing pass, so their
 	// length must not change between passes.
 	if a.rvc && rd == 0 && int(s.Value) <= off && rel >= -2048 && rel <= 2046 && rel%2 == 0 {
+		a.addReloc(obj.RVCJ, off, name, 0)
 		return u16(rvCJ(rel)), false, nil
 	}
 	if !sizeOnly && (rel < -(1<<20) || rel >= 1<<20 || rel%2 != 0) {
 		return nil, false, a.errf("jump to %s out of range", name)
 	}
+	a.addReloc(obj.RVJal, off, name, 0)
 	return u32(encJ(rel, rd)), false, nil
 }
 
@@ -487,10 +489,12 @@ func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool)
 	rel := int64(s.Value - off)
 	if a.rvc && int(s.Value) <= off && rs2 == 0 && (f3 == 0 || f3 == 1) &&
 		rvLowReg(rs1) && rel >= -256 && rel <= 254 && rel%2 == 0 {
+		a.addReloc(obj.RVCB, off, name, 0)
 		return u16(rvCB(rel, rs1, f3)), false, nil
 	}
 	if !sizeOnly && (rel < -4096 || rel > 4094 || rel%2 != 0) {
 		return nil, false, a.errf("branch to %s out of range", name)
 	}
+	a.addReloc(obj.RVBranch, off, name, 0)
 	return u32(encB(rel, rs2, rs1, f3)), false, nil
 }
