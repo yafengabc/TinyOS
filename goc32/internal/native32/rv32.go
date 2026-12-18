@@ -249,6 +249,15 @@ func (e *rv32) emitFunc(f *Func) error {
 		}
 	}
 	e.outBytes = align(maxStack*4, 8)
+	leaf := true
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Op == "call" {
+				leaf = false
+				break
+			}
+		}
+	}
 
 	// Pass 2: assign slots.  Permanent values (parameters, values live
 	// across blocks, wide values) keep dedicated slots; short-lived words
@@ -285,18 +294,22 @@ func (e *rv32) emitFunc(f *Func) error {
 		e.sRegOff[r] = cur
 		cur += 4
 	}
-	// ra save slot, below the vararg save area.
+	// ra save slot, below the vararg save area.  A leaf function never
+	// clobbers ra, so it skips the slot and the save/restore pair.
 	cur = align(cur, 4)
 	raOff := cur
-	cur += 4
+	if !leaf {
+		cur += 4
+	}
 	if f.Variadic {
 		cur = align(cur, 8)
 		e.saveOff = cur
 		cur += 8 * 4
 	}
-	e.frame = align(cur, 16)
-	if e.frame < 16 {
-		e.frame = 16
+	if cur == 0 {
+		e.frame = 0
+	} else {
+		e.frame = align(cur, 16)
 	}
 	noteFrame(f.Name, e.frame)
 	// ra lives below the vararg save area, so keep the save area at the top
@@ -307,8 +320,12 @@ func (e *rv32) emitFunc(f *Func) error {
 	}
 	e.b.WriteString("\t.type " + f.Name + ",@function\n")
 	e.label(sym(f.Name))
-	e.adjustSP(-e.frame)
-	e.storeSlot(raOff, "ra")
+	if e.frame > 0 {
+		e.adjustSP(-e.frame)
+	}
+	if !leaf {
+		e.storeSlot(raOff, "ra")
+	}
 	for _, r := range e.sRegs {
 		e.storeSlot(e.sRegOff[r], r)
 	}
@@ -387,8 +404,12 @@ func (e *rv32) emitFunc(f *Func) error {
 	for _, r := range e.sRegs {
 		e.loadSlot(e.sRegOff[r], r)
 	}
-	e.loadSlot(raOff, "ra")
-	e.adjustSP(e.frame)
+	if !leaf {
+		e.loadSlot(raOff, "ra")
+	}
+	if e.frame > 0 {
+		e.adjustSP(e.frame)
+	}
 	e.line("ret")
 	e.b.WriteString(fmt.Sprintf("\t.size %s, .-%s\n\n", f.Name, f.Name))
 	return nil

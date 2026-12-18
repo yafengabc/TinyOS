@@ -222,7 +222,12 @@ func peepholeRV32Func(lines []string) []string {
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldCopies(res)))
 	out = rv32FoldCopies(out)
 	out = rv32FoldAllocaAddrs(out)
-	return rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
+	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
+	out = rv32RotateLoops(out)
+	out = rv32DropJumps(rv32InvertBranches(out))
+	out = rv32TryPointerizeFunc(out)
+	out = rv32HoistLoopConstants(out)
+	return rv32ShrinkFrameSpace(out)
 }
 
 // rv32FuseSetcc removes the materialisation of a boolean that is only tested
@@ -868,24 +873,20 @@ func rv32InvertBranches(lines []string) []string {
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		body, _, ok := rv32Body(lines[i])
-		if ok && (strings.HasPrefix(body, "bnez ") || strings.HasPrefix(body, "beqz ")) && i+2 < len(lines) {
-			f := strings.Fields(body)
-			if len(f) == 3 {
-				cond := strings.TrimSuffix(f[1], ",")
-				l1 := f[2]
-				next, _, ok2 := rv32Body(lines[i+1])
-				if ok2 && strings.HasPrefix(next, "j ") {
-					l2 := strings.TrimSpace(strings.TrimPrefix(next, "j "))
-					if strings.TrimSpace(lines[i+2]) == l1+":" {
-						if pos, ok3 := labelPos[l2]; ok3 && absInt(pos-i) <= 300 {
-							inv := "beqz"
-							if f[0] == "beqz" {
-								inv = "bnez"
-							}
-							out = append(out, "\t"+inv+" "+cond+", "+l2)
-							i++ // drop the jump
-							continue
-						}
+		if ok && i+2 < len(lines) {
+			mn, args, l1, okb := rv32SplitCondBranch(body)
+			if !okb {
+				out = append(out, lines[i])
+				continue
+			}
+			next, _, ok2 := rv32Body(lines[i+1])
+			if ok2 && strings.HasPrefix(next, "j ") {
+				l2 := strings.TrimSpace(strings.TrimPrefix(next, "j "))
+				if strings.TrimSpace(lines[i+2]) == l1+":" {
+					if pos, ok3 := labelPos[l2]; ok3 && absInt(pos-i) <= 300 {
+						out = append(out, "\t"+rv32BranchInv[mn]+" "+args+", "+l2)
+						i++ // drop the jump
+						continue
 					}
 				}
 			}

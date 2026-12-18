@@ -370,6 +370,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.slotTy = L.slotTy
 	e.cross = L.cross
 	e.poolLo, e.poolHi = L.poolLo, L.poolHi
+	leaf := true
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Op == "call" {
+				leaf = false
+				break
+			}
+		}
+	}
 	e.paramTgt, e.skipInst = findParamStores(f, e.direct, e.regVar)
 	e.defInst = map[string]*Inst{}
 	for _, blk := range f.Blocks {
@@ -413,7 +422,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 					pushList = append(pushList, r)
 				}
 			}
-			pushList = append(pushList, "lr")
+			if !leaf {
+				pushList = append(pushList, "lr")
+			}
 		}
 	}
 	if pushOK {
@@ -447,7 +458,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		// the caller's stack arguments continue it.
 		cur = align(cur, 4)
 		lrOff = cur
-		cur += 4
+		if !leaf {
+			cur += 4
+		}
 		if f.Variadic {
 			cur = align(cur, 8)
 			e.saveOff = cur
@@ -539,7 +552,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// fourth AAPCS argument, so using it earlier silently replaced that
 	// parameter with the return address (this broke every 4-argument call,
 	// including tos_sys3's syscall number/arg bundle).
-	if len(e.pushRegs) == 0 {
+	if len(e.pushRegs) == 0 && !leaf {
 		e.line("mov r3, lr")
 		e.storeSlotReg(lrOff, "r3")
 	}
@@ -583,8 +596,13 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			}
 		}
 		e.line("pop {%s}", strings.Join(pop, ", "))
+		if leaf {
+			e.line("bx lr")
+		}
 	} else {
-		e.loadSlot(lrOff, "r3")
+		if !leaf {
+			e.loadSlot(lrOff, "r3")
+		}
 		for _, r := range e.sRegs {
 			e.loadSlot(e.sRegOff[r], r)
 		}
@@ -597,7 +615,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			e.line("ldr r4, [sp, #%d]", r4Off)
 		}
 		e.adjustSP(e.body)
-		e.line("bx r3")
+		if leaf {
+			e.line("bx lr")
+		} else {
+			e.line("bx r3")
+		}
 	}
 	e.b.WriteString(fmt.Sprintf("\t.size %s, .-%s\n\n", f.Name, f.Name))
 	return nil

@@ -33,10 +33,10 @@ func armPeephole(src string, wide bool) string {
 	// move/ALU folder to a fixed point before the branch peepholes.
 	folded := armFoldToFixpoint(slotted, wide)
 	peep := armJumpPeephole(folded)
+	// Rotate while-shaped loops so the body falls through and only the back edge
+	// branches.  Thumb-1 handles only compact loops inside armRotateLoops.
+	peep = armRotateLoops(peep, wide)
 	if wide {
-		// Rotate while-shaped loops so the body falls through and only the
-		// back edge branches, then move cold branch arms out of line.
-		peep = armRotateLoops(peep, wide)
 		peep = armPointerizeLoops(peep, wide)
 		peep = armUnrollLoops(peep, wide)
 		peep = armDeferColdArms(peep, wide)

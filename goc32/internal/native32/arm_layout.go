@@ -96,9 +96,6 @@ func armBranchTargets(lines []string, label string) int {
 // ending in one conditional branch, and whose only other entry is a single
 // unconditional latch branch, are rotated; anything unusual is left alone.
 func armRotateLoops(src string, wide bool) string {
-	if !wide {
-		return src
-	}
 	lines := strings.Split(src, "\n")
 	for pass := 0; pass < 32; pass++ {
 		changed := false
@@ -153,6 +150,11 @@ func armRotateLoops(src string, wide bool) string {
 				}
 			}
 			if hEnd == len(lines) {
+				continue
+			}
+			// Thumb-1 conditional branches reach only +-254 bytes; rotate only
+			// compact loops there so the cloned latch branch stays in range.
+			if !wide && i-hEnd > 24 {
 				continue
 			}
 			var condBody []string
