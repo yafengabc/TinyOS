@@ -117,13 +117,19 @@ toscc 的 RV32 日常优化链已经完整可用，且 **RV32C 基础指令 + �
 | ESP32-C3 COM4 | PASS | 多轮 fair + diff 一致；上次刷写/回归已清理 `/tests` 临时文件 |
 | Pico 2 Hazard3 RV32 SMP | PASS（运行时） | `toscc -target rv32` fair/diff/misc 全部校验一致；`accept33` 运行时 17/17；boot banner 未采集（仅 USB CDC） |
 | Pico 2 Cortex-M33 ARM SMP | PASS（修复后） | `diff_const`/`diff_misc`/probe 与 clang 一致；`accept33` 运行时 17/17；boot banner 未采集 |
-| ESP32-C6 COM11 | NOT RUN | esptool 识别为 ESP32-C6 QFN40 rev0.1；当前为 ESP-IDF LED 示例固件；仓库无 `esp32c6` target/board/port |
+| ESP32-C6 COM11 | PASS（初版 port） | `a862d4c`：`esp32c6-generic` 全 SRAM 镜像启动到 shell，PLIC tick、ROM flash littlefs 读写、PMP 用户态/异常、reboot 均通过；`accept.py` 27/27；GPIO/USB/SPI/I2C/PWM/WiFi 未移植 |
 | ESP32-P4 / ATK / RP2040 | NOT RUN | 当前未接板或未纳入本轮实测 |
 | T4 soak（10/30 min） | NOT RUN | 本轮只做功能/校验和/性能快测；关门需补 SMP 10/30 min soak |
 
 ## 5. 以后要做（按优先级）
 
 ### 5.1 ESP32-C6 移植（现在开始）
+
+> 初版 port 已完成（`a862d4c`，验收见 `docs/acceptance/2026-12-18-esp32c6-port-esp32c6-generic-a862d4c.md`）：
+> 全 SRAM 启动、UART0 shell、TIMG0+PLIC 1 kHz tick、ROM flash littlefs 读写、PMP/异常、
+> 软件 reboot 均已在 COM11 实测；C3 COM4 accept 43/43 回归通过。下面列出的外设驱动、
+> XIP、USB 副控制台、WiFi/BLE 等仍待做。
+
 
 当前只有芯片识别证据（COM11，ESP32-C6 QFN40 rev0.1，160 MHz），仓库中
 `targets/`、`board/`、`drivers/` 均无 `esp32c6` 支持；不能把 C3 镜像直接当
