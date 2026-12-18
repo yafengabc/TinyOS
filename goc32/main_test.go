@@ -1,12 +1,72 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"goc/common"
 	"goc/frontend"
+	"goc32/internal/as"
+	"goc32/internal/obj"
 )
+
+func TestResolveRVC(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		rvcSet  bool
+		rvc     bool
+		want    bool
+		wantErr bool
+	}{
+		{"rv32 default", "rv32", false, false, true, false},
+		{"esp32c3 default", "esp32c3", false, false, true, false},
+		{"rv32nc default", "rv32nc", false, false, false, false},
+		{"rv32 -no-rvc", "rv32", true, false, false, false},
+		{"esp32c3 -no-rvc", "esp32c3", true, false, false, false},
+		{"rv32nc -rvc", "rv32nc", true, true, true, false},
+		{"arm default", "arm", false, false, false, false},
+		{"arm -rvc", "arm", true, true, false, true},
+		{"arm -no-rvc", "arm", true, false, false, true},
+	}
+	for _, c := range cases {
+		got, err := resolveRVC(targets[c.target], options{rvcSet: c.rvcSet, rvc: c.rvc})
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: err = %v, wantErr %v", c.name, err, c.wantErr)
+		}
+		if got != c.want {
+			t.Errorf("%s: rvc = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestBuildAsmRVC(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "t.S")
+	src := []byte("    .text\n    .globl _start\n_start:\n    addi sp, sp, -16\n    ret\n")
+	if err := os.WriteFile(p, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		rvc  bool
+		want int
+	}{{true, 4}, {false, 8}} {
+		var objs []*obj.Object
+		if err := buildAsm(p, as.RV32, c.rvc, options{}, nil, &objs); err != nil {
+			t.Fatalf("rvc=%v: %v", c.rvc, err)
+		}
+		var data []byte
+		for _, s := range objs[0].Secs {
+			if s.Flags&obj.SHF_EXECINSTR != 0 {
+				data = s.Data
+			}
+		}
+		if len(data) != c.want {
+			t.Errorf("rvc=%v: text size = %d, want %d (%x)", c.rvc, len(data), c.want, data)
+		}
+	}
+}
 
 func TestNextStack(t *testing.T) {
 	cases := map[int]int{

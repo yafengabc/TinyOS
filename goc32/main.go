@@ -66,6 +66,21 @@ func asmArch(t target) as.Arch {
 	return as.Thumb2
 }
 
+// resolveRVC combines the target default (RV32C on for rv32/esp32c3, off for
+// rv32nc) with an explicit -rvc/-no-rvc override.
+func resolveRVC(t target, o options) (bool, error) {
+	if t.Arch != "rv32" {
+		if o.rvcSet {
+			return false, fmt.Errorf("-rvc/-no-rvc only apply to RV32 targets (got %s)", t.Name)
+		}
+		return false, nil
+	}
+	if o.rvcSet {
+		return o.rvc, nil
+	}
+	return t.Name != "rv32nc", nil
+}
+
 type options struct {
 	target       string
 	tos          string
@@ -81,6 +96,8 @@ type options struct {
 	keep         bool
 	verbose      bool
 	noBuildDefs  bool
+	rvcSet       bool
+	rvc          bool
 	inputs       []string
 }
 
@@ -136,6 +153,10 @@ func main() {
 			o.verbose = true
 		case "-no-build-defines":
 			o.noBuildDefs = true
+		case "-rvc":
+			o.rvcSet, o.rvc = true, true
+		case "-no-rvc":
+			o.rvcSet, o.rvc = true, false
 		case "-h", "-help", "--help":
 			usage()
 			return
@@ -161,6 +182,9 @@ func usage() {
   -D NAME[=VAL]  extra preprocessor define (repeatable)
   -stack-default N  stack a program gets when it declares no TOS_STACK
                  (default 4096, the board default; the frame check uses it)
+  -rvc           force RV32C compressed encodings on (RV32 targets; default on,
+                 off for rv32nc)
+  -no-rvc        force RV32C compressed encodings off (RV32 targets)
   -S             emit assembly only
   -ir            emit the gocl IR only
   -E             preprocess only
@@ -186,6 +210,10 @@ func run(o options) error {
 	t, ok := targets[o.target]
 	if !ok {
 		return fmt.Errorf("unknown target %q", o.target)
+	}
+	rvc, err := resolveRVC(t, o)
+	if err != nil {
+		return err
 	}
 	native32.ResetFrames()
 	heapUsed = false
@@ -294,7 +322,7 @@ func run(o options) error {
 		if o.verbose {
 			fmt.Printf("  as  %s (%d bytes)\n", src, len(text))
 		}
-		ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src, RVC: t.Arch == "rv32" && t.Name != "rv32nc"})
+		ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src, RVC: rvc})
 		if err != nil {
 			return err
 		}
@@ -332,10 +360,10 @@ func run(o options) error {
 		}
 	}
 	// crt0, the goc syscall entry, and (ARM only) the EABI helpers.
-	if err := buildAsm(filepath.Join(tos, "user", "crt0_"+t.Arch+".S"), arch, o, defs, &objs); err != nil {
+	if err := buildAsm(filepath.Join(tos, "user", "crt0_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
 		return err
 	}
-	if err := buildAsm(filepath.Join(shim, "syscall_"+t.Arch+".S"), arch, o, defs, &objs); err != nil {
+	if err := buildAsm(filepath.Join(shim, "syscall_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
 		return err
 	}
 	if t.Arch == "arm" {
@@ -355,7 +383,7 @@ func run(o options) error {
 		if err := os.WriteFile(notePath, []byte(defaultHeapNoteAsm(defaultHeapAsk)), 0o644); err != nil {
 			return err
 		}
-		if err := buildAsm(notePath, arch, o, defs, &objs); err != nil {
+		if err := buildAsm(notePath, arch, rvc, o, defs, &objs); err != nil {
 			return err
 		}
 	}
@@ -390,7 +418,7 @@ func run(o options) error {
 	return nil
 }
 
-func buildAsm(path string, arch as.Arch, o options, defs []string, objs *[]*obj.Object) error {
+func buildAsm(path string, arch as.Arch, rvc bool, o options, defs []string, objs *[]*obj.Object) error {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -399,7 +427,7 @@ func buildAsm(path string, arch as.Arch, o options, defs []string, objs *[]*obj.
 	if o.verbose {
 		fmt.Printf("  as  %s\n", path)
 	}
-	ob, err := as.Assemble(src, as.Opt{Arch: arch, File: path})
+	ob, err := as.Assemble(src, as.Opt{Arch: arch, File: path, RVC: rvc})
 	if err != nil {
 		return err
 	}
