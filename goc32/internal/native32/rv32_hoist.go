@@ -15,13 +15,125 @@ import (
 // no calls that could clobber it.
 func rv32HoistLoopConstants(lines []string) []string {
 	for pass := 0; pass < 16; pass++ {
-		if out, changed := rv32HoistOnce(lines); changed {
+		live := rv32HoistTLiveness(lines)
+		if out, changed := rv32HoistOnce(lines, live); changed {
 			lines = out
 			continue
 		}
 		break
 	}
 	return lines
+}
+
+// rv32HoistTLiveness computes t0-t6 liveness at every line of a function
+// over the assembly CFG.  A candidate register for loop-invariant hoisting
+// must be dead on entry to the loop header: a value used by an enclosing loop
+// on its next iteration is live across an inner loop even though no textual
+// use appears after the inner loop's back edge.  Returns all-registers-live
+// on control flow the linear scanner cannot model, which conservatively
+// disables hoisting in that function.
+func rv32HoistTLiveness(lines []string) []uint8 {
+	n := len(lines)
+	allMask := uint8(1<<7 - 1)
+	labels := map[string]int{}
+	for i, l := range lines {
+		if name, ok := armIsLabelName(l); ok {
+			labels[name] = i
+		}
+	}
+	succ := make([][]int, n)
+	use := make([]uint8, n)
+	def := make([]uint8, n)
+	for i, line := range lines {
+		if _, ok := armIsLabelName(line); ok {
+			if i+1 < n {
+				succ[i] = []int{i + 1}
+			}
+			continue
+		}
+		body, _, ok := rv32Body(line)
+		if !ok {
+			if i+1 < n {
+				succ[i] = []int{i + 1}
+			}
+			continue
+		}
+		fields := strings.Fields(body)
+		if len(fields) == 0 {
+			if i+1 < n {
+				succ[i] = []int{i + 1}
+			}
+			continue
+		}
+		mn := fields[0]
+		switch mn {
+		case "call":
+			def[i] = allMask
+			if i+1 < n {
+				succ[i] = []int{i + 1}
+			}
+			continue
+		case "ret":
+			continue
+		case "j":
+			t := strings.TrimSpace(strings.TrimPrefix(body, "j "))
+			pos, ok := labels[t]
+			if !ok {
+				return allLiveMasks(n, allMask)
+			}
+			succ[i] = []int{pos}
+			continue
+		case "jalr", "jr", "tail":
+			return allLiveMasks(n, allMask)
+		}
+		if _, _, tgt, okb := rv32SplitCondBranch(body); okb {
+			pos, ok := labels[tgt]
+			if !ok {
+				return allLiveMasks(n, allMask)
+			}
+			succ[i] = []int{pos}
+			if i+1 < n {
+				succ[i] = append(succ[i], i+1)
+			}
+		} else if i+1 < n {
+			succ[i] = []int{i + 1}
+		}
+		w := rv32Writes(line)
+		for b := 0; b < 7; b++ {
+			reg := "t" + strconv.Itoa(b)
+			if sameReg(w, reg) {
+				def[i] |= 1 << uint(b)
+			}
+			if rv32ReadsReg(body, reg) {
+				use[i] |= 1 << uint(b)
+			}
+		}
+	}
+	liveIn := make([]uint8, n)
+	liveOut := make([]uint8, n)
+	for changed := true; changed; {
+		changed = false
+		for i := n - 1; i >= 0; i-- {
+			var out uint8
+			for _, s := range succ[i] {
+				out |= liveIn[s]
+			}
+			in := use[i] | (out &^ def[i])
+			if in != liveIn[i] || out != liveOut[i] {
+				liveIn[i], liveOut[i] = in, out
+				changed = true
+			}
+		}
+	}
+	return liveIn
+}
+
+func allLiveMasks(n int, mask uint8) []uint8 {
+	out := make([]uint8, n)
+	for i := range out {
+		out[i] = mask
+	}
+	return out
 }
 
 func rv32SplitLi(body string) (reg, imm string, ok bool) {
@@ -46,30 +158,26 @@ func rv32ReplaceReg(body, old, nu string) string {
 }
 
 // rv32PickTRegs chooses up to n caller-saved t registers that are not mentioned
-// inside [hPos, backIdx] and are not live across that span in either
-// direction.  A register used only before the span (an earlier disjoint loop's
-// hoisted constant or pointer) or only after it is safe to reuse.  Avoiding
-// "used both before and after" protects constants hoisted out of an enclosing
+// inside [hPos, backIdx] and are dead on entry to the loop header at hPos by
+// CFG liveness.  Liveness accounts for enclosing-loop backedges: a register
+// used before an inner loop and needed again on the next outer iteration is
+// live at the inner header even though it has no textual use after the inner
 // loop.
-func rv32PickTRegs(lines []string, hPos, backIdx, n int) []string {
+func rv32PickTRegs(lines []string, live []uint8, hPos, backIdx, n int) []string {
 	var out []string
-	for _, cand := range []string{"t0", "t1", "t2", "t3", "t4", "t5", "t6"} {
-		before, inside, after := false, false, false
-		for j, l := range lines {
-			ib, _, ok := rv32Body(l)
-			if !ok || !rv32HasReg(ib, cand) {
-				continue
-			}
-			switch {
-			case j < hPos:
-				before = true
-			case j <= backIdx:
+	for b, cand := range []string{"t0", "t1", "t2", "t3", "t4", "t5", "t6"} {
+		if hPos >= 0 && hPos < len(live) && live[hPos]&(1<<uint(b)) != 0 {
+			continue
+		}
+		inside := false
+		for j := hPos; j <= backIdx && j < len(lines); j++ {
+			ib, _, ok := rv32Body(lines[j])
+			if ok && rv32HasReg(ib, cand) {
 				inside = true
-			default:
-				after = true
+				break
 			}
 		}
-		if inside || (before && after) {
+		if inside {
 			continue
 		}
 		out = append(out, cand)
@@ -80,7 +188,7 @@ func rv32PickTRegs(lines []string, hPos, backIdx, n int) []string {
 	return out
 }
 
-func rv32HoistOnce(lines []string) ([]string, bool) {
+func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 	// Find a rotated loop: body label F targeted by a single cond branch later,
 	// preceded by a header label H whose block ends in a conditional exit.
 	for fPos := 1; fPos < len(lines); fPos++ {
@@ -212,7 +320,7 @@ func rv32HoistOnce(lines []string) ([]string, bool) {
 		if hasCall || len(counts) == 0 {
 			continue
 		}
-		free := rv32PickTRegs(lines, hPos, backIdx, 7)
+		free := rv32PickTRegs(lines, live, hPos, backIdx, 7)
 		if len(free) == 0 {
 			continue
 		}

@@ -177,6 +177,45 @@ func TestRV32PointerizeNonZeroInit(t *testing.T) {
 	}
 }
 
+func TestRV32HoistLoopDoesNotClobberOuterLiveReg(t *testing.T) {
+	// t0 holds 3 for the outer loop and is read in its body before the inner
+	// loop.  The inner loop's hoisted constant must not reuse t0: on the next
+	// outer iteration the read would see the inner constant instead of 3.
+	in := []string{
+		"f:",
+		"\tli t0, 3",
+		"\tli s0, 0",
+		".Louter:",
+		"\tslti a4, s0, 10",
+		"\tbeqz a4, .LouterE",
+		"\tadd a0, s0, t0",
+		".LinnerH:",
+		"\tli q0, 100",
+		"\tbge s5, q0, .LinnerE",
+		".LinnerF:",
+		"\taddi s1, s1, 1",
+		".LinnerL:",
+		"\taddi s5, s5, 1",
+		"\tli q0, 100",
+		"\tblt s5, q0, .LinnerF",
+		".LinnerE:",
+		"\taddi s0, s0, 1",
+		"\tj .Louter",
+		".LouterE:",
+		"\tret",
+	}
+	got := strings.Join(rv32HoistLoopConstants(in), "\n")
+	if strings.Contains(got, "li t0, 100") {
+		t.Fatalf("inner constant hoisted into live outer register t0:\n%s", got)
+	}
+	if !strings.Contains(got, "\tli t1, 100\n.LinnerH:") {
+		t.Fatalf("inner constant not hoisted into free register t1:\n%s", got)
+	}
+	if !strings.Contains(got, "\tli t0, 3\n") || !strings.Contains(got, "add a0, s0, t0") {
+		t.Fatalf("outer register t0 was disturbed:\n%s", got)
+	}
+}
+
 func TestRV32HoistLoopConstants(t *testing.T) {
 	in := []string{
 		"f:",
