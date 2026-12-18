@@ -214,7 +214,7 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				}
 			}
 		}
-		changed, err := relaxRV32Calls(text, resolve)
+		changed, err := relaxRV32Calls(text, resolve, opt.RVC)
 		if err != nil {
 			return nil, err
 		}
@@ -711,20 +711,55 @@ func trimELF(buf []byte) []byte {
 	return buf[:keep]
 }
 
-// relaxRV32Calls shrinks every RVCall pair whose target is in JAL range into
-// one 4-byte RVJal.  It updates section data, relocations and symbol offsets
-// in place and reports whether any call changed.
-func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error)) (bool, error) {
+type rvRelaxDec struct {
+	kind     obj.RelKind
+	oldSize  int
+	newBytes []byte
+}
+
+// relaxRV32Calls shrinks RV32 calls/jumps as far as the target range allows:
+// auipc+jalr pairs become 4-byte jal, and with RVC enabled 4-byte jal/jal ra
+// or in-range pairs become 2-byte c.jal/c.j.  It updates section data,
+// relocations and symbol offsets in place and reports whether anything shrank.
+func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error), rvc bool) (bool, error) {
 	changed := false
 	for _, p := range text {
 		sec := p.sec
 		if len(sec.Relocs) == 0 {
 			continue
 		}
-		relax := map[int]bool{}
-		var callOffs []int
+		// Keep branch targets that were 4-byte aligned aligned: two-byte
+		// shrinks change alignment by 2, so within each region between
+		// aligned targets only an even number of them is allowed.
+		anchorSet := map[int]bool{}
+		for _, s2 := range p.o.Secs {
+			for _, r2 := range s2.Relocs {
+				if r2.Kind != obj.RVCall && r2.Kind != obj.RVJal &&
+					r2.Kind != obj.RVBranch && r2.Kind != obj.RVCJ && r2.Kind != obj.RVCB {
+					continue
+				}
+				sym, err := resolve(p.o, r2.Sym)
+				if err == nil && sym.Sec == sec && sym.Value > 0 && sym.Value%4 == 0 {
+					anchorSet[sym.Value] = true
+				}
+			}
+		}
+		anchors := make([]int, 0, len(anchorSet))
+		for off := range anchorSet {
+			anchors = append(anchors, off)
+		}
+		sort.Ints(anchors)
+
+		relax := map[int]rvRelaxDec{}
+		type cand struct {
+			off    int
+			shrink int
+			dec    rvRelaxDec
+			region int
+		}
+		var cjs []cand
 		for _, r := range sec.Relocs {
-			if r.Kind != obj.RVCall {
+			if r.Kind != obj.RVCall && r.Kind != obj.RVJal {
 				continue
 			}
 			s, err := resolve(p.o, r.Sym)
@@ -732,17 +767,72 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 				return false, err
 			}
 			delta := int64(s.Addr) + r.Addend - (int64(sec.OutAddr) + int64(r.Off))
-			if delta < -(1<<20) || delta >= 1<<20 || delta%2 != 0 {
+			inCJ := delta >= -2048 && delta <= 2046 && delta%2 == 0
+			region := sort.Search(len(anchors), func(i int) bool { return anchors[i] > r.Off })
+			if r.Kind == obj.RVCall {
+				if delta >= -(1<<20) && delta < 1<<20 && delta%2 == 0 {
+					relax[r.Off] = rvRelaxDec{kind: obj.RVJal, oldSize: 8, newBytes: u32(encJ(0, 1))}
+				}
+				if rvc && inCJ {
+					cjs = append(cjs, cand{
+						off: r.Off, shrink: 6, region: region,
+						dec: rvRelaxDec{kind: obj.RVCJ, oldSize: 8, newBytes: u16b(encCJ(0, 1))},
+					})
+				}
 				continue
 			}
-			relax[r.Off] = true
-			callOffs = append(callOffs, r.Off)
+			if !rvc || !inCJ || r.Off+4 > len(sec.Data) {
+				continue
+			}
+			i0, err := get32(sec, r.Off)
+			if err != nil {
+				return false, err
+			}
+			rd := (i0 >> 7) & 0x1f
+			f3 := uint16(0)
+			switch rd {
+			case 0:
+				f3 = 5 // c.j
+			case 1:
+				f3 = 1 // c.jal
+			default:
+				continue
+			}
+			cjs = append(cjs, cand{
+				off: r.Off, shrink: 2, region: region,
+				dec: rvRelaxDec{kind: obj.RVCJ, oldSize: 4, newBytes: u16b(encCJ(0, f3))},
+			})
+		}
+		// Calls after the last anchor cannot move any aligned target; all
+		// other regions must use an even number of 2-byte shrinks.
+		byRegion := map[int][]cand{}
+		for _, c := range cjs {
+			if c.region >= len(anchors) {
+				relax[c.off] = c.dec
+				continue
+			}
+			byRegion[c.region] = append(byRegion[c.region], c)
+		}
+		for _, cs := range byRegion {
+			n := len(cs)
+			if n%2 == 1 {
+				n-- // leave one in JAL/4-byte form for alignment
+			}
+			for i := 0; i < n; i++ {
+				relax[cs[i].off] = cs[i].dec
+			}
 		}
 		if len(relax) == 0 {
 			continue
 		}
+		type act struct{ off, shrink int }
+		var acts []act
+		for off, dec := range relax {
+			oldSize := dec.oldSize
+			newSize := len(dec.newBytes)
+			acts = append(acts, act{off, oldSize - newSize})
+		}
 		changed = true
-		sort.Ints(callOffs)
 		relocs := append([]obj.Reloc(nil), sec.Relocs...)
 		sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].Off < relocs[j].Off })
 		var data []byte
@@ -754,13 +844,13 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 			}
 			data = append(data, sec.Data[oldPos:r.Off]...)
 			newOff := len(data)
-			if relax[r.Off] {
-				if r.Off+8 > len(sec.Data) {
+			if dec, ok := relax[r.Off]; ok {
+				if r.Off+dec.oldSize > len(sec.Data) {
 					return false, fmt.Errorf("%s: call relocation at %d outside %s", p.o.Path, r.Off, sec.Name)
 				}
-				data = append(data, u32(encJ(0, 1))...)
-				oldPos = r.Off + 8
-				r.Kind = obj.RVJal
+				data = append(data, dec.newBytes...)
+				oldPos = r.Off + dec.oldSize
+				r.Kind = dec.kind
 			} else {
 				oldPos = r.Off
 			}
@@ -776,15 +866,19 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 				continue
 			}
 			shift := 0
-			for _, off := range callOffs {
-				if off < sym.Value {
-					shift += 4
+			for _, a := range acts {
+				if a.off < sym.Value {
+					shift += a.shrink
 				}
 			}
 			sym.Value -= shift
 		}
 	}
 	return changed, nil
+}
+
+func u16b(v uint16) []byte {
+	return []byte{byte(v), byte(v >> 8)}
 }
 
 func max1(n int) int {

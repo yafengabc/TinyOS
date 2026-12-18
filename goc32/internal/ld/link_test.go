@@ -147,6 +147,119 @@ func TestRVCElfFlag(t *testing.T) {
 	}
 }
 
+func TestRV32CallRelaxToCJal(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	entry.Add([]byte{
+		0x17, 0x01, 0x00, 0x00, // off 0: auipc ra, 0
+		0x67, 0x80, 0x00, 0x00, // off 4: jalr ra, 0(ra)
+		0x6f, 0x00, 0x00, 0x00, // off 8: j foo
+		0x34, 0x12, // off 12: sentinel
+	})
+	o.Define("_start", entry, 0, true, true)
+	o.Define("after", entry, 12, false, false)
+	entry.Relocs = append(entry.Relocs,
+		obj.Reloc{Off: 0, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 8, Kind: obj.RVJal, Sym: "foo"},
+	)
+
+	foo := o.Sec(".text.foo", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	foo.Add(make([]byte, 4))
+	o.Define("foo", foo, 0, true, true)
+
+	image, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, RVC: true, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := f.Section(".text").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 12 {
+		t.Fatalf(".text size = %d, want 12 after c.jal/c.j relaxation", len(data))
+	}
+	if got, want := binary.LittleEndian.Uint16(data[0:]), encCJ(8, 1); got != want {
+		t.Fatalf("relaxed call = %#x, want %#x", got, want)
+	}
+	if got, want := binary.LittleEndian.Uint16(data[2:]), encCJ(6, 5); got != want {
+		t.Fatalf("relaxed jump = %#x, want %#x", got, want)
+	}
+	if got := data[4:6]; !bytes.Equal(got, []byte{0x34, 0x12}) {
+		t.Fatalf("sentinel = %x, want 3412", got)
+	}
+	if entry.Size != 6 || len(entry.Relocs) != 2 ||
+		entry.Relocs[0].Kind != obj.RVCJ || entry.Relocs[0].Off != 0 ||
+		entry.Relocs[1].Kind != obj.RVCJ || entry.Relocs[1].Off != 2 {
+		t.Fatalf("entry after relax: size=%d relocs=%+v", entry.Size, entry.Relocs)
+	}
+	if o.Syms["after"].Value != 4 || o.Syms["after"].Addr != 4 {
+		t.Fatalf("after symbol = value %d addr %d, want 4/4", o.Syms["after"].Value, o.Syms["after"].Addr)
+	}
+	if o.Syms["foo"].Addr != 8 {
+		t.Fatalf("foo addr = %d, want 8", o.Syms["foo"].Addr)
+	}
+}
+
+func TestRV32CJalKeepsAlignedBranchTarget(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	entry.Add([]byte{
+		0x17, 0x01, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00, // off 0: call foo
+		0x13, 0x00, 0x00, 0x00, // off 8: target nop
+		0x63, 0x00, 0x00, 0x00, // off 12: beqz a0, target
+		0x00, 0x00, 0x00, 0x00, // off 16: padding/end
+	})
+	o.Define("_start", entry, 0, true, true)
+	o.Define("target", entry, 8, false, false)
+	entry.Relocs = append(entry.Relocs,
+		obj.Reloc{Off: 0, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 12, Kind: obj.RVBranch, Sym: "target"},
+	)
+	foo := o.Sec(".text.foo", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	foo.Add(make([]byte, 4))
+	o.Define("foo", foo, 0, true, true)
+
+	if _, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, RVC: true, Entry: "_start"}); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Relocs[0].Kind != obj.RVJal {
+		t.Fatalf("single call before aligned target was compressed to %v", entry.Relocs[0].Kind)
+	}
+	if o.Syms["target"].Value%4 != 0 {
+		t.Fatalf("branch target moved to unaligned offset %d", o.Syms["target"].Value)
+	}
+}
+
+func TestRV32CJalPairsBeforeAlignedTarget(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	entry.Add(make([]byte, 24))
+	o.Define("_start", entry, 0, true, true)
+	o.Define("target", entry, 16, false, false)
+	entry.Relocs = append(entry.Relocs,
+		obj.Reloc{Off: 0, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 8, Kind: obj.RVCall, Sym: "foo"},
+		obj.Reloc{Off: 20, Kind: obj.RVBranch, Sym: "target"},
+	)
+	foo := o.Sec(".text.foo", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	foo.Add(make([]byte, 4))
+	o.Define("foo", foo, 0, true, true)
+
+	if _, err := Link([]*obj.Object{o}, Options{Machine: EM_RISCV, RVC: true, Entry: "_start"}); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Relocs[0].Kind != obj.RVCJ || entry.Relocs[1].Kind != obj.RVCJ {
+		t.Fatalf("paired calls before aligned target were not compressed: %+v", entry.Relocs)
+	}
+	if o.Syms["target"].Value%4 != 0 {
+		t.Fatalf("branch target moved to unaligned offset %d", o.Syms["target"].Value)
+	}
+}
+
 func TestTrimSections(t *testing.T) {
 	o := obj.New("test")
 	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
