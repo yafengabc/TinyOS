@@ -284,7 +284,16 @@ func armReadBeforeWrite(lines []string, reg string) bool {
 		if len(f) == 0 {
 			continue
 		}
-		if f[0] == "bl" || f[0] == "blx" || f[0] == "bx" || f[0] == "b" || f[0] == "pop" || armInvert[f[0]] != "" {
+		if f[0] == "bl" || f[0] == "blx" {
+			// A call consumes r0-r3 as arguments (and blx may name its
+			// target), so folding this value away before the call would
+			// delete a live argument.
+			if reg == "r0" || reg == "r1" || reg == "r2" || reg == "r3" || armReadsReg(body, reg) {
+				return true
+			}
+			return false
+		}
+		if f[0] == "bx" || f[0] == "b" || f[0] == "pop" || armInvert[f[0]] != "" {
 			return false
 		}
 		if armReadsReg(body, reg) {

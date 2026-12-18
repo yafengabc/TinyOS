@@ -388,11 +388,13 @@ func (e *arm) emitSignedConstDiv(in *Inst, out string) (bool, error) {
 			} else {
 				e.line("adds r2, r0, r0, lsl #%d", a)
 			}
+			e.line("subs r0, %s, r2", x)
 		} else {
+			// MLS already produces x - q*d (the remainder); subtracting it
+			// from x again would return q*d instead.
 			e.li("r1", uint64(d))
-			e.line("mls r2, r0, r1, %s", x)
+			e.line("mls r0, r0, r1, %s", x)
 		}
-		e.line("subs r0, %s, r2", x)
 	}
 	return true, e.storeDst(in.Dst, out)
 }

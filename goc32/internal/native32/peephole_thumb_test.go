@@ -63,6 +63,23 @@ func TestArmDeadStoreDelete(t *testing.T) {
 	}
 }
 
+func TestArmFoldMovesKeepsCallArgumentLive(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tmov r0, r11",
+		"\tstr r0, [sp, #8]",
+		"\tbl puts",
+		"\tbx lr",
+	}
+	out := armFoldMoves(strings.Join(in, "\n"), true)
+	if !strings.Contains(out, "\tmov r0, r11\n") {
+		t.Fatalf("call argument setup folded into dead store:\n%s", out)
+	}
+	if strings.Contains(out, "str r11,") {
+		t.Fatalf("store absorbed the live r0 argument:\n%s", out)
+	}
+}
+
 func TestArmFoldMoves(t *testing.T) {
 	in := []string{
 		"f:",

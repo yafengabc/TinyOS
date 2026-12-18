@@ -1,6 +1,10 @@
 package native32
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestArmSignedDivMagicKnown(t *testing.T) {
 	cases := []struct {
@@ -22,6 +26,28 @@ func TestArmSignedDivMagicKnown(t *testing.T) {
 	for _, d := range []uint32{0, 1, 2, 4, 8, 0x80000000, 0xffffffff} {
 		if _, _, ok := armSignedDivMagic(d); ok {
 			t.Errorf("magic(%d) should be rejected", d)
+		}
+	}
+}
+
+func TestArmSignedConstRemainderMls(t *testing.T) {
+	for _, d := range []int{11, 26, 61} {
+		ir := fmt.Sprintf(`define i32 @f(i32 %%x) {
+entry:
+  %%r = srem i32 %%x, %d
+  ret i32 %%r
+}
+`, d)
+		m, err := ParseModule(ir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asm, err := EmitARM(m, "cortex-m33")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(asm, "mls r0, r0, r1,") || strings.Contains(asm, "mls r2") {
+			t.Fatalf("srem %d does not use direct MLS remainder:\n%s", d, asm)
 		}
 	}
 }
