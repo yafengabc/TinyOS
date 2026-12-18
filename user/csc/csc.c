@@ -23,6 +23,15 @@ TOS_STACK(16 * 1024);
 #define VREG_MAX 96
 #endif
 
+/* Whole-image IR budget of the on-board native compiler.  Must stay in step
+ * with the board PC_MAX in rcc/rcc.c: csc stops at compile time instead of
+ * emitting an .ir that rcc rejects with a bare "pc out of range".  Host builds
+ * leave it undefined (no artificial whole-program ceiling).  Overridable so
+ * the guard can be exercised from host tests. */
+#if (defined(__riscv) || defined(__arm__)) && !defined(CSC_RCC_PC_BUDGET)
+#define CSC_RCC_PC_BUDGET 8192
+#endif
+
 typedef struct Node Node;
 /* 40 bytes on the 32-bit targets.  The child pointers are overlaid by node
  * kind (IF uses cond/then/els; FOR uses lhs/cond/rhs/body; calls use args;
@@ -116,23 +125,11 @@ typedef struct {
 } RIR;
 _Static_assert(sizeof(RIR) == 16, "RIR layout must stay 16 bytes");
 
-enum {
-    R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
-    R_LT, R_GT, R_EQ, R_JZ, R_JMP, R_RET, R_HALT,
-    R_LOADG, R_STOREG, R_LOADA, R_STOREA, R_PRINT,
-    R_ARG, R_CALL, R_LOADL, R_STOREL,
-    R_INC, R_DEC, R_ADDI, R_SUBI, R_MULI,
-    R_JLT, R_JGE, R_JGT, R_JLE, R_JEQ, R_JNE,
-    R_JLT_I, R_JGE_I, R_JGT_I, R_JLE_I, R_JEQ_I, R_JNE_I,
-    R_STOREA_I, R_NOP, R_PRINTS, R_PRINTN, R_PRINTV,
-    R_NATIVE, R_NATIVER, R_LOADD, R_STORED,
-    R_SHLI, R_SHRI, R_FMUL, R_FDIV, R_PRINTFIX, R_PRINTFIXV,
-    R_BOUNDS, R_PRINTFIXN, R_MOD,
-    R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
-    R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC
-};
+/* Opcode numbering, the container header and the record packer all come from
+ * rir8.h: the format has one owner, not one per program. */
 #include "rir8.h"
+
+_Static_assert(R_NATIVEC < 256, "RIR.op is a uint8_t");
 
 typedef struct {
     uint16_t name_off;      /* offset into name_pool */
@@ -176,13 +173,20 @@ static int src_fd;
 static char tok[64];
 static int tok_kind; /* 0 eof, 1 ident, 2 num, 3 punct, 4 string, 5 float */
 static int tok_num;
-static char strpool[2048];
+/* String-literal pool.  Sized to the input buffer rcc keeps
+ * (RCC_STR_MAX in rcc.c), so csc never emits a string section the native
+ * compiler cannot load.  rvm's resident pool is smaller (SMAX 2048): an image
+ * past it is still valid RIR8 and is meant to be native-compiled with rcc. */
+#define STRPOOL_MAX 4096
+static char strpool[STRPOOL_MAX];
 static int strsize;
 
 /* Mutable byte arena for char arrays and expression string literals.  Its
  * initial contents are written after the string pool; the VM keeps both the
  * initial image and a working copy so benchmark repetitions start clean. */
-#define ARENA_MAX 1024
+/* Matches RCC_ARENA_MAX in rcc.c; rvm's AMAX is 1024, again a runtime window
+ * rather than an image-format limit. */
+#define ARENA_MAX 2048
 static uint8_t arena[ARENA_MAX];
 static int arena_next;
 
@@ -509,7 +513,7 @@ static Sym *sym_add(const char *name, int global)
 static int global_alloc(int n)
 {
     if (n < 0 || n > GMAX - gdata_next)
-        die("too many global words (max 1024)");
+        die("global data exceeds the 1024-word script limit; use toscc");
     {
         int off = gdata_next;
         gdata_next += n;
@@ -603,7 +607,7 @@ static Sym *sym_add_struct_array(const char *name, int stype, int len, int globa
     s->stype = stype;
     s->alen = len;
     if (len < 0 || len > GMAX)
-        die("too many global words (max 1024)");
+        die("global data exceeds the 1024-word script limit; use toscc");
     s->offset = global_alloc(structs[stype - 1].size * len);
     if (!global) {
         s->reg = -1;
@@ -626,7 +630,7 @@ static int arena_reserve(int len)
     int off = arena_next;
 
     if (len < 0 || arena_next + len > ARENA_MAX)
-        die("string data too large");
+        die("string data too large; use toscc");
     memset(arena + arena_next, 0, (size_t)len);
     arena_next += len;
     return off;
@@ -1599,16 +1603,7 @@ static int func_lookup_hash(uint64_t h)
     return -1;
 }
 
-/* Native ids shared with rvm. */
-enum {
-    NAT_GPIO_COUNT, NAT_GPIO_MODE, NAT_GPIO_WRITE, NAT_GPIO_READ,
-    NAT_ADC_COUNT, NAT_ADC_READ, NAT_PWM_COUNT, NAT_PWM_SET, NAT_PWM_OFF,
-    NAT_SLEEP, NAT_UPTIME, NAT_RUN,
-    NAT_OPEN, NAT_CREATE, NAT_READ, NAT_WRITE, NAT_CLOSE, NAT_UNLINK,
-    NAT_CAPTURE, NAT_READDIR, NAT_ISDIR,
-    NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
-};
-
+/* Native ids shared with rvm and rcc: numbered in rir8.h. */
 
 static int native_lookup_hash(uint64_t h, int *nargs, int *hasret)
 {
@@ -4094,13 +4089,16 @@ static int out_finish(int mainid)
         write_all(out_fd, arena, arena_next);
 
     memset(h, 0, sizeof h);
-    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = '8';
-    put32(h + 4, out_nir);
-    put32(h + 8, gdata_next);
-    put32(h + 12, sigs[mainid].entry_pc);
-    put32(h + 16, nfuncs);
-    put32(h + 20, strsize);
-    put32(h + 24, arena_next);
+    {
+        rir8_hdr_t hd;
+        hd.nir = out_nir;
+        hd.gsize = gdata_next;
+        hd.entry = sigs[mainid].entry_pc;
+        hd.nfunc = nfuncs;
+        hd.strsize = strsize;
+        hd.dsize = arena_next;
+        rir8_make_hdr(h, &hd);
+    }
 
     if (lseek(out_fd, 0, 0) < 0)
         return -1;
@@ -4267,6 +4265,16 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
     regalloc_one(*fi);
     if (out_nir > 0xffff)
         die("function entry pc out of range");
+#ifdef CSC_RCC_PC_BUDGET
+    if (out_nir + nir > CSC_RCC_PC_BUDGET) {
+        puts("csc: ");
+        putint(out_nir + nir);
+        puts(" IR instructions exceed the on-board rcc budget of ");
+        putint(CSC_RCC_PC_BUDGET);
+        puts("; build the source with toscc on the PC\n");
+        exit(1);
+    }
+#endif
     f->entry_pc = (uint16_t)out_nir;
 
     for (int pc = 0; pc < nir; pc++) {

@@ -4,40 +4,6 @@
 
 TOS_STACK(8 * 1024);
 
-enum {
-    R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
-    R_LT, R_GT, R_EQ, R_JZ, R_JMP, R_RET, R_HALT,
-    R_LOADG, R_STOREG, R_LOADA, R_STOREA, R_PRINT,
-    R_ARG, R_CALL, R_LOADL, R_STOREL,
-    R_INC, R_DEC, R_ADDI, R_SUBI, R_MULI,
-    R_JLT, R_JGE, R_JGT, R_JLE, R_JEQ, R_JNE,
-    R_JLT_I, R_JGE_I, R_JGT_I, R_JLE_I, R_JEQ_I, R_JNE_I,
-    R_STOREA_I, R_NOP, R_PRINTS, R_PRINTN, R_PRINTV,
-    R_NATIVE, R_NATIVER, R_LOADD, R_STORED,
-    R_SHLI, R_SHRI, R_FMUL, R_FDIV, R_PRINTFIX, R_PRINTFIXV,
-    R_BOUNDS, R_PRINTFIXN, R_MOD,
-    R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
-    R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC,
-    R_INC_JMP, R_ADD_INC_JMP, R_JGEI_RET, R_JGE_TAIL, R_BAD, R_REFILL
-};
-
-/* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP,
- * R_ADD_INC_JMP and R_JGE_TAIL are fused loop forms, R_JGEI_RET fuses a
- * base-case return, R_BAD marks an invalid image opcode, and R_REFILL is the
- * sentinel after the last instruction.  Keeping them in the enum lets the
- * hot switch cover every possible decoded opcode without a per-instruction
- * range check. */
-
-enum {
-    NAT_GPIO_COUNT, NAT_GPIO_MODE, NAT_GPIO_WRITE, NAT_GPIO_READ,
-    NAT_ADC_COUNT, NAT_ADC_READ, NAT_PWM_COUNT, NAT_PWM_SET, NAT_PWM_OFF,
-    NAT_SLEEP, NAT_UPTIME, NAT_RUN,
-    NAT_OPEN, NAT_CREATE, NAT_READ, NAT_WRITE, NAT_CLOSE, NAT_UNLINK,
-    NAT_CAPTURE, NAT_READDIR, NAT_ISDIR,
-    NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
-};
-
 /* Decoded instruction: all five fields are 32-bit.  The dispatcher used to
  * sign-extend 16-bit c/d on every instruction, and the shorter fields saved
  * nothing on RV32.  Array lengths in LOADA/STOREA/STOREA_I are unsigned
@@ -45,6 +11,18 @@ enum {
 typedef struct { int op; int a, b, c, d; } RIR;
 typedef struct { uint32_t w0, w1; } IR8;
 #include "rir8.h"
+
+/* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP,
+ * R_ADD_INC_JMP and R_JGE_TAIL are fused loop forms, R_JGEI_RET fuses a
+ * base-case return, R_BAD marks an invalid image opcode, and R_REFILL is the
+ * sentinel after the last instruction.  Keeping them in the enum lets the
+ * hot switch cover every possible decoded opcode without a per-instruction
+ * range check.  They start past the wire range so they can never collide with
+ * an opcode rir8_decode_fast() returns. */
+enum {
+    R_INC_JMP = RIR8_OP_FIRST_INTERNAL,
+    R_ADD_INC_JMP, R_JGEI_RET, R_JGE_TAIL, R_BAD, R_REFILL
+};
 
 #define NREG    16
 #define NFRAME  44
@@ -305,80 +283,18 @@ static int entry_pc;
 static uint16_t func_pc[FUNCMAX];
 static int nfunc;
 
-static inline int sxw(uint32_t v, int w)
-{
-    uint32_t m = rir8_mask(w);
-    if (w < 32 && (v & (1u << (w - 1))))
-        v |= ~m;
-    return (int)v;
-}
-
-/* Decode one packed RIR8 record into the RIR dispatch struct.  Bit 7 of the
- * first byte is the wide-escape flag.  Normal records (all four fields fit a
- * signed 12-bit field) take the branch-free shift path; branches are relative
- * and stay normal.  Wide records are only the rare large-immediate/array-len
- * forms and use 32-bit word extraction (no 64-bit shifts on RV32). */
+/* Decode one packed RIR8 record into the RIR dispatch struct.  The bit layout
+ * itself lives in rir8.h next to the table-driven decoder rcc uses, so the two
+ * forms of the same format sit in one file; this wrapper only maps the "not a
+ * wire opcode" result onto rvm's R_BAD marker. */
 static inline RIR decode8fast(uint32_t w0, uint32_t w1)
 {
     RIR q;
-    int raw = (int)(w0 & 0xffu);
 
-    if (!(raw & 0x80)) {
-        q.op = raw > R_NATIVEC ? R_BAD : raw;
-        q.a = (int32_t)((uint32_t)w0 << 12) >> 20;
-        q.b = (int32_t)w0 >> 20;
-        q.c = (int32_t)((uint32_t)w1 << 20) >> 20;
-        q.d = (int32_t)((uint32_t)w1 << 8) >> 20;
-        return q;
-    }
-    {
-        int op = raw & 0x7f;
-        int a = 0, b = 0, c = 0, d = 0;
-        q.op = op > R_NATIVEC ? R_BAD : op;
-        switch (op) {
-        case R_CONST:
-            a = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);
-            d = (int)rir8_get_bits(w0, w1, 40, 5);
-            break;
-        case R_ADDI: case R_SUBI: case R_MULI:
-            a = (int)rir8_get_bits(w0, w1, 8, 5);
-            b = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
-            d = (int)rir8_get_bits(w0, w1, 45, 5);
-            break;
-        case R_JLT_I: case R_JGE_I: case R_JGT_I:
-        case R_JLE_I: case R_JEQ_I: case R_JNE_I:
-            a = (int)rir8_get_bits(w0, w1, 8, 5);
-            b = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
-            c = sxw(rir8_get_bits(w0, w1, 45, 12), 12);
-            break;
-        case R_LOADA:
-            a = (int)rir8_get_bits(w0, w1, 8, 12);
-            b = (int)rir8_get_bits(w0, w1, 20, 5);
-            c = (int)rir8_get_bits(w0, w1, 25, 16);
-            d = (int)rir8_get_bits(w0, w1, 41, 5);
-            break;
-        case R_STOREA:
-            a = (int)rir8_get_bits(w0, w1, 8, 12);
-            b = (int)rir8_get_bits(w0, w1, 20, 5);
-            c = (int)rir8_get_bits(w0, w1, 25, 5);
-            d = (int)rir8_get_bits(w0, w1, 30, 16);
-            break;
-        case R_STOREA_I:
-            a = (int)rir8_get_bits(w0, w1, 8, 12);
-            b = (int)rir8_get_bits(w0, w1, 20, 5);
-            c = sxw(rir8_get_bits(w0, w1, 25, 16), 16);
-            d = (int)rir8_get_bits(w0, w1, 41, 16);
-            break;
-        case R_BOUNDS:
-            a = (int)rir8_get_bits(w0, w1, 8, 5);
-            b = (int)rir8_get_bits(w0, w1, 13, 16);
-            break;
-        default:
-            break;
-        }
-        q.a = a; q.b = b; q.c = c; q.d = d;
-        return q;
-    }
+    rir8_decode_fast(w0, w1, &q.op, &q.a, &q.b, &q.c, &q.d);
+    if (q.op < 0)
+        q.op = R_BAD;
+    return q;
 }
 
 static int map_page(int pc);
@@ -554,7 +470,8 @@ static void limit_error(const char *what, int got, int max)
 
 static int load_rir(const char *path)
 {
-    uint32_t hdr[8];
+    uint8_t hb[RIR8_HDR];
+    rir8_hdr_t h;
     int m, gs, ss, as, i;
     long fsize;
     int rc = -1;
@@ -562,19 +479,19 @@ static int load_rir(const char *path)
     rir_fd = open(path);
     if (rir_fd < 0)
         return -1;
-    if (read(rir_fd, hdr, 32) != 32)
+    if (read(rir_fd, hb, RIR8_HDR) != RIR8_HDR)
         goto bad;
-    if (hdr[0] != RIR8_MAGIC) {
+    if (rir8_parse_hdr(hb, &h) != 0) {
         puts("rvm: RIR8 image required\n");
         rc = -2;
         goto bad;
     }
-    m = (int)hdr[1];
-    gs = (int)hdr[2];
-    entry_pc = (int)hdr[3];
-    nfunc = (int)hdr[4];
-    ss = (int)hdr[5];
-    as = (int)hdr[6];
+    m = h.nir;
+    gs = h.gsize;
+    entry_pc = h.entry;
+    nfunc = h.nfunc;
+    ss = h.strsize;
+    as = h.dsize;
     if (m <= 0 || gs < 0 || nfunc <= 0 || ss < 0 || as < 0)
         goto bad;
     if (m > IRMAX || gs > GMAX || nfunc > FUNCMAX || ss > SMAX || as > AMAX) {
@@ -905,7 +822,7 @@ int main(int argc, char **argv)
                     argbuf[(ud >> 8) & 0xf] = r[ud & 0xf];
                 }
                 if (q.a < 0 || q.a >= nfunc) { puts("rvm: bad call\n"); return 1; }
-                if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
+                if (nframe + 1 >= NFRAME) { puts("rvm: call depth; use rcc\n"); return 1; }
                 nframe++;
                 r = frames.r[nframe];
                 frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |

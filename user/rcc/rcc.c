@@ -47,22 +47,7 @@ typedef int32_t label_ref_t;
 #endif
 _Static_assert(FUNC_MAX <= 0xffff, "func_order is uint16_t");
 
-enum {
-    R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
-    R_LT, R_GT, R_EQ, R_JZ, R_JMP, R_RET, R_HALT,
-    R_LOADG, R_STOREG, R_LOADA, R_STOREA, R_PRINT,
-    R_ARG, R_CALL, R_LOADL, R_STOREL,
-    R_INC, R_DEC, R_ADDI, R_SUBI, R_MULI,
-    R_JLT, R_JGE, R_JGT, R_JLE, R_JEQ, R_JNE,
-    R_JLT_I, R_JGE_I, R_JGT_I, R_JLE_I, R_JEQ_I, R_JNE_I,
-    R_STOREA_I, R_NOP, R_PRINTS, R_PRINTN, R_PRINTV,
-    R_NATIVE, R_NATIVER, R_LOADD, R_STORED,
-    R_SHLI, R_SHRI, R_FMUL, R_FDIV, R_PRINTFIX, R_PRINTFIXV,
-    R_BOUNDS, R_PRINTFIXN, R_MOD,
-    R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
-    R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC
-};
+/* Opcodes, native ids and the container header all come from rir8.h. */
 #include "../rir8.h"
 
 /* The RIR8 image is read in 4 KiB blocks.  Both passes scan the instruction
@@ -391,9 +376,8 @@ static struct {
     unsigned div : 1, argv : 1;
 } needs;
 
-#define NAT_CAPTURE 18          /* keep in step with the NAT_* enum */
-#define NAT_ARGC     23
-#define NAT_ARGV     24
+/* NAT_CAPTURE / NAT_ARGC / NAT_ARGV come from rir8.h, which also pins every
+ * id the backends dispatch on. */
 
 static void scan_needs(void)
 {
@@ -759,26 +743,25 @@ static int load_rir(const char *path)
 static void parse_rir(void)
 {
     uint8_t h[RIR8_HDR];
-    uint32_t magic;
+    rir8_hdr_t hd;
     int func_off, str_off, arena_off;
     if (rir_len < RIR8_HDR)
         die("short RIR8 header");
     if (rir_len > RIR_MAX)
         die("RIR8 image too large");
     rir_read(h, 0, RIR8_HDR);
-    magic = get32(h);
-    if (magic != RIR8_MAGIC)
+    if (rir8_parse_hdr(h, &hd) != 0)
         die("not a RIR8 image");
-    nir = (int)get32(h + 4);
-    gsize = (int)get32(h + 8);
-    entry_pc = (int)get32(h + 12);
-    nfunc = (int)get32(h + 16);
-    strsize = (int)get32(h + 20);
-    dsize = (int)get32(h + 24);
+    nir = hd.nir;
+    gsize = hd.gsize;
+    entry_pc = hd.entry;
+    nfunc = hd.nfunc;
+    strsize = hd.strsize;
+    dsize = hd.dsize;
     dsize_img = dsize;
-    if (nir <= 0 || gsize < 0 || nfunc <= 0 || nfunc > FUNC_MAX ||
-        strsize < 0 || strsize > (int)sizeof str_buf ||
-        dsize < 0 || dsize > (int)sizeof arena_buf)
+    if (nfunc > FUNC_MAX ||
+        strsize > (int)sizeof str_buf ||
+        dsize > (int)sizeof arena_buf)
         die("bad RIR8 header");
     if (nir > PC_MAX)
         die("pc out of range");

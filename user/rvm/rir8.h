@@ -1,4 +1,13 @@
-/* RIR8: 8-byte instruction records for rvm.
+/* RIR8: the on-disk instruction format shared by csc, rvm and rcc.
+ *
+ * This header is the single source of truth for the format.  Everything that
+ * three programs have to agree on lives here:
+ *
+ *   - the opcode numbers                         (enum below)
+ *   - the native call ids                        (enum below)
+ *   - the 32-byte container header               (rir8_make_hdr/parse_hdr)
+ *   - the 8-byte record layout and its packers   (rir8_pack/unpack/...)
+ *   - the fast decoder rvm runs on the hot path  (rir8_decode_fast)
  *
  * Container: 32-byte header (8-byte aligned records), then nir * 8-byte
  * records, then nfuncs * 2-byte (u16) entry PCs, string pool and arena.
@@ -13,19 +22,240 @@
  * Branch targets are PC-relative to the next instruction in
  * [-2048, 2047] (one function is <= IR_MAX instructions), so branches use
  * the normal fast layout too.
+ *
+ * The record layout is implemented twice on purpose: rir8_unpack() is the
+ * readable table-driven form rcc uses once per instruction during codegen,
+ * and rir8_decode_fast() is the unrolled form rvm runs for every executed
+ * instruction.  They are kept adjacent in this file so a layout change is
+ * visible in one screen, and tools/rir8_selftest.c cross-checks them
+ * exhaustively over the wide escapes.
  */
 #ifndef TINYOS_SCRIPT_RIR8_H
 #define TINYOS_SCRIPT_RIR8_H
 
 #include <stdint.h>
 
-#define RIR8_MAGIC 0x38524952u   /* "RIR8" little-endian */
-#define RIR8_HDR   32
+/* ---- opcodes ----------------------------------------------------------
+ *
+ * Values are written out instead of implied by position: this enum is the
+ * wire format, and an accidental reorder would silently miscompile every
+ * image.  The 7-bit field caps the range at 0x7f (bit 7 is the wide flag).
+ */
+enum {
+    R_CONST = 0,
+    R_MOV = 1,
+    R_ADD = 2,
+    R_SUB = 3,
+    R_MUL = 4,
+    R_DIV = 5,
+    R_LT = 6,
+    R_GT = 7,
+    R_EQ = 8,
+    R_JZ = 9,
+    R_JMP = 10,
+    R_RET = 11,
+    R_HALT = 12,
+    R_LOADG = 13,
+    R_STOREG = 14,
+    R_LOADA = 15,
+    R_STOREA = 16,
+    R_PRINT = 17,
+    R_ARG = 18,
+    R_CALL = 19,
+    R_LOADL = 20,
+    R_STOREL = 21,
+    R_INC = 22,
+    R_DEC = 23,
+    R_ADDI = 24,
+    R_SUBI = 25,
+    R_MULI = 26,
+    R_JLT = 27,
+    R_JGE = 28,
+    R_JGT = 29,
+    R_JLE = 30,
+    R_JEQ = 31,
+    R_JNE = 32,
+    R_JLT_I = 33,
+    R_JGE_I = 34,
+    R_JGT_I = 35,
+    R_JLE_I = 36,
+    R_JEQ_I = 37,
+    R_JNE_I = 38,
+    R_STOREA_I = 39,
+    R_NOP = 40,
+    R_PRINTS = 41,
+    R_PRINTN = 42,
+    R_PRINTV = 43,
+    R_NATIVE = 44,
+    R_NATIVER = 45,
+    R_LOADD = 46,
+    R_STORED = 47,
+    R_SHLI = 48,
+    R_SHRI = 49,
+    R_FMUL = 50,
+    R_FDIV = 51,
+    R_PRINTFIX = 52,
+    R_PRINTFIXV = 53,
+    R_BOUNDS = 54,
+    R_PRINTFIXN = 55,
+    R_MOD = 56,
+    R_LOADB = 57,
+    R_STOREB = 58,
+    R_STRCPY = 59,
+    R_STRCAT = 60,
+    R_STRLEN = 61,
+    R_STRCMP = 62,
+    R_ATOI = 63,
+    R_PRINTSTR = 64,
+    R_NE = 65,
+    R_LE = 66,
+    R_GE = 67,
+    R_NATIVEC = 68            /* last opcode that may appear in an image */
+};
+
+_Static_assert(R_NATIVEC < 0x80, "opcode leaks into the wide-escape bit");
+
+/* rvm's decoded-cache-only opcodes start past the wire range: the fused loop
+ * forms, an invalid-opcode marker and the end-of-code sentinel are never
+ * encoded, they only exist inside the interpreter's decode cache. */
+#define RIR8_OP_FIRST_INTERNAL (R_NATIVEC + 1)
+
+/* ---- native call ids --------------------------------------------------
+ *
+ * R_NATIVE/R_NATIVER carry one of these ids in a field.  csc emits the id,
+ * rvm switches on it, and the three rcc backends emit an ecall sequence per
+ * id with the numbers spelled out as `case 0..24`.  Renumbering here without
+ * touching a backend would silently call the wrong syscall, so the values
+ * are explicit and pinned to what the backends dispatch on.
+ */
+enum {
+    NAT_GPIO_COUNT = 0,
+    NAT_GPIO_MODE = 1,
+    NAT_GPIO_WRITE = 2,
+    NAT_GPIO_READ = 3,
+    NAT_ADC_COUNT = 4,
+    NAT_ADC_READ = 5,
+    NAT_PWM_COUNT = 6,
+    NAT_PWM_SET = 7,
+    NAT_PWM_OFF = 8,
+    NAT_SLEEP = 9,
+    NAT_UPTIME = 10,
+    NAT_RUN = 11,
+    NAT_OPEN = 12,
+    NAT_CREATE = 13,
+    NAT_READ = 14,
+    NAT_WRITE = 15,
+    NAT_CLOSE = 16,
+    NAT_UNLINK = 17,
+    NAT_CAPTURE = 18,
+    NAT_READDIR = 19,
+    NAT_ISDIR = 20,
+    NAT_YIELD = 21,
+    NAT_READY = 22,
+    NAT_ARGC = 23,
+    NAT_ARGV = 24
+};
+
+_Static_assert(NAT_GPIO_COUNT == 0 && NAT_GPIO_MODE == 1 && NAT_GPIO_WRITE == 2 &&
+               NAT_GPIO_READ == 3 && NAT_ADC_COUNT == 4 && NAT_ADC_READ == 5 &&
+               NAT_PWM_COUNT == 6 && NAT_PWM_SET == 7 && NAT_PWM_OFF == 8 &&
+               NAT_SLEEP == 9 && NAT_UPTIME == 10 && NAT_RUN == 11 &&
+               NAT_OPEN == 12 && NAT_CREATE == 13 && NAT_READ == 14 &&
+               NAT_WRITE == 15 && NAT_CLOSE == 16 && NAT_UNLINK == 17 &&
+               NAT_CAPTURE == 18 && NAT_READDIR == 19 && NAT_ISDIR == 20 &&
+               NAT_YIELD == 21 && NAT_READY == 22 && NAT_ARGC == 23 &&
+               NAT_ARGV == 24,
+               "rcc backends dispatch natives by these numbers");
+
+/* ---- container header -------------------------------------------------
+ *
+ * Field offsets, little-endian:
+ *   0  'R' 'I' 'R' '8'
+ *   4  nir       instruction records
+ *   8  gsize     global words
+ *  12  entry     main entry PC
+ *  16  nfunc     function entries
+ *  20  strsize   string pool bytes
+ *  24  dsize     arena bytes
+ *  28  version   0 = images written before versioning, 1 = current
+ */
+#define RIR8_MAGIC   0x38524952u   /* "RIR8" little-endian */
+#define RIR8_HDR     32
+#define RIR8_VERSION 1
+#define RIR8_VER_OFF 28
 #define RIR8_FUNC_PC_BYTES 2
+
+typedef struct {
+    int nir;
+    int gsize;
+    int entry;
+    int nfunc;
+    int strsize;
+    int dsize;
+} rir8_hdr_t;
+
+static inline void rir8_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static inline uint32_t rir8_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void rir8_make_hdr(uint8_t *h, const rir8_hdr_t *x)
+{
+    int i;
+    for (i = 0; i < RIR8_HDR; i++)
+        h[i] = 0;
+    rir8_put32(h, RIR8_MAGIC);
+    rir8_put32(h + 4, (uint32_t)x->nir);
+    rir8_put32(h + 8, (uint32_t)x->gsize);
+    rir8_put32(h + 12, (uint32_t)x->entry);
+    rir8_put32(h + 16, (uint32_t)x->nfunc);
+    rir8_put32(h + 20, (uint32_t)x->strsize);
+    rir8_put32(h + 24, (uint32_t)x->dsize);
+    h[RIR8_VER_OFF] = RIR8_VERSION;
+}
+
+/* Returns 0 when the image header is structurally usable, -1 otherwise.
+ * Capacity limits are per program (rvm, rcc and csc each size their own
+ * tables), so they stay with the caller. */
+static inline int rir8_parse_hdr(const uint8_t *h, rir8_hdr_t *x)
+{
+    if (rir8_get32(h) != RIR8_MAGIC)
+        return -1;
+    if (h[RIR8_VER_OFF] > RIR8_VERSION)
+        return -1;
+    x->nir = (int)rir8_get32(h + 4);
+    x->gsize = (int)rir8_get32(h + 8);
+    x->entry = (int)rir8_get32(h + 12);
+    x->nfunc = (int)rir8_get32(h + 16);
+    x->strsize = (int)rir8_get32(h + 20);
+    x->dsize = (int)rir8_get32(h + 24);
+    if (x->nir <= 0 || x->gsize < 0 || x->nfunc <= 0 ||
+        x->strsize < 0 || x->dsize < 0)
+        return -1;
+    return 0;
+}
+
+/* ---- record layout ---------------------------------------------------- */
 
 static inline uint32_t rir8_mask(int w)
 {
     return (w >= 32) ? 0xffffffffu : ((w <= 0) ? 0u : ((1u << w) - 1u));
+}
+
+static inline int rir8_sx(uint32_t v, int w)
+{
+    if (w < 32 && (v & (1u << (w - 1))))
+        v |= ~rir8_mask(w);
+    return (int)v;
 }
 
 static inline int rir8_has_wide(int op)
@@ -169,6 +399,7 @@ static inline int rir8_pack(int op, int a, int b, int c, int d,
     return 0;
 }
 
+/* Table-driven decode: walks the same widths rir8_pack() used. */
 static inline void rir8_unpack(uint32_t w0, uint32_t w1,
                                int *op, int *a, int *b, int *c, int *d)
 {
@@ -205,6 +436,76 @@ static inline void rir8_unpack(uint32_t w0, uint32_t w1,
     *b = out[1];
     *c = out[2];
     *d = out[3];
+}
+
+/* Unrolled decode for rvm's hot path: normal records take branch-free shifts,
+ * wide records are a small switch over the escape forms (no 64-bit shifts on
+ * RV32).  *op is -1 for an opcode outside the wire range, which rvm maps to
+ * its R_BAD marker.
+ *
+ * Every `case` below restates a row of rir8_wide_layout(); the two must stay
+ * in step.  tools/rir8_selftest.c proves they agree over all escape forms and
+ * boundary operands, and runs as part of tools/test.py. */
+static inline void rir8_decode_fast(uint32_t w0, uint32_t w1,
+                                    int *op, int *a, int *b, int *c, int *d)
+{
+    int raw = (int)(w0 & 0xffu);
+
+    if (!(raw & 0x80)) {
+        *op = raw > R_NATIVEC ? -1 : raw;
+        *a = (int)((int32_t)(w0 << 12) >> 20);
+        *b = (int)((int32_t)w0 >> 20);
+        *c = (int)((int32_t)(w1 << 20) >> 20);
+        *d = (int)((int32_t)(w1 << 8) >> 20);
+        return;
+    }
+    {
+        int o = raw & 0x7f;
+        int va = 0, vb = 0, vc = 0, vd = 0;
+        *op = o > R_NATIVEC ? -1 : o;
+        switch (o) {
+        case R_CONST:
+            va = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);
+            vd = (int)rir8_get_bits(w0, w1, 40, 5);
+            break;
+        case R_ADDI: case R_SUBI: case R_MULI:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
+            vd = (int)rir8_get_bits(w0, w1, 45, 5);
+            break;
+        case R_JLT_I: case R_JGE_I: case R_JGT_I:
+        case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
+            vc = rir8_sx(rir8_get_bits(w0, w1, 45, 12), 12);
+            break;
+        case R_LOADA:
+            va = (int)rir8_get_bits(w0, w1, 8, 12);
+            vb = (int)rir8_get_bits(w0, w1, 20, 5);
+            vc = (int)rir8_get_bits(w0, w1, 25, 16);
+            vd = (int)rir8_get_bits(w0, w1, 41, 5);
+            break;
+        case R_STOREA:
+            va = (int)rir8_get_bits(w0, w1, 8, 12);
+            vb = (int)rir8_get_bits(w0, w1, 20, 5);
+            vc = (int)rir8_get_bits(w0, w1, 25, 5);
+            vd = (int)rir8_get_bits(w0, w1, 30, 16);
+            break;
+        case R_STOREA_I:
+            va = (int)rir8_get_bits(w0, w1, 8, 12);
+            vb = (int)rir8_get_bits(w0, w1, 20, 5);
+            vc = rir8_sx(rir8_get_bits(w0, w1, 25, 16), 16);
+            vd = (int)rir8_get_bits(w0, w1, 41, 16);
+            break;
+        case R_BOUNDS:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)rir8_get_bits(w0, w1, 13, 16);
+            break;
+        default:
+            break;
+        }
+        *a = va; *b = vb; *c = vc; *d = vd;
+    }
 }
 
 #endif /* TINYOS_SCRIPT_RIR8_H */

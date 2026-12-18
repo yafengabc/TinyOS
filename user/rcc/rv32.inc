@@ -377,50 +377,50 @@ static void emit_native(int op, int id, int a0, int a1, int a2, int dst)
     int r1 = a1 < 0 ? X_ZERO : rreg(a1);
     int r2 = a2 < 0 ? X_ZERO : rreg(a2);
     switch (id) {
-    case 0: /* gpio_count */
+    case NAT_GPIO_COUNT: /* gpio_count */
         e_li(X_A0, 0); e_li(X_A1, 0); e_li(X_A2, 0); e_li(X_A7, 26); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 1: /* gpio_mode */
+    case NAT_GPIO_MODE: /* gpio_mode */
         e_li(X_A0, 1); e_mv(X_A1, r0); e_mv(X_A2, r1); e_li(X_A7, 26); e_ecall();
         break;
-    case 2: /* gpio_write */
+    case NAT_GPIO_WRITE: /* gpio_write */
         e_li(X_A0, 2); e_mv(X_A1, r0); e_mv(X_A2, r1); e_li(X_A7, 26); e_ecall();
         break;
-    case 3: /* gpio_read */
+    case NAT_GPIO_READ: /* gpio_read */
         e_li(X_A0, 3); e_mv(X_A1, r0); e_li(X_A2, 0); e_li(X_A7, 26); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 4: /* adc_count */
+    case NAT_ADC_COUNT: /* adc_count */
         e_li(X_A0, 0); e_li(X_A1, 0); e_li(X_A7, 27); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 5: /* adc_read */
+    case NAT_ADC_READ: /* adc_read */
         e_li(X_A0, 1); e_mv(X_A1, r0); e_li(X_A7, 27); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 6: /* pwm_count */
+    case NAT_PWM_COUNT: /* pwm_count */
         e_li(X_A0, 0); e_li(X_A1, 0); e_li(X_A7, 40); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 7: /* pwm_set */
+    case NAT_PWM_SET: /* pwm_set */
         e_la_data(X_T3, data_pwmreq);
         e_sw(r0, 0, X_T3);
         e_sw(r1, 4, X_T3);
         e_sw(r2, 8, X_T3);
         e_li(X_A0, 1); e_la_data(X_A1, data_pwmreq); e_li(X_A2, 0); e_li(X_A7, 40); e_ecall();
         break;
-    case 8: /* pwm_off */
+    case NAT_PWM_OFF: /* pwm_off */
         e_li(X_A0, 2); e_mv(X_A1, r0); e_li(X_A2, 0); e_li(X_A7, 40); e_ecall();
         break;
-    case 9: /* sleep */
+    case NAT_SLEEP: /* sleep */
         e_mv(X_A0, r0); e_li(X_A7, 8); e_ecall();
         break;
-    case 10: /* uptime */
+    case NAT_UPTIME: /* uptime */
         e_li(X_A7, 9); e_ecall();
         if (d >= 0) e_mv(rreg(d), X_A0);
         break;
-    case 11: /* run(path) -> spawn + wait, return exit code */
+    case NAT_RUN: /* run(path) -> spawn + wait, return exit code */
         e_la_data(X_A0, data_arena);
         e_add(X_A0, X_A0, r0);
         e_li(X_A1, 0);
@@ -461,54 +461,54 @@ static void e_arg_ptr(int rd, int idx)
 static void emit_native_argbuf(int id, int dst)
 {
     switch (id) {
-    case 12: /* open(path) */
+    case NAT_OPEN: /* open(path) */
         e_arg_ptr(X_A0, 0);
         e_li(X_A7, 4);
         e_ecall();
         break;
-    case 13: /* create(path) */
+    case NAT_CREATE: /* create(path) */
         e_arg_ptr(X_A0, 0);
         e_li(X_A7, 11);
         e_ecall();
         break;
-    case 14: /* read(fd, buf, len) */
+    case NAT_READ: /* read(fd, buf, len) */
         e_arg_val(X_A0, 0);
         e_arg_ptr(X_A1, 1);
         e_arg_val(X_A2, 2);
         e_li(X_A7, 2);
         e_ecall();
         break;
-    case 15: /* write(fd, buf, len) */
+    case NAT_WRITE: /* write(fd, buf, len) */
         e_arg_val(X_A0, 0);
         e_arg_ptr(X_A1, 1);
         e_arg_val(X_A2, 2);
         e_li(X_A7, 1);
         e_ecall();
         break;
-    case 16: /* close(fd) */
+    case NAT_CLOSE: /* close(fd) */
         e_arg_val(X_A0, 0);
         e_li(X_A7, 5);
         e_ecall();
         break;
-    case 17: /* unlink(path) */
+    case NAT_UNLINK: /* unlink(path) */
         e_arg_ptr(X_A0, 0);
         e_li(X_A7, 31);
         e_ecall();
         break;
-    case 18: /* capture(path, buf, cap) */
+    case NAT_CAPTURE: /* capture(path, buf, cap) */
         e_arg_ptr(X_A0, 0);
         e_arg_ptr(X_A1, 1);
         e_arg_val(X_A2, 2);
         e_call(L_capture);
         break;
-    case 19: /* readdir(index, buf, len) */
+    case NAT_READDIR: /* readdir(index, buf, len) */
         e_arg_val(X_A0, 0);
         e_arg_ptr(X_A1, 1);
         e_arg_val(X_A2, 2);
         e_li(X_A7, 6);
         e_ecall();
         break;
-    case 20: { /* isdir(path) */
+    case NAT_ISDIR: { /* isdir(path) */
         int no = new_label(), yes = new_label(), done = new_label();
         e_arg_ptr(X_A0, 0);
         e_la_data(X_A1, data_statbuf);
@@ -529,12 +529,12 @@ static void emit_native_argbuf(int id, int dst)
         bind_label(done);
         break;
     }
-    case 21: /* yield() */
+    case NAT_YIELD: /* yield() */
         e_li(X_A7, 13);
         e_ecall();
         e_li(X_A0, 0);
         break;
-    case 22: /* ready(fd): one non-blocking poll */
+    case NAT_READY: /* ready(fd): one non-blocking poll */
         e_arg_val(X_T0, 0);
         e_addi(X_SP, X_SP, -8);
         e_sw(X_T0, 0, X_SP);          /* fd */
@@ -547,11 +547,11 @@ static void emit_native_argbuf(int id, int dst)
         e_lbu(X_A0, 6, X_SP);         /* revents low byte */
         e_addi(X_SP, X_SP, 8);
         break;
-    case 23: /* argc() */
+    case NAT_ARGC: /* argc() */
         e_la_data(X_A0, data_rir_argc);
         e_lw(X_A0, 0, X_A0);
         break;
-    case 24: { /* argv(i): offset in the arena table copied at startup */
+    case NAT_ARGV: { /* argv(i): offset in the arena table copied at startup */
         int bad = new_label(), done = new_label();
         e_arg_val(X_T0, 0);
         e_branch_to(4, X_T0, X_ZERO, bad); /* blt idx, 0, bad */
