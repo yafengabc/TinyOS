@@ -101,6 +101,7 @@ Examples:
 | `configs/esp32c3-wifi-softmin.conf` | the same, with the saturating float runtime |
 | `configs/esp32c3-wifi-nonet.conf` | C3 + WiFi association only |
 | `configs/esp32c3-wifi-ble.conf` | C3 + WiFi/net, `-Oz`; the BLE-headroom variant |
+| `configs/esp32c3-espnow.conf` | ESP32-C3 最小 ESP-NOW-only：无 net / 无 WPA2-crypto / 无 WiFi 用户命令 |
 | `configs/rpi-pico.conf` | RP2040, WiFi commands excluded |
 | `configs/rp2350.conf` | RP2350, WiFi commands excluded |
 | `configs/atk-dnr2350am-rv32.conf` | RP2350 Hazard3, WiFi commands excluded |

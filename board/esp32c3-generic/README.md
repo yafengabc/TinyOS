@@ -55,6 +55,7 @@ go run ./cmd/tos build -config configs/esp32c3-wifi.conf       # WiFi + DHCP/ICM
 go run ./cmd/tos build -config configs/esp32c3-wifi-nonet.conf # 只关联 AP
 go run ./cmd/tos build -config configs/esp32c3-wifi-softmin.conf # 饱和式软浮点，再小 ~580 B
 go run ./cmd/tos build -config configs/esp32c3-wifi-ble.conf    # WiFi/net + -Oz，为 BLE 留空间
+go run ./cmd/tos build -config configs/esp32c3-espnow.conf    # 最小 ESP-NOW-only（无 net/WPA2/用户命令）
 ```
 
 `[user] exclude` 里的程序需要 `/dev/wifi` 或 `/dev/net`，非 WiFi 配置会把它们排除。
@@ -113,6 +114,25 @@ shell + 1 个诊断命令实测通过，20 轮 soak 通过。任务栈没有动�
 内核再长会少一个窗口。
 
 WiFi 构建不要照做。
+
+## 最小 ESP-NOW 裁剪（2026-12-19，构建实测）
+
+`configs/esp32c3-espnow.conf` 只保留 WiFi PHY/MAC blob + 极小的
+`drivers/wifi/esp32c3/wifi_espnow.c`（启动、channel 1、广播 peer、单次发送探针），
+去掉 IPv4/DHCP/net、WPA2 supplicant/crypto 回调和 WiFi 用户命令。同一
+`-Oz`、heap=80 KiB、kstack=16 KiB 下与无 WiFi 配置对比：
+
+| 镜像 | kernel .bin | RAM end | 相对无 WiFi |
+| --- | ---: | ---: | --- |
+| 无 WiFi（80K heap + 16K kstack） | 91,600 B | `0x4039e940` | — |
+| 最小 ESP-NOW | 363,344 B | `0x403ad730` | +271,744 B flash / +60,912 B RAM |
+| WiFi nonet | 361,776 B | `0x403ad8d0` | +270,176 B flash / +61,328 B RAM |
+| WiFi + net | 372,968 B | `0x403b0120` | +281,368 B flash / +71,648 B RAM |
+
+ESP-NOW 相对 WiFi nonet 只增加约 **1.53 KiB flash**、静态 RAM 反而少 416 B
+（裁掉了 WPA2/crypto 表）；大头仍是 WiFi 底层 blob（约 265 KiB flash + 59.5 KiB
+静态 RAM）。C3 COM4 未接入，本轮仅完成构建/链接；上板后看 `[espnow]` 初始化/发送
+日志，并再测运行期 heap 峰值决定能否把 80 KiB heap 往下压。
 
 ## 外设与用户命令
 
