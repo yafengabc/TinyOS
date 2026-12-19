@@ -28,12 +28,15 @@
         <div id="status" class="status">正在加载…</div>
         <div id="speed" class="speed"></div>
       </div>
-      <pre id="screen" class="screen" tabindex="0" aria-label="TinyOS 输出"></pre>
+      <div id="screen" class="terminal" tabindex="0" role="log"
+           aria-label="TinyOS 终端（点击后直接键盘输入）">
+        <div id="term-rows" class="term-rows"></div>
+      </div>
       <form id="input-form" class="input-row" autocomplete="off">
         <label for="cmd" class="prompt">tos&gt;</label>
         <input id="cmd" type="text" autocomplete="off" autocapitalize="off"
                autocorrect="off" spellcheck="false" disabled
-               placeholder="输入命令，例如 help">
+               placeholder="也可在这里输入整行命令（点击终端直接键盘输入）">
         <button id="send" type="submit" disabled>运行</button>
       </form>
     </section>
@@ -52,7 +55,9 @@
           <button id="send-ctrlc" class="ghost" type="button" disabled>Ctrl-C</button>
         </div>
         <p class="hint">
-          这是运行在 WebAssembly 中的 ESP32-C3 模拟器，内核与 littlefs 文件系统都运行在浏览器本地。
+          点击终端后可直接用键盘输入，支持方向键、Tab、Ctrl 键和全屏
+          <code>edit</code>（<code>^S</code> 保存、<code>^X</code> 退出）。
+          这是运行在 WebAssembly 中的 ESP32-C3 模拟器，内核与 littlefs 文件系统都运行在浏览器本地；
           WiFi/BLE 与真实 flash 时序未模拟；文件写入保存在本次页面的模拟 flash 中，重置页面即可恢复初始状态。
         </p>
       </section>

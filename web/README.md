@@ -2,7 +2,11 @@
 
 A static, client-side demo of TinyOS running on an emulated ESP32-C3
 (RV32IMC).  The emulator core (`RV32EMU-C`) is compiled to WebAssembly and
-runs in a Web Worker; the page talks to it through a small terminal UI.
+runs in a Web Worker; the page is an 80x24 terminal with an ANSI CSI parser
+(cursor positioning, erase, cursor visibility), direct keyboard input, and a
+line input bar for whole commands.  The quick buttons include full-screen
+`edit` on `/tests/cover.c` and `/demo.txt` (`Ctrl+S` saves, `Ctrl+X` exits;
+press `Ctrl+X` twice if the buffer is modified).
 
 ## What it runs
 
@@ -53,7 +57,7 @@ web/
   site/
     index.html       page shell
     style.css        layout and terminal styling
-    app.js           terminal rendering, quick commands, input history
+    app.js          80x24 terminal emulator, keyboard/CSI, quick commands
     worker.js        WASM loader, WASI imports, run loop, UART I/O
     assets/          generated at build time (ignored)
 ```
