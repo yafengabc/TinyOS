@@ -5232,3 +5232,14 @@ USB-TTL：CDC 在 reboot/flash 时重枚举，主机重新打开端口时 TinyOS
 启动 banner / `[A]`..`[E]` 已经打印完，因此这些启动标记项无法观察，不能写成
 PASS。补齐 UART0 线后重跑 `accept33.py` 可关闭；C3 COM4 本轮也未接入，
 C3 上板回归同样未跑。卡片：`docs/acceptance/2026-12-19-lsbin-snapshot-rpi-pico2-7f89998.md`。
+
+
+## 57. 在线体验 demo 的浏览器覆盖与模拟范围（2026-12-19，`ca45711`）
+
+`web/` 的 WASM ESP32-C3 在线 demo 已部署到
+<https://yafengabc.github.io/TinyOS/>，并在 Chromium 完成启动与命令端到端验证
+（含 `csc -> rvm -> rcc -> cover`、`wfile`、`reboot` 和重置文件系统）。
+尚未验证 Firefox / Safari / 移动端触屏与长时就绪；这些浏览器若需正式支持，
+应在对应环境补跑页面启动、输入、快捷按钮和重置测试。WiFi/BLE 与真实 flash
+时序不在模拟器范围内，属于设计边界，不是缺陷。验收卡：
+`docs/acceptance/2026-12-19-web-demo-pages-ca45711.md`。
