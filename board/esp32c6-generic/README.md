@@ -26,8 +26,14 @@ USB-Serial/JTAG, ADC1, SPI2, I2C and LEDC PWM.
   CPU line 4.
 - Flash: ROM `esp_rom_spiflash_read/write/erase_sector/config_param`
   (`0x40000150/0x4000014c/0x40000144/0x40000160`); the C6 ROM's
-  `erase_sector(sector_index)` really erases, unlike the C3 ROM.  littlefs
-  lives at flash `0x80000` (8 MiB part, 1920 4 KiB blocks).
+  `erase_sector(sector_index)` really erases, unlike the C3 ROM.  At boot
+  the port reads the JEDEC ID from the ROM's legacy record pointer
+  (`rom_spiflash_legacy_data` at `0x4087ffec`, low byte = capacity code)
+  before `config_param` overwrites the record, then programs the ROM's
+  chip size with the detected value: `/proc/flash` reports `detected`, and
+  a 4 MiB part is sized as 4 MiB instead of the 8 MiB board default while a
+  failed probe falls back to the configured 8 MiB.  littlefs lives at flash
+  `0x80000` (8 MiB part: 1920 4 KiB blocks; 4 MiB part: 896).
 - Watchdogs: TIMG0 WDT (`0x60008048`) and LP_WDT (`0x600B1C00`) are cleared
   and the LP super-watchdog auto-feed is enabled at boot.
 - Software reboot: `LP_AON_SYS_CFG` bit 31 (`0x600B1034`), observed as
@@ -159,6 +165,12 @@ file).
 
 ## Not implemented yet
 
-WiFi/BLE (no radio stack on any TinyOS target), flash-size/JEDEC runtime
-detection, and the board carrier wiring (LED/button table is deliberately
-minimal).
+WiFi/BLE (no radio stack on any TinyOS target), and the board carrier
+wiring (LED/button table is deliberately minimal).
+
+## Not verified on hardware
+
+Flash detection has only been exercised on the 8 MiB reference module
+(JEDEC `C8 40 17`); a 4 MiB module run is NOT RUN.  The 4 MiB path follows
+the same JEDEC capacity decode as the ESP32-C3 port (`0x16` -> 4 MiB) and
+the kernel clamps the filesystem to the smaller detected size.

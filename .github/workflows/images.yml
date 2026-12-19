@@ -48,6 +48,7 @@ jobs:
       matrix:
         target:
           - esp32c3-generic
+          - esp32c6-generic
           - rpi-pico
           - rpi-pico-smp
           - atk-dnr2350am
@@ -162,6 +163,28 @@ jobs:
               echo
               echo "Both contain the same bytes at every address the split pair"
               echo "writes; tinyos-esp32c3-generic-full.bin just pads to the filesystem offset."
+              echo
+              echo "Put the board in download mode first (hold BOOT, tap RESET)."
+            } > "$out/tinyos-$target.flash.txt"
+          elif [ "$target" = "esp32c6-generic" ]; then
+            cp build/tinyos-esp32c6-generic.bin "$out/"
+            cp build/tinyos-ramdisk-esp32c6-generic.bin "$out/"
+            cp build/tinyos-esp32c6-generic-full.bin "$out/"
+            {
+              echo "TinyOS ESP32-C6 flash images"
+              echo
+              echo "One file, one write - kernel and littlefs together:"
+              echo
+              echo "  esptool --chip esp32c6 write-flash 0x0 tinyos-esp32c6-generic-full.bin"
+              echo
+              echo "Or the split pair, which leaves 0x80000 onward untouched and"
+              echo "lets you update the kernel without rewriting the filesystem:"
+              echo
+              echo "  esptool.py --chip esp32c6 write-flash 0x0     tinyos-esp32c6-generic.bin"
+              echo "  esptool.py --chip esp32c6 write-flash 0x80000 tinyos-ramdisk-esp32c6-generic.bin"
+              echo
+              echo "Both contain the same bytes at every address the split pair"
+              echo "writes; tinyos-esp32c6-generic-full.bin just pads to the filesystem offset."
               echo
               echo "Put the board in download mode first (hold BOOT, tap RESET)."
             } > "$out/tinyos-$target.flash.txt"
@@ -443,5 +466,5 @@ jobs:
             gh release create "$tag" "${files[@]}" \
               --repo "$repo" \
               --title "TinyOS $tag" \
-              --notes "TinyOS $tag flashable images for ESP32-C3, ESP32-P4, RP2040 and RP2350 (ARM/RISC-V, single and dual core), plus standalone host tools for Windows and Linux."
+              --notes "TinyOS $tag flashable images for ESP32-C3, ESP32-C6, ESP32-P4, RP2040 and RP2350 (ARM/RISC-V, single and dual core), plus standalone host tools for Windows and Linux."
           fi

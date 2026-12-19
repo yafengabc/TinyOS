@@ -8,6 +8,7 @@
 | 目标 | 文件 | 刷写方式 |
 | --- | --- | --- |
 | `esp32c3-generic` | `tinyos-esp32c3-generic-full.bin`（推荐，一次写完）+ `tinyos-esp32c3-generic.bin` / `tinyos-ramdisk-esp32c3-generic.bin`（分体） | `esptool write-flash 0x0 tinyos-esp32c3-generic-full.bin`；分体见下 |
+| `esp32c6-generic` | `tinyos-esp32c6-generic-full.bin`（推荐，一次写完）+ `tinyos-esp32c6-generic.bin` / `tinyos-ramdisk-esp32c6-generic.bin`（分体） | `esptool --chip esp32c6 write-flash 0x0 tinyos-esp32c6-generic-full.bin`；分体见下 |
 | `rpi-pico` | `tinyos-rpi-pico.uf2` | BOOTSEL 后拖到 `RPI-RP2` |
 | `rpi-pico-smp` | `tinyos-rpi-pico-smp.uf2` | 同上（双核） |
 | `rpi-pico2` | `tinyos-rpi-pico2.uf2` | BOOTSEL 后拖到 `RP2350`（Cortex-M33） |
@@ -41,6 +42,7 @@ features 与"是否读了 `tos.conf`"。
 
 ```text
 tinyos-esp32c3-generic
+tinyos-esp32c6-generic
 tinyos-rpi-pico
 tinyos-rpi-pico-smp
 tinyos-rpi-pico2
@@ -91,6 +93,19 @@ esptool --chip esp32c3 write-flash \
 ```
 
 刷之前让板子进入下载模式（按住 BOOT，点一下 RESET）。
+
+## ESP32-C6 刷写
+
+与 C3 相同，文件系统同样在 `0x80000`：
+
+```bash
+# 一次写完（内核 + 文件系统）
+esptool --chip esp32c6 write-flash 0x0 tinyos-esp32c6-generic-full.bin
+
+# 分体：只换内核时不动文件系统
+esptool.py --chip esp32c6 write-flash 0x0     tinyos-esp32c6-generic.bin
+esptool.py --chip esp32c6 write-flash 0x80000 tinyos-ramdisk-esp32c6-generic.bin
+```
 
 ## RP2040 / RP2350 刷写
 

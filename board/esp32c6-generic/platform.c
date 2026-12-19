@@ -816,9 +816,36 @@ static rom_config_param_t    rom_config_param = (rom_config_param_t)ROM_SPIFLASH
 static rom_spiflash_erase_sector_t rom_flash_erase_sector =
     (rom_spiflash_erase_sector_t)ROM_SPIFLASH_ERASE_SECTOR;
 
+static uint32_t g_flash_detected;
+
+/* The ROM keeps its legacy flash record behind the pointer at
+ * 0x4087ffec (esp32c6.rom.ld: rom_spiflash_legacy_data).  The record starts
+ * with the JEDEC ID read by the ROM; its low byte is the capacity exponent
+ * (bytes = 1 << code), e.g. 0x17 = 8 MiB, 0x16 = 4 MiB.  Read it before
+ * config_param() rewrites the record with device_id = 0. */
+#define ROM_FLASH_LEGACY_DATA_PTR 0x4087ffecu
+
+static uint32_t flash_detect_from_rom(void)
+{
+    uint32_t raw = *(volatile uint32_t *)ROM_FLASH_LEGACY_DATA_PTR;
+    uint32_t base = (raw >= 0x40800000u && raw < 0x40880000u)
+                        ? raw
+                        : ROM_FLASH_LEGACY_DATA_PTR;
+    uint32_t id = *(volatile uint32_t *)base;
+    uint32_t code = id & 0xffu;
+
+    /* Only 1/2/4/8/16 MiB are valid JEDEC capacity codes, and a missing or
+     * floating bus reads 0 or all ones. */
+    if (id == 0u || id == 0xffffffffu || code < 20u || code > 24u)
+        return 0;
+    return 1u << code;
+}
+
 static void rom_flash_set_chip_size(void)
 {
-    rom_config_param(0, FLASH_CHIP_SIZE, FLASH_BLOCK_SIZE,
+    uint32_t bytes = g_flash_detected ? g_flash_detected : FLASH_CHIP_SIZE;
+
+    rom_config_param(0, bytes, FLASH_BLOCK_SIZE,
                      FLASH_SECTOR_SIZE, FLASH_PAGE_SIZE, 0xFFFFu);
 }
 
@@ -909,7 +936,7 @@ uint32_t plat_block_size(void)
 
 uint32_t plat_flash_detected_bytes(void)
 {
-    return 0;       /* unknown; the kernel uses the configured 8 MiB */
+    return g_flash_detected;
 }
 
 uint32_t plat_block_count(void)
@@ -959,6 +986,14 @@ void plat_board_init(void)
 
     clock_read_frequencies();
     watchdogs_disable();
+
+    /* Read the JEDEC ID before config_param() rewrites the ROM's record;
+     * then tell the ROM the real chip size so its flash range checks use
+     * the part actually fitted (4 MiB module or the 8 MiB reference). */
+    g_flash_detected = flash_detect_from_rom();
+#if TOS_BOOT_TRACE
+    kprintf("[flash] detected %u bytes\n", (unsigned)g_flash_detected);
+#endif
     rom_flash_set_chip_size();
 }
 
