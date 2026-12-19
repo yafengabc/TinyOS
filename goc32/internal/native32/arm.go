@@ -52,6 +52,10 @@ type arm struct {
 	seq      int
 	v6m      bool
 	wide     bool
+	// dsp is the ARMv7E-M/ARMv8-M DSP extension (SMMUL/SMMLA).  Cortex-M3 is
+	// plain ARMv7-M: it has SDIV/UDIV/MLS but those DSP instructions trap as
+	// undefined, so the signed constant-division magic uses SMULL there.
+	dsp      bool
 	needR4   bool
 	body     int
 	pushRegs []string
@@ -71,6 +75,7 @@ func EmitARM(m *Module, cpu string) (string, error) {
 	// the inline-literal path there; ARMv7-M/ARMv8-M keep the compact pools.
 	e.v6m = strings.HasPrefix(cpu, "cortex-m0") || strings.HasPrefix(cpu, "cortex-m1")
 	e.wide = !e.v6m
+	e.dsp = e.wide && cpu != "cortex-m3"
 	// Keep the loads of the locals that planRegVars will hold in r5-r7
 	// (ARMv6-M) or r5-r11 (Thumb-2) so forwarding does not undo that win.
 	regVars := 3

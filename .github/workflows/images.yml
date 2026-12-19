@@ -431,6 +431,14 @@ jobs:
         if: matrix.target == 'rv32smp'
         run: python3 scripts/rvm-cover.py
 
+      # Compile tests/toscc_runtime.c with toscc in every RV32 mode and the
+      # ARM target, stage the .tos files and actually run them in QEMU.  This
+      # catches codegen/assembler/linker changes that pass size/encoding
+      # checks but produce an artifact that cannot execute.
+      - name: toscc runtime regression (rv32 + arm)
+        if: matrix.target == 'rv32smp'
+        run: python3 scripts/toscc-regress.py
+
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/')

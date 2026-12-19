@@ -384,7 +384,10 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 			}
 			if rs1 == 2 && lowReg(rd) && v >= 4 && v <= 1020 && v%4 == 0 {
 				u := uint32(v)
-				enc := uint16(rd-8)<<2 | uint16(u>>4&3)<<11 | uint16(u>>6&0xf)<<7 | uint16(u>>2&3)<<5
+				// nzuimm bits are not in numeric order: imm[5:4] -> [12:11],
+				// imm[9:6] -> [10:7], imm[2] -> [6], imm[3] -> [5].
+				enc := uint16(rd-8)<<2 | uint16(u>>4&3)<<11 | uint16(u>>6&0xf)<<7 |
+					uint16(u>>2&1)<<6 | uint16(u>>3&1)<<5
 				return out16(enc) // c.addi4spn
 			}
 		}

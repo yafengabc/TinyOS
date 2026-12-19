@@ -210,6 +210,22 @@ python scripts/rvm-cover.py --only cover
   （QEMU/C3）没有这条策略，保留 RVC、不检查。
 - 判据：三行 `PASS: <name> csc -> rvm -> rcc -> native, N lines`，退出码 0。
 
+### 4.7 toscc 产物运行回归（改 `goc32`、`native32`、`as`、`ld` 必跑）
+
+编译通过、字节/大小对比通过不等于产物能运行；2026-12-19 曾出现 `c.addi4spn`
+立即数位序和 Cortex-M3 的 DSP 指令漏进产物。`scripts/toscc-regress.py` 用
+`toscc` 编译 `tests/toscc_runtime.c`（递归、循环、switch、数组、除/取模、
+`argc/argv`、`printf`），把每个 `.tos` 放进 `files.local/bin/`，构建真实
+QEMU 镜像并逐个执行、核对输出。RV32 覆盖 `-O2/-Os/-Oz/-no-rvc/-rvc` 与
+`esp32c3`/`esp32c6`/`rv32nc`，ARM 覆盖 `-O2/-Os/-Oz`（Cortex-M3 无 DSP）。
+
+```sh
+python scripts/toscc-regress.py
+python scripts/toscc-regress.py --keep-log
+```
+
+判据：`ALL TESTS PASS: toscc runtime regression`，退出码 0。
+
 ## 5. T3：真机
 
 端口、板子、镜像必须写进证据；下面是模板，`COMx` 换成实际端口。
@@ -543,6 +559,8 @@ notes:
     `deep 3`、`rselftest`；
   - rv32smp 那一条额外跑 `python scripts/rvm-cover.py`：`/tests/{cover,state,ready}.c`
     各走一遍 `csc -> rvm -> rcc -> native`（§4.6），这是脚本工具链的上板前门禁；
+    同一条还跑 `python scripts/toscc-regress.py`：把 toscc 的 RV32 多配置与
+    Cortex-M3 产物放进 QEMU 真正执行（§4.7）；
 - tag 触发的 Release（`release` 依赖 `[checks, build, smoke]`）。
 
 **不覆盖**：

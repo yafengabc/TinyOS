@@ -368,11 +368,24 @@ func (e *arm) emitSignedConstDiv(in *Inst, out string) (bool, error) {
 		e.li("r1", uint64(m))
 		mReg = "r1"
 	}
-	if m&0x80000000 != 0 {
-		// t = mulhs(x, M) + x
-		e.line("smmla r0, %s, %s, %s", mReg, x, x)
+	if e.dsp {
+		if m&0x80000000 != 0 {
+			// t = mulhs(x, M) + x
+			e.line("smmla r0, %s, %s, %s", mReg, x, x)
+		} else {
+			e.line("smmul r0, %s, %s", mReg, x)
+		}
 	} else {
-		e.line("smmul r0, %s, %s", mReg, x)
+		// Plain ARMv7-M (Cortex-M3) has SMULL but not the DSP high-half
+		// multiplies; the low half goes to a scratch that cannot alias mReg.
+		lo := "r2"
+		if mReg == "r2" {
+			lo = "r1"
+		}
+		e.line("smull %s, r0, %s, %s", lo, mReg, x)
+		if m&0x80000000 != 0 {
+			e.line("add r0, r0, %s", x)
+		}
 	}
 	if shift > 0 {
 		e.line("asrs r2, r0, #%d", shift)

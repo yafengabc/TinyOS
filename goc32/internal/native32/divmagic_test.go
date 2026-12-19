@@ -30,6 +30,36 @@ func TestArmSignedDivMagicKnown(t *testing.T) {
 	}
 }
 
+func TestArmSignedConstDivCortexM3AvoidsDSP(t *testing.T) {
+	ir := `define i32 @f(i32 %x) {
+entry:
+  %r = sdiv i32 %x, 37
+  ret i32 %r
+}
+`
+	m, err := ParseModule(ir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3, err := EmitARM(m, "cortex-m3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(m3, "smmul") || strings.Contains(m3, "smmla") {
+		t.Fatalf("Cortex-M3 has no DSP high multiply but got:\n%s", m3)
+	}
+	if !strings.Contains(m3, "smull ") {
+		t.Fatalf("Cortex-M3 signed const division should use SMULL pair:\n%s", m3)
+	}
+	m33, err := EmitARM(m, "cortex-m33")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m33, "smmul") && !strings.Contains(m33, "smmla") {
+		t.Fatalf("Cortex-M33 should keep DSP high multiply:\n%s", m33)
+	}
+}
+
 func TestArmSignedConstRemainderMls(t *testing.T) {
 	for _, d := range []int{11, 26, 61} {
 		ir := fmt.Sprintf(`define i32 @f(i32 %%x) {
