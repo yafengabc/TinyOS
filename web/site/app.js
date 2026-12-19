@@ -1,6 +1,7 @@
 "use strict";
 
 const screenEl = document.getElementById("screen");
+const kbdCapture = document.getElementById("kbd-capture");
 const rowsHost = document.getElementById("term-rows");
 const statusEl = document.getElementById("status");
 const speedEl = document.getElementById("speed");
@@ -317,6 +318,25 @@ function setStatus(text, isError) {
   statusEl.classList.toggle("error", !!isError);
 }
 
+function wantsSoftKeyboard() {
+  return !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+}
+
+function terminalFocused() {
+  return document.activeElement === screenEl || document.activeElement === kbdCapture;
+}
+
+function focusTerminal() {
+  // On touch devices focus the invisible capture textarea from inside the
+  // user gesture so the OS soft keyboard is allowed to appear.  Desktop keeps
+  // focus on the visible terminal div (no textarea involvement).
+  if (wantsSoftKeyboard()) {
+    try { kbdCapture.focus({ preventScroll: true }); } catch (e) { kbdCapture.focus(); }
+  } else {
+    screenEl.focus();
+  }
+}
+
 function setReady(state) {
   ready = state;
   resetBtn.disabled = !state;
@@ -324,7 +344,7 @@ function setReady(state) {
   setQuickEnabled(state);
   if (state) {
     setStatus("就绪 · 键盘输入已连接");
-    screenEl.focus();
+    focusTerminal();
   }
 }
 
@@ -359,7 +379,7 @@ function sendLine(line) {
 function runQuick(cmd) {
   if (!ready) return;
   sendLine(cmd);
-  screenEl.focus();
+  focusTerminal();
 }
 
 function resetVm() {
@@ -406,16 +426,52 @@ function terminalKeyBytes(e) {
   }
 }
 
-screenEl.addEventListener("keydown", (e) => {
+function handleTerminalKeyDown(e) {
   if (!ready) return;
   const data = terminalKeyBytes(e);
   if (data === null) return;
   e.preventDefault();
   sendBytes(data);
+}
+
+screenEl.addEventListener("keydown", handleTerminalKeyDown);
+kbdCapture.addEventListener("keydown", handleTerminalKeyDown);
+
+// Soft keyboards often emit only input/beforeinput events (keydown is
+// "Unidentified"); forward whatever text they insert and map editing keys.
+let composing = false;
+
+function flushCaptureInput() {
+  const value = kbdCapture.value;
+  if (!value) return;
+  kbdCapture.value = "";
+  sendBytes(value.replace(/\r\n|\r|\n/g, "\r"));
+}
+
+kbdCapture.addEventListener("compositionstart", () => { composing = true; });
+kbdCapture.addEventListener("compositionend", () => {
+  composing = false;
+  flushCaptureInput();
+});
+kbdCapture.addEventListener("input", (e) => {
+  if (composing || e.isComposing) return;
+  flushCaptureInput();
+});
+kbdCapture.addEventListener("beforeinput", (e) => {
+  if (!ready) return;
+  if (e.inputType === "deleteContentBackward" ||
+      e.inputType === "deleteWordBackward") {
+    e.preventDefault();
+    sendBytes("\x7f");
+  } else if (e.inputType === "insertLineBreak" ||
+             e.inputType === "insertParagraph") {
+    e.preventDefault();
+    sendBytes("\r");
+  }
 });
 
 document.addEventListener("paste", (e) => {
-  if (!ready) return;
+  if (!ready || !terminalFocused()) return;
   const text = (e.clipboardData || window.clipboardData).getData("text");
   if (!text) return;
   e.preventDefault();
@@ -423,23 +479,28 @@ document.addEventListener("paste", (e) => {
 });
 
 screenEl.addEventListener("click", () => {
-  if (ready) screenEl.focus();
+  if (ready) focusTerminal();
 });
 
-screenEl.addEventListener("focus", () => {
+function onTerminalFocus() {
   if (ready) setStatus("就绪 · 键盘输入已连接");
-});
-
-screenEl.addEventListener("blur", () => {
+}
+function onTerminalBlur(e) {
+  if (e.relatedTarget === screenEl || e.relatedTarget === kbdCapture) return;
   if (ready) setStatus("就绪 · 点击终端输入");
-});
+}
+screenEl.addEventListener("focus", onTerminalFocus);
+screenEl.addEventListener("blur", onTerminalBlur);
+kbdCapture.addEventListener("focus", onTerminalFocus);
+kbdCapture.addEventListener("blur", onTerminalBlur);
 
 // A click on empty page space also returns keyboard focus to the terminal,
-// like clicking a PuTTY window; interactive controls keep their own focus.
+// like clicking a PuTTY window; buttons/links keep their own focus.  On touch
+// devices only an explicit tap on the terminal opens the soft keyboard.
 document.addEventListener("click", (e) => {
-  if (!ready) return;
+  if (!ready || wantsSoftKeyboard()) return;
   if (e.target && e.target.closest && e.target.closest("button, a")) return;
-  if (document.activeElement !== screenEl) screenEl.focus();
+  if (!terminalFocused()) screenEl.focus();
 });
 
 /* ---- boot / worker wiring ------------------------------------------- */
@@ -460,12 +521,12 @@ resetBtn.addEventListener("click", resetVm);
 
 clearBtn.addEventListener("click", () => {
   clearTerminal();
-  if (ready) screenEl.focus();
+  if (ready) focusTerminal();
 });
 
 ctrlCBtn.addEventListener("click", () => {
   sendBytes("\x03");
-  if (ready) screenEl.focus();
+  if (ready) focusTerminal();
 });
 
 worker.addEventListener("message", (event) => {
