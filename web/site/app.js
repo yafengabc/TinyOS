@@ -4,9 +4,6 @@ const screenEl = document.getElementById("screen");
 const rowsHost = document.getElementById("term-rows");
 const statusEl = document.getElementById("status");
 const speedEl = document.getElementById("speed");
-const form = document.getElementById("input-form");
-const inputEl = document.getElementById("cmd");
-const sendBtn = document.getElementById("send");
 const resetBtn = document.getElementById("reset-fs");
 const clearBtn = document.getElementById("clear-screen");
 const ctrlCBtn = document.getElementById("send-ctrlc");
@@ -71,8 +68,6 @@ let renderQueued = false;
 let awaitingPrompt = true;
 let ready = false;
 let booting = false;
-let history = [];
-let historyPos = 0;
 
 function initTerminalRows() {
   const frag = document.createDocumentFragment();
@@ -322,16 +317,12 @@ function setStatus(text, isError) {
 
 function setReady(state) {
   ready = state;
-  inputEl.disabled = !state;
-  sendBtn.disabled = !state;
   resetBtn.disabled = !state;
   ctrlCBtn.disabled = !state;
   setQuickEnabled(state);
   if (state) {
-    setStatus("就绪 · 点击终端或输入框");
-    if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
-      screenEl.focus();
-    }
+    setStatus("就绪 · 键盘输入已连接");
+    screenEl.focus();
   }
 }
 
@@ -366,9 +357,7 @@ function sendLine(line) {
 function runQuick(cmd) {
   if (!ready) return;
   sendLine(cmd);
-  if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
-    screenEl.focus();
-  }
+  screenEl.focus();
 }
 
 function resetVm() {
@@ -423,7 +412,7 @@ screenEl.addEventListener("keydown", (e) => {
   sendBytes(data);
 });
 
-screenEl.addEventListener("paste", (e) => {
+document.addEventListener("paste", (e) => {
   if (!ready) return;
   const text = (e.clipboardData || window.clipboardData).getData("text");
   if (!text) return;
@@ -433,6 +422,22 @@ screenEl.addEventListener("paste", (e) => {
 
 screenEl.addEventListener("click", () => {
   if (ready) screenEl.focus();
+});
+
+screenEl.addEventListener("focus", () => {
+  if (ready) setStatus("就绪 · 键盘输入已连接");
+});
+
+screenEl.addEventListener("blur", () => {
+  if (ready) setStatus("就绪 · 点击终端输入");
+});
+
+// A click on empty page space also returns keyboard focus to the terminal,
+// like clicking a PuTTY window; interactive controls keep their own focus.
+document.addEventListener("click", (e) => {
+  if (!ready) return;
+  if (e.target && e.target.closest && e.target.closest("button, a")) return;
+  if (document.activeElement !== screenEl) screenEl.focus();
 });
 
 /* ---- boot / worker wiring ------------------------------------------- */
@@ -447,50 +452,18 @@ if (window.ResizeObserver) {
 }
 setStatus("正在加载模拟器…");
 resetBtn.disabled = true;
-inputEl.disabled = true;
-sendBtn.disabled = true;
 ctrlCBtn.disabled = true;
-
-form.addEventListener("submit", (e) => {
-  e.preventDefault();
-  if (!ready) return;
-  const line = inputEl.value;
-  inputEl.value = "";
-  if (line.trim() && history[history.length - 1] !== line) history.push(line);
-  historyPos = history.length;
-  sendLine(line);
-  if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
-    screenEl.focus();
-  }
-});
-
-inputEl.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowUp") {
-    if (historyPos > 0) {
-      historyPos--;
-      inputEl.value = history[historyPos];
-      e.preventDefault();
-    }
-  } else if (e.key === "ArrowDown") {
-    if (historyPos < history.length - 1) {
-      historyPos++;
-      inputEl.value = history[historyPos];
-    } else {
-      historyPos = history.length;
-      inputEl.value = "";
-    }
-    e.preventDefault();
-  }
-});
 
 resetBtn.addEventListener("click", resetVm);
 
 clearBtn.addEventListener("click", () => {
   clearTerminal();
+  if (ready) screenEl.focus();
 });
 
 ctrlCBtn.addEventListener("click", () => {
   sendBytes("\x03");
+  if (ready) screenEl.focus();
 });
 
 worker.addEventListener("message", (event) => {
