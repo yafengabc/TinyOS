@@ -155,7 +155,6 @@ FUNC = [
     ("free", b"kernel"),
     ("ps", b""),
     ("cat readme.txt | wc", b""),
-    ("py demo.py", b"sum"),
     ("sleep 300", b""),
 ]
 

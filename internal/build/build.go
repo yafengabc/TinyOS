@@ -2074,6 +2074,18 @@ func (b *Builder) buildUser() ([]string, error) {
 			if !b.feature("pio") {
 				continue
 			}
+		case "wifiscan", "wificonn":
+			if !b.feature("wifi") {
+				continue
+			}
+		case "net", "ping", "dhcp", "host", "http":
+			if !b.feature("net") {
+				continue
+			}
+		case "screen", "lcdconsole", "splash", "fb":
+			if b.BoardConfig == nil || !b.BoardConfig.Peripherals["lcd"] {
+				continue
+			}
 		}
 		progs = append(progs, prog)
 	}

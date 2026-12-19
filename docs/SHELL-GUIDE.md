@@ -26,8 +26,8 @@ Tools in /bin/tools (also `tools <name>`):
   cat cp dd df du echo flashinfo free grep head kill mkdir mv rmdir stat tail tee uptime wc wfile
 
 Programs in /bin:
-  ls edit help top reboot gpio adc spi i2c pwm uart fb screen splash
-  lcdconsole smp ping host net http dhcp wificonn wifiscan ...
+  ls edit help top reboot gpio adc spi i2c pwm uart xfer ...
+  wifi/net, panel and csc/rvm/rcc are image-dependent
   msh is frozen and not in a default image (sh is the shell)
 
 Files, devices and pipes:

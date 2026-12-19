@@ -847,8 +847,9 @@ sh 就是 32 KiB，嵌套几层就把并发空间吃掉了。嵌套深度上限 
 
 ## Python 子集解释器
 
-> 默认发布镜像**不包含** `bin/py`，也不保证 `files/demo.py` 这类示例可运行；
-> 下面描述的是解释器本身，启用它需要自建镜像。
+> 默认镜像**不包含** `bin/py`，`files/` 下也不再携带 `demo.py`、
+> `pytest.py`、`pytest2.py`（没有解释器可以执行它们）。下面描述的是
+> `user/py/` 源码中的解释器，默认不编入任何镜像。
 
 `bin/py` 是一个**用户程序**（不是内核功能）：它有自己的任务窗口、自己的堆、自己
 的栈，和 `sh` 一样是 `exec` 出来的普通任务，`^C` 也能打断它。
@@ -938,9 +939,9 @@ token 数组、名字文本和字节码都是编译期一次成形、不再释�
 56 KiB 降到 **16 KiB**，`free` 的 peak 从 28 424 B（shell）/ 54 752 B（`py`）
 降到 **768 B / 1 024 B**——峰值不再是「最大那个程序」，而就是 littlefs 的文件缓存。
 
-`files/demo.py` 是功能演示，`files/pytest.py` 和 `files/pytest2.py` 是断言套件
-（`py pytest.py` 的输出每行一条，最后一行是 `checks: N failed: 0`）。
-两者都随镜像打包，也是 `tostest emutest` 的回归项。
+`user/py/` 源码仍在树中作为解释器的实现记录，但 `py` 默认被排除在所有镜像之外；
+`files/demo.py`、`files/pytest.py`、`files/pytest2.py` 已随本轮精简从文件系统移除，
+不再打包，也不属于 `tostest emutest` 的回归项。
 
 ## 进程与调度
 
