@@ -5243,3 +5243,18 @@ C3 上板回归同样未跑。卡片：`docs/acceptance/2026-12-19-lsbin-snapsho
 应在对应环境补跑页面启动、输入、快捷按钮和重置测试。WiFi/BLE 与真实 flash
 时序不在模拟器范围内，属于设计边界，不是缺陷。验收卡：
 `docs/acceptance/2026-12-19-web-demo-pages-ca45711.md`。
+
+
+## 58. ESP32-C6 4 MiB 模块与原生 USB CDC COM12 本轮未测（2026-12-19，`c5491a9`）
+
+`esp32c6-generic` 已改为启动时从 ROM legacy flash 记录指针（`0x4087ffec`）
+读取 JEDEC ID，接入 `plat_flash_detected_bytes()`；8 MiB 参考模块（JEDEC
+`C8 40 17`）实测启动日志 `[flash] detected 8388608 bytes`，`/proc/flash`
+显示 detected/configured 均为 8388608、lfs_blocks 1920。台架没有 4 MiB C6
+模块，因此 4 MiB 的实机刷写与 littlefs grow 仍为 **NOT RUN**（`0x16` ->
+4 MiB 的解码沿用 C3 路径，内核按较小的探测值裁剪），需要 4 MiB 模块时补跑。
+同一轮主机只枚举了 COM11 CH343 UART0，未出现 303A:1001 原生 USB CDC
+（COM12），因此 `accept.py -p COM11 --usb-port COM12` 与 USJ 双控制台复测
+**NOT RUN**；上轮 47/47 记录见 `2026-12-18-esp32c6-usj-e37398a.md`，接回原生
+USB 线后补跑。验收卡：
+`docs/acceptance/2026-12-19-esp32c6-ci-flash-c5491a9.md`。
