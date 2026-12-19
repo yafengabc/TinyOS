@@ -235,13 +235,16 @@ func (e *arm) emitInit(t *Type, v Value) {
 		case KStruct:
 			off := 0
 			for i, f := range t.Fields {
-				off = align(off, f.Align())
+				aligned := align(off, f.Align())
+				if aligned > off {
+					e.b.WriteString(fmt.Sprintf("\t.zero %d\n", aligned-off))
+				}
 				if i < len(v.Elems) {
 					e.emitInit(f, v.Elems[i])
 				} else {
 					e.b.WriteString(fmt.Sprintf("\t.zero %d\n", f.Size()))
 				}
-				off += f.Size()
+				off = aligned + f.Size()
 			}
 			if n := t.Size() - off; n > 0 {
 				e.b.WriteString(fmt.Sprintf("\t.zero %d\n", n))
@@ -333,7 +336,8 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// address scratch.  The first layout includes every slot, which is an
 	// upper bound on the final frame.
 	first := layoutSlots(f, e.outBytes, 4, nil, true)
-	allowR4 := e.wide && first.end <= 3900
+	scratchNeed := armNeeds64ShiftScratch(f)
+	allowR4 := e.wide && first.end <= 3900 && !scratchNeed
 	var evictedVars []string
 	e.hoist, evictedVars = selectHoistAlloc(f, e.wide, e.regVar, regs, usedHigh, allowR4, modPlan.extra)
 	if len(evictedVars) > 0 {
@@ -380,7 +384,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	leaf := true
 	for _, blk := range f.Blocks {
 		for _, in := range blk.Insts {
-			if in.Op == "call" {
+			// 64-bit multiply calls __aeabi_lmul, so the function is not a
+			// leaf and must preserve lr.
+			if in.Op == "call" || (in.Op == "mul" && in.Ty != nil && in.Ty.Size() > 4) {
 				leaf = false
 				break
 			}
@@ -423,6 +429,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 				break
 			}
 			seen[h.reg] = true
+		}
+		if scratchNeed {
+			seen["r4"] = true
 		}
 		if pushOK {
 			for _, r := range []string{"r4", "r5", "r6", "r7"} {
@@ -492,7 +501,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		// range, on ARMv6-M (which uses it to load high registers), or when it
 		// holds a hoisted value.  A small leaf/recursive function such as fib
 		// otherwise paid two memory accesses per call for nothing.
-		e.needR4 = !e.wide || e.frame > 4095
+		e.needR4 = !e.wide || e.frame > 4095 || scratchNeed
 		for _, h := range e.hoist {
 			if h.reg == "r4" {
 				e.needR4 = true
@@ -557,10 +566,16 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		if w == 1 {
 			pl.target = e.paramTgt[p.Name]
 		}
+		if w == 2 && ri&1 == 1 {
+			ri++
+		}
 		if ri+w <= 4 {
 			pl.reg = ri
 			ri += w
 		} else {
+			if w == 2 && sw&1 == 1 {
+				sw++
+			}
 			pl.sw = sw
 			sw += w
 		}
@@ -943,11 +958,11 @@ func (e *arm) addImm(reg string, imm int) {
 	if reg == "r1" {
 		// The literal load would overwrite the value in r1.
 		e.li("r2", uint64(uint32(int32(imm))))
-		e.line("adds %s, r2", reg)
+		e.line("adds %s, %s, r2", reg, reg)
 		return
 	}
 	e.li("r1", uint64(uint32(int32(imm))))
-	e.line("adds %s, r1", reg)
+	e.line("adds %s, %s, r1", reg, reg)
 }
 
 func (e *arm) addrOf(off int, reg string) {
@@ -1140,6 +1155,12 @@ func (e *arm) loadPair(v Value, lo, hi string) error {
 		e.loadSlot(off+4, hi)
 		return nil
 	}
+	if v.Kind == VInt || v.Kind == VBool || v.Kind == VNull || v.Kind == VUndef {
+		if err := e.loadAggWord(v, 0, lo); err != nil {
+			return err
+		}
+		return e.loadAggWord(v, 1, hi)
+	}
 	if err := e.loadVal(v, lo); err != nil {
 		return err
 	}
@@ -1293,27 +1314,34 @@ func (e *arm) emitInst(in *Inst) error {
 			e.line("%s %s, [%s]", op, val, ptr)
 			return nil
 		}
+		if sz == 8 {
+			if err := e.loadAggWord(in.Ops[0], 0, "r0"); err != nil {
+				return err
+			}
+			if err := e.loadAggWord(in.Ops[0], 1, "r2"); err != nil {
+				return err
+			}
+			ptr, err := e.loadValTo(in.Ops[1], "r1")
+			if err != nil {
+				return err
+			}
+			e.line("str r0, [%s]", ptr)
+			e.line("str r2, [%s, #4]", ptr)
+			return nil
+		}
 		if err := e.loadVal(in.Ops[0], "r0"); err != nil {
 			return err
 		}
 		if err := e.loadVal(in.Ops[1], "r1"); err != nil {
 			return err
 		}
-		switch sz {
-		case 8:
-			off := e.slots[in.Ops[0].Name]
-			e.loadSlot(off+4, "r2")
-			e.line("str r0, [r1]")
-			e.line("str r2, [r1, #4]")
-		default:
-			off := 0
-			if in.Ops[0].Kind == VLocal {
-				off = e.slots[in.Ops[0].Name]
-			}
-			for i := 0; i < sz; i += 4 {
-				e.loadSlot(off+i, "r2")
-				e.line("str r2, [r1, #%d]", i)
-			}
+		off := 0
+		if in.Ops[0].Kind == VLocal {
+			off = e.slots[in.Ops[0].Name]
+		}
+		for i := 0; i < sz; i += 4 {
+			e.loadSlot(off+i, "r2")
+			e.line("str r2, [r1, #%d]", i)
 		}
 		return nil
 	case "getelementptr":
@@ -1717,67 +1745,98 @@ func (e *arm) emitMulByConst(in *Inst, out string, xop Value, c uint32) (bool, e
 	return true, e.storeDst(in.Dst, out)
 }
 
+// armNeeds64ShiftScratch reports a function that will use r4 as the fourth
+// scratch register in emitBin64's 64-bit shift sequence.  r4 must not be
+// assigned a hoisted value and must be saved/restored around the function.
+func armNeeds64ShiftScratch(f *Func) bool {
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if (in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr") &&
+				in.Ty != nil && in.Ty.Size() > 4 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *arm) emitBin64(in *Inst) error {
-	if in.Op == "mul" || in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
-		// Address arithmetic only needs the low word; gocl uses i64 here
-		// solely because LLVM's GEP indices are i64.
-		if err := e.loadVal(in.Ops[0], "r0"); err != nil {
+	offd := e.slots[in.Dst]
+	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
+		if err := e.loadAggWord(in.Ops[0], 0, "r0"); err != nil {
 			return err
 		}
-		if err := e.loadVal(in.Ops[1], "r1"); err != nil {
+		if err := e.loadAggWord(in.Ops[0], 1, "r1"); err != nil {
 			return err
 		}
+		if err := e.loadAggWord(in.Ops[1], 0, "r2"); err != nil {
+			return err
+		}
+		e.line("movs r4, #63")
+		e.line("ands r2, r4")
+		highL, doneL := e.newLabel(), e.newLabel()
+		e.line("cmp r2, #0")
+		e.condBranch("eq", doneL)
+		e.line("cmp r2, #32")
+		e.condBranch("ge", highL)
+		// 1 <= count <= 31: shift both words and move the crossed bits.
+		e.line("movs r3, #32")
+		e.line("subs r3, r3, r2")
 		switch in.Op {
-		case "mul":
-			e.line("movs r2, r0")
-			e.line("muls r2, r1")
-			e.line("movs r0, r2")
 		case "shl":
-			e.line("lsls r0, r1")
+			e.line("movs r4, r0")
+			e.line("lsls r1, r2")
+			e.line("lsrs r4, r3")
+			e.line("orrs r1, r4")
+			e.line("lsls r0, r2")
 		case "lshr":
-			e.line("lsrs r0, r1")
+			e.line("movs r4, r1")
+			e.line("lsrs r0, r2")
+			e.line("lsls r4, r3")
+			e.line("orrs r0, r4")
+			e.line("lsrs r1, r2")
 		case "ashr":
-			e.line("asrs r0, r1")
+			e.line("movs r4, r1")
+			e.line("lsrs r0, r2")
+			e.line("lsls r4, r3")
+			e.line("orrs r0, r4")
+			e.line("asrs r1, r2")
 		}
-		off := e.slots[in.Dst]
-		e.storeSlotReg(off, "r0")
-		e.storeSlotReg(off+4, "r0")
-		return nil
-	}
-	offa, offb, offd := e.slots[in.Ops[0].Name], e.slots[in.Ops[1].Name], e.slots[in.Dst]
-	if in.Ops[0].Kind != VLocal || in.Ops[1].Kind != VLocal {
-		if err := e.loadVal(in.Ops[0], "r0"); err != nil {
-			return err
-		}
-		if err := e.loadVal(in.Ops[1], "r1"); err != nil {
-			return err
-		}
+		e.jump(doneL)
+		e.label(highL)
+		// 32 <= count <= 63: the high word moves into the low word.
+		e.line("subs r2, r2, #32")
 		switch in.Op {
-		case "add":
-			e.line("adds r0, r0, r1")
-		case "sub":
-			e.line("subs r0, r0, r1")
-		case "mul":
-			e.line("movs r2, r0")
-			e.line("muls r2, r1")
-			e.line("movs r0, r2")
-		case "and":
-			e.line("ands r0, r1")
-		case "or":
-			e.line("orrs r0, r1")
-		case "xor":
-			e.line("eors r0, r1")
-		default:
-			return fmt.Errorf("unsupported 64-bit op %s", in.Op)
+		case "shl":
+			e.line("movs r1, r0")
+			e.line("lsls r1, r2")
+			e.line("movs r0, #0")
+		case "lshr":
+			e.line("movs r0, r1")
+			e.line("lsrs r0, r2")
+			e.line("movs r1, #0")
+		case "ashr":
+			e.line("movs r0, r1")
+			e.line("asrs r0, r2")
+			e.line("asrs r1, r1, #31")
 		}
+		e.label(doneL)
 		e.storeSlotReg(offd, "r0")
-		e.storeSlotReg(offd+4, "r0")
+		e.storeSlotReg(offd+4, "r1")
 		return nil
 	}
-	e.loadSlot(offa, "r0")
-	e.loadSlot(offa+4, "r1")
-	e.loadSlot(offb, "r2")
-	e.loadSlot(offb+4, "r3")
+	if err := e.loadAggWord(in.Ops[0], 0, "r0"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[0], 1, "r1"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[1], 0, "r2"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[1], 1, "r3"); err != nil {
+		return err
+	}
 	switch in.Op {
 	case "add":
 		e.line("adds r0, r0, r2")
@@ -1785,6 +1844,9 @@ func (e *arm) emitBin64(in *Inst) error {
 	case "sub":
 		e.line("subs r0, r0, r2")
 		e.line("sbcs r1, r1, r3")
+	case "mul":
+		e.line("bl __aeabi_lmul")
+		e.reloadCallHoist()
 	case "and":
 		e.line("ands r0, r2")
 		e.line("ands r1, r3")
@@ -1840,46 +1902,48 @@ func (e *arm) emitICmp64(in *Inst) error {
 	if err := e.loadPair(in.Ops[1], "r2", "r3"); err != nil {
 		return err
 	}
-	switch in.Pred {
-	case "eq", "ne":
+	if in.Pred == "eq" || in.Pred == "ne" {
 		e.line("eors r0, r2")
 		e.line("eors r1, r3")
 		e.line("orrs r0, r1")
-		e.line("cmp r0, #0")
-		eqL, doneL := e.newLabel(), e.newLabel()
-		if in.Pred == "eq" {
-			e.condBranch("eq", eqL)
-		} else {
-			e.condBranch("ne", eqL)
-		}
+		trueL, doneL := e.newLabel(), e.newLabel()
+		cond := in.Pred
+		e.condBranch(cond, trueL)
 		e.line("movs r0, #0")
 		e.jump(doneL)
-		e.label(eqL)
+		e.label(trueL)
 		e.line("movs r0, #1")
 		e.label(doneL)
 		return e.storeDst(in.Dst, "r0")
 	}
-	// Compare the high words first, then the low words when equal.
-	hiCond := ""
-	switch in.Pred {
-	case "slt", "sle", "sgt", "sge":
-		hiCond = "lt"
-	case "ult", "ule", "ugt", "uge":
+	// Reduce every ordering predicate to a single 64-bit less-than test:
+	// a < b, then swap for > and negate for <= / >=.
+	swap := in.Pred == "sgt" || in.Pred == "ugt" || in.Pred == "sle" || in.Pred == "ule"
+	invert := in.Pred == "sle" || in.Pred == "ule" || in.Pred == "sge" || in.Pred == "uge"
+	hiA, loA, hiB, loB := "r1", "r0", "r3", "r2"
+	if swap {
+		hiA, loA, hiB, loB = "r3", "r2", "r1", "r0"
+	}
+	hiCond := "lt"
+	if strings.HasPrefix(in.Pred, "u") {
 		hiCond = "lo"
 	}
-	t, done := e.newLabel(), e.newLabel()
-	e.line("cmp r1, r3")
-	e.condBranch(hiCond, t)
-	e.condBranch("ne", done)
-	e.line("cmp r0, r2")
-	e.condBranch(hiCond, t)
-	e.label(done)
+	falseL, trueL, doneL := e.newLabel(), e.newLabel(), e.newLabel()
+	e.line("cmp %s, %s", hiA, hiB)
+	e.condBranch(hiCond, trueL)
+	e.condBranch("ne", falseL)
+	e.line("cmp %s, %s", loA, loB)
+	e.condBranch("lo", trueL)
+	e.label(falseL)
 	e.line("movs r0, #0")
-	d2 := e.newLabel()
-	e.jump(d2)
-	e.label(t)
+	e.jump(doneL)
+	e.label(trueL)
 	e.line("movs r0, #1")
-	e.label(d2)
+	e.label(doneL)
+	if invert {
+		e.line("movs r1, #1")
+		e.line("eors r0, r1")
+	}
 	return e.storeDst(in.Dst, "r0")
 }
 
@@ -1890,17 +1954,22 @@ func (e *arm) emitCast(in *Inst) error {
 	if in.SrcTy != nil {
 		srcSz = in.SrcTy.Size()
 	}
-	if err := e.loadVal(src, "r0"); err != nil {
-		return err
-	}
-	if in.Op == "trunc" {
-		switch dstSz {
-		case 1:
-			e.line("uxtb r0, r0")
-		case 2:
-			e.line("uxth r0, r0")
+	if in.Op == "trunc" || (srcSz > 4 && dstSz <= 4) {
+		if err := e.loadAggWord(src, 0, "r0"); err != nil {
+			return err
+		}
+		if in.Op == "trunc" {
+			switch dstSz {
+			case 1:
+				e.line("uxtb r0, r0")
+			case 2:
+				e.line("uxth r0, r0")
+			}
 		}
 		return e.storeDst(in.Dst, "r0")
+	}
+	if err := e.loadVal(src, "r0"); err != nil {
+		return err
 	}
 	if in.Op == "sext" && srcSz < 4 {
 		if srcSz == 1 {
@@ -2171,14 +2240,30 @@ func (e *arm) emitBr(in *Inst) error {
 }
 
 func (e *arm) emitSwitch(in *Inst) error {
-	cond, err := e.loadValTo(in.Ops[0], "r0")
-	if err != nil {
-		return err
-	}
-	for _, c := range in.Cases {
-		e.li("r1", uint64(c.Val.I))
-		e.line("cmp %s, r1", cond)
-		e.condBranch("eq", blockLabel(e.fn, c.Dest))
+	if in.Ty != nil && in.Ty.Size() > 4 {
+		if err := e.loadPair(in.Ops[0], "r0", "r1"); err != nil {
+			return err
+		}
+		for _, c := range in.Cases {
+			lo := uint64(uint32(c.Val.U))
+			hi := uint64(uint32(c.Val.U >> 32))
+			e.li("r2", lo)
+			e.line("eors r2, r0")
+			e.li("r3", hi)
+			e.line("eors r3, r1")
+			e.line("orrs r2, r3")
+			e.condBranch("eq", blockLabel(e.fn, c.Dest))
+		}
+	} else {
+		cond, err := e.loadValTo(in.Ops[0], "r0")
+		if err != nil {
+			return err
+		}
+		for _, c := range in.Cases {
+			e.li("r1", uint64(uint32(c.Val.U)))
+			e.line("cmp %s, r1", cond)
+			e.condBranch("eq", blockLabel(e.fn, c.Dest))
+		}
 	}
 	if err := e.emitPhiCopies(in.Labels[0], e.cur); err != nil {
 		return err
@@ -2265,10 +2350,16 @@ func (e *arm) emitCall(in *Inst) error {
 	}
 	for i, ty := range in.OpTys {
 		w := words(ty)
+		if w == 2 && ri&1 == 1 {
+			ri++
+		}
 		if ri+w <= 4 && ri < 4 {
 			places[i] = place{reg: ri, word: -1}
 			ri += w
 		} else {
+			if w == 2 && sw&1 == 1 {
+				sw++
+			}
 			places[i] = place{reg: -1, word: sw}
 			sw += w
 		}
@@ -2339,16 +2430,34 @@ func (e *arm) emitCall(in *Inst) error {
 }
 
 // loadAggWord loads word w of an aggregate SSA value into reg.
+// loadAggWord loads word w of an aggregate or 64-bit scalar SSA value into
+// reg.  VInt constants carry the full 64-bit bit pattern in U, so their low
+// and high words are materialised directly instead of going through a 32-bit
+// local slot.
 func (e *arm) loadAggWord(v Value, w int, reg string) error {
-	if v.Kind != VLocal {
-		return fmt.Errorf("aggregate word from non-local %s", v.String())
+	switch v.Kind {
+	case VLocal:
+		off, ok := e.slots[v.Name]
+		if !ok {
+			return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
+		}
+		e.loadSlot(off+w*4, reg)
+		return nil
+	case VInt:
+		e.li(reg, uint64(uint32(v.U>>uint(w*32))))
+		return nil
+	case VBool:
+		if w == 0 {
+			e.li(reg, v.U&1)
+		} else {
+			e.li(reg, 0)
+		}
+		return nil
+	case VNull, VUndef:
+		e.li(reg, 0)
+		return nil
 	}
-	off, ok := e.slots[v.Name]
-	if !ok {
-		return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
-	}
-	e.loadSlot(off+w*4, reg)
-	return nil
+	return fmt.Errorf("aggregate word from non-local %s", v.String())
 }
 
 func callStackWordsARM(in *Inst) int {
@@ -2358,9 +2467,15 @@ func callStackWordsARM(in *Inst) int {
 	}
 	for _, ty := range in.OpTys {
 		w := words(ty)
+		if w == 2 && ri&1 == 1 {
+			ri++
+		}
 		if ri+w <= 4 && ri < 4 {
 			ri += w
 		} else {
+			if w == 2 && sw&1 == 1 {
+				sw++
+			}
 			sw += w
 		}
 	}

@@ -1,6 +1,77 @@
 #include "types.h"
 
+/* 64-bit shift helpers.  On 32-bit targets the compiler lowers a variable
+ * 64-bit shift to these calls; they work directly on the two 32-bit halves so
+ * compiling them does not itself depend on a 64-bit shift helper. */
+typedef union {
+    uint64_t u;
+    uint32_t w[2];              /* w[0] = low half (little endian) */
+    int32_t  i[2];
+} tos_dword_t;
+
+uint64_t __lshrdi3(uint64_t v, int n)
+{
+    tos_dword_t d;
+
+    d.u = v;
+    if (n <= 0)
+        return v;
+    if (n >= 64)
+        return 0;
+    if (n >= 32) {
+        d.w[0] = d.w[1] >> (n - 32);
+        d.w[1] = 0;
+    } else {
+        d.w[0] = (d.w[0] >> n) | (d.w[1] << (32 - n));
+        d.w[1] >>= n;
+    }
+    return d.u;
+}
+
+uint64_t __ashldi3(uint64_t v, int n)
+{
+    tos_dword_t d;
+
+    d.u = v;
+    if (n <= 0)
+        return v;
+    if (n >= 64)
+        return 0;
+    if (n >= 32) {
+        d.w[1] = d.w[0] << (n - 32);
+        d.w[0] = 0;
+    } else {
+        d.w[1] = (d.w[1] << n) | (d.w[0] >> (32 - n));
+        d.w[0] <<= n;
+    }
+    return d.u;
+}
+
+uint64_t __ashrdi3(uint64_t v, int n)
+{
+    tos_dword_t d;
+
+    d.u = v;
+    if (n <= 0)
+        return v;
+    if (n >= 64)
+        return (uint64_t)(d.i[1] < 0 ? -1 : 0);
+    if (n >= 32) {
+        d.i[0] = d.i[1] >> (n - 32);
+        d.i[1] = d.i[1] < 0 ? -1 : 0;
+    } else {
+        d.i[0] = (int32_t)((d.w[0] >> n) | (d.w[1] << (32 - n)));
+        d.i[1] >>= n;
+    }
+    return d.u;
+}
+
 #if defined(__arm__)
+
+/* ARM EABI aliases for the same shifts. */
+uint64_t __aeabi_llsl(uint64_t v, int n) { return __ashldi3(v, n); }
+uint64_t __aeabi_llsr(uint64_t v, int n) { return __lshrdi3(v, n); }
+int64_t __aeabi_lasr(int64_t v, int n) { return (int64_t)__ashrdi3((uint64_t)v, n); }
 
 /* ARM EABI division helpers for user programs.
  *

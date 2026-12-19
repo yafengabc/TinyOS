@@ -57,7 +57,8 @@ func (e *irEmitter) lvalue(x frontend.Expr) string {
 	case *frontend.CastExpr:
 		return e.lvalue(n.E)
 	case *frontend.CompoundLit:
-		return e.compoundLit(n).op
+		slot, _ := e.compoundLitAddr(n)
+		return slot
 	}
 	// Anything else is not an lvalue; evaluating it is the best that can be done
 	// and the checker will already have complained.

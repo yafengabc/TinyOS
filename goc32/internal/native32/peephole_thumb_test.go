@@ -139,6 +139,31 @@ func TestArmSlotForwardR4(t *testing.T) {
 	}
 }
 
+func TestArmFoldMovesKeepsValueLiveAcrossSyntheticBranch(t *testing.T) {
+	// condBranch lowers to "b<inv> skip; b target; skip:", after which the
+	// fall-through code continues reading the volatile register.  The copy
+	// into r0 must not be deleted merely because the immediate next use is a
+	// comparison followed by that synthetic branch.
+	in := []string{
+		"f:",
+		"\tmov r0, r1",
+		"\tmovs r1, #0",
+		"\tcmp r0, r1",
+		"\tbne .Lskip",
+		"\tb .Ltarget",
+		".Lskip:",
+		"\tcmp r0, #1",
+		"\tret",
+	}
+	got := armFoldMoves(strings.Join(in, "\n"), true)
+	if !strings.Contains(got, "\tmov r0, r1") {
+		t.Fatalf("live r0 copy across synthetic branch was deleted:\n%s", got)
+	}
+	if strings.Contains(got, "\tcmp r1, #0") {
+		t.Fatalf("comparison was retargeted to r1 while r0 is still live:\n%s", got)
+	}
+}
+
 func TestArmFoldImmediates(t *testing.T) {
 	in := []string{
 		"f:",

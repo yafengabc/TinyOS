@@ -205,8 +205,48 @@ func (e *irEmitter) ldVarargSlot() string {
 }
 
 // storeBrace writes a braced initialiser into an object of type t at address p.
+// C zero-initialises every subobject not named by the initialiser (including
+// the remainder after a designator), so clear the whole object first and then
+// write the explicit elements in source order.
 func (e *irEmitter) storeBrace(b *frontend.BraceInit, t *frontend.Type, p string) {
+	if b == nil || t == nil {
+		return
+	}
+	e.zeroInit(t, p)
 	e.storeInit(b, t, p, 0)
+}
+
+// zeroInit stores zero into every scalar leaf of an aggregate object.
+func (e *irEmitter) zeroInit(t *frontend.Type, p string) {
+	if t == nil {
+		return
+	}
+	switch t.Kind {
+	case frontend.KArr:
+		if t.Elem == nil {
+			return
+		}
+		esz := frontend.Sizeof(t.Elem)
+		for i := 0; i < t.Len; i++ {
+			e.zeroInit(t.Elem, e.gep(p, esz, int64(i)))
+		}
+	case frontend.KStruct, frontend.KUnion:
+		for _, m := range t.Members {
+			if m.Type == nil {
+				continue
+			}
+			e.zeroInit(m.Type, e.gep(p, 1, int64(m.Offset)))
+		}
+	default:
+		ty := e.ty(t)
+		lit := "0"
+		if ty == "ptr" {
+			lit = "null"
+		} else if ty == "float" || ty == "double" {
+			lit = "0.0"
+		}
+		e.line("store %s %s, ptr %s, align %d", ty, lit, p, alignOfIr(ty))
+	}
 }
 
 // storeInit writes the elements of b into the aggregate at p, starting at
@@ -218,13 +258,19 @@ func (e *irEmitter) storeInit(b *frontend.BraceInit, t *frontend.Type, p string,
 	switch t.Kind {
 	case frontend.KArr:
 		esz := frontend.Sizeof(t.Elem)
-		for i, el := range b.Elems {
-			idx := i
+		cursor := 0
+		for _, el := range b.Elems {
+			idx := cursor
 			if el.DesigIdx >= 0 {
 				idx = el.DesigIdx
 			}
+			if idx < 0 || (t.Len > 0 && idx >= t.Len) {
+				continue
+			}
+			cursor = idx + 1
 			slot := e.gep(p, esz, int64(idx))
 			if nested, ok := el.E.(*frontend.BraceInit); ok {
+				e.zeroInit(t.Elem, slot)
 				e.storeInit(nested, t.Elem, slot, 0)
 				continue
 			}
@@ -236,25 +282,40 @@ func (e *irEmitter) storeInit(b *frontend.BraceInit, t *frontend.Type, p string,
 		// a shell entry for size/offset accounting, and that shell must not
 		// consume an initialiser -- its promoted sub-members are separate
 		// entries and pair with the initialisers directly (C11's
-		// transparent-initialisation rule; frontend.PosMembers). Counting the
-		// shell shifted every later field by one: {1,2,3,10,20,'Z'} put 2
-		// into the shell and 'Z' into `a`.
+		// transparent-initialisation rule; frontend.PosMembers). A designator
+		// sets the cursor to the member after the one it names.
 		vis := frontend.PosMembers(t)
-		for i, el := range b.Elems {
-			if i >= len(vis) {
-				break
-			}
-			mem := vis[i]
-			if el.Desig != "" {
-				if mi := frontend.MemberIndex(t, el.Desig); mi >= 0 {
-					mem = t.Members[mi]
+		visPos := func(m *frontend.Member) int {
+			for k, v := range vis {
+				if v == m || (v.Name == m.Name && v.Offset == m.Offset) {
+					return k
 				}
+			}
+			return len(vis)
+		}
+		cursor := 0
+		for _, el := range b.Elems {
+			var mem *frontend.Member
+			if el.Desig != "" {
+				mi := frontend.MemberIndex(t, el.Desig)
+				if mi < 0 || mi >= len(t.Members) {
+					continue
+				}
+				mem = t.Members[mi]
+				cursor = visPos(mem) + 1
+			} else {
+				if cursor >= len(vis) {
+					break
+				}
+				mem = vis[cursor]
+				cursor++
 			}
 			if mem.Type == nil {
 				continue
 			}
 			slot := e.gep(p, 1, int64(off+mem.Offset))
 			if nested, ok := el.E.(*frontend.BraceInit); ok {
+				e.zeroInit(mem.Type, slot)
 				e.storeInit(nested, mem.Type, slot, 0)
 				continue
 			}

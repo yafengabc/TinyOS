@@ -245,8 +245,12 @@ func (tr *typeResolver) exprType(e frontend.Expr) *frontend.Type {
 		return numLitType(n)
 	case *frontend.StrLit:
 		// A string literal is an array of char, which decays to a pointer when
-		// it is used as a value.
-		return &frontend.Type{Kind: frontend.KArr, Elem: &frontend.Type{Kind: frontend.KInt, Width: 1, Signed: true}}
+		// it is used as a value.  Keep its element count so sizeof("abc")
+		// is 4 (and wide literals count UTF-16 elements plus the terminator).
+		if n.Wide {
+			return &frontend.Type{Kind: frontend.KArr, Len: len(n.Bytes)/2 + 1, Elem: frontend.WCharType()}
+		}
+		return &frontend.Type{Kind: frontend.KArr, Len: len(n.Bytes) + 1, Elem: frontend.CharType()}
 	case *frontend.CompoundLit:
 		// The unnamed object's own declared type (arrays included: callers
 		// decide between value-address and decay handling).

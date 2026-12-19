@@ -233,13 +233,16 @@ func (e *rv32) emitAgg(t *Type, v Value) {
 	case KStruct:
 		off := 0
 		for i, f := range t.Fields {
-			off = align(off, f.Align())
+			aligned := align(off, f.Align())
+			if aligned > off {
+				e.b.WriteString(fmt.Sprintf("\t.zero %d\n", aligned-off))
+			}
 			if i < len(v.Elems) {
 				e.emitInit(f, v.Elems[i])
 			} else {
 				e.b.WriteString(fmt.Sprintf("\t.zero %d\n", f.Size()))
 			}
-			off += f.Size()
+			off = aligned + f.Size()
 		}
 		if n := t.Size() - off; n > 0 {
 			e.b.WriteString(fmt.Sprintf("\t.zero %d\n", n))
@@ -359,11 +362,12 @@ func (e *rv32) emitFunc(f *Func) error {
 		cur += 4
 	}
 	if f.Variadic {
-		cur = align(cur, 8)
-		e.saveOff = cur
-		cur += 8 * 4
-	}
-	if cur == 0 {
+		// The save area must end exactly at the top of the frame so the
+		// cursor walks from a7 straight into the caller's first stack
+		// argument.  Pad below the save area, not above it.
+		e.frame = align(cur+8*4, 16)
+		e.saveOff = e.frame - 8*4
+	} else if cur == 0 {
 		e.frame = 0
 	} else {
 		e.frame = align(cur, 16)
@@ -425,12 +429,15 @@ func (e *rv32) emitFunc(f *Func) error {
 				pl.regParam = e.paramReg[p.Name]
 			}
 		}
+		if words == 2 && ri&1 == 1 {
+			ri++
+		}
 		if ri+words <= 8 {
 			pl.reg = ri
 			ri += words
 		} else {
-			if ri&1 == 1 && words == 2 {
-				ri++
+			if words == 2 && sw&1 == 1 {
+				sw++
 			}
 			pl.sw = sw
 			sw += words
@@ -833,14 +840,16 @@ func (e *rv32) loadPair(v Value, lo, hi string) error {
 		e.loadSlot(off+4, hi)
 		return nil
 	}
+	if v.Kind == VInt || v.Kind == VBool || v.Kind == VNull || v.Kind == VUndef {
+		if err := e.loadAggWord(v, 0, lo); err != nil {
+			return err
+		}
+		return e.loadAggWord(v, 1, hi)
+	}
 	if err := e.loadVal(v, lo); err != nil {
 		return err
 	}
-	if v.Kind == VInt {
-		e.line("li %s, %d", hi, int64(int32(v.I>>63)))
-	} else {
-		e.line("li %s, 0", hi)
-	}
+	e.line("li %s, 0", hi)
 	return nil
 }
 
@@ -988,7 +997,12 @@ func (e *rv32) emitInst(in *Inst) error {
 		}
 		switch sz {
 		case 8:
-			e.loadSlot(e.slots[in.Ops[0].Name]+4, "t2")
+			if err := e.loadAggWord(in.Ops[0], 0, "q0"); err != nil {
+				return err
+			}
+			if err := e.loadAggWord(in.Ops[0], 1, "t2"); err != nil {
+				return err
+			}
 			e.line("sw q0, 0(q1)")
 			e.line("sw t2, 4(q1)")
 		default:
@@ -1183,58 +1197,78 @@ func (e *rv32) emitBin(in *Inst) error {
 }
 
 func (e *rv32) emitBin64(in *Inst) error {
-	offa, offb, offd := e.slots[in.Ops[0].Name], e.slots[in.Ops[1].Name], e.slots[in.Dst]
-	if in.Ops[0].Kind != VLocal || in.Ops[1].Kind != VLocal {
-		// Constants/globals in 64-bit arithmetic: materialise low words.
-		if err := e.loadVal(in.Ops[0], "q0"); err != nil {
+	offd := e.slots[in.Dst]
+	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
+		if err := e.loadAggWord(in.Ops[0], 0, "q0"); err != nil {
 			return err
 		}
-		e.storeSlot(offd, "q0")
-		e.storeSlot(offd+4, "zero")
-		if err := e.loadVal(in.Ops[1], "q1"); err != nil {
+		if err := e.loadAggWord(in.Ops[0], 1, "t2"); err != nil {
 			return err
 		}
+		if err := e.loadAggWord(in.Ops[1], 0, "q1"); err != nil {
+			return err
+		}
+		e.line("andi q1, q1, 63")
+		zeroL, highL, doneL := e.newLabel(), e.newLabel(), e.newLabel()
+		e.line("beqz q1, %s", zeroL)
+		e.line("li t5, 32")
+		e.line("bge q1, t5, %s", highL)
+		// 1 <= count <= 31.  t6 = 32 - count; result low in t3, high in t4.
+		e.line("li t6, 32")
+		e.line("sub t6, t6, q1")
 		switch in.Op {
-		case "add":
-			e.line("add q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "sub":
-			e.line("sub q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "mul":
-			e.line("mul q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "and":
-			e.line("and q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "or":
-			e.line("or q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "xor":
-			e.line("xor q0, q0, q1")
-			e.storeSlot(offd, "q0")
-		case "shl", "lshr", "ashr":
-			if err := e.loadVal(in.Ops[0], "q0"); err != nil {
-				return err
-			}
-			switch in.Op {
-			case "shl":
-				e.line("sll q0, q0, q1")
-			case "lshr":
-				e.line("srl q0, q0, q1")
-			case "ashr":
-				e.line("sra q0, q0, q1")
-			}
-			e.storeSlot(offd, "q0")
-		default:
-			return fmt.Errorf("unsupported 64-bit op %s", in.Op)
+		case "shl":
+			e.line("sll t3, q0, q1")
+			e.line("srl t5, q0, t6")
+			e.line("sll t4, t2, q1")
+			e.line("or t4, t4, t5")
+		case "lshr":
+			e.line("srl t3, q0, q1")
+			e.line("sll t5, t2, t6")
+			e.line("or t3, t3, t5")
+			e.line("srl t4, t2, q1")
+		case "ashr":
+			e.line("srl t3, q0, q1")
+			e.line("sll t5, t2, t6")
+			e.line("or t3, t3, t5")
+			e.line("sra t4, t2, q1")
 		}
+		e.line("j %s", doneL)
+		e.label(highL)
+		// 32 <= count <= 63.  Shift the high word by count-32.
+		e.line("addi q1, q1, -32")
+		switch in.Op {
+		case "shl":
+			e.line("sll t4, q0, q1")
+			e.line("li t3, 0")
+		case "lshr":
+			e.line("srl t3, t2, q1")
+			e.line("li t4, 0")
+		case "ashr":
+			e.line("sra t3, t2, q1")
+			e.line("srai t4, t2, 31")
+		}
+		e.line("j %s", doneL)
+		e.label(zeroL)
+		e.line("mv t3, q0")
+		e.line("mv t4, t2")
+		e.label(doneL)
+		e.storeSlot(offd, "t3")
+		e.storeSlot(offd+4, "t4")
 		return nil
 	}
-	e.loadSlot(offa, "q0")
-	e.loadSlot(offa+4, "t2")
-	e.loadSlot(offb, "q1")
-	e.loadSlot(offb+4, "t3")
+	if err := e.loadAggWord(in.Ops[0], 0, "q0"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[0], 1, "t2"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[1], 0, "q1"); err != nil {
+		return err
+	}
+	if err := e.loadAggWord(in.Ops[1], 1, "t3"); err != nil {
+		return err
+	}
 	switch in.Op {
 	case "add":
 		e.line("add q0, q0, q1")
@@ -1242,13 +1276,20 @@ func (e *rv32) emitBin64(in *Inst) error {
 		e.line("add t2, t2, t3")
 		e.line("add t2, t2, t4")
 	case "sub":
-		e.line("sub q0, q0, q1")
 		e.line("sltu t4, q0, q1")
+		e.line("sub q0, q0, q1")
 		e.line("sub t2, t2, t3")
 		e.line("sub t2, t2, t4")
 	case "mul":
+		// Full 64-bit low product: lo*lo supplies the low word and the
+		// high half of its product; the two cross terms supply the rest.
+		e.line("mulhu t4, q0, q1")
+		e.line("mul t5, t2, q1")
+		e.line("mul t6, q0, t3")
 		e.line("mul q0, q0, q1")
-		e.line("li t2, 0")
+		e.line("add t4, t4, t5")
+		e.line("add t4, t4, t6")
+		e.line("mv t2, t4")
 	case "and":
 		e.line("and q0, q0, q1")
 		e.line("and t2, t2, t3")
@@ -1258,13 +1299,6 @@ func (e *rv32) emitBin64(in *Inst) error {
 	case "xor":
 		e.line("xor q0, q0, q1")
 		e.line("xor t2, t2, t3")
-	case "shl":
-		// Only the low 32 bits matter for our address arithmetic.
-		e.line("sll q0, q0, q1")
-		e.line("li t2, 0")
-	case "lshr", "ashr":
-		e.line("srl q0, q0, q1")
-		e.line("li t2, 0")
 	default:
 		return fmt.Errorf("unsupported 64-bit op %s", in.Op)
 	}
@@ -1341,27 +1375,34 @@ func (e *rv32) emitICmp64(in *Inst) error {
 			e.line("snez q0, q0")
 		}
 	case "slt", "sgt", "sle", "sge", "ult", "ugt", "ule", "uge":
-		// Compare high words, then low words on a tie.
-		signed := !strings.HasPrefix(in.Pred, "u")
 		cmp := "slt"
-		if !signed {
+		if strings.HasPrefix(in.Pred, "u") {
 			cmp = "sltu"
 		}
-		e.line("%s t4, t2, t3", cmp)
-		e.line("bne t2, t3, 1f")
-		e.line("sltu t4, q0, q1")
-		e.label("1")
+		// Emit a 64-bit unsigned less-than into t4.  The high words decide
+		// first (signed or unsigned as requested); equal high words fall
+		// back to an unsigned comparison of the low words.
+		less := func(loA, hiA, loB, hiB string) {
+			e.line("%s t4, %s, %s", cmp, hiA, hiB)
+			e.line("xor t5, %s, %s", hiA, hiB)
+			e.line("seqz t5, t5")
+			e.line("sltu t6, %s, %s", loA, loB)
+			e.line("and t5, t5, t6")
+			e.line("or t4, t4, t5")
+		}
 		switch in.Pred {
 		case "slt", "ult":
+			less("q0", "t2", "q1", "t3")
 			e.line("mv q0, t4")
 		case "sgt", "ugt":
-			e.line("xori q0, t4, 1")
+			less("q1", "t3", "q0", "t2")
+			e.line("mv q0, t4")
 		case "sle", "ule":
-			e.line("sltu q0, q1, q0")
-			e.line("xori q0, q0, 1")
+			less("q1", "t3", "q0", "t2")
+			e.line("xori q0, t4, 1")
 		case "sge", "uge":
-			e.line("sltu q0, q0, q1")
-			e.line("xori q0, q0, 1")
+			less("q0", "t2", "q1", "t3")
+			e.line("xori q0, t4, 1")
 		}
 	default:
 		return fmt.Errorf("unsupported 64-bit icmp %s", in.Pred)
@@ -1383,10 +1424,7 @@ func (e *rv32) emitCast(in *Inst) error {
 	}
 	if in.Op == "trunc" {
 		if srcSz > 4 {
-			// take the low word
-			if src.Kind == VLocal {
-				e.loadSlot(e.slots[src.Name], out)
-			} else if err := e.loadVal(src, out); err != nil {
+			if err := e.loadAggWord(src, 0, out); err != nil {
 				return err
 			}
 		} else if err := e.loadVal(src, out); err != nil {
@@ -1399,6 +1437,12 @@ func (e *rv32) emitCast(in *Inst) error {
 			e.line("li q1, 65535")
 			e.line("and %s, %s, q1", out, out)
 		case 4:
+		}
+		return e.storeDst(in.Dst, out)
+	}
+	if srcSz > 4 && dstSz <= 4 {
+		if err := e.loadAggWord(src, 0, out); err != nil {
+			return err
 		}
 		return e.storeDst(in.Dst, out)
 	}
@@ -1485,13 +1529,29 @@ func (e *rv32) emitBr(in *Inst) error {
 }
 
 func (e *rv32) emitSwitch(in *Inst) error {
-	cond, err := e.loadValTo(in.Ops[0], "q0")
-	if err != nil {
-		return err
-	}
-	for _, c := range in.Cases {
-		e.line("li q1, %d", c.Val.I)
-		e.line("beq %s, q1, %s", cond, blockLabel(e.fn, c.Dest))
+	if in.Ty != nil && in.Ty.Size() > 4 {
+		if err := e.loadPair(in.Ops[0], "q0", "t2"); err != nil {
+			return err
+		}
+		for _, c := range in.Cases {
+			lo := int64(int32(uint32(c.Val.U)))
+			hi := int64(int32(uint32(c.Val.U >> 32)))
+			e.line("li q1, %d", lo)
+			e.line("xor q1, q0, q1")
+			e.line("li t3, %d", hi)
+			e.line("xor t3, t2, t3")
+			e.line("or q1, q1, t3")
+			e.line("beqz q1, %s", blockLabel(e.fn, c.Dest))
+		}
+	} else {
+		cond, err := e.loadValTo(in.Ops[0], "q0")
+		if err != nil {
+			return err
+		}
+		for _, c := range in.Cases {
+			e.line("li q1, %d", int64(int32(uint32(c.Val.U))))
+			e.line("beq %s, q1, %s", cond, blockLabel(e.fn, c.Dest))
+		}
 	}
 	if err := e.emitPhiCopies(in.Labels[0], e.curBlockName()); err != nil {
 		return err
@@ -1572,12 +1632,15 @@ func (e *rv32) emitCall(in *Inst) error {
 	sw := 0
 	for i, ty := range in.OpTys {
 		w := words(ty)
-		if ri+w <= 8 {
+		if w == 2 && ri&1 == 1 {
+			ri++
+		}
+		if ri+w <= 8 && ri < 8 {
 			places[i] = place{reg: ri, word: -1}
 			ri += w
 		} else {
-			if ri&1 == 1 && w == 2 {
-				ri++
+			if w == 2 && sw&1 == 1 {
+				sw++
 			}
 			places[i] = place{reg: -1, word: sw}
 			sw += w
@@ -1707,16 +1770,35 @@ func sretType(t *Type) bool {
 }
 
 // loadAggWord loads word w of an aggregate SSA value into reg.
+// loadAggWord loads word w of an aggregate or 64-bit scalar SSA value into
+// reg.  VInt constants carry the full 64-bit bit pattern in U, so their low
+// and high words are materialised directly instead of going through a 32-bit
+// local slot.
 func (e *rv32) loadAggWord(v Value, w int, reg string) error {
-	if v.Kind != VLocal {
-		return fmt.Errorf("aggregate word from non-local %s", v.String())
+	switch v.Kind {
+	case VLocal:
+		off, ok := e.slots[v.Name]
+		if !ok {
+			return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
+		}
+		e.loadSlot(off+w*4, reg)
+		return nil
+	case VInt:
+		word := int64(int32(uint32(v.U >> uint(w*32))))
+		e.line("li %s, %d", reg, word)
+		return nil
+	case VBool:
+		if w == 0 {
+			e.line("li %s, %d", reg, v.U&1)
+		} else {
+			e.line("li %s, 0", reg)
+		}
+		return nil
+	case VNull, VUndef:
+		e.line("li %s, 0", reg)
+		return nil
 	}
-	off, ok := e.slots[v.Name]
-	if !ok {
-		return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
-	}
-	e.loadSlot(off+w*4, reg)
-	return nil
+	return fmt.Errorf("aggregate word from non-local %s", v.String())
 }
 
 func callStackWords(in *Inst) int {
@@ -1727,11 +1809,14 @@ func callStackWords(in *Inst) int {
 	sw := 0
 	for _, ty := range in.OpTys {
 		w := words(ty)
+		if w == 2 && ri&1 == 1 {
+			ri++
+		}
 		if ri+w <= 8 && ri < 8 {
 			ri += w
 		} else {
-			if ri&1 == 1 && w == 2 {
-				ri++
+			if w == 2 && sw&1 == 1 {
+				sw++
 			}
 			sw += w
 		}

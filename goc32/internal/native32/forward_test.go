@@ -35,6 +35,31 @@ func TestForwardSkipsRegisterCandidate(t *testing.T) {
 	}
 }
 
+func TestForwardConstantStoreInvalidates(t *testing.T) {
+	iw64 := &Type{Kind: KInt, Bits: 64}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	f := &Func{Blocks: []*Block{{Label: "entry", Insts: []*Inst{
+		{Op: "alloca", Dst: "q", Ty: iw64},
+		{Op: "store", Ty: iw64, Ops: []Value{{Kind: VInt, U: 0x1234, I: 0x1234}, loc("q")}},
+		{Op: "load", Dst: "l1", Ty: iw64, Ops: []Value{loc("q")}},
+		{Op: "store", Ty: iw64, Ops: []Value{{Kind: VInt, U: uint64(0xfffffffffffffff0), I: -16}, loc("q")}},
+		{Op: "load", Dst: "l2", Ty: iw64, Ops: []Value{loc("q")}},
+		{Op: "add", Dst: "sum", Ty: iw64, Ops: []Value{loc("l1"), loc("l2")}},
+		{Op: "ret", Ty: iw64, Ops: []Value{loc("sum")}},
+	}}}}
+	f.Ret = iw64
+	forwardLoadsFunc(f, 0, 3)
+	loads := 0
+	for _, in := range f.Blocks[0].Insts {
+		if in.Op == "load" {
+			loads++
+		}
+	}
+	if loads != 2 {
+		t.Fatalf("loads after constant store = %d, want both loads kept (a stale forwarded value was reused)", loads)
+	}
+}
+
 func TestForwardDirectLoads(t *testing.T) {
 	iw := &Type{Kind: KInt, Bits: 32}
 	f := &Func{Blocks: []*Block{{Label: "entry"}, {Label: "next"}}}

@@ -486,15 +486,17 @@ func (e *irEmitter) doFor(n *frontend.ForStmt) {
 func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 	sv := e.rvalue(n.Src)
 	sty := e.tr.exprType(n.Src)
-	// LLVM's switch takes an i32. A conversion is needed only when the
-	// controlling expression is not already one: "trunc i32 %v to i32" is a
-	// cast from a type to itself, which LLVM rejects, and a trunc is wrong in
-	// the other direction too -- a char (i8) must be zero-extended, not
-	// truncated. convert picks the right one from the two widths. The i32 case
-	// uses the operand directly; a copy would need a real instruction, and a
-	// bare "%t = %t" is not one.
-	if e.ty(sty) != "i32" {
+	// Integer promotions apply to the controlling expression.  A narrow
+	// character/short type becomes i32; a 64-bit type keeps its width.
+	width := 4
+	if e.ty(sty) == "i64" {
+		width = 8
+	} else if e.ty(sty) != "i32" {
 		sv = e.convert(sv, sty, frontend.IntType())
+	}
+	swTy := "i32"
+	if width == 8 {
+		swTy = "i64"
 	}
 
 	doneL := e.newLabel()
@@ -510,7 +512,7 @@ func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 			// A case label applies to the statements that follow it, up to the
 			// next case or default. The block it opens is created here so the
 			// switch can name it before the body has been walked.
-			cases = append(cases, switchCase{val: c.Val, l: e.newLabel()})
+			cases = append(cases, switchCase{val: int64(c.Val), l: e.newLabel()})
 			// An index, not a pointer: append may move the backing array, and a
 			// pointer taken before the next append would then name the wrong
 			// case -- which showed up as a default arm's statements being
@@ -520,7 +522,7 @@ func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 			// A default arm is a branch target like any other, and it keeps
 			// its own statements: they belong to the default block, not to
 			// whichever case happens to precede it.
-			cases = append(cases, switchCase{val: -1, l: e.newLabel()})
+			cases = append(cases, switchCase{isDefault: true, l: e.newLabel()})
 			defIdx = len(cases) - 1
 			cur = defIdx
 		default:
@@ -538,7 +540,7 @@ func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 
 	var real []switchCase
 	for _, c := range cases {
-		if c.val >= 0 {
+		if !c.isDefault {
 			real = append(real, c)
 		}
 	}
@@ -547,7 +549,7 @@ func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 		def = cases[defIdx].l
 	}
 
-	e.term("switch i32 %s, label %%%s [ %s ]", sv, pick(def, doneL), caseArms(real))
+	e.term("switch %s %s, label %%%s [ %s ]", swTy, sv, pick(def, doneL), caseArms(real, width))
 
 	// `break` inside a switch leaves the switch, not an enclosing loop, so
 	// doneL has to be the top of the break stack while the arms are emitted.
@@ -594,23 +596,33 @@ func (e *irEmitter) doSwitch(n *frontend.SwitchStmt) {
 }
 
 // switchCase pairs a case value with the block that handles it and the
-// statements that follow it in the source.
+// statements that follow it in the source.  isDefault distinguishes a default
+// arm from a real case value such as -1.
 type switchCase struct {
-	val  int
-	l    string
-	stmt frontend.Stmt
+	val       int64
+	isDefault bool
+	l         string
+	stmt      frontend.Stmt
 }
 
-func caseArms(cases []switchCase) string {
+func caseArms(cases []switchCase, width int) string {
 	if len(cases) == 0 {
 		return ""
+	}
+	ty := "i32"
+	if width == 8 {
+		ty = "i64"
 	}
 	var b strings.Builder
 	for i, c := range cases {
 		if i > 0 {
 			b.WriteString(" ")
 		}
-		b.WriteString("i32 " + itoa(c.val) + ", label %" + c.l)
+		v := c.val
+		if width != 8 {
+			v = int64(int32(v))
+		}
+		b.WriteString(ty + " " + itoa64(v) + ", label %" + c.l)
 	}
 	return b.String()
 }

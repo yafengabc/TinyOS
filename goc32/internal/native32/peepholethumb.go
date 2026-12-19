@@ -272,7 +272,8 @@ func armReadsReg(body, reg string) bool {
 // armReadBeforeWrite reports whether reg's current value is needed again in
 // this block.  Volatile registers die at labels and calls.
 func armReadBeforeWrite(lines []string, reg string) bool {
-	for _, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		if !strings.HasPrefix(line, "\t") {
 			return false
 		}
@@ -293,7 +294,35 @@ func armReadBeforeWrite(lines []string, reg string) bool {
 			}
 			return false
 		}
-		if f[0] == "bx" || f[0] == "b" || f[0] == "pop" || armInvert[f[0]] != "" {
+		if armInvert[f[0]] != "" {
+			// A synthetic short branch (condBranch) jumps over an
+			// unconditional jump to the following label; execution then
+			// continues at that label, so a volatile register can still be
+			// read there.  Follow the branch's fall-through continuation.
+			target := ""
+			if len(f) > 1 {
+				target = f[1]
+			}
+			found := -1
+			for j := i + 1; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == target+":" {
+					found = j
+					break
+				}
+				if strings.HasPrefix(lines[j], "\t") {
+					b := armStripComment(strings.TrimSpace(lines[j]))
+					if b != "" && armReadsReg(b, reg) {
+						return true
+					}
+				}
+			}
+			if found >= 0 {
+				i = found
+				continue
+			}
+			return false
+		}
+		if f[0] == "bx" || f[0] == "b" || f[0] == "pop" {
 			return false
 		}
 		if armReadsReg(body, reg) {

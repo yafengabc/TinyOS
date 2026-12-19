@@ -22,16 +22,21 @@ func forwardDirectLoads(m *Module, regVars, minCount int) {
 	}
 }
 
-// storeTarget reports the tracked alloca written by a store and the SSA value
-// that store leaves there.  Constants are not tracked: the consumer's operand
-// type is not recorded, and an i64 constant would lose its high word.
+// storeTarget reports the tracked alloca written by a store.  name is set for
+// any store into a tracked cell; ok is true only when the stored value is an
+// SSA local that can be forwarded.  Constants are not tracked (the consumer's
+// operand type is not recorded, and an i64 constant would lose its high word),
+// but callers must still use name to invalidate an earlier value in the cell.
 func storeTarget(in *Inst, size map[string]int) (string, Value, bool) {
 	if in.Op != "store" || in.Ty == nil || len(in.Ops) < 2 {
 		return "", Value{}, false
 	}
 	p, v := in.Ops[1], in.Ops[0]
-	if p.Kind != VLocal || size[p.Name] == 0 || in.Ty.Size() != size[p.Name] || v.Kind != VLocal {
+	if p.Kind != VLocal || size[p.Name] == 0 || in.Ty.Size() != size[p.Name] {
 		return "", Value{}, false
+	}
+	if v.Kind != VLocal {
+		return p.Name, Value{}, false
 	}
 	return p.Name, v, true
 }
@@ -131,8 +136,12 @@ func forwardLoadsFunc(f *Func, regVars, minCount int) {
 				next[k] = v
 			}
 			for _, in := range blk.Insts {
-				if name, v, ok := storeTarget(in, size); ok {
-					next[name] = v
+				if name, v, ok := storeTarget(in, size); name != "" {
+					if ok {
+						next[name] = v
+					} else {
+						delete(next, name)
+					}
 				}
 			}
 			if !sameAvail(next, outAvail[blk.Label]) {
@@ -169,8 +178,12 @@ func forwardLoadsFunc(f *Func, regVars, minCount int) {
 				}
 				avail[p.Name] = Value{Kind: VLocal, Name: in.Dst}
 			case "store":
-				if name, v, ok := storeTarget(in, size); ok {
-					avail[name] = v
+				if name, v, ok := storeTarget(in, size); name != "" {
+					if ok {
+						avail[name] = v
+					} else {
+						delete(avail, name)
+					}
 				}
 			}
 		}

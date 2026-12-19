@@ -243,19 +243,22 @@ func (c *checker) checkStmt(st Stmt, fn *FuncDecl) {
 				if sl.Wide && n.Typ.Elem.Width == 2 {
 					// L"..." initialises a wchar_t[] array (UTF-16 elements).
 					strInit = true
-					need := len(sl.Bytes)/2 + 1
+					chars := len(sl.Bytes) / 2
+					need := chars + 1
 					if n.Typ.Len == 0 {
 						n.Typ.Len = need
-					} else if n.Typ.Len < need {
+					} else if n.Typ.Len < chars {
 						c.errf(n.Line, "initialiser wide string of %d elements does not fit in wchar_t array %q of %d elements",
-							len(sl.Bytes)/2, n.Name, n.Typ.Len)
+							chars, n.Name, n.Typ.Len)
 					}
 				} else if !sl.Wide && n.Typ.Elem.IsChar() {
 					strInit = true
 					need := len(sl.Bytes) + 1
 					if n.Typ.Len == 0 {
 						n.Typ.Len = need
-					} else if n.Typ.Len < need {
+					} else if n.Typ.Len < len(sl.Bytes) {
+						// An array exactly as long as the literal omits the
+						// terminating NUL, as C11 6.7.9p14 allows.
 						c.errf(n.Line, "initialiser string of length %d does not fit in char array %q of %d bytes",
 							len(sl.Bytes), n.Name, n.Typ.Len)
 					}
@@ -1683,13 +1686,13 @@ func (c *checker) checkBraceElem(t *Type, e Expr, fn *FuncDecl, line int) {
 				// An L"..." literal initialises a wchar_t[] array (UTF-16).
 				if t.Elem.Width == 2 {
 					n := len(sl.Bytes) / 2
-					if t.Len != 0 && t.Len < n+1 {
+					if t.Len != 0 && t.Len < n {
 						c.errf(line, "wide string of %d elements does not fit in wchar_t array of %d elements", n, t.Len)
 					}
 					return
 				}
 			} else if t.Elem.IsChar() {
-				if t.Len != 0 && t.Len < len(sl.Bytes)+1 {
+				if t.Len != 0 && t.Len < len(sl.Bytes) {
 					c.errf(line, "string of length %d does not fit in char array of %d bytes", len(sl.Bytes), t.Len)
 				}
 				return

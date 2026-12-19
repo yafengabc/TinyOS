@@ -891,15 +891,26 @@ func (e *irEmitter) currentBlock(fallback string) string {
 	return fallback
 }
 
-// compoundLit materialises a C99 compound literal and yields its address.
-func (e *irEmitter) compoundLit(n *frontend.CompoundLit) val {
+// compoundLitAddr materialises a C99 compound literal's object and returns
+// its address, for lvalue contexts such as &(T){...} or (T){...}.member.
+func (e *irEmitter) compoundLitAddr(n *frontend.CompoundLit) (string, *frontend.Type) {
 	ty := n.Typ
 	tyStr := e.ty(ty)
 	slot := e.newTmp()
 	e.entry.WriteString("  " + slot + " = alloca " + tyStr + ", align " +
 		itoa(alignOfIr(tyStr)) + "\n")
 	if n.Init != nil {
-		e.storeInit(n.Init, ty, slot, 0)
+		e.storeBrace(n.Init, ty, slot)
 	}
-	return val{op: slot, ty: ty}
+	return slot, ty
+}
+
+// compoundLit is the rvalue use of a compound literal: arrays decay to a
+// pointer, while scalars and aggregates are loaded from the temporary object.
+func (e *irEmitter) compoundLit(n *frontend.CompoundLit) val {
+	slot, ty := e.compoundLitAddr(n)
+	if ty != nil && ty.Kind == frontend.KArr {
+		return val{op: slot, ty: frontend.PtrType(ty.Elem)}
+	}
+	return e.load(slot, ty)
 }
