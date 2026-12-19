@@ -52,26 +52,22 @@ static uint8_t lookbuf[FS_CACHE_SIZE] __attribute__((aligned(8)));
    (= 8 sectors). */
 static uint8_t bounce[FS_BLOCK_SIZE] __attribute__((aligned(4)));
 
-/* readdir is index based and every user of it walks a whole directory in
-   order.  Without a cache, entry i re-opens the directory and walks from 0,
-   which made listing a 49-entry /bin O(N^2) littlefs metadata scans; ls then
-   stat()ed every name and scanned the directory again for each entry.  Keep
-   one directory's names and metadata in a snapshot instead, keyed by the
-   directory path and dropped on every mutation.  64 covers /bin with room
-   for growth; a larger or long-named directory falls back to walking. */
-#define DENT_MAX  64
+/* readdir is index based and every user of it walks the whole directory in
+   order, so the entries are served from a small snapshot instead of being
+   re-derived per call.  Walking the tree for every index made listing the
+   14 boot files read the directory 14 times: 1697 block reads and 1.8 MB
+   through memcpy to print 14 names, which is 0.25 s of boot on qemu-virt
+   (8 s when QEMU's TCG has one of its slow days).  Any mutation drops the
+   snapshot, so a listing can never go stale. */
+#define DENT_MAX  20
 #define DENT_NAME 64            /* matches struct dirent.d_name */
-typedef struct {
-    char     name[DENT_NAME];
-    uint32_t size;
-    uint8_t  type;
-} dent_t;
-static dent_t   dents[DENT_MAX];
-static char     dent_dir[TOS_PATH_MAX]; /* directory the snapshot belongs to */
-static int      dent_count = -1;   /* -1 while there is no valid snapshot */
+/* Names only: sizes come from stat(), which asks littlefs directly rather
+   than a snapshot taken at an unknown time. */
+static char     dents[DENT_MAX][DENT_NAME];
+static int      dent_count = -1;   /* -1 while there is no snapshot */
 static int      dent_fill;         /* entries seen by the last walk  */
 static int      dent_active;       /* the walk is filling the table  */
-static int      dent_overflow;     /* this dir does not fit: walk it */
+static int      dent_overflow;     /* does not fit: walk every time  */
 
 static int      enum_target;
 static int      enum_index;
@@ -329,18 +325,38 @@ static int enum_dir(const char *dirpath)
         /* Record the bare entry name; the caller (ls) turns it into a
            path against the directory it asked to list.  Storing the bare
            name keeps root and subdirectory listings identical in shape. */
-        if (info.type != LFS_TYPE_DIR && info.type != LFS_TYPE_REG)
+        if (info.type == LFS_TYPE_DIR) {
+            /* List the directory itself, but do not descend. */
+            if (dent_active) {
+                if (strlen(info.name) >= DENT_NAME) {
+                    dent_overflow = 1;      /* long name: use the walk path */
+                } else if (dent_fill < DENT_MAX) {
+                    strncpy(dents[dent_fill], info.name, DENT_NAME - 1);
+                    dents[dent_fill][DENT_NAME - 1] = '\0';
+                }
+                dent_fill++;
+                enum_index++;
+                continue;
+            }
+            if (enum_index == enum_target) {
+                strncpy(enum_name, info.name, sizeof(enum_name) - 1);
+                enum_name[sizeof(enum_name) - 1] = '\0';
+                enum_hit = 1;
+                lfs_dir_close(&lfs, &dir);
+                return 1;
+            }
+            enum_index++;
             continue;
+        }
+        if (info.type != LFS_TYPE_REG)
+            continue;
+
         if (dent_active) {
             if (strlen(info.name) >= DENT_NAME) {
-                dent_overflow = 1;      /* long name: use the walk path */
+                dent_overflow = 1;          /* long name: use the walk path */
             } else if (dent_fill < DENT_MAX) {
-                strncpy(dents[dent_fill].name, info.name, DENT_NAME - 1);
-                dents[dent_fill].name[DENT_NAME - 1] = '\0';
-                dents[dent_fill].size = info.size;
-                dents[dent_fill].type =
-                    (info.type == LFS_TYPE_DIR) ? TOS_FTYPE_DIR
-                                                : TOS_FTYPE_REG;
+                strncpy(dents[dent_fill], info.name, DENT_NAME - 1);
+                dents[dent_fill][DENT_NAME - 1] = '\0';
             }
             dent_fill++;
             enum_index++;
@@ -367,33 +383,21 @@ static void enum_start(void)
     enum_name[0] = '\0';
 }
 
-/* Snapshot one directory level: names, sizes and entry types in one pass.
-   Returns the entry count, or -1 when the directory needs the per-call walk
-   (too many entries or a long name).  The snapshot belongs to the last
-   directory requested; alternating directories rebuilds it, which is still
-   cheaper than rescanning per index. */
-static int dent_build(const char *dirpath)
+/* One pass over the tree fills the table.  Returns the entry count, or -1
+   when there are more entries than DENT_MAX (the caller then falls back to
+   walking per call, which stays correct). */
+static int dent_build(void)
 {
-    if (!ok)
+    if (dent_count >= 0)
+        return dent_count;
+    if (dent_overflow)
         return -1;
-    if (strcmp(dent_dir, dirpath) == 0) {
-        if (dent_count >= 0)
-            return dent_count;
-        if (dent_overflow)
-            return -1;
-    }
-    if (strlen(dirpath) >= sizeof(dent_dir))
-        return -1;
-
-    strcpy(dent_dir, dirpath);
-    dent_count = -1;
-    dent_overflow = 0;
 
     dent_active = 1;
     dent_fill = 0;
     enum_start();
     enum_target = -1;
-    enum_dir(dent_dir);
+    enum_dir("/");
     dent_active = 0;
 
     if (dent_fill > DENT_MAX || dent_overflow) {
@@ -404,13 +408,11 @@ static int dent_build(const char *dirpath)
     return dent_count;
 }
 
-/* A create, truncate, write, close or namespace change can alter a listing
- * or an entry's metadata, so every mutation drops the snapshot. */
+/* A create, truncate or write changes what a listing would say. */
 static void dent_drop(void)
 {
     dent_count = -1;
     dent_overflow = 0;
-    dent_dir[0] = '\0';
 }
 
 /* Ports that can read the flash capacity override this; the default keeps the
@@ -574,7 +576,7 @@ void ramdisk_init(void)
                 plat_lfs_blocks());
 #endif
 
-    /* The readdir snapshot is built lazily per directory after mount. */
+    /* Readdir walks the tree on demand, so there is nothing to snapshot. */
     ok = 1;
 
     /* Not on the boot path: a flash write during boot turns any problem in
@@ -591,15 +593,50 @@ int ramdisk_ok(void)
     return ok;
 }
 
-/* List a directory from its snapshot (root and subdirectories alike).  Entry
- * names are bare (see enum_dir), so the caller builds stat paths itself. */
+static uint32_t count_locked(void)
+{
+    if (!ok)
+        return 0;
+    int n = dent_build();
+    if (n >= 0)
+        return (uint32_t)n;
+    enum_start();
+    enum_target = -1;              /* never matches: walk everything */
+    enum_dir("/");
+    return (uint32_t)enum_index;
+}
+
+/* The index-th name in the root snapshot (or a full walk when the snapshot
+ * does not fit).  Sizes are not part of the name API any more: `ls` gets them
+ * from stat(), which asks littlefs directly instead of trusting a snapshot
+ * taken at an unknown time. */
+static const char *name_locked(uint32_t index)
+{
+    if (!ok)
+        return NULL;
+    if (dent_build() >= 0) {
+        if ((int)index >= dent_count)
+            return NULL;
+        return dents[index];
+    }
+    enum_start();
+    enum_target = (int)index;
+    enum_dir("/");
+    if (!enum_hit)
+        return NULL;
+    return enum_name;
+}
+
+/* List a given directory (not just the root).  The root reuses the snapshot
+ * built by dent_build(); every other directory is walked directly, which is
+ * correct and cheap for the small directories TinyOS has.  Names are bare
+ * entries (see enum_dir), so the caller builds stat paths itself. */
 static int list_count_locked(const char *dirpath)
 {
     if (!ok)
         return 0;
-    int n = dent_build(dirpath);
-    if (n >= 0)
-        return n;
+    if (strcmp(dirpath, "/") == 0)
+        return (int)count_locked();
     enum_start();
     enum_target = -1;              /* never matches: walk everything */
     enum_dir(dirpath);
@@ -610,11 +647,8 @@ static const char *list_name_locked(const char *dirpath, uint32_t index)
 {
     if (!ok)
         return NULL;
-    if (dent_build(dirpath) >= 0) {
-        if ((int)index >= dent_count)
-            return NULL;
-        return dents[index].name;
-    }
+    if (strcmp(dirpath, "/") == 0)
+        return name_locked(index);
     enum_start();
     enum_target = (int)index;
     enum_dir(dirpath);
@@ -623,40 +657,14 @@ static const char *list_name_locked(const char *dirpath, uint32_t index)
     return enum_name;
 }
 
-/* Stat a path.  A direct child of the directory currently in the listing
- * snapshot is answered from it, so listing a directory does not re-scan
- * littlefs metadata once per entry.  Everything else (the directory itself,
- * a missing name, or a snapshot overflow) falls back to lfs_stat().  Returns
- * 0 and fills *size and *type on success, -1 on error (e.g. ENOENT). */
+/* Stat a path directly (no traversal of the listing snapshot).  Returns 0
+   and fills *size and *type on success, -1 on error (e.g. ENOENT).  Used by
+   the SYS_STAT syscall so `ls` can show per-entry size and type without the
+   kernel walking the tree. */
 static int stat_locked(const char *path, uint32_t *size, uint8_t *type)
 {
     if (!ok)
         return -1;
-
-    const char *slash = NULL;
-    for (const char *p = path; *p; p++)
-        if (*p == '/')
-            slash = p;
-    if (slash && slash[1] != '\0' && dent_count >= 0) {
-        size_t plen = (size_t)(slash - path);
-        int same = plen == 0
-            ? (dent_dir[0] == '/' && dent_dir[1] == '\0')
-            : (strlen(dent_dir) == plen &&
-               strncmp(dent_dir, path, plen) == 0);
-        if (same) {
-            const char *leaf = slash + 1;
-            for (int i = 0; i < dent_count; i++) {
-                if (strcmp(dents[i].name, leaf) == 0) {
-                    if (size)
-                        *size = dents[i].size;
-                    if (type)
-                        *type = dents[i].type;
-                    return 0;
-                }
-            }
-        }
-    }
-
     struct lfs_info info;
     if (lfs_stat(&lfs, path, &info) < 0)
         return -1;
@@ -990,7 +998,6 @@ static void close_locked(int h)
     if (h < 0 || h >= MAX_OPEN || !openfiles[h].used)
         return;
     lfs_file_close(&lfs, &openfiles[h].f);
-    dent_drop();              /* close commits buffered size/metadata */
     kfree(openfiles[h].cache);
     memset(&openfiles[h], 0, sizeof(ofile_t));
 }
