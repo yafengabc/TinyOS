@@ -47,7 +47,11 @@ USB-Serial/JTAG, one WS2812 RGB LED, ADC1, SPI2, I2C and LEDC PWM.
   RRGGBB|off` sets a colour, and `echo ff8000 > /dev/rgb0` uses the device file
   directly.  The frame is sent with the C3-calibrated timing loop in
   `.text.iram` (GPIO8 is held low before the first frame because it is a
-  strapping pin with a pull-up).
+  strapping pin with a pull-up).  By default the LED runs a status animation:
+  a slow blue/cyan breath while idle, and a ~5 Hz red flash while console
+  bytes move on UART0 or USJ (TX or RX) and for 200 ms after the last byte.
+  The 1 kHz tick refreshes it at ~30 Hz and sends only changed frames.  A
+  manual colour write overrides the animation until `rgb auto` or reset.
 
 ## XIP
 

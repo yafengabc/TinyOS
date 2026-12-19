@@ -88,11 +88,16 @@ static struct uart_rx_ring uart_rxq;    /* BSS zero is the empty state */
 static void uart0_rx_drain(void)
 {
     uint32_t irq = plat_irq_save();
+    int got = 0;
 
-    while (uart_rx_count() > 0)
+    while (uart_rx_count() > 0) {
         uart_rx_ring_push(&uart_rxq,
                           (uint8_t)mmio_read32(UART0_BASE + UART_FIFO_REG));
+        got = 1;
+    }
     plat_irq_restore(irq);
+    if (got)
+        c6_led_activity();
 }
 
 void plat_console_init(void)
@@ -119,17 +124,21 @@ void plat_console_primary_putc(char c)
             break;
     }
     mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
+    c6_led_activity();
 }
 
 void plat_console_primary_tryc(char c)
 {
-    if (uart_tx_count() < (int)UART_TX_KEEP)
+    if (uart_tx_count() < (int)UART_TX_KEEP) {
         mmio_write32(UART0_BASE + UART_FIFO_REG, (uint8_t)c);
+        c6_led_activity();
+    }
 }
 
 void plat_console_secondary_putc(char c)
 {
     usj_putc(c);
+    c6_led_activity();
 }
 
 int plat_console_secondary_ready(void)
@@ -179,8 +188,10 @@ int plat_console_getchar(void)
         return c;
     }
     c = usj_getchar();
-    if (c >= 0)
+    if (c >= 0) {
         console_sink_note(1);        /* the host on USB is the reader */
+        c6_led_activity();
+    }
     return c;
 }
 
@@ -717,6 +728,7 @@ void plat_timer_tick(void)
     uart_rx_ovf_check();
     g_ticks++;
     mmio_write32(SYSTIMER_INT_CLR_REG, SYSTIMER_INT_TARGET0);
+    c6_led_tick();
 }
 
 uint64_t plat_ticks(void)

@@ -49,6 +49,11 @@ int c6_pll_enable(void);
 void c6_regi2c_write_mask(uint32_t slave, uint32_t reg,
                           unsigned msb, unsigned lsb, uint32_t data);
 
+/* RGB LED status animation hooks (board_devs.c): note console TX/RX bytes
+ * and advance the breathing / red-flash frame from the scheduler tick. */
+void c6_led_activity(void);
+void c6_led_tick(void);
+
 /* Board wiring policy for the generic C6 header.  The shared ESP32 drivers
  * (drivers/i2c/bitbang, drivers/spi/gpspi, drivers/pwm/ledc) and the C6
  * chip backends implement the controllers; these are the pads this carrier

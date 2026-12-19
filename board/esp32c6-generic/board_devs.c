@@ -6,7 +6,13 @@
  * The RGB LED is a single-wire WS2812 pixel on GPIO8 (confirmed on the
  * 2026-12-19 test board; the carrier has a resistor strap that can trade the
  * on-board LED against an external LED pad, and the fitted board has the
- * on-board LED). */
+ * on-board LED).
+ *
+ * Default status animation: a slow blue/cyan breath while idle, replaced
+ * by a ~5 Hz red flash while the console is transferring bytes on UART0 or
+ * USJ (either direction) and for 200 ms after the last byte.  A manual
+ * colour write through /dev/rgb0 (or the `rgb` command) takes over until
+ * `rgb auto` or the next reset. */
 #include "platform.h"
 #include "board_internal.h"
 #include "hwdev.h"
@@ -64,9 +70,23 @@ const char *plat_board_name(void)
 #define WS_T1L 36
 #define WS_RESET 10032
 
-static int led_ready;
-static int led_state;
-static uint32_t ws_pixel;              /* GRB order */
+static volatile int led_ready;
+static volatile int led_state;
+
+/* Status animation state.  `led_activity` is set from console TX/RX hooks
+ * (any context) and consumed by the 1 kHz tick.  Auto mode is skipped while
+ * a manual colour is held. */
+#define LED_ACTIVITY_TICKS  200u      /* hold red 200 ms after last byte */
+#define LED_FRAME_DIV       33u       /* refresh at ~30.3 Hz */
+#define LED_BLINK_MS        99u       /* red flash half-period ~5 Hz */
+#define LED_BREATH_MS       3000u     /* full breath cycle */
+
+static volatile uint32_t led_activity;
+static volatile int led_manual;
+static uint32_t led_active_ticks;
+static uint32_t led_frame_div;
+static uint32_t led_ms;
+static uint32_t led_last_auto = ~0u;
 
 static uint32_t rgb_to_grb(uint32_t rgb)
 {
@@ -74,7 +94,8 @@ static uint32_t rgb_to_grb(uint32_t rgb)
            (rgb & 0x0000FFu);
 }
 
-static void __attribute__((section(".text.iram"), noinline)) ws_send(void)
+static void __attribute__((section(".text.iram"), noinline))
+ws_send(uint32_t pixel)
 {
     uint32_t mask;
     uint32_t pin_mask = 1u << LED_PIN;
@@ -82,8 +103,8 @@ static void __attribute__((section(".text.iram"), noinline)) ws_send(void)
 
     irq = plat_irq_save();
     for (mask = 0x800000u; mask; mask >>= 1) {
-        uint32_t high = (ws_pixel & mask) ? WS_T1H : WS_T0H;
-        uint32_t low = (ws_pixel & mask) ? WS_T1L : WS_T0L;
+        uint32_t high = (pixel & mask) ? WS_T1H : WS_T0H;
+        uint32_t low = (pixel & mask) ? WS_T1L : WS_T0L;
 
         mmio_write32(GPIO_OUT_W1TS, pin_mask);
         for (uint32_t i = 0; i < high; i++)
@@ -118,15 +139,22 @@ int plat_led_count(void)
     return 1;
 }
 
+static void led_show(uint32_t rgb)
+{
+    rgb &= 0xFFFFFFu;
+    ws_send(rgb_to_grb(rgb));
+    led_state = rgb != 0u;
+}
+
 int plat_led_rgb(int idx, uint32_t rgb)
 {
     if (idx != 0)
         return -1;
     if (led_ensure_ready() < 0)
         return -1;
-    ws_pixel = rgb_to_grb(rgb & 0xFFFFFFu);
-    ws_send();
-    led_state = ws_pixel != 0;
+    led_manual = 1;
+    led_last_auto = ~0u;
+    led_show(rgb);
     return 0;
 }
 
@@ -135,9 +163,75 @@ int plat_led_set(int idx, int on)
     return plat_led_rgb(idx, on ? 0xFFFFFFu : 0u);
 }
 
+/* Resume the idle breathing / serial-activity red-flash animation. */
+int plat_led_auto(int idx)
+{
+    if (idx != 0)
+        return -1;
+    led_manual = 0;
+    led_activity = 0;
+    led_active_ticks = 0;
+    led_frame_div = 0;
+    led_ms = 0;
+    led_last_auto = ~0u;
+    return 0;
+}
+
 int plat_led_get(int idx)
 {
     if (idx != 0)
         return -1;
     return led_state;
+}
+
+/* Called from console TX/RX paths; cheap enough for interrupt context. */
+void c6_led_activity(void)
+{
+    led_activity = 1u;
+}
+
+/* Called once per 1 kHz scheduler tick from plat_timer_tick().  Produces a
+ * new WS2812 frame only every LED_FRAME_DIV ticks and only when the target
+ * colour changed, so the ~350 us frame is rare (about 1% duty during breath
+ * and idle; the red half of the flash is static and sends no frame). */
+void c6_led_tick(void)
+{
+    uint32_t rgb;
+
+    if (led_manual)
+        return;
+
+    if (led_activity) {
+        led_activity = 0;
+        led_active_ticks = LED_ACTIVITY_TICKS;
+    } else if (led_active_ticks) {
+        led_active_ticks--;
+    }
+
+    if (++led_frame_div < LED_FRAME_DIV)
+        return;
+    led_frame_div = 0;
+    led_ms += LED_FRAME_DIV;
+
+    if (led_active_ticks) {
+        /* Red on/off, ~5 Hz.  The off half is RGB 0 (dark). */
+        rgb = ((led_ms / LED_BLINK_MS) & 1u) ? 0xFF0000u : 0u;
+    } else {
+        /* Blue/cyan breath: 3 s cycle with an integer smoothstep so it
+         * starts and stops gently instead of as a triangle. */
+        uint32_t p = led_ms % LED_BREATH_MS;
+        uint32_t half = LED_BREATH_MS / 2u;
+        uint32_t tri = (p < half) ? p : (LED_BREATH_MS - p);
+        uint32_t x = (tri * 255u) / half;
+        uint32_t level = (x * x * (765u - 2u * x)) / (255u * 255u);
+
+        rgb = ((level / 2u) << 8) | level;       /* 0x00GGBB */
+    }
+
+    if (rgb == led_last_auto)
+        return;
+    if (led_ensure_ready() < 0)
+        return;
+    led_last_auto = rgb;
+    led_show(rgb);
 }

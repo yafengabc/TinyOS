@@ -53,6 +53,9 @@ int plat_led_get(int idx);            /* 0/1, or -1 when not readable */
 /* Set a 24-bit 0xRRGGBB colour on a board whose LED is an RGB pixel.
  * Weak default returns -1: a plain LED has no colour interface. */
 int plat_led_rgb(int idx, uint32_t rgb);
+/* Resume a board's automatic status animation after a manual colour
+ * override.  Weak default -1: boards without an animation have no auto. */
+int plat_led_auto(int idx);
 
 /* ---- buttons --------------------------------------------------------- */
 

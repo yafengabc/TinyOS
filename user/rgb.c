@@ -6,10 +6,12 @@
  *   rgb <RRGGBB>             six hex digits, e.g. FF4000
  *   rgb red|green|blue|white|yellow|cyan|magenta|orange
  *   rgb on|off
+ *   rgb auto                 resume the board's status animation
  *
  * The kernel's LED device accepts the same 6-digit hex string through
  * write(), so `echo ff0000 > /dev/rgb0` works without this program.  A board
  * with only a plain on/off LED has no /dev/rgb0 and reports that here.
+ * Boards with a status animation (ESP32-C6 at present) accept `auto` too.
  */
 
 static int is_hex6(const char *s)
@@ -31,7 +33,7 @@ static int is_hex6(const char *s)
 static void usage(void)
 {
     puts("usage: rgb <RRGGBB> | red|green|blue|white|yellow|cyan|magenta|orange"
-         " | on|off\n");
+         " | on|off|auto\n");
 }
 
 int main(int argc, char *argv[])
@@ -74,13 +76,15 @@ int main(int argc, char *argv[])
         hex = "FF00FF";
     else if (!strcmp(hex, "orange"))
         hex = "FF8000";
+    else if (!strcmp(hex, "auto"))
+        hex = "auto";
     else if (!is_hex6(hex)) {
         close(fd);
         usage();
         return 2;
     }
 
-    n = write(fd, hex, 6);
+    n = write(fd, hex, (int)strlen(hex));
     close(fd);
     if (n < 0) {
         puts("rgb: /dev/rgb0 rejected the colour\n");

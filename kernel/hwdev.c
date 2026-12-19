@@ -60,6 +60,11 @@ __attribute__((weak)) int plat_led_rgb(int idx, uint32_t rgb)
     (void)idx; (void)rgb;
     return -1;
 }
+__attribute__((weak)) int plat_led_auto(int idx)
+{
+    (void)idx;
+    return -1;
+}
 
 __attribute__((weak)) int plat_key_count(void) { return 0; }
 __attribute__((weak)) int plat_key_read(int idx) { (void)idx; return -1; }
@@ -218,6 +223,27 @@ static int parse_rgb(const char *s, uint32_t len, uint32_t *out)
     return 0;
 }
 
+/* One exact lowercase word, optionally surrounded by whitespace. */
+static int parse_word(const char *s, uint32_t len, const char *word)
+{
+    uint32_t i = 0;
+
+    if (!skip_space(s, len, &i))
+        return 0;
+    while (*word) {
+        if (i >= len || s[i] != *word)
+            return 0;
+        i++;
+        word++;
+    }
+    while (i < len) {
+        char c = s[i++];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            return 0;
+    }
+    return 1;
+}
+
 static int led_dev_write(void *priv, uint32_t off, const void *buf,
                          uint32_t len)
 {
@@ -225,6 +251,11 @@ static int led_dev_write(void *priv, uint32_t off, const void *buf,
     uint32_t rgb;
 
     (void)off;
+    if (parse_word((const char *)buf, len, "auto") == 1) {
+        if (plat_led_auto(*(int *)priv) < 0)
+            return -1;
+        return (int)len;
+    }
     if (parse_rgb((const char *)buf, len, &rgb) == 0) {
         if (plat_led_rgb(*(int *)priv, rgb) < 0)
             return -1;
