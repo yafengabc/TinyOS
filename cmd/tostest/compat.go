@@ -159,7 +159,7 @@ var allowedDiffs = map[string]string{
 }
 
 var (
-	pidSquareRe   = regexp.MustCompile(`\[pid \d+\]`)
+	pidSquareRe   = regexp.MustCompile(`\[pid \d+(?: cpu \d+)?\]`)
 	pidEqRe       = regexp.MustCompile(`pid=?\s*\d+`)
 	addrRe        = regexp.MustCompile(`0x[0-9a-fA-F]{8}`)
 	msRe          = regexp.MustCompile(`\d+(\.\d+)? ms`)
