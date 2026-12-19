@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="TinyOS 在浏览器中的在线体验：ESP32-C3 RISC-V 模拟器 + WebAssembly">
+  <title>TinyOS 在线体验 · ESP32-C3 in WebAssembly</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230c0f14'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='monospace' font-size='28' fill='%2374d99f'%3ET%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">TinyOS</span>
+      <span class="tagline">在浏览器里运行的 ESP32-C3 模拟器</span>
+    </div>
+    <nav class="links">
+      <a href="https://github.com/yafengabc/TinyOS" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/yafengabc/TinyOS/blob/main/README.zh-CN.md" target="_blank" rel="noopener">中文说明</a>
+    </nav>
+  </header>
+
+  <main class="layout">
+    <section class="terminal-card" aria-label="TinyOS 终端">
+      <div class="term-head">
+        <div class="lights" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div class="term-title">ESP32-C3 · RV32IMC · UART0</div>
+        <div id="status" class="status">正在加载…</div>
+        <div id="speed" class="speed"></div>
+      </div>
+      <pre id="screen" class="screen" tabindex="0" aria-label="TinyOS 输出"></pre>
+      <form id="input-form" class="input-row" autocomplete="off">
+        <label for="cmd" class="prompt">tos&gt;</label>
+        <input id="cmd" type="text" autocomplete="off" autocapitalize="off"
+               autocorrect="off" spellcheck="false" disabled
+               placeholder="输入命令，例如 help">
+        <button id="send" type="submit" disabled>运行</button>
+      </form>
+    </section>
+
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>快速体验</h2>
+        <div id="quick" class="quick"></div>
+      </section>
+
+      <section class="panel">
+        <h2>模拟器控制</h2>
+        <div class="controls">
+          <button id="reset-fs" class="ghost" type="button" disabled>重置文件系统</button>
+          <button id="clear-screen" class="ghost" type="button">清屏</button>
+          <button id="send-ctrlc" class="ghost" type="button" disabled>Ctrl-C</button>
+        </div>
+        <p class="hint">
+          这是运行在 WebAssembly 中的 ESP32-C3 模拟器，内核与 littlefs 文件系统都运行在浏览器本地。
+          WiFi/BLE 与真实 flash 时序未模拟；文件写入保存在本次页面的模拟 flash 中，重置页面即可恢复初始状态。
+        </p>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>TinyOS · C / 汇编 / RV32IMC / littlefs / 用户态 ELF</span>
+    <span>WASM 模拟器基于 <a href="https://github.com/yafengabc/RV32EMU-C" target="_blank" rel="noopener">RV32EMU-C</a></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

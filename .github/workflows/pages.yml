@@ -1,0 +1,105 @@
+name: Deploy browser demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build web demo
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      # The kernel is built with the same recent clang used by images.yml;
+      # the ESP32-C3 user programs have strict window-size checks and older
+      # distro clang can produce larger code.
+      - name: Install LLVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libc6-dev wget gpg
+          . /etc/os-release
+          codename="${UBUNTU_CODENAME:-noble}"
+          got=""
+          if wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+               | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg; then
+            for v in 23 22 21 20 19; do
+              if curl -fsSL "https://apt.llvm.org/${codename}/dists/llvm-toolchain-${codename}-${v}/Release" >/dev/null 2>&1; then
+                echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${v} main" \
+                  | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+                sudo apt-get update
+                if sudo apt-get install -y "clang-${v}" "lld-${v}"; then
+                  sudo ln -sf "/usr/bin/clang-${v}" /usr/local/bin/clang
+                  sudo ln -sf "/usr/bin/ld.lld-${v}" /usr/local/bin/ld.lld
+                  got="clang-${v}"
+                  break
+                fi
+              fi
+            done
+          fi
+          if [ -z "$got" ]; then
+            echo "::warning::apt.llvm.org unavailable, using the distro clang"
+            sudo apt-get install -y clang lld
+          else
+            echo "using $got"
+          fi
+
+      - name: Cache wasi-sdk
+        id: cache-wasi
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasi-sdk
+          key: wasi-sdk-25.0-x86_64-linux
+
+      - name: Install wasi-sdk
+        if: steps.cache-wasi.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          rm -rf "$RUNNER_TEMP/wasi-sdk"
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+
+      - name: Build C3 image and WASM emulator
+        env:
+          WASI_SDK: ${{ runner.temp }}/wasi-sdk
+        run: python3 web/build.py
+
+      - name: Show demo assets
+        run: ls -lh web/site/assets
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy pages
+        id: deployment
+        uses: actions/deploy-pages@v4

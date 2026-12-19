@@ -2,6 +2,7 @@
 
 [![Build flashable images](https://github.com/yafengabc/TinyOS/actions/workflows/images.yml/badge.svg)](https://github.com/yafengabc/TinyOS/actions/workflows/images.yml)
 [![Latest release](https://img.shields.io/github/v/release/yafengabc/TinyOS)](https://github.com/yafengabc/TinyOS/releases)
+[![Online demo](https://img.shields.io/badge/demo-browser-74d99f)](https://yafengabc.github.io/TinyOS/)
 
 [English](README.md) | **中文**
 
