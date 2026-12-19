@@ -5270,3 +5270,14 @@ USB 线后补跑。验收卡：
 **NOT RUN**。另外 RMT 驱动尚未接入，当前仍是 `.text.iram` 里的 bit-bang
 定时循环；真彩色亮度和色准没有仪器化测量。验收卡：
 `docs/acceptance/2026-12-19-esp32c6-rgb-led-2a5cec7.md`。
+
+
+## 60. ESP32-C6 tick 改 SYSTIMER 后 CLINT 备选与其它板未测（2026-12-19，`08b4a16`）
+
+`esp32c6-generic` 的 tick 已从 TIMG0 T0 改为 SYSTIMER target0 周期模式
+（16 MHz unit0，period=16000，source 57 经 INTMTX/PLIC）；C6 COM11 实测
+`accept.py` 48/48、10 分钟 soak 262 cycles/0 errors/0 resets、sleep/uptime
+计时正常。CLINT 计时备选路径本轮未实现、未测（**NOT RUN**；用户允许在
+SYSTIMER 或 CLINT 中二选一，本次选了已有时基的 SYSTIMER）。其它板未刷写，
+只做 T1 编译验证（仅改 C6 board 的计时实现）。验收卡：
+`docs/acceptance/2026-12-19-esp32c6-systimer-tick-08b4a16.md`。
