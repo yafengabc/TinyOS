@@ -556,10 +556,11 @@ static void watchdogs_disable(void)
 #define PLIC_PRI_REG(n)    (PLIC_BASE + 0x10u + 4u * (n))
 #define PLIC_THRESH_REG    (PLIC_BASE + 0x90u)
 
-/* C6 interrupt sources (soc/interrupts.h): UART0=43, USJ=48, TG0_T0=51. */
+/* C6 interrupt sources (soc/interrupts.h): UART0=43, USJ=48,
+ * SYSTIMER target0=57. */
 #define UART0_SRC          43u
 #define USJ_SRC            48u
-#define TG0_T0_SRC         51u
+#define SYSTIMER_TARGET0_SRC 57u
 #define CPU_LINE_TICK      2u
 #define CPU_LINE_UART      3u
 #define CPU_LINE_USJ       4u
@@ -575,48 +576,34 @@ static void plic_set_line(uint32_t line)
                  mmio_read32(PLIC_ENABLE_REG) | (1u << line));
 }
 
-/* ---- TIMG0 tick + PLIC ----------------------------------------------- */
+/* ---- SYSTIMER tick + PLIC --------------------------------------------- */
 
-#define APB_CLK_FALLBACK_HZ 40000000u
-#define TIMG_COUNT_HZ       1000000u
+/* SYSTIMER counts the 40 MHz XTAL through its fixed /2.5 divider = 16 MHz.
+ * Target0 runs in period mode on unit0 (the same counter behind
+ * plat_now_ns()), auto-reloading its match, and raises INTMTX source 57.
+ * The handler only clears the pending bit; no TIMG0 timer setup remains. */
+#define SYSTIMER_HZ           16000000u
+#define SYSTIMER_PERIOD_M     0x03FFFFFFu
 
-#define T0CONFIG_REG   (TIMG0_BASE + 0x00u)
-#define T0ALARMLO_REG  (TIMG0_BASE + 0x10u)
-#define T0ALARMHI_REG  (TIMG0_BASE + 0x14u)
-#define T0LOADLO_REG   (TIMG0_BASE + 0x18u)
-#define T0LOADHI_REG   (TIMG0_BASE + 0x1Cu)
-#define T0LOAD_REG     (TIMG0_BASE + 0x20u)
-#define INT_ENA_REG    (TIMG0_BASE + 0x70u)
-#define INT_CLR_REG    (TIMG0_BASE + 0x7Cu)
-#define REGCLK_REG     (TIMG0_BASE + 0xFCu)
+#define SYSTIMER_CONF_REG         (SYSTIMER_BASE + 0x00u)
+#define SYSTIMER_UNIT0_OP_REG     (SYSTIMER_BASE + 0x04u)
+#define SYSTIMER_TARGET0_CONF_REG (SYSTIMER_BASE + 0x34u)
+#define SYSTIMER_UNIT0_HI_REG     (SYSTIMER_BASE + 0x40u)
+#define SYSTIMER_UNIT0_LO_REG     (SYSTIMER_BASE + 0x44u)
+#define SYSTIMER_COMP0_LOAD_REG   (SYSTIMER_BASE + 0x50u)
+#define SYSTIMER_INT_ENA_REG      (SYSTIMER_BASE + 0x64u)
+#define SYSTIMER_INT_CLR_REG      (SYSTIMER_BASE + 0x6Cu)
 
-#define REGCLK_CLK_EN       (1u << 31)
-#define REGCLK_TIMER_ACTIVE (1u << 30)
-#define REGCLK_WDT_ACTIVE   (1u << 29)
-#define REGCLK_ETM_EN       (1u << 28)
+#define SYSTIMER_CLK_FO             (1u << 0)
+#define SYSTIMER_TARGET0_WORK_EN    (1u << 24)
+#define SYSTIMER_UNIT0_WORK_EN      (1u << 30)
+#define SYSTIMER_CLK_EN             (1u << 31)
+#define SYSTIMER_TARGET0_PERIOD_MODE (1u << 30)
+#define SYSTIMER_UNIT0_UPDATE       (1u << 30)
+#define SYSTIMER_UNIT0_VALID        (1u << 29)
+#define SYSTIMER_COMP0_LOAD         (1u << 0)
+#define SYSTIMER_INT_TARGET0        (1u << 0)
 
-#define T0_EN          (1u << 31)
-#define T0_INCREASE    (1u << 30)
-#define T0_AUTORELOAD  (1u << 29)
-#define T0_ALARM_EN    (1u << 10)
-#define T0_USE_XTAL    (1u << 9)
-#define T0_DIVIDER_S   13
-#define T0_DIVIDER_M   0xFFFFu
-
-#define SYSTIMER_CONF_REG      (SYSTIMER_BASE + 0x00u)
-#define SYSTIMER_UNIT0_OP_REG  (SYSTIMER_BASE + 0x04u)
-#define SYSTIMER_UNIT0_HI_REG  (SYSTIMER_BASE + 0x40u)
-#define SYSTIMER_UNIT0_LO_REG  (SYSTIMER_BASE + 0x44u)
-
-#define SYSTIMER_CLK_FO        (1u << 0)
-#define SYSTIMER_UNIT0_WORK_EN (1u << 30)
-#define SYSTIMER_CLK_EN        (1u << 31)
-#define SYSTIMER_UNIT0_UPDATE  (1u << 30)
-#define SYSTIMER_UNIT0_VALID   (1u << 29)
-
-static uint32_t tick_reload;
-static uint32_t tick_config;
-static uint32_t tick_div;
 static uint32_t cfg_tick_hz = 100u;
 
 static uint64_t systimer_read(void)
@@ -669,38 +656,28 @@ static void uart_rx_ovf_check(void)
 
 void plat_timer_init(uint32_t hz)
 {
-    /* Independent 16 MHz SYSTIMER timebase for plat_now_ns(). */
+    uint32_t period;
+
+    cfg_tick_hz = hz ? hz : 1000u;
+    period = SYSTIMER_HZ / cfg_tick_hz;
+    if (period == 0u)
+        period = 1u;
+    if (period > SYSTIMER_PERIOD_M)
+        period = SYSTIMER_PERIOD_M;
+
+    /* Enable the 16 MHz timebase and unit0 first; target0 is released only
+     * after its period has been applied (same order as ESP-IDF's HAL). */
     mmio_write32(SYSTIMER_CONF_REG,
                  SYSTIMER_CLK_FO | SYSTIMER_UNIT0_WORK_EN | SYSTIMER_CLK_EN);
     systimer_zero = systimer_read();
 
-    /* TIMG0 counts XTAL (40 MHz) divided to 1 MHz; the divider field holds
-     * the divisor itself. */
-    {
-        uint32_t sys = mmio_read32(PCR_BASE + 0x110u);
-        uint32_t xtal_mhz = (sys >> 24) & 0x7Fu;
-
-        if (!xtal_mhz)
-            xtal_mhz = 40u;
-        tick_div = (xtal_mhz * 1000000u) / TIMG_COUNT_HZ;
-    }
-
-    cfg_tick_hz = hz;
-    tick_reload = TIMG_COUNT_HZ / hz;
-
-    /* Register clock gate: bit31 must be set together with the active bits,
-     * or the timer registers read/write as zero. */
-    mmio_write32(REGCLK_REG,
-                 REGCLK_CLK_EN | REGCLK_TIMER_ACTIVE | REGCLK_WDT_ACTIVE |
-                 REGCLK_ETM_EN);
-
     /* Reset the PLIC enable/type state the ROM may have left, then route
-     * the timer and UART sources onto our two CPU lines. */
+     * the timer and UART sources onto our CPU lines. */
     mmio_write32(PLIC_ENABLE_REG, 0);
     mmio_write32(PLIC_TYPE_REG, 0);
     mmio_write32(PLIC_THRESH_REG, 1);
 
-    mmio_write32(INTMTX_SRC_REG(TG0_T0_SRC), CPU_LINE_TICK);
+    mmio_write32(INTMTX_SRC_REG(SYSTIMER_TARGET0_SRC), CPU_LINE_TICK);
     plic_set_line(CPU_LINE_TICK);
 
     mmio_write32(INTMTX_SRC_REG(UART0_SRC), CPU_LINE_UART);
@@ -711,15 +688,20 @@ void plat_timer_init(uint32_t hz)
     plic_set_line(CPU_LINE_USJ);
     usj_irq_enable();
 
-    mmio_write32(T0LOADLO_REG, 0);
-    mmio_write32(T0LOADHI_REG, 0);
-    mmio_write32(T0ALARMLO_REG, tick_reload);
-    mmio_write32(T0ALARMHI_REG, 0);
-    tick_config = T0_EN | T0_USE_XTAL | T0_INCREASE | T0_AUTORELOAD |
-                  T0_ALARM_EN | ((tick_div & T0_DIVIDER_M) << T0_DIVIDER_S);
-    mmio_write32(T0CONFIG_REG, tick_config);
-    mmio_write32(T0LOAD_REG, 1);
-    mmio_write32(INT_ENA_REG, 1u);
+    /* Target0 in period mode on unit0: every period ticks the interrupt
+     * and the compare advances itself; apply the period, then unmask and
+     * only then enable the target itself. */
+    mmio_write32(SYSTIMER_INT_ENA_REG, 0);
+    mmio_write32(SYSTIMER_INT_CLR_REG, SYSTIMER_INT_TARGET0);
+    mmio_write32(SYSTIMER_TARGET0_CONF_REG,
+                 SYSTIMER_TARGET0_PERIOD_MODE |
+                 (period & SYSTIMER_PERIOD_M));
+    mmio_write32(SYSTIMER_COMP0_LOAD_REG, SYSTIMER_COMP0_LOAD);
+    mmio_write32(SYSTIMER_INT_CLR_REG, SYSTIMER_INT_TARGET0);
+    mmio_write32(SYSTIMER_INT_ENA_REG, SYSTIMER_INT_TARGET0);
+    mmio_write32(SYSTIMER_CONF_REG,
+                 SYSTIMER_CLK_FO | SYSTIMER_UNIT0_WORK_EN |
+                 SYSTIMER_TARGET0_WORK_EN | SYSTIMER_CLK_EN);
 
     /* The C6 delivers each routed CPU line as its own interrupt number;
      * enable the three lines in mie. */
@@ -734,8 +716,7 @@ void plat_timer_tick(void)
 {
     uart_rx_ovf_check();
     g_ticks++;
-    mmio_write32(INT_CLR_REG, 1u);
-    mmio_write32(T0CONFIG_REG, tick_config);
+    mmio_write32(SYSTIMER_INT_CLR_REG, SYSTIMER_INT_TARGET0);
 }
 
 uint64_t plat_ticks(void)

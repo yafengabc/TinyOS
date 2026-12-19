@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-board acceptance test for the esp32c6-generic bring-up port.
 
-Covers the parts this port implements: UART0 console, TIMG0+PLIC tick,
+Covers the parts this port implements: UART0 console, SYSTIMER+PLIC tick,
 GPIO output/input/pull readback and /dev/gpioN, ADC1 pin readback, SPI2
 internal loopback, I2C bus scan, LEDC PWM configuration, and /dev/adc0, PMP
 task isolation, the ROM flash block device / littlefs read-write, exec from

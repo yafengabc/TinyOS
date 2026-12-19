@@ -16,9 +16,12 @@ USB-Serial/JTAG, one WS2812 RGB LED, ADC1, SPI2, I2C and LEDC PWM.
   gives 160 MHz; `CPU_HS_DIV_NUM=0` keeps CPU at 160 MHz, `AHB_HS_DIV_NUM=3`
   gives 40 MHz AHB/APB, and the MSPI fast HS divider is set to `/6` (80 MHz)
   before the root mux moves. `/proc/cpuinfo` reports 160.000 MHz.
-- Tick: TIMG0 T0 at `0x60008000` (XTAL 40 MHz, divided to 1 MHz), source 51
-  routed through INTMTX (`0x60010000 + 0xcc`) to CPU line 2.  The C6 PLIC at
-  `0x20001000` enables line 2 (`priority=1`, `threshold=1`).
+- Tick: SYSTIMER target0 at `0x6000A000` runs in period mode on unit0
+  (fixed 16 MHz = 40 MHz XTAL / 2.5), source 57 routed through INTMTX
+  (`0x60010000 + 4*57`) to CPU line 2.  The C6 PLIC at `0x20001000` enables
+  line 2 (`priority=1`, `threshold=1`).  Unit0 is also the free-running
+  timebase behind `plat_now_ns()`; the handler only clears target0's pending
+  bit, so there is no TIMG0 tick setup or software re-arm.
 - Interrupts: the C6 reports the routed CPU line as the interrupt number
   (`mcause = 0x80000000 | line`) through the vectored `mtvec` table
   (`mtvec = trap_vectors | 1`); `mideleg` is cleared and `mie` enables the
