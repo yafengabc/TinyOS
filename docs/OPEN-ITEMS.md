@@ -5293,3 +5293,20 @@ SYSTIMER 或 CLINT 中二选一，本次选了已有时基的 SYSTIMER）。其�
 未刷写，硬件验证为 **NOT RUN**（仅 T1 编译通过）；本轮也没有原生 USB
 COM12 的 `xfer` 复测（§58）。验收卡：
 `docs/acceptance/2026-12-19-esp32c6-rgb-status-animation-9fd9913.md`。
+
+
+## 62. 0.9.1 preflight 硬件缺口：Pico 2 UART0 / RP2040 / ATK / C6 USJ（2026-12-20，`15b8c37`）
+
+0.9.1 发布前回归（`docs/acceptance/2026-12-20-release-0.9.1-preflight-15b8c37.md`）
+在现有台架完成 QEMU 全量、C3 COM4、C6 COM11、Pico 2 native CDC COM10 的
+可用项。仍缺：
+
+- Pico 2 只有 native CDC COM10，没有 UART0 USB-TTL：`accept33.py --no-flash`
+  的功能项全过（四个镜像），但启动 banner 与 `[A]..[E]`/`[B]..[E]` 启动标记
+  无法经 CDC 观察，官方 `reboot_soak.py` 也因 CDC 重枚举断开而无法运行；
+  以 `gate_boot.py --uart COM10 --cdc COM10` 补做重启门，启动标记仍为
+  **NOT RUN**（同 §56）。
+- RP2040（`rpi-pico`/`rpi-pico-smp`）与 ATK-DNRP2350AM 板未连接：对应板级
+  T3/T4 为 **NOT RUN**，只参与了 T1 `release.conf` 构建。
+- ESP32-C6 原生 USB CDC COM12 仍未枚举：`accept.py --usb-port COM12` 的 USJ
+  双控制台项同 §58 为 **NOT RUN**。
