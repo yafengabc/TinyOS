@@ -5220,3 +5220,15 @@ RP2040 上跑 `pio_accept.py` 时只有 **2/17**：`pio` 命令静默无输出�
 均 30/30，`rpi-pico-smp` 10 分钟 soak PASS（68 cycles）。目视
 `--visual` blink/ws2812 未跑。验收卡：
 `docs/acceptance/2026-12-16-rp2040-0.9-gate-ae55451.md`。
+
+
+## 56. Pico 2 本轮仅有 native CDC：accept33 启动标记无法观察（2026-12-19，`7f89998`）
+
+`kernel/ramdisk.c` 的 `ls /bin` 目录快照改动在 Pico 2 上刷 `rpi-pico2-smp` /
+`rpi-pico2-rv32-smp` 后，`accept33.py --no-flash -p COM10 --dtr --dd-rounds 100`
+的功能项全部通过（ARM 18/20、RV32 18/21，含 dd+rm 100 轮、prot/deep/stk/
+smpbench/csc-rvm-rcc）。但台架此时只有 native USB CDC COM10，没有 UART0
+USB-TTL：CDC 在 reboot/flash 时重枚举，主机重新打开端口时 TinyOS 的一次性
+启动 banner / `[A]`..`[E]` 已经打印完，因此这些启动标记项无法观察，不能写成
+PASS。补齐 UART0 线后重跑 `accept33.py` 可关闭；C3 COM4 本轮也未接入，
+C3 上板回归同样未跑。卡片：`docs/acceptance/2026-12-19-lsbin-snapshot-rpi-pico2-7f89998.md`。
