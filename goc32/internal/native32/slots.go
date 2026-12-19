@@ -170,7 +170,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 				continue
 			}
 			est = align(est, in.Ty.Align())
-			est += in.Ty.Size()
+			est += align(in.Ty.Size(), 4)
 			if est < 4 {
 				est = 4
 			}
@@ -186,7 +186,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 				continue
 			}
 			ty := dstTy(in)
-			sz := ty.Size()
+			sz := align(ty.Size(), 4)
 			if sz < 4 {
 				sz = 4
 			}
@@ -195,7 +195,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		}
 	}
 	for _, p := range f.Params {
-		sz := p.Ty.Size()
+		sz := align(p.Ty.Size(), 4)
 		if sz < 4 {
 			sz = 4
 		}
@@ -207,7 +207,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 			if in.Op != "phi" {
 				continue
 			}
-			sz := dstTy(in).Size()
+			sz := align(dstTy(in).Size(), 4)
 			if sz < 4 {
 				sz = 4
 			}
@@ -304,7 +304,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	putAlloca := func(in *Inst) {
 		cur = align(cur, in.Ty.Align())
 		L.allocas[in.Dst] = cur
-		cur += in.Ty.Size()
+		cur += align(in.Ty.Size(), 4)
 		if cur < 4 {
 			cur = 4
 		}
@@ -383,7 +383,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		return items[i].name < items[j].name
 	})
 	for _, it := range items {
-		sz := it.ty.Size()
+		sz := align(it.ty.Size(), 4)
 		if sz < 4 {
 			sz = 4
 		}
@@ -398,7 +398,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 			if in.Op != "phi" {
 				continue
 			}
-			sz := dstTy(in).Size()
+			sz := align(dstTy(in).Size(), 4)
 			if sz < 4 {
 				sz = 4
 			}

@@ -1711,7 +1711,8 @@ func (e *rv32) emitCall(in *Inst) error {
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
 		if sret {
 			// The callee wrote the aggregate straight into this slot.
-		} else if in.Ty.Size() <= 4 && !e.cross[in.Dst] && e.lastUse[in.Dst] > e.instIdx {
+		} else if in.Ty.Size() <= 4 && in.Ty.Kind != KStruct && in.Ty.Kind != KArray &&
+			!e.cross[in.Dst] && e.lastUse[in.Dst] > e.instIdx {
 			// A result consumed later in the same block can stay in a0 instead of
 			// taking the store+load round trip, as long as no intervening call
 			// clobbers a0.  (Blocks containing calls are not block-allocated, so
