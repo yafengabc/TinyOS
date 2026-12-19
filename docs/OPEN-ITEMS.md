@@ -5281,3 +5281,15 @@ USB 线后补跑。验收卡：
 SYSTIMER 或 CLINT 中二选一，本次选了已有时基的 SYSTIMER）。其它板未刷写，
 只做 T1 编译验证（仅改 C6 board 的计时实现）。验收卡：
 `docs/acceptance/2026-12-19-esp32c6-systimer-tick-08b4a16.md`。
+
+
+## 61. RGB LED 状态动画仅 C6 实机验证（2026-12-19，`9fd9913`）
+
+`esp32c6-generic` 新增默认 RGB LED 状态动画（空闲蓝/青呼吸、UART0/USJ
+收发时约 5 Hz 红色闪烁并尾随 200 ms），手动 `rgb` / `/dev/rgb0` 覆盖后
+可用 `rgb auto` 恢复；C6 COM11 已目视确认并在最终镜像跑 `accept.py`
+48/48 + 2 分钟 soak（52 cycles，0 errors/0 resets）。共享 `kernel/hwdev`
+增加了弱 `plat_led_auto()` 与 `auto` 写入，但 C3/P4 未实现该动画、其它板
+未刷写，硬件验证为 **NOT RUN**（仅 T1 编译通过）；本轮也没有原生 USB
+COM12 的 `xfer` 复测（§58）。验收卡：
+`docs/acceptance/2026-12-19-esp32c6-rgb-status-animation-9fd9913.md`。
