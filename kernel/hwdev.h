@@ -50,6 +50,9 @@ int plat_led_count(void);
  * every caller above this line says "on", never "low". */
 int plat_led_set(int idx, int on);
 int plat_led_get(int idx);            /* 0/1, or -1 when not readable */
+/* Set a 24-bit 0xRRGGBB colour on a board whose LED is an RGB pixel.
+ * Weak default returns -1: a plain LED has no colour interface. */
+int plat_led_rgb(int idx, uint32_t rgb);
 
 /* ---- buttons --------------------------------------------------------- */
 

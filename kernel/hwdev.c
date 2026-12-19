@@ -55,6 +55,11 @@ __attribute__((weak)) int plat_led_set(int idx, int on)
     return -1;
 }
 __attribute__((weak)) int plat_led_get(int idx) { (void)idx; return -1; }
+__attribute__((weak)) int plat_led_rgb(int idx, uint32_t rgb)
+{
+    (void)idx; (void)rgb;
+    return -1;
+}
 
 __attribute__((weak)) int plat_key_count(void) { return 0; }
 __attribute__((weak)) int plat_key_read(int idx) { (void)idx; return -1; }
@@ -178,12 +183,53 @@ static int led_dev_read(void *priv, uint32_t off, void *buf, uint32_t len)
     return n;
 }
 
+/* A 6-digit hex colour (0xRRGGBB), optionally surrounded by whitespace.
+ * Checked before parse_bool so "010203" is a colour and not the digit 0
+ * followed by ignored text. */
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return (int)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return (int)(c - 'a') + 10;
+    if (c >= 'A' && c <= 'F')
+        return (int)(c - 'A') + 10;
+    return -1;
+}
+
+static int parse_rgb(const char *s, uint32_t len, uint32_t *out)
+{
+    uint32_t i = 0, v = 0;
+    int d;
+
+    if (!skip_space(s, len, &i))
+        return -1;
+    for (int n = 0; n < 6; n++) {
+        if (i >= len || (d = hex_digit(s[i++])) < 0)
+            return -1;
+        v = (v << 4) | (uint32_t)d;
+    }
+    while (i < len) {
+        char c = s[i++];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+            return -1;
+    }
+    *out = v;
+    return 0;
+}
+
 static int led_dev_write(void *priv, uint32_t off, const void *buf,
                          uint32_t len)
 {
     int on;
+    uint32_t rgb;
 
     (void)off;
+    if (parse_rgb((const char *)buf, len, &rgb) == 0) {
+        if (plat_led_rgb(*(int *)priv, rgb) < 0)
+            return -1;
+        return (int)len;
+    }
     if (parse_bool((const char *)buf, len, &on) < 0)
         return -1;
     if (plat_led_set(*(int *)priv, on) < 0)

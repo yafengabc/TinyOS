@@ -126,6 +126,12 @@ static int led_state;
 /* The 24-bit pixel, GRB order per the WS2812 datasheet. */
 static uint32_t ws_pixel;
 
+static uint32_t ws_grb(uint32_t rgb)
+{
+    return ((rgb & 0x00FF00u) << 8) | ((rgb & 0xFF0000u) >> 8) |
+           (rgb & 0x0000FFu);
+}
+
 /* Timing-critical: keep the frame loop in SRAM (.text.iram in the XIP
  * linker script) so cache misses cannot stretch a pulse. */
 static void __attribute__((section(".text.iram"), noinline)) ws_send(void)
@@ -157,7 +163,7 @@ int plat_led_count(void)
     return 1;
 }
 
-int plat_led_set(int idx, int on)
+int plat_led_rgb(int idx, uint32_t rgb)
 {
     if (idx != 0)
         return -1;
@@ -174,10 +180,15 @@ int plat_led_set(int idx, int on)
             ;
         led_ready = 1;
     }
-    ws_pixel = on ? 0xFFFFFFu : 0u;     /* white / dark, GRB order */
+    ws_pixel = ws_grb(rgb & 0xFFFFFFu);
     ws_send();
-    led_state = on ? 1 : 0;
+    led_state = ws_pixel != 0;
     return 0;
+}
+
+int plat_led_set(int idx, int on)
+{
+    return plat_led_rgb(idx, on ? 0xFFFFFFu : 0u);
 }
 
 int plat_led_get(int idx)

@@ -181,7 +181,7 @@ int plat_led_count(void)
     return 1;
 }
 
-int plat_led_set(int idx, int on)
+int plat_led_rgb(int idx, uint32_t rgb)
 {
     if (idx != 0)
         return -1;
@@ -190,9 +190,17 @@ int plat_led_set(int idx, int on)
             return -1;
         led_ready = 1;
     }
-    ws_send_pin(LED_PIN, on ? 0xFFFFFFu : 0u);   /* white / dark, GRB */
-    led_state = on ? 1 : 0;
+    rgb &= 0xFFFFFFu;
+    ws_send_pin(LED_PIN,
+                ((rgb & 0x00FF00u) << 8) | ((rgb & 0xFF0000u) >> 8) |
+                (rgb & 0x0000FFu));
+    led_state = rgb != 0;
     return 0;
+}
+
+int plat_led_set(int idx, int on)
+{
+    return plat_led_rgb(idx, on ? 0xFFFFFFu : 0u);
 }
 
 int plat_led_get(int idx)

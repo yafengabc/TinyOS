@@ -2,7 +2,7 @@
 
 TinyOS port for the ESP32-C6 (`-target esp32c6-generic`): RV32IMAC single HP
 core, 512 KiB SRAM, 8 MiB SPI flash, UART0 (CH343) console, native
-USB-Serial/JTAG, ADC1, SPI2, I2C and LEDC PWM.
+USB-Serial/JTAG, one WS2812 RGB LED, ADC1, SPI2, I2C and LEDC PWM.
 
 ## Hardware facts used by the port
 
@@ -38,6 +38,13 @@ USB-Serial/JTAG, ADC1, SPI2, I2C and LEDC PWM.
   and the LP super-watchdog auto-feed is enabled at boot.
 - Software reboot: `LP_AON_SYS_CFG` bit 31 (`0x600B1034`), observed as
   `rst:0x3 (LP_SW_HPSYS)`.
+- RGB LED: one WS2812 pixel on GPIO8 (the dual-Type-C CH343P carrier's
+  on-board LED; its resistor strap selects on-board vs external LED).  It is
+  exposed as `rgb0` in `/proc/dev` and `/dev/rgb0`; `rgb red|green|blue|white|
+  RRGGBB|off` sets a colour, and `echo ff8000 > /dev/rgb0` uses the device file
+  directly.  The frame is sent with the C3-calibrated timing loop in
+  `.text.iram` (GPIO8 is held low before the first frame because it is a
+  strapping pin with a pull-up).
 
 ## XIP
 
@@ -165,8 +172,8 @@ file).
 
 ## Not implemented yet
 
-WiFi/BLE (no radio stack on any TinyOS target), and the board carrier
-wiring (LED/button table is deliberately minimal).
+WiFi/BLE (no radio stack on any TinyOS target); the BOOT button is not yet a
+`key0` device in the board table (the RGB LED is wired as above).
 
 ## Not verified on hardware
 

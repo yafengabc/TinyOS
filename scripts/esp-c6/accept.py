@@ -139,8 +139,18 @@ def main():
 
     check(results, "/proc/dev lists the C6 peripherals",
           b.cmd("cat /proc/dev"),
-          want=("adc0", "spi0", "i2c0", "pwm0", "usb0",
+          want=("rgb0", "adc0", "spi0", "i2c0", "pwm0", "usb0",
                 "sck4 mosi5 miso2", "sda6 scl7"))
+
+    check(results, "rgb command lights the RGB LED",
+          b.cmd("rgb red") + b.cmd("cat /dev/rgb0"),
+          want=("rgb red", "1\r\n"))
+    check(results, "echo hex colour writes /dev/rgb0",
+          b.cmd("echo ff8000 > /dev/rgb0") + b.cmd("cat /dev/rgb0"),
+          want=("1\r\n",))
+    check(results, "rgb off clears /dev/rgb0",
+          b.cmd("rgb off") + b.cmd("cat /dev/rgb0"),
+          want=("0\r\n",))
 
     if args.usb_port:
         # The chip reset at start makes the native USB CDC re-enumerate, which
