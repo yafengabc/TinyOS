@@ -4,7 +4,9 @@ A static, client-side demo of TinyOS running on an emulated ESP32-C3
 (RV32IMC).  The emulator core (`RV32EMU-C`) is compiled to WebAssembly and
 runs in a Web Worker; the whole page is an 80x24 terminal (no separate input
 box) with an ANSI CSI parser (cursor positioning, erase, cursor visibility)
-and direct PuTTY-style keyboard capture.  The quick buttons include
+and direct PuTTY-style keyboard capture.  The terminal font scales from 16px to
+20px to fill the available width (the sidebar stacks below the terminal under
+1100px so the 80-column grid stays readable).  The quick buttons include
 full-screen `edit` on `/tests/cover.c` and `/demo.txt` (`Ctrl+S` saves,
 `Ctrl+X` exits; press `Ctrl+X` twice if the buffer is modified).
 

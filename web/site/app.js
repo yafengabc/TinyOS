@@ -276,9 +276,11 @@ function queueRender() {
 }
 
 function fitTerminalFont() {
-  const avail = Math.max(240, rowsHost.clientWidth || screenEl.clientWidth - 24);
-  // A monospace glyph is about 0.60em wide; fit 80 columns, cap at 14px.
-  const px = Math.min(14, Math.max(7, (avail - 8) / (COLS * 0.605)));
+  // A monospace glyph is about 0.605em wide.  Fill the terminal width up to
+  // a comfortable 20px default; never shrink below 16px (scroll horizontally
+  // instead) so the default view is readable without browser zoom.
+  const avail = Math.max(200, screenEl.clientWidth - 28);
+  const px = Math.min(20, Math.max(16, avail / (COLS * 0.605)));
   rowsHost.style.fontSize = px.toFixed(2) + "px";
 }
 
