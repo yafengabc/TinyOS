@@ -62,25 +62,39 @@ func (e *irEmitter) unary(n *frontend.Unary) val {
 		t := e.newTmp()
 		e.line("%s = xor i1 %s, true", t, c)
 		return val{op: t, ty: boolIr()}
-	case "-":
-		v := e.rvalue(n.E)
+	case "-", "~", "+":
+		// C performs the integer promotions on the operand before unary
+		// arithmetic/bitwise operations.  Keeping a signed char or short
+		// operand narrow made -(-128) wrap in i8 (and -(-32768) in i16),
+		// and made unsigned-char bitwise complement zero-extend the wrong
+		// width.
+		ov := e.eval(n.E)
+		ty = promoteInt(ty)
+		if ty == nil {
+			ty = promoteInt(ov.ty)
+		}
+		if ty != nil && ov.ty != nil {
+			ov = e.coerce(ov, ty)
+		}
+		if n.Op == "+" {
+			return val{op: ov.op, ty: ty}
+		}
+		t := e.newTmp()
+		if n.Op == "~" {
+			e.line("%s = xor %s %s, -1", t, e.ty(ty), ov.op)
+			return val{op: t, ty: ty}
+		}
 		// long double: negating the bit pattern would be "sub i128 0, x",
 		// which is a two's-complement negation of the encoding and not of the
 		// number. Flipping the sign bit is the runtime's job.
 		if isLongDouble(ty) {
-			return val{op: e.tfUn(v, "goc_tf_neg"), ty: ty}
+			return val{op: e.tfUn(ov.op, "goc_tf_neg"), ty: ty}
 		}
-		t := e.newTmp()
 		if isFloatTy(ty) {
-			e.line("%s = fneg %s %s", t, e.ty(ty), v)
+			e.line("%s = fneg %s %s", t, e.ty(ty), ov.op)
 		} else {
-			e.line("%s = sub %s 0, %s", t, e.ty(ty), v)
+			e.line("%s = sub %s 0, %s", t, e.ty(ty), ov.op)
 		}
-		return val{op: t, ty: ty}
-	case "~":
-		v := e.rvalue(n.E)
-		t := e.newTmp()
-		e.line("%s = xor %s %s, -1", t, e.ty(ty), v)
 		return val{op: t, ty: ty}
 	}
 	return e.eval(n.E)
@@ -186,22 +200,38 @@ func (e *irEmitter) binary(n *frontend.Binary) val {
 		}
 	}
 
-	// Shifts do not promote their operands the way arithmetic does: each side is
-	// converted independently, and the result has the left operand's type.
+	// C's integer promotions apply to each shift operand independently; the
+	// result has the promoted left operand's type.  Previously a narrow left
+	// operand stayed i8/i16, so "short s = -1; s >> 1" was a narrow logical
+	// shift after the back end zero-extended the load, and "uc << 4" lost the
+	// promoted-width result bits above bit 7.
 	if n.Op == "<<" || n.Op == ">>" {
+		lRaw, rRaw := lty, rty
+		if lRaw == nil {
+			lRaw = l.ty
+		}
+		if rRaw == nil {
+			rRaw = r.ty
+		}
+		opTy := promoteInt(lRaw)
+		rProm := promoteInt(rRaw)
 		li := e.toInt(l, lty)
+		if lRaw != nil && opTy != nil {
+			li = e.convert(li, lRaw, opTy)
+		}
 		ri := e.toInt(r, rty)
-		// The shift's type is the left operand's; fall back to its evaluated
-		// type when the front end left the node's own type nil (integer
-		// constants have no recorded type).
-		opTy := lty
+		if rRaw != nil && rProm != nil {
+			ri = e.convert(ri, rRaw, rProm)
+		}
+		// The shift's type is the promoted left operand's; fall back to the
+		// evaluated type when the front end left the node's own type nil.
 		if opTy == nil {
-			opTy = l.ty
+			opTy = promoteInt(l.ty)
 		}
 		// LLVM requires the shift amount to share the value's width, so a count
 		// of a different integer width is converted to it before the shift.
-		if r.ty != nil && opTy != nil && r.ty.Kind == frontend.KInt && opTy.Kind == frontend.KInt && r.ty.Width != opTy.Width {
-			ri = e.convert(ri, r.ty, opTy)
+		if rProm != nil && opTy != nil && rProm.Kind == frontend.KInt && opTy.Kind == frontend.KInt && rProm.Width != opTy.Width {
+			ri = e.convert(ri, rProm, opTy)
 		}
 		// A count at or beyond the operand's width is undefined in C, and
 		// LLVM's answer is worse than undefined: "shl i32 1, 32" is poison,
@@ -575,7 +605,16 @@ func (e *irEmitter) assignExpr(n *frontend.AssignExpr) val {
 	rt := e.tr.exprType(n.Rhs)
 	shift := n.Op == "<<" || n.Op == ">>"
 	ct := cur.ty
-	if !shift && cur.ty != nil && cur.ty.Kind != frontend.KPtr &&
+	if shift {
+		// C promotes both shift operands independently; the result has the
+		// promoted left type before being converted back to the assignment
+		// destination.  A signed char/short right shift must sign-extend
+		// before the arithmetic shift (sc = -1; sc >>= 1 stays -1).
+		ct = promoteInt(cur.ty)
+		if ct == nil {
+			ct = promoteInt(rt)
+		}
+	} else if cur.ty != nil && cur.ty.Kind != frontend.KPtr &&
 		rt != nil && rt.Kind != frontend.KPtr {
 		ct = arithCommon(cur.ty, rt)
 	}

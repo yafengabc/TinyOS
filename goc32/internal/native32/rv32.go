@@ -1589,6 +1589,12 @@ func (e *rv32) emitPhiCopies(dest, pred string) error {
 	}
 	// Load every incoming value into its temporary first; the sources may
 	// include the phi destinations themselves.
+	wordsOf := func(in *Inst) int {
+		if in.Ty == nil {
+			return 1
+		}
+		return words(in.Ty)
+	}
 	for _, in := range phis {
 		idx := -1
 		for i, l := range in.Labels {
@@ -1600,14 +1606,32 @@ func (e *rv32) emitPhiCopies(dest, pred string) error {
 		if idx < 0 {
 			continue
 		}
-		if err := e.loadVal(in.Ops[idx], "q0"); err != nil {
-			return err
+		nw := wordsOf(in)
+		if nw <= 1 {
+			if err := e.loadVal(in.Ops[idx], "q0"); err != nil {
+				return err
+			}
+			e.storeSlot(e.phiTmp[in.Dst], "q0")
+			continue
 		}
-		e.storeSlot(e.phiTmp[in.Dst], "q0")
+		for w := 0; w < nw; w++ {
+			if err := e.loadAggWord(in.Ops[idx], w, "q0"); err != nil {
+				return err
+			}
+			e.storeSlot(e.phiTmp[in.Dst]+w*4, "q0")
+		}
 	}
 	for _, in := range phis {
-		e.loadSlot(e.phiTmp[in.Dst], "q0")
-		e.storeSlot(e.slots[in.Dst], "q0")
+		nw := wordsOf(in)
+		if nw <= 1 {
+			e.loadSlot(e.phiTmp[in.Dst], "q0")
+			e.storeSlot(e.slots[in.Dst], "q0")
+			continue
+		}
+		for w := 0; w < nw; w++ {
+			e.loadSlot(e.phiTmp[in.Dst]+w*4, "q0")
+			e.storeSlot(e.slots[in.Dst]+w*4, "q0")
+		}
 	}
 	return nil
 }

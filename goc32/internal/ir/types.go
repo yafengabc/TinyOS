@@ -292,11 +292,12 @@ func (tr *typeResolver) exprType(e frontend.Expr) *frontend.Type {
 		}
 		return nil
 	case *frontend.Unary:
-		// frontend.Unary '-' and '~' keep the operand's (promoted) type; this matters
-		// for width-sensitive nesting such as "~x | y" or "z = ~mask", where a
-		// nil here would make an enclosing operator pick the wrong width.
-		if n.Op == "-" || n.Op == "~" {
-			return tr.exprType(n.E)
+		// Unary '+'/'-'/'~' apply the integer promotions to their operand;
+		// keeping a narrow signed char/short here negated or shifted the
+		// operand at its narrow width before extension (for example
+		// -(-128) wrapped to -128 instead of yielding int 128).
+		if n.Op == "-" || n.Op == "~" || n.Op == "+" {
+			return promoteInt(tr.exprType(n.E))
 		}
 		if n.Op == "*" {
 			if t := tr.exprType(n.E); t != nil && t.IsPtr() {
@@ -476,9 +477,10 @@ func (tr *typeResolver) binaryType(n *frontend.Binary) *frontend.Type {
 	case "*", "/", "%", "&", "|", "^":
 		return arithCommon(lt, rt)
 	case "<<", ">>":
-		// A shift keeps the left operand's type; the right operand only sizes it.
+		// A shift keeps the promoted left operand's type; the right operand
+		// only supplies the count (after its own integer promotion).
 		if lt != nil {
-			return lt
+			return promoteInt(lt)
 		}
 		return arithCommon(lt, rt)
 	}
