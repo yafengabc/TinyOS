@@ -87,6 +87,16 @@ func TestRV32RVCEncodings(t *testing.T) {
 		{"add s0, s0, a1", "2e94"},
 		{"sw a3, 0(a0)", "14c1"},
 		{"lw a0, 0(s0)", "0840"},
+		// Nonzero CL-format offsets: the immediate is split across three
+		// fields of the byte offset (uimm[5:3], uimm[2], uimm[6]).
+		{"sw a5, 4(a4)", "5cc3"},
+		{"sw a5, 64(a4)", "3cc3"},
+		{"sw a5, 124(a4)", "7cdf"},
+		{"lw a5, 4(a4)", "5c43"},
+		{"lw a5, 64(a4)", "3c43"},
+		{"lw a5, 124(a4)", "7c5f"},
+		{"sw a0, 252(sp)", "aadf"},
+		{"lw a0, 252(sp)", "7e55"},
 		{"sw ra, 12(sp)", "06c6"},
 		{"lw ra, 12(sp)", "b240"},
 		{"lw ra, 28(sp)", "f240"},

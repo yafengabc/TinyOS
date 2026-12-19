@@ -582,12 +582,28 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 			}
 			if nl, ok := rv32FoldAddrAccess(nb, p, base, cur); ok {
 				folds = append(folds, fold{j, nl})
-				if w := rv32Writes(lines[j]); w == p || w == base {
+				w := rv32Writes(lines[j])
+				if w == p {
+					// The pointer itself is overwritten: its lifetime ends.
+					break
+				}
+				if w == base {
+					// The folded instruction writes the base register (for
+					// example "lw a4, 0(a0)" folded to "lw a4, 4(a4)").
+					// Then the materialised pointer is no longer valid for
+					// later uses, and dropping its addi would leave those
+					// uses reading an unwritten register.  Abandon the whole
+					// run instead of committing a partial fold.
+					abort = true
 					break
 				}
 				continue
 			}
-			if w := rv32Writes(lines[j]); w == p || w == base {
+			if w := rv32Writes(lines[j]); w == p {
+				break
+			}
+			if w := rv32Writes(lines[j]); w == base {
+				abort = true
 				break
 			}
 			if rv32ReadsReg(nb, p) {

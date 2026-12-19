@@ -110,6 +110,7 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 		globalTyp:  map[string]*frontend.Type{},
 		staticVars: map[string]string{},
 		lib:        lib,
+		arch:       arch,
 	}
 
 	// A file-scope static in the user's program can share a spelling with one
@@ -151,6 +152,7 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 	// definitions are still being built: "&g" has to know whether g is an
 	// object (emitted as G_g) or a function (emitted as @g).
 	m.symKind = map[string]string{}
+	m.symType = map[string]*frontend.Type{}
 	for _, f := range prog.Funcs {
 		m.symKind[f.Name] = "func"
 	}
@@ -164,11 +166,17 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 	}
 	for _, gl := range prog.Globals {
 		m.symKind[gl.Name] = "global"
+		if gl.Typ != nil {
+			m.symType[gl.Name] = gl.Typ
+		}
 	}
 	if lib != nil {
 		for _, lg := range lib.Globals {
 			if _, shadowed := m.symKind[lg.Name]; !shadowed {
 				m.symKind[lg.Name] = "global"
+				if lg.Typ != nil {
+					m.symType[lg.Name] = lg.Typ
+				}
 			}
 		}
 	}
@@ -782,19 +790,27 @@ func (m *irMod) constInitAt(e frontend.Expr, t *frontend.Type, top bool) (string
 		}
 		return negateConst(v), true
 	}
-	// The address of an object, optionally behind a cast: "&g" and
-	// "(NimStrPayload*)&g". C writes the address of a global in a static
-	// initialiser constantly, and LLVM can hold it directly as a constant
-	// expression -- so there is no reason to fall back to zeroinitializer,
-	// which is what left Nim's string constants pointing at nothing.
-	if name := constInitAddrName(e); name != "" {
+	// The address of an object, optionally behind a cast: "&g",
+	// "(NimStrPayload*)&g", and with a constant element/member selection such
+	// as "&g_arr[2]" or "&g_entries[1].name". C writes the address of a global
+	// in a static initialiser constantly, and LLVM can hold it directly as a
+	// constant expression -- so there is no reason to leave the global
+	// external (or to fall back to zeroinitializer). A non-zero byte offset is
+	// rendered as an i8 GEP, which the native32 IR reader folds back into
+	// VGlobalOff.
+	if name, off, ok := m.constInitAddrOffset(e); ok {
 		switch m.symKind[name] {
 		case "global":
-			return "@G_" + name, true
+			if off == 0 {
+				return "@G_" + name, true
+			}
+			return fmt.Sprintf("getelementptr inbounds (i8, ptr @G_%s, i64 %d)", name, off), true
 		case "func":
-			// irFuncSym for the same reason a call site uses it: the address
-			// has to name the symbol the function was *defined* under.
-			return "@" + irFuncSym(name), true
+			if off == 0 {
+				// irFuncSym for the same reason a call site uses it: the address
+				// has to name the symbol the function was *defined* under.
+				return "@" + irFuncSym(name), true
+			}
 		}
 	}
 	// An enumeration constant used as an initialiser ("enum Color g = GREEN",
@@ -896,11 +912,11 @@ func constIntValue(e frontend.Expr) (int64, bool) {
 	return 0, false
 }
 
-// constInitAddrName reports the object an "&name" in a static initialiser
-// names, peeling the casts C puts in front of it. It answers "" when the
-// expression is not an address-of; a bare identifier is only an address when it
-// names an array, which the caller checks against the symbol table.
-func constInitAddrName(e frontend.Expr) string {
+// constInitAddrOffset resolves an address-of constant in a static
+// initialiser to the named global/function and a byte offset. It understands
+// "&g" / "&f" plus constant subscript and direct member selections on a global
+// object ("&g_arr[3]", "&g_mat[1][2]", "&g_struct.field").
+func (m *irMod) constInitAddrOffset(e frontend.Expr) (string, int64, bool) {
 	for {
 		c, ok := e.(*frontend.CastExpr)
 		if !ok {
@@ -910,12 +926,69 @@ func constInitAddrName(e frontend.Expr) string {
 	}
 	u, ok := e.(*frontend.Unary)
 	if !ok || u.Op != "&" {
-		return ""
+		return "", 0, false
 	}
-	if id, ok := u.E.(*frontend.Ident); ok {
-		return id.Name
+	name, off, _, ok := m.constLValueAddr(u.E)
+	return name, off, ok
+}
+
+// constLValueAddr walks an lvalue made only of globals, constant subscripts
+// and "." member selections. It returns the base symbol, the byte offset
+// inside that object and the lvalue's type. Anything else (a local, a pointer
+// variable, a non-constant index) reports false and leaves the initialiser to
+// the external declaration path.
+func (m *irMod) constLValueAddr(e frontend.Expr) (string, int64, *frontend.Type, bool) {
+	for {
+		if c, ok := e.(*frontend.CastExpr); ok {
+			e = c.E
+			continue
+		}
+		break
 	}
-	return ""
+	switch x := e.(type) {
+	case *frontend.Ident:
+		kind, ok := m.symKind[x.Name]
+		if !ok || (kind != "global" && kind != "func") {
+			return "", 0, nil, false
+		}
+		return x.Name, 0, m.symType[x.Name], true
+	case *frontend.Index:
+		base, off, bt, ok := m.constLValueAddr(x.Base)
+		if !ok || bt == nil {
+			return "", 0, nil, false
+		}
+		var elem *frontend.Type
+		if bt.IsArray() {
+			elem = bt.Elem
+		}
+		// A pointer variable's value is not an address constant in C, so
+		// "g_ptr[i]" cannot be folded to its own storage plus i*sizeof.
+		if elem == nil {
+			return "", 0, nil, false
+		}
+		idx, ok := constIntValue(x.Idx)
+		if !ok {
+			return "", 0, nil, false
+		}
+		off += idx * int64(frontend.Sizeof(elem))
+		return base, off, elem, true
+	case *frontend.MemberExpr:
+		if x.Arrow {
+			return "", 0, nil, false
+		}
+		base, off, bt, ok := m.constLValueAddr(x.Base)
+		if !ok || bt == nil || (!bt.IsStruct() && !bt.IsUnion()) {
+			return "", 0, nil, false
+		}
+		mi := frontend.MemberIndex(bt, x.Name)
+		if mi < 0 || mi >= len(bt.Members) {
+			return "", 0, nil, false
+		}
+		mem := bt.Members[mi]
+		off += int64(mem.Offset)
+		return base, off, mem.Type, true
+	}
+	return "", 0, nil, false
 }
 func negateConst(v string) string {
 	if strings.HasPrefix(v, "-") {

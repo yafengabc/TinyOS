@@ -829,6 +829,10 @@ func (p *Parser) parseDeclarationSpecifiers() (*Type, error) {
 		case "char":
 			width = 1
 			sawChar = true
+			if !explicitSign {
+				// Plain char is unsigned on the ARM and RISC-V TinyOS ABIs.
+				signed = false
+			}
 		case "short":
 			width = 2
 		case "int":

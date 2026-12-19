@@ -43,6 +43,35 @@ func blockLastUses(blk *Block) map[string]int {
 	return m
 }
 
+// extendGEPOperandLastUses lengthens the live range of a GEP's operands to the
+// last use of the GEP result in the same block.  Thumb-2 fuses a single-use
+// GEP into the indexed load/store that consumes it and reads the base/index
+// operands at that later instruction, so a slot or scratch register cannot be
+// reused between the GEP and its user.
+func extendGEPOperandLastUses(blk *Block, last map[string]int) {
+	for i, in := range blk.Insts {
+		if in.Op != "getelementptr" || in.Dst == "" || len(in.Ops) == 0 {
+			continue
+		}
+		end, ok := last[in.Dst]
+		if !ok || end <= i {
+			continue
+		}
+		for _, op := range in.Ops {
+			if op.Kind == VLocal && last[op.Name] < end {
+				last[op.Name] = end
+			}
+		}
+	}
+}
+
+// blockLastUsesGEP is blockLastUses with fused-GEP operand lifetimes extended.
+func blockLastUsesGEP(blk *Block) map[string]int {
+	m := blockLastUses(blk)
+	extendGEPOperandLastUses(blk, m)
+	return m
+}
+
 type slotLayout struct {
 	slots   map[string]int
 	allocas map[string]int
@@ -221,6 +250,9 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	if !uniqueMode {
 		for _, blk := range f.Blocks {
 			lastUse := blockLastUses(blk)
+			if thumb {
+				extendGEPOperandLastUses(blk, lastUse)
+			}
 			free := []int{}
 			next := 0
 			pool := map[string]int{}

@@ -36,6 +36,7 @@ type rv32 struct {
 	phiTmp   map[string]int
 	saveOff  int
 	raOff    int
+	sretOff  int
 	leaf     bool
 	epilogue string
 	nFixed   int
@@ -192,11 +193,12 @@ func (e *rv32) emitInit(t *Type, v Value) {
 		case 1:
 			e.b.WriteString(fmt.Sprintf("\t.byte %d\n", byte(v.U)))
 		case 2:
-			e.b.WriteString(fmt.Sprintf("\t.half %d\n", uint16(v.U)))
+			e.b.WriteString(fmt.Sprintf("\t.hword %d\n", uint16(v.U)))
 		case 4:
 			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U)))
 		case 8:
-			e.b.WriteString(fmt.Sprintf("\t.dword %d\n", v.U))
+			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U)))
+			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U>>32)))
 		default:
 			e.b.WriteString(fmt.Sprintf("\t.zero %d\n", t.Size()))
 		}
@@ -261,6 +263,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	e.inLoop = rv32LoopLabels(f)
 	e.outBytes = 0
 	e.frame = 0
+	e.sretOff = -1
 
 	// Pass 1: collect outgoing stack-argument bytes.
 	maxStack := 0
@@ -338,6 +341,15 @@ func (e *rv32) emitFunc(f *Func) error {
 		e.sRegOff[r] = cur
 		cur += 4
 	}
+	// A hidden return pointer for aggregates wider than two words occupies
+	// one callee-saved frame slot.  The pointer arrives in a0 and all normal
+	// parameters shift one word; the caller's placement and callStackWords
+	// mirror that shift.
+	if sretType(f.Ret) {
+		cur = align(cur, 4)
+		e.sretOff = cur
+		cur += 4
+	}
 	// ra save slot, below the vararg save area.  A leaf function never
 	// clobbers ra, so it skips the slot and the save/restore pair.
 	cur = align(cur, 4)
@@ -381,48 +393,92 @@ func (e *rv32) emitFunc(f *Func) error {
 	}
 	// Spill parameters.  A hot word parameter goes straight into its
 	// callee-saved register instead of a memory slot.
-	ri := 0
+	type paramPlace struct {
+		p        Param
+		w        int
+		off      int
+		reg      int
+		sw       int
+		target   string
+		regParam string
+	}
+	places := make([]paramPlace, 0, len(f.Params))
+	ri, sw := 0, 0
+	if e.sretOff >= 0 {
+		e.storeSlot(e.sretOff, "a0")
+		ri = 1
+	}
+	// Place parameters first. Stack parameters must be copied after every
+	// register parameter has been saved: q0 aliases a4/a5, which may hold an
+	// argument for a later parameter.
 	for _, p := range f.Params {
 		sz := p.Ty.Size()
 		words := (sz + 3) / 4
 		if words < 1 {
 			words = 1
 		}
-		off := e.slots[p.Name]
-		for w := 0; w < words; w++ {
-			if target := e.paramTgt[p.Name]; target != "" && words == 1 {
-				src := ""
-				if ri < 8 {
-					src = fmt.Sprintf("a%d", ri)
-				} else {
-					e.loadSlot(e.frame+(ri-8)*4, "q0")
-					src = "q0"
-				}
-				if reg := e.regVar[target]; reg != "" {
-					e.line("mv %s, %s", reg, src)
-				} else {
-					e.storeSlot(e.allocas[target], src)
-				}
-				ri++
-				continue
-			}
-			if reg := e.paramReg[p.Name]; reg != "" && words == 1 {
-				if ri < 8 {
-					e.line("mv %s, a%d", reg, ri)
-				} else {
-					e.loadSlot(e.frame+(ri-8)*4, "q0")
-					e.line("mv %s, q0", reg)
-				}
-				ri++
-				continue
-			}
-			if ri < 8 {
-				e.storeSlot(off+w*4, fmt.Sprintf("a%d", ri))
+		pl := paramPlace{p: p, w: words, off: e.slots[p.Name], reg: -1, sw: -1}
+		if words == 1 {
+			if t := e.paramTgt[p.Name]; t != "" {
+				pl.target = t
 			} else {
-				e.loadSlot(e.frame+(ri-8)*4, "q0")
-				e.storeSlot(off+w*4, "q0")
+				pl.regParam = e.paramReg[p.Name]
 			}
-			ri++
+		}
+		if ri+words <= 8 {
+			pl.reg = ri
+			ri += words
+		} else {
+			if ri&1 == 1 && words == 2 {
+				ri++
+			}
+			pl.sw = sw
+			sw += words
+		}
+		places = append(places, pl)
+	}
+	for _, pl := range places {
+		if pl.reg < 0 {
+			continue
+		}
+		if pl.w == 1 && pl.target != "" {
+			src := fmt.Sprintf("a%d", pl.reg)
+			if reg := e.regVar[pl.target]; reg != "" {
+				e.line("mv %s, %s", reg, src)
+			} else {
+				e.storeSlot(e.allocas[pl.target], src)
+			}
+			continue
+		}
+		if pl.w == 1 && pl.regParam != "" {
+			e.line("mv %s, a%d", pl.regParam, pl.reg)
+			continue
+		}
+		for k := 0; k < pl.w; k++ {
+			e.storeSlot(pl.off+k*4, fmt.Sprintf("a%d", pl.reg+k))
+		}
+	}
+	for _, pl := range places {
+		if pl.sw < 0 {
+			continue
+		}
+		if pl.w == 1 && pl.target != "" {
+			e.loadSlot(e.frame+pl.sw*4, "q0")
+			if reg := e.regVar[pl.target]; reg != "" {
+				e.line("mv %s, q0", reg)
+			} else {
+				e.storeSlot(e.allocas[pl.target], "q0")
+			}
+			continue
+		}
+		if pl.w == 1 && pl.regParam != "" {
+			e.loadSlot(e.frame+pl.sw*4, "q0")
+			e.line("mv %s, q0", pl.regParam)
+			continue
+		}
+		for k := 0; k < pl.w; k++ {
+			e.loadSlot(e.frame+(pl.sw+k)*4, "q0")
+			e.storeSlot(pl.off+k*4, "q0")
 		}
 	}
 	e.epilogue = fmt.Sprintf(".Lret_%s", sanitize(f.Name))
@@ -959,7 +1015,26 @@ func (e *rv32) emitInst(in *Inst) error {
 		return e.emitSwitch(in)
 	case "ret":
 		if in.Ty != nil && in.Ty.Kind != KVoid && len(in.Ops) > 0 {
-			if in.Ty.Size() > 4 {
+			if sretType(in.Ty) {
+				// The caller passed a destination pointer in a0; copy the whole
+				// aggregate there and return the pointer (the target ABI shape).
+				if e.sretOff < 0 {
+					return fmt.Errorf("ret aggregate without sret slot in %s", e.fn.Name)
+				}
+				e.loadSlot(e.sretOff, "q0")
+				e.line("mv q1, q0")
+				n := words(in.Ty)
+				for w := 0; w < n; w++ {
+					if err := e.loadAggWord(in.Ops[0], w, "t2"); err != nil {
+						return err
+					}
+					e.line("sw t2, 0(q0)")
+					if w+1 < n {
+						e.line("addi q0, q0, 4")
+					}
+				}
+				e.line("mv a0, q1")
+			} else if in.Ty.Size() > 4 {
 				if err := e.loadPair(in.Ops[0], "a0", "a1"); err != nil {
 					return err
 				}
@@ -1123,6 +1198,9 @@ func (e *rv32) emitBin64(in *Inst) error {
 		case "add":
 			e.line("add q0, q0, q1")
 			e.storeSlot(offd, "q0")
+		case "sub":
+			e.line("sub q0, q0, q1")
+			e.storeSlot(offd, "q0")
 		case "mul":
 			e.line("mul q0, q0, q1")
 			e.storeSlot(offd, "q0")
@@ -1148,6 +1226,8 @@ func (e *rv32) emitBin64(in *Inst) error {
 				e.line("sra q0, q0, q1")
 			}
 			e.storeSlot(offd, "q0")
+		default:
+			return fmt.Errorf("unsupported 64-bit op %s", in.Op)
 		}
 		return nil
 	}
@@ -1326,14 +1406,15 @@ func (e *rv32) emitCast(in *Inst) error {
 	if err := e.loadVal(src, out); err != nil {
 		return err
 	}
+	if in.Op == "sext" && srcSz < 4 {
+		sh := uint(32 - srcSz*8)
+		e.line("slli %s, %s, %d", out, out, sh)
+		e.line("srai %s, %s, %d", out, out, sh)
+	}
 	if dstSz > 4 {
 		off := e.slots[in.Dst]
 		e.storeSlot(off, out)
-		if in.Op == "sext" && srcSz < 4 {
-			sh := uint(32 - srcSz*8)
-			e.line("slli %s, %s, %d", out, out, sh)
-			e.line("srai %s, %s, %d", out, out, sh)
-			e.storeSlot(off, out)
+		if in.Op == "sext" {
 			e.line("srai q1, %s, 31", out)
 			e.storeSlot(off+4, "q1")
 		} else {
@@ -1483,7 +1564,11 @@ func (e *rv32) emitCall(in *Inst) error {
 		word int
 	}
 	places := make([]place, len(in.Ops))
+	sret := sretType(in.Ty)
 	ri := 0
+	if sret {
+		ri = 1
+	}
 	sw := 0
 	for i, ty := range in.OpTys {
 		w := words(ty)
@@ -1506,11 +1591,12 @@ func (e *rv32) emitCall(in *Inst) error {
 		}
 		ty := in.OpTys[i]
 		if ty.Size() > 4 {
-			if err := e.loadPair(v, "q0", "q1"); err != nil {
-				return err
+			for w := 0; w < words(ty); w++ {
+				if err := e.loadAggWord(v, w, "q0"); err != nil {
+					return err
+				}
+				e.storeSlotKeep(p.word*4+w*4, "q0")
 			}
-			e.storeSlotKeep(p.word*4, "q0")
-			e.storeSlotKeep(p.word*4+4, "q1")
 		} else {
 			if err := e.loadVal(v, "q0"); err != nil {
 				return err
@@ -1526,14 +1612,22 @@ func (e *rv32) emitCall(in *Inst) error {
 		}
 		ty := in.OpTys[i]
 		if ty.Size() > 4 {
-			if err := e.loadPair(v, fmt.Sprintf("a%d", p.reg), fmt.Sprintf("a%d", p.reg+1)); err != nil {
-				return err
+			for w := 0; w < words(ty); w++ {
+				if err := e.loadAggWord(v, w, fmt.Sprintf("a%d", p.reg+w)); err != nil {
+					return err
+				}
 			}
 		} else if err := e.loadVal(v, fmt.Sprintf("a%d", p.reg)); err != nil {
 			return err
 		}
 	}
-	if in.Tail && !in.Indirect && sw == 0 {
+	if sret {
+		if in.Dst == "" {
+			return fmt.Errorf("sret call %s without destination", name)
+		}
+		e.addrSp(e.slots[in.Dst], "a0")
+	}
+	if in.Tail && !in.Indirect && sw == 0 && !sret {
 		// Restore the current frame and jump: the callee returns directly to
 		// our caller.  Arguments are in a0-a7, which the restore does not
 		// touch; the callee's result is already in a0 (or a0/a1).
@@ -1552,15 +1646,20 @@ func (e *rv32) emitCall(in *Inst) error {
 		e.line("call %s", name)
 	}
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
-		// A result consumed later in the same block can stay in a0 instead of
-		// taking the store+load round trip, as long as no intervening call
-		// clobbers a0.  (Blocks containing calls are not block-allocated, so
-		// no non-call instruction writes a0.)
-		if in.Ty.Size() <= 4 && !e.cross[in.Dst] && e.lastUse[in.Dst] > e.instIdx {
+		if sret {
+			// The callee wrote the aggregate straight into this slot.
+		} else if in.Ty.Size() <= 4 && !e.cross[in.Dst] && e.lastUse[in.Dst] > e.instIdx {
+			// A result consumed later in the same block can stay in a0 instead of
+			// taking the store+load round trip, as long as no intervening call
+			// clobbers a0.  (Blocks containing calls are not block-allocated, so
+			// no non-call instruction writes a0.)
 			if e.a0PreservedUntil(e.lastUse[in.Dst]) {
 				e.regAlias[in.Dst] = "a0"
 				return nil
 			}
+		}
+		if sret {
+			return nil
 		}
 		if in.Ty.Size() > 4 {
 			off := e.slots[in.Dst]
@@ -1601,8 +1700,30 @@ func words(t *Type) int {
 	return w
 }
 
+// sretType reports a return type that is passed back through a hidden
+// destination pointer: an aggregate wider than two words (RV32: >8 bytes).
+func sretType(t *Type) bool {
+	return t != nil && t.Kind != KVoid && t.Size() > 8
+}
+
+// loadAggWord loads word w of an aggregate SSA value into reg.
+func (e *rv32) loadAggWord(v Value, w int, reg string) error {
+	if v.Kind != VLocal {
+		return fmt.Errorf("aggregate word from non-local %s", v.String())
+	}
+	off, ok := e.slots[v.Name]
+	if !ok {
+		return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
+	}
+	e.loadSlot(off+w*4, reg)
+	return nil
+}
+
 func callStackWords(in *Inst) int {
 	ri := 0
+	if sretType(in.Ty) {
+		ri = 1
+	}
 	sw := 0
 	for _, ty := range in.OpTys {
 		w := words(ty)

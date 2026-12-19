@@ -41,6 +41,7 @@ type typeResolver struct {
 	globalTyp  map[string]*frontend.Type
 	staticVars map[string]string
 	lib        *common.Program
+	arch       string
 
 	// userDefs holds only the functions the *program* defines, keeping them
 	// apart from funcDefs, which also holds the C runtime's. The two have to be
@@ -449,9 +450,9 @@ func (tr *typeResolver) binaryType(n *frontend.Binary) *frontend.Type {
 	case "+", "-":
 		if lt != nil && lt.IsPtr() && rt != nil && rt.IsPtr() {
 			if n.Op == "-" {
-				// ptrdiff_t: 64 bits on this target, like the value the
-				// emitter produces for the difference.
-				return &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}
+				// ptrdiff_t is one machine word, matching the emitter's
+				// ptrtoint/sub/sdiv width.
+				return &frontend.Type{Kind: frontend.KInt, Width: ptrWidth(tr.arch), Signed: true}
 			}
 			return nil
 		}

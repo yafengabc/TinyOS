@@ -37,6 +37,14 @@ func (e *irEmitter) unary(n *frontend.Unary) val {
 			return val{op: e.rvalue(n.E), ty: e.tr.exprType(n.E)}
 		}
 		p := e.rvalue(n.E)
+		// Dereferencing a pointer to an array yields an array lvalue, which
+		// decays to a pointer to its first element in value context. Loading
+		// the whole array here made "*(rowp + 3)" an array value that a
+		// following subscript treated as an address ("*(*(rowp + 3) + 2)"
+		// loaded from address 0x...26 instead of the row).
+		if ty != nil && ty.Kind == frontend.KArr {
+			return val{op: p, ty: frontend.PtrType(ty.Elem)}
+		}
 		return e.load(p, ty)
 	case "!":
 		if isFloatTy(ty) {
@@ -99,6 +107,16 @@ func (e *irEmitter) funcDesignator(x frontend.Expr) (val, bool) {
 	return val{op: "@" + irFuncSym(id.Name), ty: e.fnPtrTy(id.Name)}, true
 }
 
+// ptrWidth is the pointer / ptrdiff_t width of the IR target: 32 bits for
+// the MCU targets goc32 lowers, 64 only for a 64-bit host target.
+func ptrWidth(arch string) int {
+	switch arch {
+	case "riscv32", "arm", "armel":
+		return 4
+	}
+	return 8
+}
+
 // isFuncPtrTy reports whether t is a pointer to a function, the case where
 // unary "*" must not load.
 func isFuncPtrTy(t *frontend.Type) bool {
@@ -145,22 +163,25 @@ func (e *irEmitter) binary(n *frontend.Binary) val {
 			if esz == 0 {
 				esz = 1
 			}
+			pw := ptrWidth(e.c.arch)
+			irTy := "i32"
+			if pw == 8 {
+				irTy = "i64"
+			}
 			lp := e.newTmp()
 			rp := e.newTmp()
-			e.line("%s = ptrtoint ptr %s to i64", lp, l.op)
-			e.line("%s = ptrtoint ptr %s to i64", rp, r.op)
+			e.line("%s = ptrtoint ptr %s to %s", lp, l.op, irTy)
+			e.line("%s = ptrtoint ptr %s to %s", rp, r.op, irTy)
 			d := e.newTmp()
-			e.line("%s = sub i64 %s, %s", d, lp, rp)
-			// The difference of two pointers is a ptrdiff_t, which is 64 bits on
-			// this target. Tagging the result as int (i32) while the value is i64
-			// made a later widening pass emit "sext i32 %v to i64" against an
-			// already-64-bit operand.
-			ptrdiff := &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}
+			e.line("%s = sub %s %s, %s", d, irTy, lp, rp)
+			// The difference of two pointers is a ptrdiff_t, which is one
+			// machine word: 32 bits on RV32/ARM, 64 only on a 64-bit host.
+			ptrdiff := &frontend.Type{Kind: frontend.KInt, Width: pw, Signed: true}
 			if esz == 1 {
 				return val{op: d, ty: ptrdiff}
 			}
 			t := e.newTmp()
-			e.line("%s = sdiv i64 %s, %d", t, d, esz)
+			e.line("%s = sdiv %s %s, %d", t, irTy, d, esz)
 			return val{op: t, ty: ptrdiff}
 		}
 	}

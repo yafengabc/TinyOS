@@ -97,6 +97,39 @@ func TestArmPoolDSECrossBlockConservative(t *testing.T) {
 	}
 }
 
+func TestArmPoolDSEKeepsStoreReadAfterSyntheticLabel(t *testing.T) {
+	// An inline icmp materialises a branch and labels inside one IR block.
+	// A result stored before the labels can be read after them, so it must not
+	// be treated as dead at the straight-line run boundary.
+	src := strings.Join([]string{
+		"f:",
+		".Lcmp:",
+		"\tcmp r5, r6",
+		"\tbge .Lset1",
+		"\tmovs r0, #0",
+		"\tb .Ldone",
+		".Lset1:",
+		"\tmovs r0, #1",
+		".Ldone:",
+		"\tstr r0, [sp, #64]",
+		"\tcmp r5, r6",
+		"\tbge .Lset2",
+		"\tmovs r2, #0",
+		"\tb .Ldone2",
+		".Lset2:",
+		"\tmovs r2, #1",
+		".Ldone2:",
+		"\tlsls r0, r2, #1",
+		"\tldr r1, [sp, #64]",
+		"\tadds r0, r0, r1",
+		"\tbx lr",
+	}, "\n")
+	got := armPoolDSE(src, 64, 68)
+	if !strings.Contains(got, "\tstr r0, [sp, #64]") {
+		t.Fatalf("store read after synthetic labels was dropped:\n%s", got)
+	}
+}
+
 func TestArmPoolDSEKeepsCrossCallSpills(t *testing.T) {
 	// fib(n-1)'s result is spilled across the second recursive call and loaded
 	// after it. A call returns and the stack survives it, so a run containing

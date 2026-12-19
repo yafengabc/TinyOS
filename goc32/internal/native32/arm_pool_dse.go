@@ -31,6 +31,27 @@ func armPoolDSE(src string, lo, hi int) string {
 	lines := strings.Split(src, "\n")
 	drop := map[int]bool{}
 
+	// A pool value can be loaded after a synthetic label emitted inside one IR
+	// block (for example an icmp materialised as a branch to set 0/1), so a
+	// straight-line run does not prove that a store is dead at its end.  Treat
+	// any offset read anywhere in the function as live out of every run; a
+	// later store to the same offset in the same run still kills it.
+	liveOut := map[int]bool{}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "\t") {
+			continue
+		}
+		body := armStripComment(strings.TrimSpace(line))
+		m := armWordSp.FindStringSubmatch(body)
+		if m == nil || m[1] != "ldr" {
+			continue
+		}
+		off := armPoolOffset(m[3])
+		if off >= lo && off < hi {
+			liveOut[off] = true
+		}
+	}
+
 	// analyzeBlock marks dead pool stores in one run of straight-line
 	// instructions. Labels, directives and control transfers end a run because
 	// pool values do not survive them.
@@ -98,8 +119,12 @@ func armPoolDSE(src string, lo, hi int) string {
 
 		// Backward liveness over pool offsets. A load keeps the nearest earlier
 		// store; a store clears the demand because it overwrites the cell; a
-		// store with no pending load is dead.
+		// store with no pending load is dead. Slots read in another run start
+		// live, because the store may be consumed after a branch or label.
 		live := map[int]bool{}
+		for off := range liveOut {
+			live[off] = true
+		}
 		for i := len(accesses) - 1; i >= 0; i-- {
 			a := accesses[i]
 			if a.load {

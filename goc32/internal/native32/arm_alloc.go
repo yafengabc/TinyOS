@@ -56,6 +56,7 @@ func planARMBlockAlloc(f *Func, cross map[string]bool, regVar map[string]string)
 				def[in.Dst] = in
 			}
 		}
+		extendGEPOperandLastUses(blk, last)
 		type iv struct {
 			name       string
 			start, end int

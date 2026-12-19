@@ -59,6 +59,10 @@ type irMod struct {
 	// initialiser is lowered before the definitions exist, and a name that is
 	// not in here is not something whose address can be taken.
 	symKind map[string]string
+	// symType remembers the declared type of each named global, so an
+	// address constant like "&arr[3]" or "&s.field" can be scaled to the
+	// byte offset of the selected element or member.
+	symType map[string]*frontend.Type
 	// optSize asks the optimiser for a size-oriented result. LLVM 21 removed
 	// the `Os` pipeline and replaced it with the optsize attribute on the
 	// functions to shrink, run under O2 -- so this is what -Os now means, and

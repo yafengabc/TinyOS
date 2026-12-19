@@ -661,7 +661,7 @@ func (c *checker) checkLValueAddr(e Expr, fn *FuncDecl, addrOf bool) (*Type, boo
 			c.errf(0, "expression is not an lvalue")
 			return IntType(), false
 		}
-		t := c.checkExpr(n.E, fn)
+		t := decayType(c.checkExpr(n.E, fn))
 		if !t.IsPtr() {
 			c.errf(0, "cannot dereference non-pointer type %s", t)
 			return IntType(), false
@@ -943,7 +943,7 @@ func (c *checker) checkExpr(e Expr, fn *FuncDecl) *Type {
 			}
 			return PtrType(lt)
 		case "*":
-			t := c.checkExpr(n.E, fn)
+			t := decayType(c.checkExpr(n.E, fn))
 			if !t.IsPtr() {
 				c.errf(0, "cannot dereference non-pointer type %s", t)
 				return IntType()
@@ -1086,9 +1086,29 @@ func (c *checker) checkExpr(e Expr, fn *FuncDecl) *Type {
 	return IntType()
 }
 func (c *checker) checkBinary(n *Binary, fn *FuncDecl) *Type {
-	lt := c.checkExpr(n.L, fn)
-	rt := c.checkExpr(n.R, fn)
+	lt := decayType(c.checkExpr(n.L, fn))
+	rt := decayType(c.checkExpr(n.R, fn))
 	return c.binaryResultType(n.Op, lt, rt)
+}
+
+// decayType applies the array-to-pointer and function-to-pointer conversions
+// that C requires for an operand used as a value (C11 6.3.2.1p3-p4).  Most
+// checkExpr cases already return a decayed type; the exception is an array
+// reached through a dereference or subscript expression such as
+// "*(rowp + 1)" or "m[i]", whose value is still the array itself until it is
+// consumed by an operator that needs a pointer (for example the '+' in
+// "*(*(rowp + 3) + 2)" or the outer '*' in "**rowp").
+func decayType(t *Type) *Type {
+	if t == nil {
+		return nil
+	}
+	if t.IsArray() && t.Elem != nil {
+		return PtrType(t.Elem)
+	}
+	if t.IsFunc() {
+		return PtrType(t)
+	}
+	return t
 }
 
 // binaryResultType computes the result type of "lt op rt" (C11 6.5.5-6.5.12)

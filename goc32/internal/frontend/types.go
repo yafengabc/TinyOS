@@ -95,8 +95,11 @@ type Type struct {
 
 // --- constructors -----------------------------------------------------------
 
-func IntType() *Type                  { return &Type{Kind: KInt, Width: 4, Signed: true} }
-func CharType() *Type                 { return &Type{Kind: KInt, Width: 1, Signed: true, PlainChar: true} }
+func IntType() *Type { return &Type{Kind: KInt, Width: 4, Signed: true} }
+
+// Plain char is unsigned on the ARM and RISC-V TinyOS ABIs; signed char is
+// still its own explicit type (see PlainChar and genericTypeMatch).
+func CharType() *Type                 { return &Type{Kind: KInt, Width: 1, Signed: false, PlainChar: true} }
 func UnsignedType() *Type             { return &Type{Kind: KInt, Width: 4, Signed: false} }
 func UnsignedCharType() *Type         { return &Type{Kind: KInt, Width: 1, Signed: false} }
 func DoubleType() *Type               { return &Type{Kind: KDouble} }

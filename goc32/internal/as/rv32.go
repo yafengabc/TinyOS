@@ -445,7 +445,7 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 			return out16(0x4002 | uint16(rd)<<7 | uint16((moff>>5)&1)<<12 | uint16((moff>>2)&7)<<4 | uint16((moff>>6)&3)<<2) // c.lwsp
 		}
 		if a.rvc && mn == "lw" && lowReg(rd) && lowReg(base) && moff >= 0 && moff <= 124 && moff%4 == 0 {
-			u := uint16(moff >> 2)
+			u := uint16(moff)
 			return out16(0x4000 | (u>>3&7)<<10 | uint16(base-8)<<7 | (u>>2&1)<<6 | (u>>6&1)<<5 | uint16(rd-8)<<2) // c.lw
 		}
 		return out(encI(moff, base, f3, rd, 0x03))
@@ -463,7 +463,7 @@ func (a *asm) rv32Insn(text string, off int, sizeOnly bool) ([]byte, bool, error
 			return out16(0xC002 | uint16(rs2)<<2 | uint16((moff>>2)&0xf)<<9 | uint16((moff>>6)&3)<<7) // c.swsp
 		}
 		if a.rvc && mn == "sw" && lowReg(rs2) && lowReg(base) && moff >= 0 && moff <= 124 && moff%4 == 0 {
-			u := uint16(moff >> 2)
+			u := uint16(moff)
 			return out16(0xC000 | (u>>3&7)<<10 | uint16(base-8)<<7 | (u>>2&1)<<6 | (u>>6&1)<<5 | uint16(rs2-8)<<2) // c.sw
 		}
 		return out(encS(moff, rs2, base, f3))

@@ -46,6 +46,7 @@ type arm struct {
 	modSkip  map[*Inst]bool
 	phiTmp   map[string]int
 	saveOff  int
+	sretOff  int
 	epilogue string
 	nFixed   int
 	cur      string
@@ -283,6 +284,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.phiTmp = map[string]int{}
 	e.nFixed = len(f.Params)
 	e.saveOff = 0
+	e.sretOff = -1
 	e.outBytes = 0
 	e.frame = 0
 	e.body = 0
@@ -404,7 +406,8 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// for the whole prologue/epilogue instead of eight.
 	var pushList []string
 	lrOff := 0
-	pushOK := e.wide && !f.Variadic && L.end <= 4096
+	hasSret := sretType(f.Ret)
+	pushOK := e.wide && !f.Variadic && L.end <= 4096 && !hasSret
 	if pushOK {
 		seen := map[string]bool{}
 		for _, r := range e.sRegs {
@@ -457,6 +460,13 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			}
 			cur = align(cur, 4)
 			e.sRegOff[h.reg] = cur
+			cur += 4
+		}
+		// The hidden aggregate-return pointer lives in a callee-saved slot
+		// just below the lr save slot; the function returns it in r0.
+		if hasSret {
+			cur = align(cur, 4)
+			e.sretOff = cur
 			cur += 4
 		}
 		// lr save slot below the vararg area; the area must end at sp+frame so
@@ -519,38 +529,76 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			e.storeSlotRegKeep(e.saveOff+i*4, fmt.Sprintf("r%d", i))
 		}
 	}
-	ri := 0
+	type paramPlace struct {
+		p        Param
+		w        int
+		off      int
+		reg      int
+		sw       int
+		target   string
+		regParam string
+	}
+	places := make([]paramPlace, 0, len(f.Params))
+	ri, sw := 0, 0
+	if e.sretOff >= 0 {
+		e.storeSlotReg(e.sretOff, "r0")
+		ri = 1
+	}
+	// Place parameters first. Stack parameters must be copied after every
+	// register parameter has been saved: the load scratch r0 may itself hold
+	// an argument for a later parameter.
 	for _, p := range f.Params {
 		sz := p.Ty.Size()
 		w := (sz + 3) / 4
 		if w < 1 {
 			w = 1
 		}
-		off := e.slots[p.Name]
-		for k := 0; k < w; k++ {
-			if target := e.paramTgt[p.Name]; target != "" && w == 1 {
-				src := ""
-				if ri < 4 {
-					src = fmt.Sprintf("r%d", ri)
-				} else {
-					e.loadSlot(e.frame+(ri-4)*4, "r0")
-					src = "r0"
-				}
-				if reg := e.regVar[target]; reg != "" {
-					e.line("mov %s, %s", reg, src)
-				} else {
-					e.storeSlotReg(e.allocas[target], src)
-				}
-				ri++
-				continue
-			}
-			if ri < 4 {
-				e.storeSlotReg(off+k*4, fmt.Sprintf("r%d", ri))
+		pl := paramPlace{p: p, w: w, off: e.slots[p.Name], reg: -1, sw: -1}
+		if w == 1 {
+			pl.target = e.paramTgt[p.Name]
+		}
+		if ri+w <= 4 {
+			pl.reg = ri
+			ri += w
+		} else {
+			pl.sw = sw
+			sw += w
+		}
+		places = append(places, pl)
+	}
+	for _, pl := range places {
+		if pl.reg < 0 {
+			continue
+		}
+		if pl.w == 1 && pl.target != "" {
+			src := fmt.Sprintf("r%d", pl.reg)
+			if reg := e.regVar[pl.target]; reg != "" {
+				e.line("mov %s, %s", reg, src)
 			} else {
-				e.loadSlot(e.frame+(ri-4)*4, "r0")
-				e.storeSlotReg(off+k*4, "r0")
+				e.storeSlotReg(e.allocas[pl.target], src)
 			}
-			ri++
+			continue
+		}
+		for k := 0; k < pl.w; k++ {
+			e.storeSlotReg(pl.off+k*4, fmt.Sprintf("r%d", pl.reg+k))
+		}
+	}
+	for _, pl := range places {
+		if pl.sw < 0 {
+			continue
+		}
+		if pl.w == 1 && pl.target != "" {
+			e.loadSlot(e.frame+pl.sw*4, "r0")
+			if reg := e.regVar[pl.target]; reg != "" {
+				e.line("mov %s, r0", reg)
+			} else {
+				e.storeSlotReg(e.allocas[pl.target], "r0")
+			}
+			continue
+		}
+		for k := 0; k < pl.w; k++ {
+			e.loadSlot(e.frame+(pl.sw+k)*4, "r0")
+			e.storeSlotReg(pl.off+k*4, "r0")
 		}
 	}
 	// Save lr only after the argument registers have been spilled: r3 is the
@@ -581,7 +629,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		e.regAlias = map[string]string{}
 		e.aliasVar = map[string]string{}
 		e.gepAddr = map[string]armGEPAddr{}
-		e.lastUse = blockLastUses(blk)
+		e.lastUse = blockLastUsesGEP(blk)
 		for i, in := range blk.Insts {
 			e.instIdx = i
 			if err := e.emitInst(in); err != nil {
@@ -1281,7 +1329,23 @@ func (e *arm) emitInst(in *Inst) error {
 		return e.emitSwitch(in)
 	case "ret":
 		if in.Ty != nil && in.Ty.Kind != KVoid && len(in.Ops) > 0 {
-			if in.Ty.Size() > 4 {
+			if sretType(in.Ty) {
+				if e.sretOff < 0 {
+					return fmt.Errorf("ret aggregate without sret slot in %s", e.fn.Name)
+				}
+				e.loadSlot(e.sretOff, "r0")
+				e.line("mov r1, r0")
+				n := words(in.Ty)
+				for w := 0; w < n; w++ {
+					if err := e.loadAggWord(in.Ops[0], w, "r2"); err != nil {
+						return err
+					}
+					e.line("str r2, [r1, #0]")
+					if w+1 < n {
+						e.line("adds r1, #4")
+					}
+				}
+			} else if in.Ty.Size() > 4 {
 				if err := e.loadPair(in.Ops[0], "r0", "r1"); err != nil {
 					return err
 				}
@@ -2194,7 +2258,11 @@ func (e *arm) emitCall(in *Inst) error {
 		word int
 	}
 	places := make([]place, len(in.Ops))
+	sret := sretType(in.Ty)
 	ri, sw := 0, 0
+	if sret {
+		ri = 1
+	}
 	for i, ty := range in.OpTys {
 		w := words(ty)
 		if ri+w <= 4 && ri < 4 {
@@ -2212,11 +2280,12 @@ func (e *arm) emitCall(in *Inst) error {
 		}
 		ty := in.OpTys[i]
 		if ty.Size() > 4 {
-			if err := e.loadPair(v, "r0", "r1"); err != nil {
-				return err
+			for w := 0; w < words(ty); w++ {
+				if err := e.loadAggWord(v, w, "r0"); err != nil {
+					return err
+				}
+				e.storeSlotRegKeep(p.word*4+w*4, "r0")
 			}
-			e.storeSlotRegKeep(p.word*4, "r0")
-			e.storeSlotRegKeep(p.word*4+4, "r1")
 		} else {
 			if err := e.loadVal(v, "r0"); err != nil {
 				return err
@@ -2231,12 +2300,20 @@ func (e *arm) emitCall(in *Inst) error {
 		}
 		ty := in.OpTys[i]
 		if ty.Size() > 4 {
-			if err := e.loadPair(v, fmt.Sprintf("r%d", p.reg), fmt.Sprintf("r%d", p.reg+1)); err != nil {
-				return err
+			for w := 0; w < words(ty); w++ {
+				if err := e.loadAggWord(v, w, fmt.Sprintf("r%d", p.reg+w)); err != nil {
+					return err
+				}
 			}
 		} else if err := e.loadVal(v, fmt.Sprintf("r%d", p.reg)); err != nil {
 			return err
 		}
+	}
+	if sret {
+		if in.Dst == "" {
+			return fmt.Errorf("sret call %s without destination", name)
+		}
+		e.addrOf(e.slots[in.Dst], "r0")
 	}
 	if in.Indirect {
 		if err := e.loadVal(Value{Kind: VLocal, Name: in.Callee}, "r12"); err != nil {
@@ -2248,7 +2325,9 @@ func (e *arm) emitCall(in *Inst) error {
 	}
 	e.reloadCallHoist()
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
-		if in.Ty.Size() > 4 {
+		if sret {
+			// The callee wrote the aggregate straight into this slot.
+		} else if in.Ty.Size() > 4 {
 			off := e.slots[in.Dst]
 			e.storeSlotReg(off, "r0")
 			e.storeSlotReg(off+4, "r1")
@@ -2259,8 +2338,24 @@ func (e *arm) emitCall(in *Inst) error {
 	return nil
 }
 
+// loadAggWord loads word w of an aggregate SSA value into reg.
+func (e *arm) loadAggWord(v Value, w int, reg string) error {
+	if v.Kind != VLocal {
+		return fmt.Errorf("aggregate word from non-local %s", v.String())
+	}
+	off, ok := e.slots[v.Name]
+	if !ok {
+		return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)
+	}
+	e.loadSlot(off+w*4, reg)
+	return nil
+}
+
 func callStackWordsARM(in *Inst) int {
 	ri, sw := 0, 0
+	if sretType(in.Ty) {
+		ri = 1
+	}
 	for _, ty := range in.OpTys {
 		w := words(ty)
 		if ri+w <= 4 && ri < 4 {
