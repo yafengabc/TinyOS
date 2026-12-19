@@ -5258,3 +5258,15 @@ C3 上板回归同样未跑。卡片：`docs/acceptance/2026-12-19-lsbin-snapsho
 **NOT RUN**；上轮 47/47 记录见 `2026-12-18-esp32c6-usj-e37398a.md`，接回原生
 USB 线后补跑。验收卡：
 `docs/acceptance/2026-12-19-esp32c6-ci-flash-c5491a9.md`。
+
+
+## 59. RGB LED 真彩色路径仅 C6 实机验证（2026-12-19，`2a5cec7`）
+
+`kernel/hwdev.c` 的 LED 设备 `write()` 新增 6 位十六进制 `RRGGBB` 颜色
+解析，`board/esp32c6-generic`、`board/esp32c3-generic`、
+`board/esp32p4-generic` 三块 WS2812 板都实现了 `plat_led_rgb()`。本轮
+只有 ESP32-C6（COM11）做了真机验证：目视 `rgb red` 亮红色，`accept.py`
+48/48；C3 COM4 未接入、P4 无板，二者只做了 T1 编译验证，硬件为
+**NOT RUN**。另外 RMT 驱动尚未接入，当前仍是 `.text.iram` 里的 bit-bang
+定时循环；真彩色亮度和色准没有仪器化测量。验收卡：
+`docs/acceptance/2026-12-19-esp32c6-rgb-led-2a5cec7.md`。
