@@ -24,6 +24,13 @@ var armInvert = map[string]string{
 }
 
 func armPeephole(src string, wide bool) string {
+	return armPeepholeRet(src, wide, false)
+}
+
+// armPeepholeRet is armPeephole for a function whose return value lives in
+// r0/r1.  Fold rules must then keep a setting of those registers alive across
+// labels/branches, because the shared epilogue returns whatever is in r0.
+func armPeepholeRet(src string, wide bool, keepRet bool) string {
 	thr := armThreadBlocks(armShrinkTrampolines(src, wide), wide)
 	slotted := armSlotForward(thr)
 	slotted = armFoldReload(slotted)
@@ -31,7 +38,7 @@ func armPeephole(src string, wide bool) string {
 	// constant into an immediate ALU consumes the original ALU line, so the
 	// following move is only adjacent once that rewrite lands.  Run the
 	// move/ALU folder to a fixed point before the branch peepholes.
-	folded := armFoldToFixpoint(slotted, wide)
+	folded := armFoldToFixpointRet(slotted, wide, keepRet)
 	peep := armJumpPeephole(folded)
 	// Rotate while-shaped loops so the body falls through and only the back edge
 	// branches.  Thumb-1 handles only compact loops inside armRotateLoops.
@@ -56,9 +63,13 @@ func armPeephole(src string, wide bool) string {
 const armFoldFixpointRounds = 4
 
 func armFoldToFixpoint(src string, wide bool) string {
+	return armFoldToFixpointRet(src, wide, false)
+}
+
+func armFoldToFixpointRet(src string, wide bool, keepRet bool) string {
 	cur := src
 	for i := 0; i < armFoldFixpointRounds; i++ {
-		nxt := armFoldMoves(cur, wide)
+		nxt := armFoldMovesRet(cur, wide, keepRet)
 		if nxt == cur {
 			break
 		}
@@ -346,7 +357,48 @@ func armReadBeforeWrite(lines []string, reg string) bool {
 // armFoldMoves folds the register copies introduced by slot forwarding (and
 // by the emitter) into the next comparison or store when the copy destination
 // is a scratch register that is dead afterwards.
+// armReturnValueLive reports whether r0/r1 can still carry a function return
+// value past lines.  The emitter's ret sequence loads the value into r0 (or
+// r0:r1) and branches to the shared epilogue label; a move that sets the
+// return register must not be folded into a store just because no ordinary
+// instruction reads it before that boundary.
+func armReturnValueLive(lines []string, reg string) bool {
+	if reg != "r0" && reg != "r1" {
+		return false
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "\t") {
+			return true
+		}
+		body := armStripComment(strings.TrimSpace(line))
+		if body == "" {
+			continue
+		}
+		f := strings.Fields(body)
+		if len(f) == 0 {
+			continue
+		}
+		if f[0] == "b" || f[0] == "bx" || f[0] == "pop" {
+			return true
+		}
+		if f[0] == "bl" || f[0] == "blx" {
+			// Calls clobber r0-r3; the old return value is gone.
+			return false
+		}
+		// If the register is overwritten before being read again, the old
+		// return value is dead.
+		if armWrites(body) == reg && !armReadsReg(body, reg) {
+			return false
+		}
+	}
+	return false
+}
+
 func armFoldMoves(src string, wide bool) string {
+	return armFoldMovesRet(src, wide, false)
+}
+
+func armFoldMovesRet(src string, wide bool, keepRet bool) string {
 	lines := strings.Split(src, "\n")
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
@@ -356,7 +408,7 @@ func armFoldMoves(src string, wide bool) string {
 			// ALU result immediately copied from a scratch register into its
 			// home register: retarget the ALU destination and drop the move.
 			if i+1 < len(lines) {
-				if nl, ok := armCoalesceHomeCopy(line, lines[i+1], lines[i+2:], wide); ok {
+				if nl, ok := armCoalesceHomeCopy(line, lines[i+1], lines[i+2:], wide, keepRet); ok {
 					out = append(out, nl)
 					i++
 					continue
@@ -388,7 +440,8 @@ func armFoldMoves(src string, wide bool) string {
 					continue
 				}
 				if armVolatile(rd) && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") &&
-					!armReadBeforeWrite(lines[i+2:], rd) {
+					!armReadBeforeWrite(lines[i+2:], rd) &&
+					(!keepRet || !armReturnValueLive(lines[i+2:], rd)) {
 					nb := armStripComment(strings.TrimSpace(lines[i+1]))
 					if m2 := armCmpRe.FindStringSubmatch(nb); m2 != nil && m2[1] == rd && m2[2] != rd {
 						out = append(out, "\tcmp "+rs+", "+m2[2])
@@ -444,7 +497,7 @@ func armFoldMoves(src string, wide bool) string {
 // original ALU-then-move order.  Folding is refused when the scratch is read
 // after the copy before being redefined, or when an ARMv6-M destination is a
 // high register the compact ALU encoding cannot target.
-func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (string, bool) {
+func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide, keepRet bool) (string, bool) {
 	body := armStripComment(strings.TrimSpace(aluLine))
 	movBody := armStripComment(strings.TrimSpace(movLine))
 
@@ -493,7 +546,7 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide bool) (st
 	}
 	// The scratch must be dead after the move: a later read before its next
 	// definition needs the value the ALU wrote into rd.
-	if armReadBeforeWrite(after, rd) {
+	if armReadBeforeWrite(after, rd) || (keepRet && armReturnValueLive(after, rd)) {
 		return "", false
 	}
 

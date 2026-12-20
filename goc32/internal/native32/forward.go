@@ -108,22 +108,32 @@ func forwardLoadsFunc(f *Func, regVars, minCount int) {
 	}
 	inAvail := map[string]map[string]Value{}
 	outAvail := map[string]map[string]Value{}
-	for pass := 0; pass <= len(f.Blocks); pass++ {
+	// A must-analysis starts at the greatest fixed point (top), not at empty:
+	// a load in a loop body is forwardable from the preheader when the back
+	// edge does not write the cell.  Blocks not yet visited are treated as top
+	// on the first sweep; once every block has a state, intersections only
+	// shrink, so the loop converges in at most one extra sweep per nesting.
+	computed := map[*Block]bool{}
+	for pass := 0; pass <= len(f.Blocks)+1; pass++ {
 		changed := false
 		for _, blk := range f.Blocks {
 			cur := map[string]Value{}
-			if ps := preds[blk.Label]; len(ps) > 0 {
-				for name, v := range outAvail[ps[0].Label] {
-					agrees := true
-					for _, p := range ps[1:] {
-						w, ok := outAvail[p.Label][name]
-						if !ok || w.Kind != v.Kind || w.Name != v.Name {
-							agrees = false
-							break
-						}
+			first := true
+			for _, p := range preds[blk.Label] {
+				if !computed[p] {
+					continue
+				}
+				if first {
+					for k, v := range outAvail[p.Label] {
+						cur[k] = v
 					}
-					if agrees {
-						cur[name] = v
+					first = false
+					continue
+				}
+				for k, v := range cur {
+					w, ok := outAvail[p.Label][k]
+					if !ok || w.Kind != v.Kind || w.Name != v.Name {
+						delete(cur, k)
 					}
 				}
 			}
@@ -144,8 +154,9 @@ func forwardLoadsFunc(f *Func, regVars, minCount int) {
 					}
 				}
 			}
-			if !sameAvail(next, outAvail[blk.Label]) {
+			if !computed[blk] || !sameAvail(next, outAvail[blk.Label]) {
 				outAvail[blk.Label] = next
+				computed[blk] = true
 				changed = true
 			}
 		}

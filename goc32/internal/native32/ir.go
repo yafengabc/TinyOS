@@ -704,6 +704,14 @@ func parseGEPAt(s string, i int) (Value, int, error) {
 }
 
 func ParseModule(src string) (*Module, error) {
+	return ParseModuleWithLICM(src, true)
+}
+
+// ParseModuleWithLICM runs the shared optimizer and, when licm is set, the
+// loop-invariant code motion pass.  RV32 keeps hoisted values in callee-saved
+// registers; ARM has no cross-block SSA registers and measured slower loops
+// after hoisting, so its backend calls ParseModuleWithLICM(src, false).
+func ParseModuleWithLICM(src string, licm bool) (*Module, error) {
 	m, err := parseModuleRaw(src)
 	if err != nil {
 		return nil, err
@@ -716,6 +724,22 @@ func ParseModule(src string) (*Module, error) {
 	foldModule(m)
 	tailRecModule(m)
 	dseModule(m)
+	mem2regModule(m)
+	dceModule(m)
+	// Forward every direct-alloca load that is provably the last stored SSA
+	// value, then rerun CSE/GVN.  The front end stores parameters and locals
+	// into allocas at entry; only after those loads disappear can GVN see
+	// that e.g. the two `mul i, N`/base-address computations in nested loops
+	// are the same expression and reuse the dominating outer-loop value.
+	forwardDirectLoads(m, 12, 4)
+	threadBoolLoads(m)
+	localCSEModule(m)
+	globalCVNModule(m)
+	if licm {
+		licmModule(m)
+	}
+	foldModule(m)
+	globalCVNModule(m)
 	mem2regModule(m)
 	dceModule(m)
 	return m, nil

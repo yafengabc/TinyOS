@@ -32,6 +32,24 @@ func planBlockAlloc(f *Func, cross map[string]bool, regVar, paramReg map[string]
 // restores the register once for the function.  Blocks without a call keep
 // using caller-saved registers and need no prologue cost.
 func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map[string]string, callSafe []string) map[string]string {
+	// Phi inputs are read on the CFG edge, not at the phi's textual
+	// position; layoutSlots keeps them in permanent slots.  Skip them here
+	// too, including a value fed back into a phi in the same block (a
+	// single-block loop), where the textual last use would precede the
+	// definition and let the linear scan recycle the register early.
+	phiUsed := map[string]bool{}
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Op != "phi" {
+				continue
+			}
+			for _, op := range in.Ops {
+				if op.Kind == VLocal {
+					phiUsed[op.Name] = true
+				}
+			}
+		}
+	}
 	alloc := map[string]string{}
 	for _, blk := range f.Blocks {
 		var callIdx []int
@@ -77,11 +95,11 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 		}
 		var ivs []iv
 		for name, in := range def {
-			if cross[name] || regVar[name] != "" || paramReg[name] != "" {
+			if cross[name] || phiUsed[name] || regVar[name] != "" || paramReg[name] != "" {
 				continue
 			}
 			ty := instResultType(in)
-			if ty.Size() != 4 || ty.Align() > 4 {
+			if ty.Kind == KArray || ty.Kind == KStruct || ty.Size() > 4 || ty.Align() > 4 {
 				continue
 			}
 			// Only values whose uses would need a copy out of q0 profit:
@@ -109,10 +127,7 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 				continue
 			}
 			switch in.Op {
-			case "alloca", "phi", "call",
-				// Casts are copies in this backend; the copy folder handles
-				// them better than a register allocation.
-				"trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr":
+			case "alloca", "phi", "call":
 				continue
 			case "load":
 				// The reg-var alias path is free; a register would only add
@@ -141,8 +156,11 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			reg string
 		}
 		var act []active
-		// a0-a3 are in the compressed-register range; a6/a7 are the fallback.
-		avail := []string{"a7", "a6", "a3", "a2", "a1", "a0"}
+		// Caller-saved scratch registers come first; once those are
+		// holding block-local values, unused callee-saved registers
+		// (saved once in the prologue) cover the rest of the block.
+		avail := append([]string{}, callSafe...)
+		avail = append(avail, "a7", "a6", "a3", "a2", "a1", "a0")
 		if hasCall {
 			avail = append([]string{}, callSafe...)
 		}
@@ -159,6 +177,8 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			if len(avail) == 0 {
 				continue
 			}
+			// avail holds caller-saved regs in pop order (a0 first), with
+			// callee-saved ones pushed before them.
 			r := avail[len(avail)-1]
 			avail = avail[:len(avail)-1]
 			alloc[v.name] = r

@@ -1059,10 +1059,7 @@ func rv32FoldCopies(lines []string) []string {
 }
 
 func rv32TmpReg(reg string) bool {
-	if reg == "q0" || reg == "q1" {
-		return true
-	}
-	return len(reg) == 2 && reg[0] == 't' && reg[1] >= '0' && reg[1] <= '6'
+	return rv32VolatileReg(reg)
 }
 
 // canonReg maps the assembler pseudo-temporaries q0/q1 to the physical
@@ -1188,9 +1185,13 @@ func rv32Retarget(line, old, dst string) (string, bool) {
 // before control leaves the block.  Calls do not read t0-t6, and a successor
 // block reloads SSA values from their slots.
 func rv32ReadBeforeWrite(lines []string, reg string) bool {
+	// a0/a1 carry a function's return value across the epilogue label (ret
+	// emits `j .Lret_fn` after loading a0), so they are live at a block
+	// boundary or return branch even though the scratch registers are not.
+	returnValReg := reg == "a0" || reg == "a1"
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "\t") {
-			return false // label
+			return returnValReg
 		}
 		body, _, ok := rv32Body(line)
 		if !ok {
@@ -1200,8 +1201,12 @@ func rv32ReadBeforeWrite(lines []string, reg string) bool {
 		if len(fields) == 0 {
 			continue
 		}
-		if fields[0] == "call" {
-			return false
+		if fields[0] == "call" || fields[0] == "tail" || fields[0] == "jal" || fields[0] == "jalr" {
+			// A call reads the argument registers a0-a7 implicitly; the scratch
+			// and temporary registers are not read, only clobbered.  q0/q1 are
+			// assembler aliases for a4/a5, so test the canonical register.
+			cr := canonReg(reg)
+			return len(cr) == 2 && cr[0] == 'a' && cr[1] >= '0' && cr[1] <= '7'
 		}
 		// An instruction can read its own destination (mul t0, t0, t1),
 		// so check sources before treating a write as a kill.
@@ -1213,7 +1218,7 @@ func rv32ReadBeforeWrite(lines []string, reg string) bool {
 		}
 		switch fields[0] {
 		case "j", "jr", "ret", "tail", "jal", "jalr":
-			return false
+			return returnValReg
 		}
 	}
 	return false

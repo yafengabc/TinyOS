@@ -109,6 +109,74 @@ func TestForwardDirectLoads(t *testing.T) {
 	}
 }
 
+func TestForwardLoopInvariantStore(t *testing.T) {
+	iw := &Type{Kind: KInt, Bits: 32}
+	f := &Func{Blocks: []*Block{
+		{Label: "entry"}, {Label: "header"}, {Label: "body"},
+	}}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	entry := f.Blocks[0].Insts
+	entry = append(entry,
+		&Inst{Op: "alloca", Dst: "cell", Ty: iw},
+		&Inst{Op: "store", Ty: iw, Ops: []Value{loc("x"), loc("cell")}},
+		&Inst{Op: "br", Labels: []string{"header"}},
+	)
+	f.Blocks[0].Insts = entry
+	f.Blocks[1].Insts = append(f.Blocks[1].Insts,
+		&Inst{Op: "load", Dst: "lh", Ty: iw, Ops: []Value{loc("cell")}},
+		&Inst{Op: "br", Labels: []string{"body"}},
+	)
+	f.Blocks[2].Insts = append(f.Blocks[2].Insts,
+		&Inst{Op: "store", Ty: iw,
+			Ops: []Value{loc("lh"), {Kind: VGlobal, Name: "G"}}},
+		&Inst{Op: "br", Labels: []string{"header"}},
+	)
+	forwardLoadsFunc(f, 0, 3)
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			if in.Op == "load" && in.Dst == "lh" {
+				t.Fatal("loop-invariant load was not forwarded across the back edge")
+			}
+		}
+	}
+}
+
+func TestForwardLoopCarriedStore(t *testing.T) {
+	iw := &Type{Kind: KInt, Bits: 32}
+	f := &Func{Blocks: []*Block{
+		{Label: "entry"}, {Label: "header"}, {Label: "body"},
+	}}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	f.Blocks[0].Insts = append(f.Blocks[0].Insts,
+		&Inst{Op: "alloca", Dst: "cell", Ty: iw},
+		&Inst{Op: "store", Ty: iw, Ops: []Value{loc("x"), loc("cell")}},
+		&Inst{Op: "br", Labels: []string{"header"}},
+	)
+	f.Blocks[1].Insts = append(f.Blocks[1].Insts,
+		&Inst{Op: "load", Dst: "lh", Ty: iw, Ops: []Value{loc("cell")}},
+		&Inst{Op: "br", Labels: []string{"body"}},
+	)
+	f.Blocks[2].Insts = append(f.Blocks[2].Insts,
+		&Inst{Op: "store", Ty: iw,
+			Ops: []Value{loc("lh"), {Kind: VGlobal, Name: "G"}}},
+		&Inst{Op: "store", Ty: iw,
+			Ops: []Value{loc("next"), loc("cell")}},
+		&Inst{Op: "br", Labels: []string{"header"}},
+	)
+	forwardLoadsFunc(f, 0, 3)
+	found := false
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			if in.Op == "load" && in.Dst == "lh" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("loop-carried store was wrongly forwarded from the preheader")
+	}
+}
+
 func TestDropDeadAlloca(t *testing.T) {
 	iw := &Type{Kind: KInt, Bits: 32}
 	f := &Func{Blocks: []*Block{{Label: "entry"}}}

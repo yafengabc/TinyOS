@@ -31,6 +31,7 @@ type arm struct {
 	allocas  map[string]int
 	direct   map[string]bool
 	regVar   map[string]string
+	paramReg map[string]string
 	sRegs    []string
 	sRegOff  map[string]int
 	regAlias map[string]string
@@ -277,10 +278,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			// folding remove real loads, which exposes the leftover stores as
 			// dead. The block-local pool DSE then collects them, and a final fold
 			// pass can fuse the ALU/move pairs that a removed store separated.
-			txt = armPeephole(txt, e.wide)
+			retLive := f.Ret != nil && f.Ret.Kind != KVoid
+			txt = armPeepholeRet(txt, e.wide, retLive)
 			if e.poolHi > e.poolLo {
 				txt = armPoolDSE(txt, e.poolLo, e.poolHi)
-				txt = armFoldToFixpoint(txt, e.wide)
+				txt = armFoldToFixpointRet(txt, e.wide, retLive)
 			}
 			txt = armShrinkFrameSpace(txt)
 		}
@@ -334,6 +336,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		regs = append(regs, "r8", "r9", "r10", "r11")
 	}
 	e.regVar, e.sRegs = planRegVars(f, regs, 3)
+	var usedParams []string
+	e.paramReg, usedParams = planParamRegs(f, remainingRegs(regs, e.sRegs), 3)
+	e.sRegs = append(e.sRegs, usedParams...)
 	usedHigh := map[string]bool{}
 	for _, r := range e.sRegs {
 		usedHigh[r] = true
@@ -355,6 +360,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		}
 		stillUsed := map[string]bool{}
 		for _, r := range e.regVar {
+			stillUsed[r] = true
+		}
+		for _, r := range e.paramReg {
 			stillUsed[r] = true
 		}
 		var kept []string
@@ -575,6 +583,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		pl := paramPlace{p: p, w: w, off: e.slots[p.Name], reg: -1, sw: -1}
 		if w == 1 {
 			pl.target = e.paramTgt[p.Name]
+			if pl.target == "" {
+				pl.regParam = e.paramReg[p.Name]
+			}
 		}
 		if w == 2 && ri&1 == 1 {
 			ri++
@@ -604,6 +615,10 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			}
 			continue
 		}
+		if pl.w == 1 && pl.regParam != "" {
+			e.line("mov %s, r%d", pl.regParam, pl.reg)
+			continue
+		}
 		for k := 0; k < pl.w; k++ {
 			e.storeSlotReg(pl.off+k*4, fmt.Sprintf("r%d", pl.reg+k))
 		}
@@ -619,6 +634,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			} else {
 				e.storeSlotReg(e.allocas[pl.target], "r0")
 			}
+			continue
+		}
+		if pl.w == 1 && pl.regParam != "" {
+			e.loadSlot(e.frame+pl.sw*4, "r0")
+			e.line("mov %s, r0", pl.regParam)
 			continue
 		}
 		for k := 0; k < pl.w; k++ {
@@ -1048,6 +1068,12 @@ func (e *arm) loadVal(v Value, reg string) error {
 			}
 			return nil
 		}
+		if src, ok := e.paramReg[v.Name]; ok {
+			if reg != src {
+				e.line("mov %s, %s", reg, src)
+			}
+			return nil
+		}
 		if src, ok := e.regAlias[v.Name]; ok {
 			e.line("mov %s, %s", reg, src)
 			return nil
@@ -1123,6 +1149,9 @@ func armShiftedByte(v uint64) (uint, bool) {
 func (e *arm) loadValTo(v Value, scratch string) (string, error) {
 	if v.Kind == VLocal {
 		if src, ok := e.alloc[v.Name]; ok {
+			return src, nil
+		}
+		if src, ok := e.paramReg[v.Name]; ok {
 			return src, nil
 		}
 		if src, ok := e.regAlias[v.Name]; ok {
@@ -1280,12 +1309,28 @@ func (e *arm) emitInst(in *Inst) error {
 					delete(e.regAlias, name)
 					delete(e.aliasVar, name)
 				}
+				if c, ok := rv32SubwordConst(in.Ops[0], sz); ok {
+					if e.wide {
+						e.line("movw %s, #%d", reg, c)
+					} else {
+						e.li(reg, c)
+					}
+					return nil
+				}
 				src, err := e.loadValTo(in.Ops[0], "r0")
 				if err != nil {
 					return err
 				}
 				if src != reg {
 					e.line("mov %s, %s", reg, src)
+				}
+				switch sz {
+				case 1:
+					e.line("lsl %s, %s, #24", reg, reg)
+					e.line("lsr %s, %s, #24", reg, reg)
+				case 2:
+					e.line("lsl %s, %s, #16", reg, reg)
+					e.line("lsr %s, %s, #16", reg, reg)
 				}
 				return nil
 			}
@@ -2481,6 +2526,12 @@ func (e *arm) loadAggWord(v Value, w int, reg string) error {
 		// trunc/staging paths still ask loadAggWord for word 0 of it.
 		if w == 0 {
 			if src, ok := e.alloc[v.Name]; ok {
+				if src != reg {
+					e.line("mov %s, %s", reg, src)
+				}
+				return nil
+			}
+			if src, ok := e.paramReg[v.Name]; ok {
 				if src != reg {
 					e.line("mov %s, %s", reg, src)
 				}

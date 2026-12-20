@@ -75,6 +75,7 @@ func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 	// The hottest allocas stay in s0-s11; forwarding must not take their
 	// loads away.
 	forwardDirectLoads(m, rv32RegVarCount, rv32RegVarMinUse)
+	foldSextLoadsRV32(m)
 	e := &rv32{m: m, divQ: rv32PairConstDivRem(m)}
 	e.b.WriteString("\t.text\n")
 	for _, g := range m.Globals {
@@ -321,11 +322,38 @@ func (e *rv32) emitFunc(f *Func) error {
 		regSkip[name] = "reg"
 	}
 	first := layoutSlots(f, e.outBytes, 0, regSkip, false)
-	e.alloc = planBlockAllocCallSafe(f, first.cross, e.regVar, e.paramReg, freeS)
+	ssaReg := planSSARegs(f, first.cross, e.regVar, e.paramReg, freeS)
+	if len(ssaReg) > 0 {
+		usedSSA := map[string]bool{}
+		for _, r := range ssaReg {
+			usedSSA[r] = true
+		}
+		var left []string
+		for _, r := range freeS {
+			if !usedSSA[r] {
+				left = append(left, r)
+			}
+		}
+		freeS = left
+	}
+	blockSkip := map[string]string{}
+	for name, r := range e.paramReg {
+		blockSkip[name] = r
+	}
+	for name, r := range ssaReg {
+		blockSkip[name] = r
+	}
+	e.alloc = planBlockAllocCallSafe(f, first.cross, e.regVar, blockSkip, freeS)
+	for name, r := range ssaReg {
+		e.alloc[name] = r
+	}
 	usedCallSafe := map[string]bool{}
 	freeSSet := map[string]bool{}
 	for _, r := range freeS {
 		freeSSet[r] = true
+	}
+	for _, r := range ssaReg {
+		usedCallSafe[r] = true
 	}
 	for _, r := range e.alloc {
 		if freeSSet[r] {
@@ -880,6 +908,25 @@ func (e *rv32) emitInst(in *Inst) error {
 		off := e.allocas[in.Dst]
 		e.addrSp(off, "q0")
 		return e.storeDst(in.Dst, "q0")
+	case "sextload":
+		dst := "q1"
+		if r, ok := e.alloc[in.Dst]; ok {
+			dst = r
+		}
+		base, err := e.loadValTo(in.Ops[0], "q0")
+		if err != nil {
+			return err
+		}
+		op := "lh"
+		sz := 2
+		if in.SrcTy != nil {
+			sz = in.SrcTy.Size()
+		}
+		if sz == 1 {
+			op = "lb"
+		}
+		e.line("%s %s, 0(%s)", op, dst, base)
+		return e.storeDst(in.Dst, dst)
 	case "load":
 		dst := "q1"
 		if r, ok := e.alloc[in.Dst]; ok {
@@ -964,12 +1011,23 @@ func (e *rv32) emitInst(in *Inst) error {
 					delete(e.regAlias, name)
 					delete(e.aliasVar, name)
 				}
+				if c, ok := rv32SubwordConst(in.Ops[0], sz); ok {
+					e.line("li %s, %d", reg, c)
+					return nil
+				}
 				src, err := e.loadValTo(in.Ops[0], "q0")
 				if err != nil {
 					return err
 				}
 				if src != reg {
 					e.line("mv %s, %s", reg, src)
+				}
+				switch sz {
+				case 1:
+					e.line("andi %s, %s, 255", reg, reg)
+				case 2:
+					e.line("slli %s, %s, 16", reg, reg)
+					e.line("srli %s, %s, 16", reg, reg)
 				}
 				return nil
 			}
@@ -1824,6 +1882,12 @@ func (e *rv32) loadAggWord(v Value, w int, reg string) error {
 	case VLocal:
 		if w == 0 {
 			if src, ok := e.alloc[v.Name]; ok {
+				if src != reg {
+					e.line("mv %s, %s", reg, src)
+				}
+				return nil
+			}
+			if src, ok := e.paramReg[v.Name]; ok {
 				if src != reg {
 					e.line("mv %s, %s", reg, src)
 				}
