@@ -95,6 +95,20 @@
    - 本轮 `floattest`/`mbench` 在 RV32 上仍明显落后 clang，下一步优先
      看软浮点与循环体代码生成，而不是只看 CoreMark 单点。
 
+6. **ARM P0-1 第 3 轮（`98492ee`，2026-12-20）**：
+   - CoreMark 23797→**19985 ticks**（52 it/s，约 −16%；对 clang 2005 仍
+     **9.97×**）；`bench` 80/19/80→65/18–19/65；`mbench` 69/37/67→
+     39/16/44 ms；`floattest` 60/416→42/389 ms；`benchk` array 38→32 ms、
+     loop 20→16 ms；`smp` blocks 735→约 879（已超过 clang 823）。
+   - 代码量下降：ARM 64 程序 `.tos` 361395→**345696 B（−4.3%，比 clang
+     小 3.3%）**、raw 586600→**541580 B（−7.7%）**；RV32 因共享布尔线程化
+     `.tos` 338665→331997 B（−2.0%）、raw 527432→516232 B（−2.1%）。
+   - 关键修复/实现：ARM 块内 r2/r12/r3 分配、r4 第 8 局部、直接分支/CBZ、
+     GEP 偏移/载入 home/复制折叠、3 操作数 mul/位运算、MLA、`ldrsb/ldrsh`、
+     布尔 join 边值传播；修正 Thumb-2 modified-immediate 编码（修复
+     `toscc-diff arm/bits`）。ARM LICM 重测仍会让 bench/benchk/memset 回退，
+     继续关闭，下一步做跨块 SSA 寄存器分配后再评估。
+
 ## 1. 真板实测环境与原始数据
 
 ### 1.1 ARM：RP2350 Pico 2（Cortex-M33 @150 MHz，单核 `rpi-pico2`）
@@ -110,17 +124,17 @@
   - clang：`go run ./cmd/tos deploy <src> -target rpi-pico2 -opt -O2`。
 - 结果（取多次运行稳定值；ticks 为 1 kHz 计时，ms 为取整）：
 
-| 指标 | clang `-O2` | toscc 本轮 | toscc 旧基线* | 本轮/ clang |
+| 指标 | clang `-O2` | toscc 本轮 `98492ee` | toscc 上一轮 `c7a12d6` | 本轮/ clang |
 |---|---:|---:|---:|---:|
-| CoreMark 1000 ticks / it/s | 2005 / 500 | 23797 / 43 | 25081 / 39 | 11.9× 慢 |
-| bench a1 / b / a2 (ms/ticks) | 31 / 7 / 31 | 80 / 19 / 80 | 138 / 35 / 137 | 2.6 / 2.7 / 2.6× |
-| mbench memcpy / memset / memmove (ms) | 21 / 11 / 21 | 69 / 37 / 67 | 72 / 34 / 67 | 3.3 / 3.4 / 3.2× |
-| floattest fix16 / float (ms) | 19 / 112 | 60 / 416 | 59 / 436 | 3.2 / 3.7× |
-| benchk fib / loop / array / div (ms) | 13 / 9 / 9 / 33 | 16 / 20 / 38 / 16 | 15 / 19 / 37 / 17 | 1.2 / 2.2 / 4.2 / 0.48× |
-| smp -w 0 50 blocks | 823 | 735 | 724 | 0.89× |
-| smpbench single (ms) | 29 | 29 | 99 | 1.00× |
-| piperace 1×64 KiB (ms / 结果) | 64 / ok | 65 / ok | 85 / **FAIL verified 0** | 约 1.02× / 修复 |
-| swcost getpid / yield (ns) | 5.2k / 43.0k | 5.4k / 43.4k | 5.4k / 43.4k | ~1.0× |
+| CoreMark 1000 ticks / it/s | 2005 / 500 | 19985 / 52 | 23797 / 43 | 9.97× 慢 |
+| bench a1 / b / a2 (ms/ticks) | 31 / 7 / 31 | 65 / 18–19 / 65 | 80 / 19 / 80 | 2.1 / 2.6 / 2.1× |
+| mbench memcpy / memset / memmove (ms) | 21 / 11 / 21 | 39 / 16 / 44 | 69 / 37 / 67 | 1.9 / 1.5 / 2.1× |
+| floattest fix16 / float (ms) | 19 / 112 | 42 / 389 | 60 / 416 | 2.2 / 3.5× |
+| benchk fib / loop / array / div (ms) | 13 / 9 / 9 / 33 | 13 / 16 / 32 / 15 | 16 / 20 / 38 / 16 | 1.0 / 1.8 / 3.6 / 0.45× |
+| smp -w 0 50 blocks | 823 | 874–898（中位 879） | 735 | 1.07× |
+| smpbench single (ms) | 29 | 29 | 29 | 1.00× |
+| piperace 1×64 KiB (ms / 结果) | 77（同场重测） | 78–79 / ok | 79 / ok（同场旧二进制） | ~1.0× |
+| swcost getpid / yield (ns) | 5.2k / 43.0k | 5.4–5.5k / 43.1–43.5k | 5.4k / 43.4k | ~1.0× |
 
 \* 旧基线来自 `build/tmp-size/hwlog/rpi-pico2-smp-*` 的历史真板日志
 （Cortex-M33 SMP 镜像）；本轮按新要求改用单核 ARM 镜像 `rpi-pico2`，
@@ -168,6 +182,14 @@ smp 713-717 blocks、piperace 93 ms（ok）、swcost ~5.0k/27.0k ns。
 另用同一模式编译的 csc/rcc/rvm 在 C6 上运行 `csc state.c` -> `rvm` ->
 `rcc` -> 本地 ELF 输出 `turns=8/sum=10/readsum=405`，证明大程序页填充
 正确。C6 `accept.py --no-reset` 复跑 48/48 PASS。
+
+最终提交 `98492ee` 的 C6 复核（`-target esp32c6 -O2`，页内填充保留 RVC，
+只上传 `.tos`）：coremark 7936 ticks（CRC `d340`；clang 2163）、bench
+83/23/83、mbench 34/17–18/35 ms、floattest 46/333 ms、benchk 13/12/16/13–14 ms、
+smp 718–722 blocks、smpbench single 45 ms、piperace 97 ms（ok）、swcost
+~5.0k/27.1k ns；9 个 `.tos`：coremark 13312、bench 2362、mbench 5521、
+floattest 6185、smpbench 3177、piperace 3622、swcost 1915、smp 3582、
+benchk 2050 B。64 程序体积见 §0 第 6 条与验收卡。
 
 ### 1.3 正确性验证状态
 
@@ -248,12 +270,18 @@ smp 713-717 blocks、piperace 93 ms（ok）、swcost ~5.0k/27.0k ns。
 
 ## 4. 下一步路线图（按优先级）
 
-### P0-1 ARM 代码生成追平（当前最大差距：CoreMark 11.9×）
+### P0-1 ARM 代码生成追平（当前最大差距：CoreMark 9.97×）
 
-**现状**：ARM 仍是栈机式 slot 分配；`regVar` 只能保留 7 个热 alloca
-（Thumb-2 r5–r11/r8–r11）且没有 RV32 的跨块 SSA 寄存器分配/LICM+SSA
-组合；循环体大量 `ldr/str` 和每次都计算地址。CoreMark 11.9×、bench
-2.6×、mbench 3.3×、floattest 3.2–3.7×。
+**第 3 轮进展（`98492ee`）**：块内 r2/r12/r3 池、r4 第 8 局部、直接分支/CBZ、
+GEP 偏移/load-home/复制/MLA/3 操作数位运算/`ldrsb/ldrsh`、布尔边值传播已落地；
+CoreMark 19985 ticks（对 clang 9.97×，较上轮 11.9× 改善），bench 2.1–2.6×，
+mbench 1.5–2.1×，floattest 2.2/3.5×，benchk array 3.6×；64 程序 ARM `.tos`
+已比 clang 小 3.3%。LICM 重测仍使 bench/benchk/memset 回退，继续关闭。
+
+**现状/剩余**：ARM 仍是栈机式 slot 分配；r4–r11 之外没有跨块 SSA/phi 寄存器
+分配，跨块循环变量与矩阵/列表临时仍靠帧槽；CoreMark 的矩阵/列表/状态机与
+clang 相比热点指令/分支仍偏多。bench 2.1×、mbench memset/memmove 1.5–2.1×、
+floattest 2.2/3.5×、benchk array 3.6×。
 
 **做法**：
 1. 给 ARM 做类似 `planSSARegs` 的跨块 SSA callee-saved 寄存器分配
@@ -267,7 +295,7 @@ smp 713-717 blocks、piperace 93 ms（ok）、swcost ~5.0k/27.0k ns。
 3. 逐函数对比 clang `-O2` 汇编，优先消除循环内重复 load/store、重复
    `lsr/lsl`、重复地址计算和冗余 mov；给 ARM 增加类似 `armFoldCopies`
    的 copy/coalesce 规则时补 `armReturnValueLive` 类保护。
-4. 目标（RP2350 ARM，对同板 clang -O2）：CoreMark 差距从 11.9× 降到
+4. 目标（RP2350 ARM，对同板 clang -O2）：CoreMark 差距从 9.97× 继续降到
    ≤4×；bench ≤1.5×；mbench ≤1.8×；floattest ≤2×；`benchk array`
    ≤1.5×。每步必须：T0 + toscc-diff/behavior 全过 + RP2350 真板复测。
 

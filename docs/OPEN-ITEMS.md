@@ -5310,3 +5310,14 @@ COM12 的 `xfer` 复测（§58）。验收卡：
   T3/T4 为 **NOT RUN**，只参与了 T1 `release.conf` 构建。
 - ESP32-C6 原生 USB CDC COM12 仍未枚举：`accept.py --usb-port COM12` 的 USJ
   双控制台项同 §58 为 **NOT RUN**。
+
+## 63. QEMU smoke 中 `rselftest` 输出 FAIL（2026-12-20，既有问题）
+
+在 `docs/TESTING.md` §4.1 的 rv32 / rv32smp / arm QEMU smoke 中，`go run
+./cmd/tostest smoke` 均打印 `SMOKE TEST OK`、`piperace: ok` 且 `prot stack`
+expect 正常，但命令列表中的 `rselftest` 三目标都输出 `rselftest: FAIL`。
+该 smoke 使用 clang 构建的内核与既有用户镜像（非 toscc；本轮未修改
+kernel/arch/user），清洁重建 `build/user` 后同样复现，因此与 toscc ARM
+改动无关。后续需检查 QEMU loopback lower 的 `remote_selftest()` 返回码并
+修正期望或实现；本轮在验收卡 `2026-12-20-toscc-arm-p0-1-round3-98492ee.md`
+中如实记录，不将 `rselftest` 记为 PASS。
