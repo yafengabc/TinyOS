@@ -392,7 +392,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	}
 	e.hoistVal = map[uint64]string{}
 	e.hoistSym = map[string]string{}
+	reservedRegs := map[string]bool{}
 	for _, h := range e.hoist {
+		reservedRegs[h.reg] = true
 		if h.sym != "" {
 			e.hoistSym[h.sym] = h.reg
 		} else {
@@ -401,11 +403,51 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	}
 	e.regAlias = map[string]string{}
 	e.aliasVar = map[string]string{}
-	reservedRegs := map[string]bool{}
-	for _, h := range e.hoist {
-		reservedRegs[h.reg] = true
+	usedGlobal := map[string]bool{}
+	for _, r := range e.sRegs {
+		usedGlobal[r] = true
 	}
-	e.alloc = planARMBlockAllocOpts(f, first.cross, e.regVar, e.paramReg, e.hoistSym, reservedRegs)
+	for _, h := range e.hoist {
+		usedGlobal[h.reg] = true
+	}
+	var freeSSA []string
+	for _, r := range regs {
+		if !usedGlobal[r] {
+			freeSSA = append(freeSSA, r)
+		}
+	}
+	if allowR4 && !usedGlobal["r4"] {
+		freeSSA = append(freeSSA, "r4")
+	}
+	ssaReg := planARMGlobalSSARegs(f, first.cross, e.regVar, e.paramReg, freeSSA)
+	usedSSA := map[string]bool{}
+	for _, r := range ssaReg {
+		usedSSA[r] = true
+	}
+	for _, r := range freeSSA {
+		if usedSSA[r] {
+			e.sRegs = append(e.sRegs, r)
+		}
+	}
+	var calleePool []string
+	for _, r := range freeSSA {
+		if !usedSSA[r] {
+			calleePool = append(calleePool, r)
+		}
+	}
+	e.alloc = planARMBlockAllocOpts(f, first.cross, e.regVar, e.paramReg, e.hoistSym, reservedRegs, calleePool)
+	usedPool := map[string]bool{}
+	for _, r := range e.alloc {
+		usedPool[r] = true
+	}
+	for _, r := range calleePool {
+		if usedPool[r] {
+			e.sRegs = append(e.sRegs, r)
+		}
+	}
+	for name, r := range ssaReg {
+		e.alloc[name] = r
+	}
 	skip := map[string]string{}
 	for name := range e.regVar {
 		skip[name] = "reg"
@@ -2537,6 +2579,10 @@ func (e *arm) emitPhiCopies(dest, pred string) error {
 	for _, in := range phis {
 		nw := wordsOf(in)
 		if nw <= 1 {
+			if r := e.alloc[in.Dst]; r != "" {
+				e.loadSlot(e.phiTmp[in.Dst], r)
+				continue
+			}
 			e.loadSlot(e.phiTmp[in.Dst], "r0")
 			e.storeSlotReg(e.slots[in.Dst], "r0")
 			continue

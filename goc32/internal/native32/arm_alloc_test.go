@@ -98,6 +98,68 @@ func TestPlanARMBlockAllocGEP(t *testing.T) {
 	}
 }
 
+func TestPlanARMBlockAllocCalleeSavedPool(t *testing.T) {
+	i32 := &Type{Kind: KInt, Bits: 32}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	mk := func(op, dst string, args ...Value) *Inst {
+		return &Inst{Op: op, Dst: dst, Ty: i32, Ops: args}
+	}
+	// The division clobbers the caller-saved scratch registers, but a free
+	// callee-saved register can still keep the live add result out of a slot.
+	// The division destination itself stays in r0 so the constant-division
+	// magic sequence (which requires out == r0) is still selected.
+	f := &Func{Name: "cb", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("add", "v1", loc("a"), loc("b")),
+			mk("sdiv", "q", loc("v1"), loc("k")),
+			mk("add", "v3", loc("q"), loc("v1")),
+			{Op: "ret", Ops: []Value{loc("v3")}},
+		},
+	}}}
+	alloc := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, nil, []string{"r9"})
+	if alloc["v1"] != "r9" {
+		t.Fatalf("callee-saved block allocation = %v, want v1=r9", alloc)
+	}
+	if _, ok := alloc["q"]; ok {
+		t.Fatalf("sdiv destination allocated (%v), would disable r0 constant-division path", alloc)
+	}
+}
+
+func TestPlanARMGlobalSSARegs(t *testing.T) {
+	i32 := &Type{Kind: KInt, Bits: 32}
+	i64 := &Type{Kind: KInt, Bits: 64}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	f := &Func{Name: "g", Blocks: []*Block{
+		{Label: "entry", Insts: []*Inst{{Op: "br", Labels: []string{"loop"}}}},
+		{Label: "loop", Insts: []*Inst{
+			{Op: "phi", Dst: "p", Ty: i32, Ops: []Value{loc("x")}, Labels: []string{"entry"}},
+			{Op: "add", Dst: "q", Ty: i32, Ops: []Value{loc("p"), loc("p")}},
+			{Op: "add", Dst: "rvar", Ty: i32, Ops: []Value{loc("a"), loc("b")}},
+			{Op: "add", Dst: "pvar", Ty: i32, Ops: []Value{loc("a"), loc("b")}},
+			{Op: "call", Dst: "callv", Ty: i32, Callee: "helper"},
+			{Op: "getelementptr", Dst: "gep", Ty: i32, Ops: []Value{loc("p"), loc("q")}},
+			{Op: "sdiv", Dst: "div", Ty: i32, Ops: []Value{loc("p"), loc("q")}},
+			{Op: "add", Dst: "wide", Ty: i64, Ops: []Value{loc("p"), loc("q")}},
+			{Op: "add", Dst: "cold", Ty: i32, Ops: []Value{loc("a"), loc("b")}},
+			{Op: "br", Labels: []string{"loop"}},
+		}},
+	}}
+	cross := map[string]bool{
+		"q": true, "rvar": true, "pvar": true, "callv": true,
+		"gep": true, "div": true, "wide": true, "cold": true,
+	}
+	alloc := planARMGlobalSSARegs(f, cross,
+		map[string]string{"rvar": "r5"}, map[string]string{"pvar": "r6"},
+		[]string{"r4", "r8"})
+	if alloc["p"] != "r4" || alloc["q"] != "r8" {
+		t.Fatalf("global SSA allocation = %v, want p=r4 q=r8", alloc)
+	}
+	if len(alloc) != 2 {
+		t.Fatalf("unexpected global SSA allocations: %v", alloc)
+	}
+}
+
 func TestPlanARMBlockAllocCallerSavedPool(t *testing.T) {
 	i32 := &Type{Kind: KInt, Bits: 32}
 	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
@@ -114,11 +176,11 @@ func TestPlanARMBlockAllocCallerSavedPool(t *testing.T) {
 			{Op: "ret", Ops: []Value{loc("v4")}},
 		},
 	}}}
-	alloc := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, nil)
+	alloc := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, nil, nil)
 	if alloc["v1"] != "r2" || alloc["v2"] != "r12" || alloc["v3"] != "r3" {
 		t.Fatalf("caller-saved pool allocation = %v, want v1=r2 v2=r12 v3=r3", alloc)
 	}
-	reserved := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, map[string]bool{"r12": true})
+	reserved := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, map[string]bool{"r12": true}, nil)
 	if reserved["v2"] != "r3" || reserved["v3"] == "r3" {
 		t.Fatalf("reserved r12 allocation = %v, want v2=r3 and v3 not r3", reserved)
 	}
@@ -132,7 +194,7 @@ func TestPlanARMBlockAllocCallerSavedPool(t *testing.T) {
 			{Op: "ret", Ops: []Value{loc("v1")}},
 		},
 	}}}
-	if got := planARMBlockAllocOpts(gf, nil, map[string]string{}, nil, nil, nil); len(got) != 0 {
+	if got := planARMBlockAllocOpts(gf, nil, map[string]string{}, nil, nil, nil, nil); len(got) != 0 {
 		t.Fatalf("unsafe GEP block allocated: %v", got)
 	}
 }

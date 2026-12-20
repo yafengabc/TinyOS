@@ -21,7 +21,7 @@ func TestArmUnrollSimpleRotatedLoop(t *testing.T) {
 		"\tbx lr\n"
 	out := armUnrollLoops(src, true)
 	// Fast unroll: eight body copies plus one scalar tail copy, and no
-// per-copy compares inside the unrolled group.
+	// per-copy compares inside the unrolled group.
 	if strings.Count(out, "str r0, [r4, r5, lsl #2]") != 17 {
 		t.Fatalf("want 16x body plus scalar tail:\n%s", out)
 	}
@@ -66,6 +66,24 @@ func TestArmUnrollKeepsOverflowLatch(t *testing.T) {
 	}
 	if strings.Count(out, "\tbge .L2_ut\n") != 1 || strings.Count(out, "\tblt .L2_ub\n") != 1 {
 		t.Fatalf("guard/tail branches missing:\n%s", out)
+	}
+}
+
+func TestArmUnrollSkipsBoundWithinFactor(t *testing.T) {
+	src := "f:\n" +
+		".L1:\n" +
+		"\tcmp r5, #4\n" +
+		"\tbge .L4\n" +
+		".L2:\n" +
+		"\tstrb r0, [r4, r5]\n" +
+		"\tadds r5, r5, #1\n" +
+		".L3:\n" +
+		"\tcmp r5, #4\n" +
+		"\tblt .L2\n" +
+		".L4:\n" +
+		"\tbx lr\n"
+	if out := armUnrollLoops(src, true); out != src {
+		t.Fatalf("tiny fixed-count loop must not be unrolled 16x:\n%s", out)
 	}
 }
 

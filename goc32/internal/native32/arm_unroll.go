@@ -165,13 +165,21 @@ func armTryUnroll(lines []string, hEnd int, F, cmpLine, exitCC, exitT string) ([
 		return nil, 0, false
 	}
 	// Tiny loop bodies get 16x unrolling to amortize the counter/compare/branch
-// overhead while keeping code growth and branch distance moderate; medium
-// bodies use 4x and larger ones 2x.
+	// overhead while keeping code growth and branch distance moderate; medium
+	// bodies use 4x and larger ones 2x.
 	factor := 2
 	if len(body) <= 4 {
 		factor = 16
 	} else if len(body) <= 6 {
 		factor = 4
+	}
+	// Never unroll a loop whose constant trip bound is no larger than the
+	// chosen factor: every copy would still carry an exit check and the
+	// duplicated text only bloats the hot function.
+	if cf := strings.Fields(cmpLine); len(cf) == 3 && strings.HasPrefix(cf[2], "#") {
+		if v, err := strconv.Atoi(strings.TrimPrefix(cf[2], "#")); err == nil && v >= 0 && v <= factor {
+			return nil, 0, false
+		}
 	}
 	if len(body) <= 6 && exitCC == "bge" {
 		keepLatch := ""

@@ -13,16 +13,20 @@ import "sort"
 // operand/store address.
 //
 // r2/r3 are clobbered by 64-bit arithmetic, aggregate/8-byte memory
-// operations, division helpers and calls, so blocks containing those keep
-// their slots.  r12 is additionally reserved when it holds a hoisted constant.
+// operations, division helpers and calls, so blocks containing those only get
+// the caller-saved registers.  r12 is additionally reserved when it holds a
+// hoisted constant.  Free callee-saved registers (calleeFree) survive calls and
+// are never emitter scratch, so they are appended to every block's pool.
 func planARMBlockAlloc(f *Func, cross map[string]bool, regVar map[string]string) map[string]string {
-	return planARMBlockAllocOpts(f, cross, regVar, nil, nil, nil)
+	return planARMBlockAllocOpts(f, cross, regVar, nil, nil, nil, nil)
 }
 
 // planARMBlockAllocOpts is planARMBlockAlloc with extra caller-saved block
 // registers (r12, and r3 when the block has no GEP fusion that uses r3 as a
-// base scratch) and a reserved set for registers held by hoisted constants.
-func planARMBlockAllocOpts(f *Func, cross map[string]bool, regVar, paramReg, hoistSym map[string]string, reserved map[string]bool) map[string]string {
+// base scratch), a reserved set for registers held by hoisted constants, and
+// the free callee-saved registers that may hold a value across calls or
+// clobbering instructions.
+func planARMBlockAllocOpts(f *Func, cross map[string]bool, regVar, paramReg, hoistSym map[string]string, reserved map[string]bool, calleeFree []string) map[string]string {
 	globalUses := map[string]int{}
 	for _, b := range f.Blocks {
 		for _, in := range b.Insts {
@@ -43,40 +47,47 @@ func planARMBlockAllocOpts(f *Func, cross map[string]bool, regVar, paramReg, hoi
 	}
 	alloc := map[string]string{}
 	for _, blk := range f.Blocks {
-		if armBlockClobbersR2(blk) {
+		var regs []string
+		if !armBlockClobbersR2(blk) {
+			regs = append(regs, "r2")
+			if !reserved["r12"] {
+				regs = append(regs, "r12")
+			}
+			gepClobbersR3 := false
+			regAliasSafe := map[string]bool{}
+			for _, in := range blk.Insts {
+				if in.Op == "load" && in.Dst != "" && len(in.Ops) == 1 && globalUses[in.Dst] == 1 &&
+					in.Ops[0].Kind == VLocal && regVar[in.Ops[0].Name] != "" {
+					regAliasSafe[in.Dst] = true
+				}
+			}
+			for _, in := range blk.Insts {
+				if in.Op != "getelementptr" || len(in.Ops) == 0 {
+					continue
+				}
+				base := in.Ops[0]
+				safe := false
+				switch base.Kind {
+				case VGlobal:
+					_, safe = hoistSym[base.Name]
+				case VLocal:
+					safe = regVar[base.Name] != "" || paramReg[base.Name] != "" || regAliasSafe[base.Name]
+				}
+				if !safe {
+					gepClobbersR3 = true
+					break
+				}
+			}
+			if !gepClobbersR3 && !reserved["r3"] {
+				regs = append(regs, "r3")
+			}
+		}
+		// Callee-saved registers survive calls and are never used as emitter
+		// scratch, so a free one can hold a block-local value even in a block
+		// containing a call, division helper, 64-bit op or GEP scratch.
+		regs = append(regs, calleeFree...)
+		if len(regs) == 0 {
 			continue
-		}
-		regs := []string{"r2"}
-		if !reserved["r12"] {
-			regs = append(regs, "r12")
-		}
-		gepClobbersR3 := false
-		regAliasSafe := map[string]bool{}
-		for _, in := range blk.Insts {
-			if in.Op == "load" && in.Dst != "" && len(in.Ops) == 1 && globalUses[in.Dst] == 1 &&
-				in.Ops[0].Kind == VLocal && regVar[in.Ops[0].Name] != "" {
-				regAliasSafe[in.Dst] = true
-			}
-		}
-		for _, in := range blk.Insts {
-			if in.Op != "getelementptr" || len(in.Ops) == 0 {
-				continue
-			}
-			base := in.Ops[0]
-			safe := false
-			switch base.Kind {
-			case VGlobal:
-				_, safe = hoistSym[base.Name]
-			case VLocal:
-				safe = regVar[base.Name] != "" || paramReg[base.Name] != "" || regAliasSafe[base.Name]
-			}
-			if !safe {
-				gepClobbersR3 = true
-				break
-			}
-		}
-		if !gepClobbersR3 && !reserved["r3"] {
-			regs = append(regs, "r3")
 		}
 		defIdx := map[string]int{}
 		def := map[string]*Inst{}
@@ -178,10 +189,11 @@ func planARMBlockAllocOpts(f *Func, cross map[string]bool, regVar, paramReg, hoi
 			if !needsReg {
 				continue
 			}
+			// Division results stay in r0: the signed constant-division magic
+			// path requires out == r0 and falls back to sdiv/div-helper otherwise.
 			switch in.Op {
 			case "alloca", "phi", "call",
-				"select", "unreachable",
-				"trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr":
+				"sdiv", "srem", "unreachable":
 				continue
 			case "load":
 				// The reg-var alias path is free.
@@ -232,6 +244,91 @@ func planARMBlockAllocOpts(f *Func, cross map[string]bool, regVar, paramReg, hoi
 		}
 	}
 	return alloc
+}
+
+// planARMGlobalSSARegs assigns cross-block scalar SSA values and phi
+// destinations to otherwise unused callee-saved registers.  Unlike the
+// block-local pool these values survive calls and back edges, so a loop phi or
+// a value produced in a preheader no longer needs a load/store pair on every
+// iteration.  The caller passes only registers not already held by locals,
+// parameters or hoisted constants; regVars are never evicted here because
+// replacing a whole-function local with cross-block temporaries measured slower
+// on the RP2350.
+func planARMGlobalSSARegs(f *Func, cross map[string]bool, regVar, paramReg map[string]string, free []string) map[string]string {
+	if len(free) == 0 {
+		return nil
+	}
+	weights := blockLoopWeights(f)
+	score := map[string]int{}
+	for bi, blk := range f.Blocks {
+		w := weights[bi]
+		for _, in := range blk.Insts {
+			if in.Dst != "" {
+				// A register-resident value removes the store at its definition
+				// as well as a load at every use.
+				score[in.Dst] += w
+			}
+			for _, op := range in.Ops {
+				if op.Kind == VLocal {
+					score[op.Name] += w
+				}
+			}
+			for _, c := range in.Cases {
+				if c.Val.Kind == VLocal {
+					score[c.Val.Name] += w
+				}
+			}
+			if in.Indirect && in.Callee != "" {
+				score[in.Callee] += w
+			}
+		}
+	}
+	type cand struct {
+		name  string
+		score int
+	}
+	var cs []cand
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			name := in.Dst
+			if name == "" || regVar[name] != "" || paramReg[name] != "" {
+				continue
+			}
+			isPhi := in.Op == "phi"
+			if !cross[name] && !isPhi {
+				continue
+			}
+			ty := instResultType(in)
+			if ty == nil || ty.Kind == KArray || ty.Kind == KStruct || ty.Size() > 4 || ty.Align() > 4 {
+				continue
+			}
+			switch in.Op {
+			case "alloca", "call", "getelementptr", "sdiv", "srem":
+				continue
+			}
+			if score[name] < 4 {
+				continue
+			}
+			cs = append(cs, cand{name, score[name]})
+		}
+	}
+	if len(cs) == 0 {
+		return nil
+	}
+	sort.Slice(cs, func(i, j int) bool {
+		if cs[i].score != cs[j].score {
+			return cs[i].score > cs[j].score
+		}
+		return cs[i].name < cs[j].name
+	})
+	out := map[string]string{}
+	for i, c := range cs {
+		if i >= len(free) {
+			break
+		}
+		out[c.name] = free[i]
+	}
+	return out
 }
 
 // armBlockClobbersR2 reports a block whose instruction selection uses r2 as a
