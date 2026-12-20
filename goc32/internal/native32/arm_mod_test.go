@@ -61,6 +61,32 @@ exit:
 }
 `
 
+func TestArmEmitICmpUsesIT(t *testing.T) {
+	m, err := parseModuleRaw(`define i32 @f(i32 %a, i32 %b) {
+entry:
+  %c = icmp slt i32 %a, %b
+  %z = zext i1 %c to i32
+  ret i32 %z
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitARM(m, "cortex-m33")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(asm, "\tit lt\n") {
+		t.Fatalf("wide icmp did not use branchless IT block:\n%s", asm)
+	}
+	if strings.Contains(asm, "movw r0, #1") {
+		t.Fatalf("branchless icmp still emits branchy fallback labels:\n%s", asm)
+	}
+	if strings.Contains(asm, "goc32itset") {
+		t.Fatalf("conditional-set pseudo instruction was not expanded:\n%s", asm)
+	}
+}
+
 func TestArmModAddPlanFusesGuardedLoop(t *testing.T) {
 	m, err := ParseModule(guardedRemAddIR)
 	if err != nil {

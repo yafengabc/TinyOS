@@ -149,6 +149,41 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		return one(w | uint16(base)<<8 | mask)
 	}
 
+	// Thumb-2 If-Then block.  Subsequent instructions are encoded normally;
+	// the processor applies the condition from ITSTATE, so the internal
+	// assembler only needs to emit the IT word itself.
+	if strings.HasPrefix(mn, "it") {
+		pat := mn[2:]
+		ok := len(pat) <= 3
+		for i := 0; ok && i < len(pat); i++ {
+			if pat[i] != 't' && pat[i] != 'e' {
+				ok = false
+			}
+		}
+		if ok {
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("IT block requires Thumb-2")
+			}
+			if len(ops) != 1 {
+				return nil, false, a.errf("%s takes a condition", mn)
+			}
+			cond, ok := condCodes[ops[0]]
+			if !ok || cond >= 14 {
+				return nil, false, a.errf("%s: bad condition %q", mn, ops[0])
+			}
+			bits := uint16(0)
+			for i := 0; i < len(pat); i++ {
+				bits <<= 1
+				if pat[i] == 't' {
+					bits |= 1
+				}
+			}
+			p := len(pat)
+			mask := bits<<uint(4-p) | 1<<uint(3-p)
+			return one(0xBF00 | cond<<4 | mask)
+		}
+	}
+
 	// Unconditional and conditional branches, and BL.
 	if mn == "b" {
 		return a.thumbB(ops[0], off, sizeOnly)

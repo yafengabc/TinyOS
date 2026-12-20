@@ -27,6 +27,38 @@ func armPeephole(src string, wide bool) string {
 	return armPeepholeRet(src, wide, false)
 }
 
+// armExpandCondSet expands the opaque goc32itset pseudo instruction emitted by
+// emitICmp into a compare plus a branchless IT-block set.  It runs only after
+// every peephole pass, because those passes must not rewrite the
+// conditionally executed instruction or fold a following move into it.
+// Format: goc32itset <out> <lhs> <rhs> <cond>
+func armExpandCondSet(src string) string {
+	if !strings.Contains(src, "goc32itset") {
+		return src
+	}
+	lines := strings.Split(src, "\n")
+	out := make([]string, 0, len(lines)+3)
+	for _, line := range lines {
+		f := strings.Fields(armStripComment(strings.TrimSpace(line)))
+		if !strings.HasPrefix(line, "\t") || len(f) != 5 || f[0] != "goc32itset" {
+			out = append(out, line)
+			continue
+		}
+		reg, lhs, rhs, cond := f[1], f[2], f[3], f[4]
+		out = append(out,
+			"\tcmp "+lhs+", "+rhs,
+			"\tmovw "+reg+", #0",
+			"\tit "+cond,
+		)
+		if armLow(reg) {
+			out = append(out, "\tmovs "+reg+", #1")
+		} else {
+			out = append(out, "\tmovw "+reg+", #1")
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // armPeepholeRet is armPeephole for a function whose return value lives in
 // r0/r1.  Fold rules must then keep a setting of those registers alive across
 // labels/branches, because the shared epilogue returns whatever is in r0.

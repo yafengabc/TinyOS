@@ -206,7 +206,7 @@ func licmLocations(f *Func) map[string]int {
 	return loc
 }
 
-func hoistLoop(f *Func, lp irLoop, direct map[string]bool) bool {
+func hoistLoop(f *Func, lp irLoop, direct map[string]bool, hoistAllocaLoads bool) bool {
 	// Huge switch-dispatch loops (the rvm VM's main loop) have hundreds of
 	// case-local invariants.  Hoisting them all makes every one live across
 	// the whole loop and grows the frame by a kilobyte; keep LICM for compact
@@ -243,7 +243,7 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool) bool {
 				hoist := false
 				if in.Dst != "" && licmPureOp(in.Op) && licmInvariant(in, lp.body, loc) {
 					hoist = true
-				} else if in.Op == "load" && in.Dst != "" && len(in.Ops) == 1 &&
+				} else if hoistAllocaLoads && in.Op == "load" && in.Dst != "" && len(in.Ops) == 1 &&
 					in.Ops[0].Kind == VLocal && direct[in.Ops[0].Name] &&
 					!stored[in.Ops[0].Name] {
 					// Reading an unescaped local cell that the loop never
@@ -277,6 +277,10 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool) bool {
 }
 
 func licmFunc(f *Func) {
+	licmFuncOpts(f, true)
+}
+
+func licmFuncOpts(f *Func, hoistAllocaLoads bool) {
 	if len(f.Blocks) < 2 {
 		return
 	}
@@ -288,7 +292,7 @@ func licmFunc(f *Func) {
 		}
 		moved := false
 		for _, lp := range loops {
-			if hoistLoop(f, lp, direct) {
+			if hoistLoop(f, lp, direct, hoistAllocaLoads) {
 				moved = true
 			}
 		}
@@ -299,7 +303,11 @@ func licmFunc(f *Func) {
 }
 
 func licmModule(m *Module) {
+	licmModuleOpts(m, true)
+}
+
+func licmModuleOpts(m *Module, hoistAllocaLoads bool) {
 	for _, f := range m.Funcs {
-		licmFunc(f)
+		licmFuncOpts(f, hoistAllocaLoads)
 	}
 }

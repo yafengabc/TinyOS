@@ -276,24 +276,30 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.b = &fb
 	defer func() {
 		txt := fb.String()
-		if err == nil && !hasInlineAsmMarker(txt) {
-			// Run the existing peepholes first: store->load forwarding and copy
-			// folding remove real loads, which exposes the leftover stores as
-			// dead. The block-local pool DSE then collects them, and a final fold
-			// pass can fuse the ALU/move pairs that a removed store separated.
-			retLive := f.Ret != nil && f.Ret.Kind != KVoid
-			txt = armPeepholeRet(txt, e.wide, retLive)
-			if e.poolHi > e.poolLo {
-				txt = armPoolDSE(txt, e.poolLo, e.poolHi)
-				txt = armFoldToFixpointRet(txt, e.wide, retLive)
-				if e.wide {
-					txt = armPointerizeLoops(txt, e.wide)
-					txt = armUnrollLoops(txt, e.wide)
-					txt = armJumpPeephole(txt)
-					txt = armCbzBranches(txt)
+		if err == nil {
+			if !hasInlineAsmMarker(txt) {
+				// Run the existing peepholes first: store->load forwarding and copy
+				// folding remove real loads, which exposes the leftover stores as
+				// dead. The block-local pool DSE then collects them, and a final fold
+				// pass can fuse the ALU/move pairs that a removed store separated.
+				retLive := f.Ret != nil && f.Ret.Kind != KVoid
+				txt = armPeepholeRet(txt, e.wide, retLive)
+				if e.poolHi > e.poolLo {
+					txt = armPoolDSE(txt, e.poolLo, e.poolHi)
+					txt = armFoldToFixpointRet(txt, e.wide, retLive)
+					if e.wide {
+						txt = armPointerizeLoops(txt, e.wide)
+						txt = armUnrollLoops(txt, e.wide)
+						txt = armJumpPeephole(txt)
+						txt = armCbzBranches(txt)
+					}
 				}
+				txt = armShrinkFrameSpace(txt)
 			}
-			txt = armShrinkFrameSpace(txt)
+			// Expand conditional-set pseudo instructions only after all
+			// peephole and pool passes so they are never folded as normal
+			// unconditional instructions.
+			txt = armExpandCondSet(txt)
 		}
 		parentB.WriteString(txt)
 		e.b = parentB
@@ -2125,6 +2131,14 @@ func (e *arm) emitICmp(in *Inst) error {
 	}
 	if swapped {
 		cond = armSwapCond(cond)
+	}
+	// Thumb-2 can materialise a 0/1 comparison result without branches via an
+	// IT block.  Emit it as one opaque pseudo instruction so the text
+	// peepholes never fold a following copy into the conditionally executed
+	// set; emitFunc expands the pseudo instruction after all peephole passes.
+	if e.wide {
+		e.line("goc32itset %s %s %s %s", out, rA, rB, cond)
+		return e.storeDst(in.Dst, out)
 	}
 	t, done := e.newLabel(), e.newLabel()
 	e.line("cmp %s, %s", rA, rB)

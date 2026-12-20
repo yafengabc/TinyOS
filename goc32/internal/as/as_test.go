@@ -336,6 +336,11 @@ func TestThumb2Encodings(t *testing.T) {
 		{"orrs r0, r6, #0x80000000", "56f00040"},
 		{"orr r0, r9, #0x80000000", "49f00040"},
 		{"orr r0, r9, #0x5a5a5a5a", "49f05a30"},
+		// Thumb-2 IT block prefixes (same encodings as the ARM ARM / clang).
+		{"it eq", "08bf"},
+		{"ite ne", "14bf"},
+		{"itt ne", "1cbf"},
+		{"ittt ne", "1ebf"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))

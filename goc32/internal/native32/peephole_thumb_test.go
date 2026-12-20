@@ -302,6 +302,24 @@ func TestArmFoldMovesKeepsAddressUsedLater(t *testing.T) {
 	}
 }
 
+func TestArmCondSetPseudoSurvivesPeepholeAndExpands(t *testing.T) {
+	// armFoldToFixpoint used to fold `mov r1, r0` back into the `movs r0,#1`
+	// of an IT block, turning it into a conditional write to r1 while leaving
+	// r1 uninitialised when the condition was false.  The whole compare/set is
+	// kept opaque until every peephole pass has finished.
+	src := "f:\n\tgoc32itset r0 r1 r2 lt\n\tmov r1, r0\n\tret"
+	got := armExpandCondSet(armPeepholeRet(src, true, false))
+	want := "f:\n\tcmp r1, r2\n\tmovw r0, #0\n\tit lt\n\tmovs r0, #1\n\tmov r1, r0\n\tret"
+	if got != want {
+		t.Fatalf("conditional set was rewritten by peepholes:\n got %q\nwant %q", got, want)
+	}
+	hi := armExpandCondSet("\tgoc32itset r9 r1 r2 eq\n")
+	wantHi := "\tcmp r1, r2\n\tmovw r9, #0\n\tit eq\n\tmovw r9, #1"
+	if strings.TrimRight(hi, "\n") != wantHi {
+		t.Fatalf("high-register conditional set:\n got %q\nwant %q", hi, wantHi)
+	}
+}
+
 func TestArmFoldMovesRound3Peepholes(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"load home copy", "f:\n\tldr r0, [sp, #8]\n\tmov r5, r0\n\tret", "f:\n\tldr r5, [sp, #8]\n\tret"},

@@ -258,7 +258,7 @@ func run(o options) error {
 		if err != nil {
 			return err
 		}
-		m, err := native32.ParseModuleWithLICM(string(raw), t.Arch != "arm")
+		m, err := native32.ParseModuleForTarget(string(raw), t.Arch, true)
 		if err != nil {
 			return fmt.Errorf("%s: IR parse: %w", o.inputs[0], err)
 		}
@@ -752,7 +752,7 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	if o.irOnly {
 		return ir, nil
 	}
-	m, err := native32.ParseModuleWithLICM(ir, t.Arch != "arm")
+	m, err := native32.ParseModuleForTarget(ir, t.Arch, true)
 	if err != nil {
 		return "", fmt.Errorf("%s: IR parse: %w", src, err)
 	}

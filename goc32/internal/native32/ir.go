@@ -708,10 +708,22 @@ func ParseModule(src string) (*Module, error) {
 }
 
 // ParseModuleWithLICM runs the shared optimizer and, when licm is set, the
-// loop-invariant code motion pass.  RV32 keeps hoisted values in callee-saved
-// registers; ARM has no cross-block SSA registers and measured slower loops
-// after hoisting, so its backend calls ParseModuleWithLICM(src, false).
+// loop-invariant code motion pass.  This entry keeps the historical LICM
+// behaviour (including hoisting of loads from unwritten direct allocas).
 func ParseModuleWithLICM(src string, licm bool) (*Module, error) {
+	return parseModuleOpts(src, licm, true)
+}
+
+// ParseModuleForTarget selects target-aware LICM policy.  ARM keeps scalar
+// locals in callee-saved registers; hoisting loads from those same direct
+// allocas creates extra cross-block SSA values that spill back to the frame
+// and reload inside hot loops, so ARM LICM only hoists pure arithmetic and
+// address expressions.
+func ParseModuleForTarget(src, arch string, licm bool) (*Module, error) {
+	return parseModuleOpts(src, licm, arch != "arm")
+}
+
+func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	m, err := parseModuleRaw(src)
 	if err != nil {
 		return nil, err
@@ -736,7 +748,7 @@ func ParseModuleWithLICM(src string, licm bool) (*Module, error) {
 	localCSEModule(m)
 	globalCVNModule(m)
 	if licm {
-		licmModule(m)
+		licmModuleOpts(m, hoistAllocaLoads)
 	}
 	foldModule(m)
 	globalCVNModule(m)
