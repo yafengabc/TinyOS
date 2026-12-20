@@ -69,7 +69,16 @@
    - 体积：64 程序 ARM `.tos` 375577→361395 B（−3.8%），raw ELF
      614872→586600 B（−4.6%）；与 clang O2 的 `.tos` 差距缩到 +1.1%，
      raw 仍 +24.7%。
-4. **实验记录（避免重复踩坑）**：
+4. **RV32 自动 RVC / 4 KiB 跨页回退（P0-4 基础版）已实现**：
+   toscc 默认用 RVC 汇编，链接后检测执行段是否有指令跨 4 KiB 页；
+   `-target esp32c6` / `-target rp2350rv` 默认自动重编译为 `-no-rvc`，
+   其他 RV32 目标可用 `-rvc-fallback` 开启。C6 真板上 9 个 `-O2`
+   程序全部验证通过：RVC 保留的 7 个程序 `.tos` 相对 no-rvc 小
+   15%–18%（coremark 13547 vs 15886、floattest 6353 vs 7642、
+   bench 2400 vs 2921、benchk 2047 vs 2461、smp 3654 vs 4374）；
+   mbench/smpbench 触发回退后正常通过；RVC 速度与 no-rvc 基本持平
+   或略慢（piperace 93 vs 79 ms），后续需要页内填充保留 RVC。
+5. **实验记录（避免重复踩坑）**：
    - 去掉 `ssa_alloc.go` 的 `moveUses == 0` 跳过条件（让所有块内标量
      临时值都占寄存器）在 RV32 上让 `benchk` array 从 ~17 ms 回退到
      ~32–35 ms、loop 也从 11 ms 回退到 20 ms；虽然 CoreMark/`bench`
@@ -120,8 +129,9 @@
 - 板子保持原 `esp32c6-generic` 镜像，未刷写；串口 `COM11`（UART0）。
   测试 `.tos` 通过 `tos deploy -port COM11 -remote /bin/<name>` 上传。
 - 编译：
-  - toscc：`-target rv32 -no-rvc -no-build-defines -O2 -D TOS_I2C
-    -D TOS_PWM -D TOS_SPI`（遵循 C6 镜像的 user-defines；`-no-rvc` 原因见开头）；
+  - toscc：`-target esp32c6 -no-build-defines -O2 -D TOS_I2C -D TOS_PWM
+    -D TOS_SPI`（`esp32c6` 目标默认做 4 KiB 跨页自动 RVC 回退；下表保留
+    自动回退实现前 `-target rv32 -no-rvc` 的稳定基线数据作历史对照）；
   - clang：`go run ./cmd/tos deploy <src> -target esp32c6-generic -opt -O2`
     （coremark 用同源码的既有 RV32 clang `-O2 rv32imac` 产物；
     均为同一份 `user/` 源码）。
@@ -143,6 +153,15 @@
 （`build/tmp-size/hwlog/rpi-pico2-rv32-smp-*`）；本轮按用户要求在 C6
 @160 MHz 上测，不把跨板绝对 ms 直接相减；用「相对同板 clang 的比值」
 和归一化趋势对比。`bench` 的 b-word 行本轮 clang 8–9 ticks，取 8.7。
+
+自动 RVC 验证（2026-12-20，C6 COM11）：用 `-target esp32c6` 默认编译并
+上传 `/bin/auto_*`，9 个程序全部运行、校验和/CRC 通过；mbench/smpbench
+触发跨页回退（重新按 no-rvc 编译），其余 7 个保留 RVC（sizes：bench
+2400、floattest 6353、piperace 3706、swcost 1930、smp 3654、benchk
+2047、coremark 13547 B；旧 no-rvc：2921/7642/4482/2357/4374/2461/15886 B）。
+RVC 计时：coremark 8050 ticks、bench 83/24/83、floattest 45/339 ms、
+benchk 13/11/16/14 ms、smp 725 blocks、piperace 93 ms（ok）；除 piperace
+偏慢外均与 no-rvc 基本一致。C6 `accept.py --no-reset` 复跑 48/48 PASS。
 
 ### 1.3 正确性验证状态
 
@@ -177,6 +196,10 @@
 
 - `-Oz`：RV32 本轮 `.tos` 338,443 / raw 524,856（旧 340,875/540,768）；
   ARM 的 O2 与 Oz 相同（`arm.go` 当前未按 size level 区分展开策略）。
+- 上表是通用 `-target rv32` 默认 RVC 编译（QEMU/TOR 等不按页拆 RX 的目标）。
+  若目标为 `esp32c6`/`rp2350rv` 且某程序在 4 KiB 页边界触发回退，则该
+  程序按 `-no-rvc` 重编译、体积接近 no-rvc 值；多数 64 程序表项仍保留
+  RVC，硬件部署时应按实际目标分别统计（本轮 C6 的 9 个测量程序见 §1.2）。
 - 最大下降程序：ARM `csc` −2,498 B（raw −5,760）、`rcc` −1,700 B、
   `sh` −1,672 B；RV32 `rcc` −1,400 B、`csc` −830 B、`rvm` −541 B。
 - 最大回退：RV32 `py` +762 B（raw +1,584）、`csa` +277 B
@@ -273,19 +296,28 @@
   `char/short` 截断、循环 phi、嵌套 switch），在 QEMU rv32/arm 跑并
   与 clang 逐行比对输出。
 
-### P0-4 RV32 自动 RVC + 4 KiB 跨页回退
+### P0-4 RV32 自动 RVC + 4 KiB 跨页回退（本轮已完成基础版）
 
-- 现状：C6/Hazard3 的 PMP 4 KiB 粒度下，`-rvc` 代码跨页会
-  `instruction access fault`；测试只能 `-no-rvc`，失去 RV32C 的体积
-  和速度优势，也造成与 clang `rv32imac` 比较时 toscc 偏保守。
-- 做法：把 `internal/build/codepage.go` 的页边界检测逻辑移植/接入
-  `goc32` 链接流程：默认启用 RVC 编译+汇编；链接后若任一 4 KiB 页
-  边界存在跨页指令（含压缩指令半字对齐），自动重编译该程序为
-  `-no-rvc` 或做页内对齐/填充；在 `.tos` 包头/window hint 记录
-  需要的 grain，真板加载时给出可诊断日志。
-- 验收：C6（COM11）与 RP2350 Hazard3 RV32 上默认参数编译的
-  `coremark`/`benchk`/`floattest`/`splite` 均能加载运行，非法跨页
-  返回明确错误；体积与速度对比同时给 RVC/no-RVC 两列。
+**已完成（commit `18ba6b6`）**：
+- `goc32/rvc.go` 的 `rv32CodeStraddle` 按 ELF PT_LOAD 执行段线性扫描
+  指令长度（低两位 11 为 32 位，否则 16 位），检测是否跨 4 KiB 页。
+- `-target esp32c6` / 新增 `-target rp2350rv` 默认启用自动回退：首次
+  按 RVC 编译+链接；若检测到跨页，清空 per-attempt 帧/堆状态后自动以
+  `rvc=false` 重新编译汇编/链接；其他 RV32 目标仍可用 `-rvc-fallback`
+  显式开启，`-target rv32` 保持 QEMU/TOR 的 RVC 行为（避免 64 程序
+  默认体积表因回退而整体膨胀）。
+- 新增 `goc32/rvc_test.go` 对 32-bit 跨页/纯压缩指令的单元测试。
+- C6 真板验证：默认 `-target esp32c6` 的 9 个 `-O2` 程序全部通过；
+  `mbench`/`smpbench` 自动回退，其余 7 个保留 RVC 且 `.tos` 小 15–18%；
+  C6 `accept.py` 48/48 PASS。
+
+**下一步（保留 RVC 的页内修正）**：
+- 回退整个程序到 `-no-rvc` 仍会损失体积/部分性能（尤其是 rcc/csc/rvm
+  等大程序）。后续可在链接器/汇编器加入页边界对齐：在跨页的 32 位指令
+  前插入 2 字节 `c.nop` 或调整函数对齐/跳转，使指令不跨页并保留 RVC；
+  需要同步调整符号、重定位和分支偏移，并用 `rvc_test.go` 与真板
+  （C6 / RP2350 RV32）验证。目标：大程序不再整体回退，`.tos` 相对
+  no-rvc 保持 10–18% 收益。
 
 ### P1-1 体积专项（raw +25–28%，RV32 .tos +12%）
 
@@ -366,6 +398,8 @@ python build/tmp-size/measure_new_hw.py COM10 arm-clang cl
 # 真板 RV32（ESP32-C6，COM11；不重刷）
 python build/tmp-size/measure_new_hw.py COM11 c6-toscc tu
 python build/tmp-size/measure_new_hw.py COM11 c6-clang cl
+# C6 硬件编译用 -target esp32c6（默认 4 KiB RVC 自动回退），或
+# -target rp2350rv；-target rv32 默认保留 RVC，可加 -rvc-fallback 开启回退。
 # 需要登记 C6 全量验收时另跑：
 python scripts/esp-c6/accept.py -p COM11 --no-reset
 
