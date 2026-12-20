@@ -832,6 +832,14 @@ func rv32FoldImmInto(line, creg string, val int64) (string, bool) {
 	case "or":
 		newOp = "ori"
 	case "xor":
+		// Do not fold xor by 1 into xori: the peephole later treats a bare
+		// `xori rd, rs, 1` as a boolean NOT (valid only when the operand is
+		// 0/1). An arbitrary `x ^ 1` used as an equality test is not a
+		// boolean NOT. Keeping li+xor lets the xor+branch rule compare the
+		// two registers directly instead.
+		if val == 1 {
+			return "", false
+		}
 		newOp = "xori"
 	case "slt":
 		if at != 2 {

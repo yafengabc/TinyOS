@@ -156,10 +156,18 @@ func armFoldReloadOnce(src string) string {
 				parts := strings.Split(c.reg2, ",")
 				if len(parts) == 2 &&
 					((parts[0] == regA && parts[1] == regT) || (parts[0] == regT && parts[1] == regA)) {
-					out = append(out, "\tldr "+regT+", [sp, #"+strconv.Itoa(b.off)+"]")
-					out = append(out, "\tadds "+c.reg+", "+regA+", "+regT)
-					i += 3
-					continue
+					// The rewrite swaps which of rA/rT holds mem[B] and which
+					// holds the old rA. Only the adds destination is guaranteed
+					// to end with the sum; any other register that changed
+					// value must be dead before its next write.
+					after := lines[i+3:]
+					if (c.reg == regA || !armReadBeforeWrite(after, regA)) &&
+						(c.reg == regT || !armReadBeforeWrite(after, regT)) {
+						out = append(out, "\tldr "+regT+", [sp, #"+strconv.Itoa(b.off)+"]")
+						out = append(out, "\tadds "+c.reg+", "+regA+", "+regT)
+						i += 3
+						continue
+					}
 				}
 			}
 		}

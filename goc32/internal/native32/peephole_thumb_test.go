@@ -242,6 +242,42 @@ func TestArmReadsRegSeesMemoryOperands(t *testing.T) {
 // is copied to r1, stored to a slot, and read back for `*s++ = 0`; rewriting
 // `str r1, [sp,#68]` to `str r5, [sp,#68]` and deleting `mov r1, r5` leaves
 // `strb r0, [r1]` pointing at a stale character.
+// Pattern 2 swaps which of rA/rT holds the load and the old rA. That is only
+// valid when the non-destination register is dead after the adds; otherwise
+// e.g. slot forwarding or a later use still expects the old value in rT.
+func TestArmFoldReloadKeepsLiveSwappedRegister(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tmov r1, r0",
+		"\tldr r0, [sp, #16]",
+		"\tadds r0, r0, r1",
+		"\tmov r2, r1",
+		"\tret",
+	}
+	src := strings.Join(in, "\n")
+	if got := armFoldReload(src); got != src {
+		t.Fatalf("armFoldReload rewrote while r1 is still live:\n%s", got)
+	}
+	dead := []string{
+		"f:",
+		"\tmov r1, r0",
+		"\tldr r0, [sp, #16]",
+		"\tadds r0, r0, r1",
+		"\tstr r0, [sp, #8]",
+		"\tret",
+	}
+	want := []string{
+		"f:",
+		"\tldr r1, [sp, #16]",
+		"\tadds r0, r0, r1",
+		"\tstr r0, [sp, #8]",
+		"\tret",
+	}
+	if got := strings.Split(armFoldReload(strings.Join(dead, "\n")), "\n"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("armFoldReload dead swap:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestArmFoldMovesKeepsAddressUsedLater(t *testing.T) {
 	in := []string{
 		"f:",
