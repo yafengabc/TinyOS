@@ -147,6 +147,16 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 		tr.userDefs[f.Name] = true
 		defined[f.Name] = true
 	}
+	// File-scope prototypes not defined in this translation unit are still
+	// the declaration that gives a cross-TU call its signature, and that lets
+	// a static function-pointer table name an external function.  Keep them
+	// in funcDefs only when no definition of the same name exists (a
+	// definition in the same file always wins).
+	for _, p := range prog.Prototypes {
+		if _, exists := tr.funcDefs[p.Name]; !exists {
+			tr.funcDefs[p.Name] = p
+		}
+	}
 	// What a name in a static initialiser can refer to. It has to be collected
 	// before any initialiser is lowered, because lowering happens while the
 	// definitions are still being built: "&g" has to know whether g is an
@@ -155,6 +165,11 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 	m.symType = map[string]*frontend.Type{}
 	for _, f := range prog.Funcs {
 		m.symKind[f.Name] = "func"
+	}
+	for _, p := range prog.Prototypes {
+		if p.Name != "" {
+			m.symKind[p.Name] = "func"
+		}
 	}
 	if lib != nil {
 		for _, f := range lib.Funcs {
@@ -215,6 +230,20 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 	// string, and a brace-initialised array or struct of them. A global whose
 	// initialiser is not one of those keeps the native generator's definition
 	// and is declared external here.
+	//
+	// A bare `extern T x;` from a header is a declaration, not a tentative
+	// definition: emitting zeroinitializer for it created a second @G_x beside
+	// the real definition (or a spurious [1 x T] zero object when it only
+	// declared an object defined in another translation unit).  Track which
+	// names have a real definition in this unit first; declarations of those
+	// are skipped, and a declaration with no local definition becomes an
+	// external declaration.
+	hasDef := map[string]bool{}
+	for _, gl := range prog.Globals {
+		if gl.Name != "" && !(gl.Storage == "extern" && gl.Init == nil) {
+			hasDef[gl.Name] = true
+		}
+	}
 	for _, gl := range prog.Globals {
 		// Register the type first, whatever happens to the definition below.
 		// Expression typing looks a name up in tr.globalTyp, and a global that
@@ -240,6 +269,12 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 		// thread. The IR references it through that helper (ident / lvalue),
 		// never as a direct global, so no IR symbol is declared here.
 		if gl.IsTLS {
+			continue
+		}
+		if gl.Storage == "extern" && gl.Init == nil {
+			if !hasDef[gl.Name] {
+				m.noteExternGlobal("G_"+gl.Name, ty)
+			}
 			continue
 		}
 		init, ok := m.constInit(gl.Init, gl.Typ)

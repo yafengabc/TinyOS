@@ -552,6 +552,15 @@ func (a *asm) rvJump(name string, rd uint32, off int, sizeOnly bool) ([]byte, bo
 }
 
 func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool) ([]byte, bool, error) {
+	// A branch marked wide by an earlier relaxation round keeps its 8-byte
+	// form in the sizing pass even though the forward label is not defined
+	// yet.  The form is an inverted short branch over a JAL to the real
+	// target: B-type reaches +/-4 KiB (too small for a large function's
+	// switch or outer loop), while JAL reaches +/-1 MiB.
+	if a.widen[a.line] && sizeOnly {
+		out := append(u32(encB(8, rs2, rs1, f3^1)), u32(encJ(0, 0))...)
+		return out, false, nil
+	}
 	s, ok := a.obj.Syms[name]
 	if !ok || s.Sec == nil {
 		if a.short[a.line] {
@@ -572,10 +581,18 @@ func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool)
 		if sizeOnly {
 			return u32(0), false, nil
 		}
+		if a.widen[a.line] {
+			out, err := a.rvWideBranch(name, rs1, rs2, f3, off, s, false)
+			return out, false, err
+		}
 		a.addReloc(obj.RVBranch, off, name, 0)
 		return u32(encB(0, rs2, rs1, f3)), false, nil
 	}
 	rel := int64(s.Value - off)
+	if a.widen[a.line] {
+		out, err := a.rvWideBranch(name, rs1, rs2, f3, off, s, false)
+		return out, false, err
+	}
 	if a.rvc && rs2 == 0 && (f3 == 0 || f3 == 1) && rvLowReg(rs1) &&
 		rel >= -256 && rel <= 254 && rel%2 == 0 {
 		if s.Value > off && !a.short[a.line] && !sizeOnly {
@@ -590,8 +607,31 @@ func (a *asm) rvBranch(name string, rs1, rs2, f3 uint32, off int, sizeOnly bool)
 		return nil, false, a.errf("RVC branch to %s no longer fits", name)
 	}
 	if !sizeOnly && (rel < -4096 || rel > 4094 || rel%2 != 0) {
-		return nil, false, a.errf("branch to %s out of range", name)
+		// Grow to the wide form and ask the outer relaxation loop to rerun;
+		// the bytes already have their final 8-byte width so following code
+		// in this pass remains parseable.
+		out, err := a.rvWideBranch(name, rs1, rs2, f3, off, s, false)
+		return out, true, err
 	}
 	a.addReloc(obj.RVBranch, off, name, 0)
 	return u32(encB(rel, rs2, rs1, f3)), false, nil
+}
+
+// rvWideBranch encodes a conditional branch outside B-type range as an
+// inverted short branch over a JAL to the target.  The first branch skips the
+// fixed 4-byte JAL (offset +8) and needs no relocation; the JAL carries the
+// target relocation the linker patches after section relaxation.
+func (a *asm) rvWideBranch(name string, rs1, rs2, f3 uint32, off int, s *obj.Sym, external bool) ([]byte, error) {
+	out := append(u32(encB(8, rs2, rs1, f3^1)), u32(encJ(0, 0))...)
+	if external || s == nil || s.Sec != a.cur {
+		a.addReloc(obj.RVJal, off+4, name, 0)
+		return out, nil
+	}
+	rel := int64(s.Value - (off + 4))
+	if rel < -(1<<20) || rel >= 1<<20 || rel%2 != 0 {
+		return nil, a.errf("branch to %s out of range", name)
+	}
+	a.addReloc(obj.RVJal, off+4, name, 0)
+	copy(out[4:], u32(encJ(rel, 0)))
+	return out, nil
 }

@@ -1,6 +1,7 @@
 package as
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -74,6 +75,38 @@ func TestRV32SameSectionCallIsJal(t *testing.T) {
 	got = hex(assemble(t, RV32, "\t.text\n\t.globl f\nf:\n\tcall later\n\tret\nlater:\n\tret\n"))
 	if len(got) != 32 {
 		t.Fatalf("forward same-section call size = %d hex digits, want 32:\n%s", len(got), got)
+	}
+}
+
+func TestRV32WideConditionalBranchRelaxesThroughJal(t *testing.T) {
+	// Conditional branches reach only +/-4 KiB; a large function's switch or
+	// outer-loop branch must relax to the inverted short branch over a JAL.
+	// Forward target: branch sits at 0 and skips 8 bytes, JAL sits at 4.
+	body := "\t.text\n\tbeq a0, a1, target\n" + strings.Repeat("\tnop\n", 1100) +
+		"target:\n\tret\n"
+	out := assemble(t, RV32, body)
+	if len(out) != 8+1100*4+4 {
+		t.Fatalf("wide branch size = %d, want %d", len(out), 8+1100*4+4)
+	}
+	if got, want := binary.LittleEndian.Uint32(out[0:4]), encB(8, 11, 10, 1); got != want {
+		t.Fatalf("long-branch skip = %#x, want %#x", got, want)
+	}
+	if got, want := binary.LittleEndian.Uint32(out[4:8]), encJ(1100*4+4, 0); got != want {
+		t.Fatalf("long-branch jal = %#x, want %#x", got, want)
+	}
+
+	// Backward target far behind the branch.
+	body = "\t.text\n\ttarget:\n\tret\n" + strings.Repeat("\tnop\n", 1100) +
+		"\tbne a2, a3, target\n"
+	out = assemble(t, RV32, body)
+	n := len(out)
+	if got, want := binary.LittleEndian.Uint32(out[n-8:n-4]), encB(8, 13, 12, 0); got != want {
+		t.Fatalf("backward skip = %#x, want %#x", got, want)
+	}
+	targetOff := 0
+	jalOff := n - 4
+	if got, want := binary.LittleEndian.Uint32(out[n-4:]), encJ(int64(targetOff-jalOff), 0); got != want {
+		t.Fatalf("backward jal = %#x, want %#x", got, want)
 	}
 }
 

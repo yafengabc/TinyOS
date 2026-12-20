@@ -175,6 +175,11 @@ func preprocess(src, filename string, linux, builtinOnly bool, incDirs ...string
 	p.macros["__STDC_VERSION__"] = &Macro{Name: "__STDC_VERSION__", Body: []frontend.Token{tokNum(202311, 0)}}
 	p.macros["__DATE__"] = &Macro{Name: "__DATE__", Body: []frontend.Token{tokStr(now.Format("Jan _2 2006"), 0)}}
 	p.macros["__TIME__"] = &Macro{Name: "__TIME__", Body: []frontend.Token{tokStr(now.Format("15:04:05"), 0)}}
+	// GCC/Clang expose their version as a string literal; Portable C and
+	// CoreMark's core_portme.h print it directly ("COMPILER_VERSION __VERSION__").
+	// Without it a source that never touches the compiler-name macro failed to
+	// compile with an undeclared identifier.
+	p.macros["__VERSION__"] = &Macro{Name: "__VERSION__", Body: []frontend.Token{tokStr("goc32", 0)}}
 	// GCC/Clang's memory-order constants. They are compiler-predefined rather
 	// than declared anywhere -- GCC puts them in the compiler, not in
 	// <stdatomic.h> -- and they are the only way to spell an order for the
@@ -1217,8 +1222,7 @@ func (p *Preprocessor) substTokens(body []frontend.Token, m *Macro, args [][]fro
 					if vaNonEmpty {
 						sub := p.substTokens(content, m, args, filename, line, vaNonEmpty)
 						if len(sub) > 0 {
-							merged := lexOne(out[len(out)-1].Text + tokenSpelling(sub[0]))
-							out[len(out)-1] = merged
+							out[len(out)-1] = pasteOnto(out[len(out)-1], tokenSpelling(sub[0]))
 							out = append(out, sub[1:]...)
 						}
 						// Empty substitution keeps out[len-1] unchanged
@@ -1235,7 +1239,7 @@ func (p *Preprocessor) substTokens(body []frontend.Token, m *Macro, args [][]fro
 				nxtToks = []frontend.Token{nxt}
 			}
 			if len(nxtToks) > 0 {
-				merged := lexOne(out[len(out)-1].Text + tokenSpelling(nxtToks[0]))
+				merged := pasteOnto(out[len(out)-1], tokenSpelling(nxtToks[0]))
 				out[len(out)-1] = merged
 				out = append(out, nxtToks[1:]...)
 			}
@@ -1355,6 +1359,18 @@ func lexOne(s string) frontend.Token {
 		return toks[0]
 	}
 	return frontend.Token{Kind: frontend.TPunct, Text: s}
+}
+
+// pasteOnto lexes left||right while keeping the left token's leading-space and
+// line metadata.  The re-lexed token otherwise has Space=false, so "-E" output
+// turned `int applet_##n` into `intapplet_cat` (two tokens printed with no
+// separator).  The token stream itself stayed split, but the serialized form
+// was invalid C and made every generated prototype unreadable.
+func pasteOnto(left frontend.Token, right string) frontend.Token {
+	t := lexOne(left.Text + right)
+	t.Space = left.Space
+	t.Line = left.Line
+	return t
 }
 
 func tokStr(s string, line int) frontend.Token {

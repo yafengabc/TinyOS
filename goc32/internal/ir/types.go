@@ -80,7 +80,7 @@ func (tr *typeResolver) globalType(name string) (*frontend.Type, bool) {
 // only about defined functions answered "not a function" for exactly the
 // names a program is most likely to put in a pointer.
 func (tr *typeResolver) funcDefFor(name string) (*frontend.FuncDecl, bool) {
-	if f, ok := tr.funcDef(name); ok && f != nil && f.Body != nil {
+	if f, ok := tr.funcDef(name); ok && f != nil {
 		return f, true
 	}
 	return tr.libFunc(name)
