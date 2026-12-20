@@ -318,6 +318,24 @@ func TestThumb2Encodings(t *testing.T) {
 		{"strb r2, [r0, r5]", "00f80520"},
 		{"ldrh r2, [r0, r5, lsl #1]", "30f81520"},
 		{"strh r2, [r0, r5, lsl #1]", "20f81520"},
+		{"ldrsb r1, [r2, #3]", "92f90310"},
+		{"ldrsh r1, [r2, #4]", "b2f90410"},
+		{"ldrsh r1, [r2, r3, lsl #1]", "32f91310"},
+		{"ldrsb r1, [r2, r3, lsl #2]", "12f92310"},
+		{"uxtb r9, r1", "5ffa81f9"},
+		{"uxth r9, r1", "1ffa81f9"},
+		{"sxtb r9, r1", "4ffa81f9"},
+		{"sxth r9, r1", "0ffa81f9"},
+		{"ands r0, r6, #3", "16f00300"},
+		{"and r0, r6, #3", "06f00300"},
+		{"ands r0, r6, r1", "16ea0100"},
+		{"and r8, r9, r10", "09ea0a08"},
+		{"orrs r0, r6, #1", "56f00100"},
+		{"orrs r0, r6, r1", "56ea0100"},
+		{"eors r0, r6, r1", "96ea0100"},
+		{"orrs r0, r6, #0x80000000", "56f00040"},
+		{"orr r0, r9, #0x80000000", "49f00040"},
+		{"orr r0, r9, #0x5a5a5a5a", "49f05a30"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))
@@ -419,5 +437,19 @@ func TestThumb1RejectsHardwareDivide(t *testing.T) {
 		if _, err := Assemble([]byte(src), Opt{Arch: Thumb1, File: "test.s"}); err == nil {
 			t.Errorf("%s: expected ARMv6-M to reject the instruction", insn)
 		}
+	}
+}
+
+func TestThumbCbzCbnz(t *testing.T) {
+	got := hex(assemble(t, Thumb2, "\t.text\n\tcbz r0, L1\n\tcbnz r5, L2\n\tnop\nL1:\n\tnop\nL2:\n\tnop\n"))
+	want := "08b10db900bf00bf00bf"
+	if got != want {
+		t.Fatalf("cbz/cbnz = %s, want %s", got, want)
+	}
+	if _, err := Assemble([]byte(".syntax unified\n.thumb\n.text\n\tcbz r8, L1\nL1:\n\tnop\n"), Opt{Arch: Thumb2, File: "test.s"}); err == nil {
+		t.Fatal("cbz high register accepted")
+	}
+	if _, err := Assemble([]byte(".syntax unified\n.thumb\n.text\n\torrs r0, r9, #0x80000001\n"), Opt{Arch: Thumb2, File: "test.s"}); err == nil {
+		t.Fatal("non-encodable modified immediate accepted")
 	}
 }

@@ -192,7 +192,7 @@ entry:
 	if strings.Contains(asm, "str r1, [sp") {
 		t.Fatalf("hot parameter was spilled instead of kept in a register:\n%s", asm)
 	}
-	if !strings.Contains(asm, "\tuxtb r0, r0\n") {
+	if !strings.Contains(asm, "\tuxtb r0, r5\n") {
 		t.Fatalf("missing truncated parameter materialisation:\n%s", asm)
 	}
 }

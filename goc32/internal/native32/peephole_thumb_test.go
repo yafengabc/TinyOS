@@ -301,3 +301,20 @@ func TestArmFoldMovesKeepsAddressUsedLater(t *testing.T) {
 		t.Fatalf("armFoldMoves address:\n got %q\nwant %q", got, want)
 	}
 }
+
+func TestArmFoldMovesRound3Peepholes(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"load home copy", "f:\n\tldr r0, [sp, #8]\n\tmov r5, r0\n\tret", "f:\n\tldr r5, [sp, #8]\n\tret"},
+		{"copy into alu", "f:\n\tmov r0, r5\n\tadds r0, r0, #1\n\tret", "f:\n\tadds r0, r5, #1\n\tret"},
+		{"subst copy", "f:\n\tmov r1, r0\n\tadds r0, r12, r1\n\tstr r0, [r3]\n\tret",
+			"f:\n\tadds r0, r12, r0\n\tstr r0, [r3]\n\tret"},
+		{"addr fold", "f:\n\tadds r2, r7, #4\n\tstr r8, [r2]\n\tret", "f:\n\tstr r8, [r7, #4]\n\tret"},
+		{"mla fold", "f:\n\tmul r0, r8, r6\n\tadds r0, r0, r5\n\tret", "f:\n\tmla r0, r8, r6, r5\n\tret"},
+	}
+	for _, c := range cases {
+		got := armFoldMoves(c.in, true)
+		if got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}

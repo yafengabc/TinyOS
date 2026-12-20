@@ -88,6 +88,9 @@ func EmitARM(m *Module, cpu string) (string, error) {
 		regVars = 7
 	}
 	forwardDirectLoads(m, regVars, 3)
+	if e.wide {
+		foldSextLoadsRV32(m)
+	}
 	e.b.WriteString("\t.syntax unified\n\t.thumb\n\t.text\n")
 	for _, g := range m.Globals {
 		e.emitGlobal(g)
@@ -350,6 +353,20 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	first := layoutSlots(f, e.outBytes, 4, nil, true)
 	scratchNeed := armNeeds64ShiftScratch(f)
 	allowR4 := e.wide && first.end <= 3900 && !scratchNeed
+	if allowR4 {
+		// r4 is callee-saved and otherwise unused on small Thumb-2 frames.
+		// Give it to the next hottest scalar local when the seven r5-r11
+		// registers are already taken.
+		for _, c := range allocaCandidates(f, 3) {
+			if _, ok := e.regVar[c.name]; ok {
+				continue
+			}
+			e.regVar[c.name] = "r4"
+			e.sRegs = append(e.sRegs, "r4")
+			usedHigh["r4"] = true
+			break
+		}
+	}
 	var evictedVars []string
 	e.hoist, evictedVars = selectHoistAlloc(f, e.wide, e.regVar, regs, usedHigh, allowR4, modPlan.extra)
 	if len(evictedVars) > 0 {
@@ -384,7 +401,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	}
 	e.regAlias = map[string]string{}
 	e.aliasVar = map[string]string{}
-	e.alloc = planARMBlockAlloc(f, first.cross, e.regVar)
+	reservedRegs := map[string]bool{}
+	for _, h := range e.hoist {
+		reservedRegs[h.reg] = true
+	}
+	e.alloc = planARMBlockAllocOpts(f, first.cross, e.regVar, e.paramReg, e.hoistSym, reservedRegs)
 	skip := map[string]string{}
 	for name := range e.regVar {
 		skip[name] = "reg"
@@ -812,7 +833,18 @@ func armModImmOK(v uint32) bool {
 	if v <= 0xff {
 		return true
 	}
-	for rot := uint(1); rot < 32; rot++ {
+	b := v & 0xff
+	if v == (b<<16)|b {
+		return true
+	}
+	hi := (v >> 24) & 0xff
+	if v == (hi<<24)|(hi<<8) {
+		return true
+	}
+	if v == (b<<24)|(b<<16)|(b<<8)|b {
+		return true
+	}
+	for rot := uint(8); rot < 32; rot++ {
 		u := v<<rot | v>>(32-rot)
 		if u >= 0x80 && u <= 0xff {
 			return true
@@ -1102,7 +1134,7 @@ func (e *arm) loadVal(v Value, reg string) error {
 }
 
 func (e *arm) li(reg string, v uint64) {
-	if v <= 255 {
+	if v <= 255 && !(e.wide && highReg(reg)) {
 		e.line("movs %s, #%d", reg, v)
 		return
 	}
@@ -1224,9 +1256,10 @@ func (e *arm) emitInst(in *Inst) error {
 		e.addrOf(e.allocas[in.Dst], "r0")
 		return e.storeDst(in.Dst, "r0")
 	case "load":
+		allocReg, allocated := e.alloc[in.Dst]
 		dst := "r1"
-		if r, ok := e.alloc[in.Dst]; ok {
-			dst = r
+		if allocated {
+			dst = allocReg
 		}
 		if v := in.Ops[0]; v.Kind == VLocal && e.direct[v.Name] {
 			off := e.allocas[v.Name]
@@ -1258,6 +1291,9 @@ func (e *arm) emitInst(in *Inst) error {
 		if v := in.Ops[0]; v.Kind == VLocal {
 			if g, ok := e.gepAddr[v.Name]; ok {
 				delete(e.gepAddr, v.Name)
+				if !allocated {
+					dst = "r0"
+				}
 				return e.emitGEPLoad(in, g, dst)
 			}
 		}
@@ -1266,13 +1302,19 @@ func (e *arm) emitInst(in *Inst) error {
 			return err
 		}
 		sz := in.Ty.Size()
+		if !allocated {
+			if base == "r0" {
+				dst = "r1"
+			} else {
+				dst = "r0"
+			}
+		}
+		if sz == 1 || sz == 2 || sz == 4 {
+			op := map[int]string{1: "ldrb", 2: "ldrh", 4: "ldr"}[sz]
+			e.line("%s %s, [%s]", op, dst, base)
+			return e.storeDst(in.Dst, dst)
+		}
 		switch sz {
-		case 1:
-			e.line("ldrb %s, [%s]", dst, base)
-		case 2:
-			e.line("ldrh %s, [%s]", dst, base)
-		case 4:
-			e.line("ldr %s, [%s]", dst, base)
 		case 8:
 			off := e.slots[in.Dst]
 			e.line("ldr r1, [%s]", base)
@@ -1288,6 +1330,41 @@ func (e *arm) emitInst(in *Inst) error {
 			}
 			return nil
 		}
+	case "sextload":
+		allocReg, allocated := e.alloc[in.Dst]
+		dst := "r1"
+		if allocated {
+			dst = allocReg
+		}
+		if v := in.Ops[0]; v.Kind == VLocal {
+			if g, ok := e.gepAddr[v.Name]; ok {
+				delete(e.gepAddr, v.Name)
+				if !allocated {
+					dst = "r0"
+				}
+				return e.emitGEPLoad(in, g, dst)
+			}
+		}
+		base, err := e.loadValTo(in.Ops[0], "r0")
+		if err != nil {
+			return err
+		}
+		if !allocated {
+			if base == "r0" {
+				dst = "r1"
+			} else {
+				dst = "r0"
+			}
+		}
+		sz := 1
+		if in.SrcTy != nil {
+			sz = in.SrcTy.Size()
+		}
+		op := "ldrsb"
+		if sz == 2 {
+			op = "ldrsh"
+		}
+		e.line("%s %s, [%s]", op, dst, base)
 		return e.storeDst(in.Dst, dst)
 	case "store":
 		if e.skipInst[in] {
@@ -1309,28 +1386,23 @@ func (e *arm) emitInst(in *Inst) error {
 					delete(e.regAlias, name)
 					delete(e.aliasVar, name)
 				}
-				if c, ok := rv32SubwordConst(in.Ops[0], sz); ok {
-					if e.wide {
-						e.line("movw %s, #%d", reg, c)
-					} else {
-						e.li(reg, c)
-					}
+				if c, ok := armStoreConst(in.Ops[0], sz); ok {
+					e.li(reg, c)
 					return nil
 				}
 				src, err := e.loadValTo(in.Ops[0], "r0")
 				if err != nil {
 					return err
 				}
-				if src != reg {
-					e.line("mov %s, %s", reg, src)
-				}
 				switch sz {
 				case 1:
-					e.line("lsl %s, %s, #24", reg, reg)
-					e.line("lsr %s, %s, #24", reg, reg)
+					e.line("uxtb %s, %s", reg, src)
 				case 2:
-					e.line("lsl %s, %s, #16", reg, reg)
-					e.line("lsr %s, %s, #16", reg, reg)
+					e.line("uxth %s, %s", reg, src)
+				default:
+					if src != reg {
+						e.line("mov %s, %s", reg, src)
+					}
 				}
 				return nil
 			}
@@ -1453,6 +1525,27 @@ func (e *arm) emitInst(in *Inst) error {
 	return fmt.Errorf("unsupported instruction %s", in.Op)
 }
 
+// armStoreConst returns the low sz bytes of a constant store operand.
+func armStoreConst(v Value, sz int) (uint64, bool) {
+	var raw uint64
+	switch v.Kind {
+	case VInt:
+		raw = v.U
+	case VBool:
+		raw = v.U & 1
+	case VNull, VUndef:
+		raw = 0
+	default:
+		return 0, false
+	}
+	if sz < 4 {
+		raw &= uint64(1)<<(8*sz) - 1
+	} else {
+		raw &= 0xffffffff
+	}
+	return raw, true
+}
+
 func (e *arm) emitGEP(in *Inst) error {
 	if g, ok := e.gepFuse[in]; ok {
 		e.gepAddr[in.Dst] = g
@@ -1469,6 +1562,11 @@ func (e *arm) emitGEP(in *Inst) error {
 			return
 		}
 		if curReg != "r0" {
+			if e.wide && off > 0 && uint64(off) <= 0xffffffff && armModImmOK(uint32(off)) {
+				e.line("adds r0, %s, #%d", curReg, off)
+				curReg = "r0"
+				return
+			}
 			e.line("movs r0, %s", curReg)
 			curReg = "r0"
 		}
@@ -1514,6 +1612,11 @@ func (e *arm) emitGEP(in *Inst) error {
 				k := 0
 				for s := scale; s > 1; s >>= 1 {
 					k++
+				}
+				if e.wide {
+					e.line("adds r0, %s, %s, lsl #%d", curReg, idxReg, k)
+					curReg = "r0"
+					continue
 				}
 				e.line("lsls r1, %s, #%d", idxReg, k)
 			} else {
@@ -1578,6 +1681,25 @@ func (e *arm) emitBin(in *Inst) error {
 			}
 		}
 	}
+	if e.wide && (in.Op == "and" || in.Op == "or" || in.Op == "xor") {
+		mn := map[string]string{"and": "ands", "or": "orrs", "xor": "eors"}[in.Op]
+		if c, ok := armConst(in.Ops[1]); ok && c <= 0xffffffff && armModImmOK(uint32(c)) {
+			rA, err := e.loadValTo(in.Ops[0], "r0")
+			if err != nil {
+				return err
+			}
+			e.line("%s %s, %s, #%d", mn, out, rA, c)
+			return e.storeDst(in.Dst, out)
+		}
+		if c, ok := armConst(in.Ops[0]); ok && c <= 0xffffffff && armModImmOK(uint32(c)) {
+			rB, err := e.loadValTo(in.Ops[1], "r0")
+			if err != nil {
+				return err
+			}
+			e.line("%s %s, %s, #%d", mn, out, rB, c)
+			return e.storeDst(in.Dst, out)
+		}
+	}
 	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
 		if c, ok := armConst(in.Ops[1]); ok && c < 32 {
 			rA, err := e.loadValTo(in.Ops[0], "r0")
@@ -1599,7 +1721,11 @@ func (e *arm) emitBin(in *Inst) error {
 	}
 	toOut := func() {
 		if rA != out {
-			e.line("movs %s, %s", out, rA)
+			if highReg(out) {
+				e.line("mov %s, %s", out, rA)
+			} else {
+				e.line("movs %s, %s", out, rA)
+			}
 		}
 	}
 	switch in.Op {
@@ -1608,11 +1734,12 @@ func (e *arm) emitBin(in *Inst) error {
 	case "sub":
 		e.line("subs %s, %s, %s", out, rA, rB)
 	case "mul":
+		if e.wide {
+			e.line("mul %s, %s, %s", out, rA, rB)
+			break
+		}
 		toOut()
 		if highReg(rB) {
-			// MUL only encodes low registers; the high register is a
-			// Thumb-2 register-variable candidate.  A square can reuse the
-			// destination.
 			if rA == rB {
 				rB = out
 			} else {
@@ -1690,14 +1817,26 @@ func (e *arm) emitBin(in *Inst) error {
 		toOut()
 		e.line("asrs %s, %s", out, rB)
 	case "and":
-		toOut()
-		e.line("ands %s, %s", out, rB)
+		if e.wide {
+			e.line("ands %s, %s, %s", out, rA, rB)
+		} else {
+			toOut()
+			e.line("ands %s, %s", out, rB)
+		}
 	case "or":
-		toOut()
-		e.line("orrs %s, %s", out, rB)
+		if e.wide {
+			e.line("orrs %s, %s, %s", out, rA, rB)
+		} else {
+			toOut()
+			e.line("orrs %s, %s", out, rB)
+		}
 	case "xor":
-		toOut()
-		e.line("eors %s, %s", out, rB)
+		if e.wide {
+			e.line("eors %s, %s, %s", out, rA, rB)
+		} else {
+			toOut()
+			e.line("eors %s, %s", out, rB)
+		}
 	default:
 		return fmt.Errorf("unsupported binop %s", in.Op)
 	}
@@ -1942,10 +2081,10 @@ func (e *arm) emitICmp(in *Inst) error {
 	t, done := e.newLabel(), e.newLabel()
 	e.line("cmp %s, %s", rA, rB)
 	e.condBranch(cond, t)
-	e.line("movs %s, #0", out)
+	e.li(out, 0)
 	e.jump(done)
 	e.label(t)
-	e.line("movs %s, #1", out)
+	e.li(out, 1)
 	e.label(done)
 	return e.storeDst(in.Dst, out)
 }
@@ -2083,6 +2222,12 @@ func (e *arm) newLabel() string {
 // it does not assemble on the M0+. ldr/mov pc reaches the literal pool, and
 // the absolute target word is a text relocation the TinyOS loader applies.
 func (e *arm) jump(target string) {
+	if e.wide {
+		// Thumb-2 has B.W (+/-16 MiB) and conditional B<c>.W (+/-1 MiB);
+		// the internal assembler widens a short branch when needed.
+		e.line("b %s", target)
+		return
+	}
 	n := e.seq
 	e.seq++
 	e.line("ldr r3, .Lbr%d", n)
@@ -2096,6 +2241,10 @@ func (e *arm) jump(target string) {
 // Thumb-1 conditional branch range is only +/-256 bytes and generated
 // functions can exceed it.
 func (e *arm) condBranch(cond, target string) {
+	if e.wide {
+		e.line("b%s %s", cond, target)
+		return
+	}
 	skip := e.newLabel()
 	e.line("b%s %s", invCond(cond), skip)
 	e.jump(target)

@@ -177,7 +177,35 @@ func threadBoolOnce(f *Func) bool {
 					nb = Inst{Op: "br", Labels: []string{br.Labels[1]}}
 				}
 			case VLocal:
-				nb = Inst{Op: "br", Ops: []Value{val}, Labels: []string{br.Labels[0], br.Labels[1]}}
+				// If this predecessor is reached through a unique edge from a
+				// conditional branch on the very same value, the stored flag
+				// is known on that edge.  Turning the join branch back into an
+				// unconditional branch removes the shared boolean SSA value
+				// and lets each branch fold its comparison locally.
+				known, truth := false, false
+				if len(preds[p.Label]) == 1 {
+					cb := f.Blocks[preds[p.Label][0]]
+					if len(cb.Insts) > 0 {
+						cbr := cb.Insts[len(cb.Insts)-1]
+						if cbr.Op == "br" && len(cbr.Ops) == 1 && len(cbr.Labels) == 2 &&
+							cbr.Ops[0].Kind == VLocal && cbr.Ops[0].Name == val.Name {
+							if cbr.Labels[0] == p.Label {
+								known, truth = true, true
+							} else if cbr.Labels[1] == p.Label {
+								known, truth = true, false
+							}
+						}
+					}
+				}
+				if known {
+					if truth {
+						nb = Inst{Op: "br", Labels: []string{br.Labels[0]}}
+					} else {
+						nb = Inst{Op: "br", Labels: []string{br.Labels[1]}}
+					}
+				} else {
+					nb = Inst{Op: "br", Ops: []Value{val}, Labels: []string{br.Labels[0], br.Labels[1]}}
+				}
 			case VNull, VUndef:
 				nb = Inst{Op: "br", Labels: []string{br.Labels[1]}}
 			}

@@ -97,3 +97,42 @@ func TestPlanARMBlockAllocGEP(t *testing.T) {
 		t.Fatalf("load-base GEP should not be allocated: %v", got)
 	}
 }
+
+func TestPlanARMBlockAllocCallerSavedPool(t *testing.T) {
+	i32 := &Type{Kind: KInt, Bits: 32}
+	loc := func(n string) Value { return Value{Kind: VLocal, Name: n} }
+	mk := func(op, dst string, args ...Value) *Inst {
+		return &Inst{Op: op, Dst: dst, Ty: i32, Ops: args}
+	}
+	f := &Func{Name: "pool", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("add", "v1", loc("a"), loc("b")),
+			mk("add", "v2", loc("c"), loc("d")),
+			mk("add", "v3", loc("v1"), loc("v2")),
+			mk("add", "v4", loc("v1"), loc("v3")),
+			{Op: "ret", Ops: []Value{loc("v4")}},
+		},
+	}}}
+	alloc := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, nil)
+	if alloc["v1"] != "r2" || alloc["v2"] != "r12" || alloc["v3"] != "r3" {
+		t.Fatalf("caller-saved pool allocation = %v, want v1=r2 v2=r12 v3=r3", alloc)
+	}
+	reserved := planARMBlockAllocOpts(f, nil, map[string]string{}, nil, nil, map[string]bool{"r12": true})
+	if reserved["v2"] != "r3" || reserved["v3"] == "r3" {
+		t.Fatalf("reserved r12 allocation = %v, want v2=r3 and v3 not r3", reserved)
+	}
+	// A GEP whose base is not in a known register uses r3 as an address
+	// scratch, so r3 must stay out of the local pool for that block.
+	gf := &Func{Name: "gep", Blocks: []*Block{{
+		Label: "entry",
+		Insts: []*Inst{
+			mk("getelementptr", "g", loc("base"), loc("idx")),
+			mk("load", "v1", loc("g")),
+			{Op: "ret", Ops: []Value{loc("v1")}},
+		},
+	}}}
+	if got := planARMBlockAllocOpts(gf, nil, map[string]string{}, nil, nil, nil); len(got) != 0 {
+		t.Fatalf("unsafe GEP block allocated: %v", got)
+	}
+}

@@ -54,6 +54,14 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 		peep = armJumpPeephole(peep)
 		peep = armShrinkWrapEarlyReturn(peep)
 	}
+	// Loop rotation, unrolling and cold-arm movement can expose fresh
+	// store/reload pairs and register copies.  Finish with one cleanup pass
+	// so the hot loop bodies benefit from the same folding.
+	peep = armSlotForward(peep)
+	peep = armFoldReload(peep)
+	peep = armFoldToFixpointRet(peep, wide, keepRet)
+	peep = armJumpPeephole(peep)
+	peep = armCbzBranches(peep)
 	return peep
 }
 
@@ -83,6 +91,11 @@ var armWordSp = regexp.MustCompile(`^(str|ldr) (r(?:[0-9]|1[0-2])), \[sp(?:, #(-
 var armSizeSp = regexp.MustCompile(`^((?:ldrb|ldrh|ldrsb|ldrsh)) (r(?:[0-9]|1[0-2])), \[sp(?:, #(-?[0-9]+))?\]$`)
 
 var armMovsImmRe = regexp.MustCompile(`^movs (r(?:[0-9]|1[0-2])), #(-?[0-9]+)$`)
+var armMemDestRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh) (r(?:[0-9]|1[0-2])), (.+)$`)
+var armAddrAddRe = regexp.MustCompile(`^adds (r(?:[0-9]|1[0-2])), (sp|r(?:[0-9]|1[0-2])), #([0-9]+)$`)
+var armMemImmRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) (r(?:[0-9]|1[0-2])), \[(sp|r(?:[0-9]|1[0-2]))(?:, #(-?[0-9]+))?\]$`)
+var armMovwRe = regexp.MustCompile(`^movw (r(?:[0-9]|1[0-2])), #(-?[0-9]+)$`)
+var armMovtRe = regexp.MustCompile(`^movt (r(?:[0-9]|1[0-2])), #(-?[0-9]+)$`)
 var armMovRe = regexp.MustCompile(`^mov (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
 var armAlu3Re = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))(, (?:lsl|lsr|asr) #[0-9]+)?$`)
 var armAluImmRe = regexp.MustCompile(`^(adds|subs) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), #(-?\d+)$`)
@@ -91,6 +104,7 @@ var armStrOpRe = regexp.MustCompile(`^(str|strb|strh) (r(?:[0-9]|1[0-2])), (.+)$
 var armMemBaseRe = regexp.MustCompile(`^(ldr|ldrb|ldrh|ldrsb|ldrsh|str|strb|strh) (r(?:[0-9]|1[0-2])), \[(r(?:[0-9]|1[0-2]))(, #-?[0-9]+)?\]$`)
 var armUnaryRe = regexp.MustCompile(`^(sxtb|sxth|uxtb|uxth|mvn|mvns) (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
 var armMlsRe = regexp.MustCompile(`^mls (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
+var armMul3Re = regexp.MustCompile(`^mul (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2])), (r(?:[0-9]|1[0-2]))$`)
 
 // armFoldReload removes the extra spill/reload around the two-call pattern
 //
@@ -313,33 +327,35 @@ func armReadBeforeWrite(lines []string, reg string) bool {
 			}
 			return false
 		}
-		if armInvert[f[0]] != "" {
-			// A synthetic short branch (condBranch) jumps over an
-			// unconditional jump to the following label; execution then
-			// continues at that label, so a volatile register can still be
-			// read there.  Follow the branch's fall-through continuation.
+		if armCondMnemonics[f[0]] {
 			target := ""
 			if len(f) > 1 {
 				target = f[1]
 			}
-			found := -1
-			for j := i + 1; j < len(lines); j++ {
-				if strings.TrimSpace(lines[j]) == target+":" {
-					found = j
-					break
+			// Narrow Thumb synthetic branch: b<inv> skip; jump target; skip:.
+			// Its fall-through continuation is after the skip label.  A normal
+			// direct conditional branch simply falls through to the next line.
+			if len(lines) > i+2 && strings.HasPrefix(lines[i+1], "\t") {
+				nb := strings.TrimSpace(lines[i+1])
+				if strings.HasPrefix(nb, "b ") && strings.TrimSpace(lines[i+2]) == target+":" {
+					i += 2
+					continue
 				}
-				if strings.HasPrefix(lines[j], "\t") {
-					b := armStripComment(strings.TrimSpace(lines[j]))
-					if b != "" && armReadsReg(b, reg) {
-						return true
+				if strings.HasPrefix(nb, "ldr r3, .Lbr") {
+					found := -1
+					for j := i + 1; j < i+8 && j < len(lines); j++ {
+						if strings.TrimSpace(lines[j]) == target+":" {
+							found = j
+							break
+						}
+					}
+					if found >= 0 {
+						i = found
+						continue
 					}
 				}
 			}
-			if found >= 0 {
-				i = found
-				continue
-			}
-			return false
+			continue
 		}
 		if f[0] == "bx" || f[0] == "b" || f[0] == "pop" {
 			return false
@@ -368,7 +384,13 @@ func armReturnValueLive(lines []string, reg string) bool {
 	}
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "\t") {
-			return true
+			s := strings.TrimSpace(line)
+			if strings.HasPrefix(s, ".Lret_") {
+				return true
+			}
+			// Other labels do not carry volatile registers by themselves;
+			// keep scanning for an explicit jump to the epilogue or a read.
+			continue
 		}
 		body := armStripComment(strings.TrimSpace(line))
 		if body == "" {
@@ -378,16 +400,24 @@ func armReturnValueLive(lines []string, reg string) bool {
 		if len(f) == 0 {
 			continue
 		}
-		if f[0] == "b" || f[0] == "bx" || f[0] == "pop" {
+		// The register is live if a branch can reach the function epilogue.
+		if len(f) == 2 && (f[0] == "b" || armCondMnemonics[f[0]]) &&
+			strings.HasPrefix(f[1], ".Lret_") {
 			return true
+		}
+		if f[0] == "b" || f[0] == "bx" || f[0] == "pop" {
+			return false
 		}
 		if f[0] == "bl" || f[0] == "blx" {
 			// Calls clobber r0-r3; the old return value is gone.
 			return false
 		}
+		if armReadsReg(body, reg) {
+			return true
+		}
 		// If the register is overwritten before being read again, the old
 		// return value is dead.
-		if armWrites(body) == reg && !armReadsReg(body, reg) {
+		if armWrites(body) == reg {
 			return false
 		}
 	}
@@ -398,6 +428,112 @@ func armFoldMoves(src string, wide bool) string {
 	return armFoldMovesRet(src, wide, false)
 }
 
+// armFoldCopyIntoALU folds a scratch copy directly into a following
+// two-operand ALU instruction on Thumb-2, whose three-operand forms can name
+// the original source:
+//
+//	mov r0, r1 ; adds r0, r0, #1  ->  adds r0, r1, #1
+//	mov r0, r1 ; lsls r0, r2      ->  lsls r0, r1, r2
+//	mov r0, r1 ; uxtb r0, r0      ->  uxtb r0, r1
+func armFoldCopyIntoALU(rd, rs, next string, wide bool) (string, bool) {
+	if m := armUnaryRe.FindStringSubmatch(next); m != nil && m[2] == rd && m[3] == rd {
+		dst := rd
+		if !wide && !armLow(dst) {
+			return "", false
+		}
+		return "\t" + m[1] + " " + dst + ", " + rs, true
+	}
+	if !wide {
+		return "", false
+	}
+	f := strings.FieldsFunc(next, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ','
+	})
+	if len(f) < 3 {
+		return "", false
+	}
+	op := f[0]
+	if f[1] != rd {
+		return "", false
+	}
+	switch op {
+	case "adds", "subs":
+		if len(f) == 3 {
+			// adds rd, #imm / adds rd, rm
+			if strings.HasPrefix(f[2], "#") {
+				v, err := strconv.Atoi(strings.TrimPrefix(f[2], "#"))
+				if err != nil || v < 0 || !armModImmOK(uint32(v)) {
+					return "", false
+				}
+				return "\t" + op + " " + rd + ", " + rs + ", #" + strconv.Itoa(v), true
+			}
+			if !armRegRe.MatchString(f[2]) {
+				return "", false
+			}
+			return "\t" + op + " " + rd + ", " + rs + ", " + f[2], true
+		}
+		if len(f) == 4 && f[2] == rd {
+			if strings.HasPrefix(f[3], "#") {
+				v, err := strconv.Atoi(strings.TrimPrefix(f[3], "#"))
+				if err != nil || v < 0 || !armModImmOK(uint32(v)) {
+					return "", false
+				}
+				return "\t" + op + " " + rd + ", " + rs + ", #" + strconv.Itoa(v), true
+			}
+			if !armRegRe.MatchString(f[3]) {
+				return "", false
+			}
+			return "\t" + op + " " + rd + ", " + rs + ", " + f[3], true
+		}
+	case "lsls", "lsrs", "asrs":
+		if len(f) == 3 {
+			// Variable shift: lsls rd, rm reads rd as the value.
+			if !armRegRe.MatchString(f[2]) {
+				return "", false
+			}
+			return "\t" + op + " " + rd + ", " + rs + ", " + f[2], true
+		}
+		if len(f) == 4 && f[2] == rd && strings.HasPrefix(f[3], "#") {
+			v, err := strconv.Atoi(strings.TrimPrefix(f[3], "#"))
+			if err != nil || v < 0 || v > 31 {
+				return "", false
+			}
+			return "\t" + op + " " + rd + ", " + rs + ", #" + strconv.Itoa(v), true
+		}
+	}
+	return "", false
+}
+
+// armSubstCopyInALU drops a scratch copy when the following three-operand
+// add/sub only reads the copy destination as an operand:
+//
+//	mov r1, r0 ; adds r0, r12, r1  ->  adds r0, r12, r0
+func armSubstCopyInALU(rd, rs, next string, wide bool) (string, bool) {
+	if !wide {
+		return "", false
+	}
+	m := armAlu3Re.FindStringSubmatch(next)
+	if m == nil {
+		return "", false
+	}
+	op, dst, rn, rm, shift := m[1], m[2], m[3], m[4], m[5]
+	changed := false
+	if rn == rd {
+		rn = rs
+		changed = true
+	}
+	if rm == rd {
+		rm = rs
+		changed = true
+	}
+	if !changed {
+		return "", false
+	}
+	// A three-operand encoding can still require Thumb-2 (already wide), and
+	// all operands are general registers here.
+	return "\t" + op + " " + dst + ", " + rn + ", " + rm + shift, true
+}
+
 func armFoldMovesRet(src string, wide bool, keepRet bool) string {
 	lines := strings.Split(src, "\n")
 	out := make([]string, 0, len(lines))
@@ -405,6 +541,129 @@ func armFoldMovesRet(src string, wide bool, keepRet bool) string {
 		line := lines[i]
 		body := armStripComment(strings.TrimSpace(line))
 		if strings.HasPrefix(line, "\t") {
+			// mul rT, rA, rB ; adds rD, rAcc, rT  ->  mla rD, rA, rB, rAcc
+			if wide && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+				if mm := armMul3Re.FindStringSubmatch(body); mm != nil {
+					nb := armStripComment(strings.TrimSpace(lines[i+1]))
+					if ma := armAlu3Re.FindStringSubmatch(nb); ma != nil && ma[1] == "adds" && ma[5] == "" {
+						treg, a, b := mm[1], mm[2], mm[3]
+						dst, an, bn := ma[2], ma[3], ma[4]
+						acc := ""
+						if an == treg {
+							acc = bn
+						} else if bn == treg {
+							acc = an
+						}
+						flagsSafe := true
+						if i+2 < len(lines) && strings.HasPrefix(lines[i+2], "\t") {
+							nb2 := strings.TrimSpace(lines[i+2])
+							if f2 := strings.Fields(nb2); len(f2) > 0 && armCondMnemonics[f2[0]] {
+								flagsSafe = false
+							}
+						}
+						if acc != "" && dst != a && dst != b && flagsSafe &&
+							(dst == treg || (!armReadBeforeWrite(lines[i+2:], treg) &&
+								(!keepRet || !armReturnValueLive(lines[i+2:], treg)))) {
+							finalDst := dst
+							consume := 1
+							if i+2 < len(lines) && strings.HasPrefix(lines[i+2], "\t") {
+								nb2 := armStripComment(strings.TrimSpace(lines[i+2]))
+								if mv := armMovRe.FindStringSubmatch(nb2); mv != nil &&
+									mv[2] == dst && mv[1] != dst && mv[1] != a && mv[1] != b &&
+									!armReadBeforeWrite(lines[i+3:], dst) &&
+									(!keepRet || !armReturnValueLive(lines[i+3:], dst)) {
+									finalDst = mv[1]
+									consume = 2
+								}
+							}
+							out = append(out, "\tmla "+finalDst+", "+a+", "+b+", "+acc)
+							i += consume
+							continue
+						}
+					}
+				}
+			}
+			// Fold a constant base+offset address computation into the
+			// immediately following memory access:
+			//   adds r2, r7, #4 ; str r8, [r2]  ->  str r8, [r7, #4]
+			if wide && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+				if m := armAddrAddRe.FindStringSubmatch(body); m != nil {
+					xreg, base := m[1], m[2]
+					imm, _ := strconv.Atoi(m[3])
+					nb := armStripComment(strings.TrimSpace(lines[i+1]))
+					if mm := armMemImmRe.FindStringSubmatch(nb); mm != nil && mm[3] == xreg &&
+						xreg != base && armVolatile(xreg) {
+						off := 0
+						if mm[4] != "" {
+							off, _ = strconv.Atoi(mm[4])
+						}
+						total := imm + off
+						op, val := mm[1], mm[2]
+						isLoad := strings.HasPrefix(op, "ldr")
+						if total >= 0 && total <= 4095 {
+							ok := true
+							if isLoad && val == xreg {
+								// The load overwrites the address register.
+							} else {
+								if !isLoad && val == xreg {
+									ok = false
+								}
+								if ok && (armReadBeforeWrite(lines[i+2:], xreg) ||
+									(keepRet && armReturnValueLive(lines[i+2:], xreg))) {
+									ok = false
+								}
+							}
+							if ok {
+								nl := "\t" + op + " " + val + ", [" + base + ", #" + strconv.Itoa(total) + "]"
+								if j := strings.IndexByte(lines[i+1], '@'); j >= 0 {
+									nl += " " + strings.TrimSpace(lines[i+1][j:])
+								}
+								out = append(out, nl)
+								i++
+								continue
+							}
+						}
+					}
+				}
+			}
+			// Load into a scratch followed by a home copy: load directly into
+			// the home register.
+			if m := armMemDestRe.FindStringSubmatch(body); m != nil && armVolatile(m[2]) && i+1 < len(lines) &&
+				strings.HasPrefix(lines[i+1], "\t") {
+				nb := armStripComment(strings.TrimSpace(lines[i+1]))
+				if mv := armMovRe.FindStringSubmatch(nb); mv != nil && mv[2] == m[2] && mv[1] != m[2] &&
+					(wide || armLow(mv[1])) && !armReadBeforeWrite(lines[i+2:], m[2]) &&
+					(!keepRet || !armReturnValueLive(lines[i+2:], m[2])) {
+					nl := "\t" + m[1] + " " + mv[1] + ", " + m[3]
+					if j := strings.IndexByte(line, '@'); j >= 0 {
+						nl += " " + strings.TrimSpace(line[j:])
+					}
+					out = append(out, nl)
+					i++
+					continue
+				}
+			}
+			// movw/movt into a scratch followed by a home copy: build the
+			// constant directly in the home register.
+			if mw := armMovwRe.FindStringSubmatch(body); mw != nil && i+2 < len(lines) &&
+				strings.HasPrefix(lines[i+1], "\t") && strings.HasPrefix(lines[i+2], "\t") {
+				b1 := armStripComment(strings.TrimSpace(lines[i+1]))
+				b2 := armStripComment(strings.TrimSpace(lines[i+2]))
+				mt := armMovtRe.FindStringSubmatch(b1)
+				mv := armMovRe.FindStringSubmatch(b2)
+				if mt != nil && mv != nil && mt[1] == mw[1] && mv[2] == mw[1] && mv[1] != mw[1] &&
+					armVolatile(mw[1]) && !armReadBeforeWrite(lines[i+3:], mw[1]) &&
+					(!keepRet || !armReturnValueLive(lines[i+3:], mw[1])) &&
+					(wide || armLow(mv[1])) {
+					nl := "\tmovw " + mv[1] + ", #" + mw[2]
+					if j := strings.IndexByte(lines[i], '@'); j >= 0 {
+						nl += " " + strings.TrimSpace(lines[i][j:])
+					}
+					out = append(out, nl, "\tmovt "+mv[1]+", #"+mt[2])
+					i += 2
+					continue
+				}
+			}
 			// ALU result immediately copied from a scratch register into its
 			// home register: retarget the ALU destination and drop the move.
 			if i+1 < len(lines) {
@@ -438,6 +697,29 @@ func armFoldMovesRet(src string, wide bool, keepRet bool) string {
 				rd, rs := m[1], m[2]
 				if rd == rs {
 					continue
+				}
+				if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+					nb := armStripComment(strings.TrimSpace(lines[i+1]))
+					if nl, ok := armFoldCopyIntoALU(rd, rs, nb, wide); ok {
+						if j := strings.IndexByte(lines[i+1], '@'); j >= 0 {
+							nl += " " + strings.TrimSpace(lines[i+1][j:])
+						}
+						out = append(out, nl)
+						i++
+						continue
+					}
+					if armVolatile(rd) {
+						if nl, ok := armSubstCopyInALU(rd, rs, nb, wide); ok &&
+							!armReadBeforeWrite(lines[i+2:], rd) &&
+							(!keepRet || !armReturnValueLive(lines[i+2:], rd)) {
+							if j := strings.IndexByte(lines[i+1], '@'); j >= 0 {
+								nl += " " + strings.TrimSpace(lines[i+1][j:])
+							}
+							out = append(out, nl)
+							i++
+							continue
+						}
+					}
 				}
 				if armVolatile(rd) && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") &&
 					!armReadBeforeWrite(lines[i+2:], rd) &&
@@ -501,6 +783,49 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide, keepRet 
 	body := armStripComment(strings.TrimSpace(aluLine))
 	movBody := armStripComment(strings.TrimSpace(movLine))
 
+	if mw := armMovwRe.FindStringSubmatch(body); mw != nil {
+		cm := armMovRe.FindStringSubmatch(movBody)
+		if cm == nil || cm[2] != mw[1] || cm[1] == mw[1] {
+			return "", false
+		}
+		rd, dst := mw[1], cm[1]
+		if !armVolatile(rd) || armReadBeforeWrite(after, rd) ||
+			(keepRet && armReturnValueLive(after, rd)) || (!wide && !armLow(dst)) {
+			return "", false
+		}
+		return "\tmovw " + dst + ", #" + mw[2], true
+	}
+	if mi := armMovsImmRe.FindStringSubmatch(body); mi != nil {
+		cm := armMovRe.FindStringSubmatch(movBody)
+		if cm == nil || cm[2] != mi[1] || cm[1] == mi[1] {
+			return "", false
+		}
+		rd, dst := mi[1], cm[1]
+		imm, err := strconv.Atoi(mi[2])
+		if err != nil || imm < 0 || imm > 255 || !armVolatile(rd) ||
+			armReadBeforeWrite(after, rd) || (keepRet && armReturnValueLive(after, rd)) {
+			return "", false
+		}
+		if armLow(dst) {
+			return "\tmovs " + dst + ", #" + strconv.Itoa(imm), true
+		}
+		if wide {
+			return "\tmovw " + dst + ", #" + strconv.Itoa(imm), true
+		}
+		return "", false
+	}
+	if mu := armUnaryRe.FindStringSubmatch(body); mu != nil {
+		cm := armMovRe.FindStringSubmatch(movBody)
+		if cm == nil || cm[2] != mu[2] || cm[1] == mu[2] {
+			return "", false
+		}
+		rd, dst := mu[2], cm[1]
+		if !armVolatile(rd) || armReadBeforeWrite(after, rd) ||
+			(keepRet && armReturnValueLive(after, rd)) || (!wide && !armLow(dst)) {
+			return "", false
+		}
+		return "\t" + mu[1] + " " + dst + ", " + mu[3], true
+	}
 	var op, rd, rn, last string
 	shift := ""
 	imm := false
@@ -838,6 +1163,72 @@ func armShrinkTrampolines(src string, wide bool) string {
 			}
 		}
 		out = append(out, lines[i])
+	}
+	return strings.Join(out, "\n")
+}
+
+// armCbzBranches turns cmp rX, #0 followed by an adjacent conditional branch
+// into the 16-bit CBZ/CBNZ form when the forward target is close enough.
+// Only safe after all loop-motion passes: unrolling would otherwise move the
+// target out of CBZ's reach.
+func armCbzBranches(src string) string {
+	lines := strings.Split(src, "\n")
+	labelPos := map[string]int{}
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "\t") {
+			s := strings.TrimSpace(line)
+			if strings.HasSuffix(s, ":") {
+				labelPos[strings.TrimSuffix(s, ":")] = i
+			}
+		}
+	}
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "\t") {
+			body := armStripComment(strings.TrimSpace(line))
+			f := strings.Fields(body)
+			// cmp rX, #0; beq/bne target -> cbz/cbnz rX, target for a nearby
+			// forward target (Thumb-2 has a 16-bit compare-and-branch).
+			if len(f) == 3 && f[0] == "cmp" && f[2] == "#0" && i+1 < len(lines) &&
+				strings.HasPrefix(lines[i+1], "\t") {
+				reg := strings.TrimSuffix(f[1], ",")
+				nf := strings.Fields(strings.TrimSpace(lines[i+1]))
+				if armLow(reg) && len(nf) == 2 && (nf[0] == "beq" || nf[0] == "bne") {
+					if pos, ok := labelPos[nf[1]]; ok && pos > i+1 && pos-i <= 25 {
+						bytes, insns, good := 0, 0, true
+						for j := i + 1; j < pos; j++ {
+							l := lines[j]
+							t := strings.TrimSpace(l)
+							if t == "" || (strings.HasSuffix(t, ":") && !strings.HasPrefix(l, "\t")) {
+								continue
+							}
+							if !strings.HasPrefix(l, "\t") {
+								good = false
+								break
+							}
+							b := armStripComment(t)
+							if strings.HasPrefix(b, ".") || strings.Contains(b, "=") {
+								good = false
+								break
+							}
+							bytes += 4
+							insns++
+						}
+						if good && insns >= 2 && bytes <= 100 {
+							mn := "cbz"
+							if nf[0] == "bne" {
+								mn = "cbnz"
+							}
+							out = append(out, "\t"+mn+" "+reg+", "+nf[1])
+							i++
+							continue
+						}
+					}
+				}
+			}
+		}
+		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
 }

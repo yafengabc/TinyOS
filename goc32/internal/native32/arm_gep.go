@@ -113,7 +113,7 @@ func (e *arm) findFusedGEPs(f *Func) map[*Inst]armGEPAddr {
 					continue
 				}
 				switch u.Op {
-				case "load":
+				case "load", "sextload":
 					if len(u.Ops) < 1 || u.Ops[0].Name != in.Dst {
 						valid = false
 						break scan
@@ -122,7 +122,18 @@ func (e *arm) findFusedGEPs(f *Func) map[*Inst]armGEPAddr {
 						valid = false
 						break scan
 					}
-					if sz := u.Ty.Size(); sz != 1 && sz != 2 && sz != 4 {
+					sz := u.Ty.Size()
+					if u.Op == "sextload" {
+						if u.SrcTy == nil {
+							valid = false
+							break scan
+						}
+						sz = u.SrcTy.Size()
+						if sz != 1 && sz != 2 {
+							valid = false
+							break scan
+						}
+					} else if sz != 1 && sz != 2 && sz != 4 {
 						valid = false
 						break scan
 					}
@@ -179,14 +190,31 @@ func (e *arm) emitGEPLoad(in *Inst, g armGEPAddr, dst string) error {
 		return err
 	}
 	if dst == baseReg || dst == idxReg {
-		if "r0" != baseReg && "r0" != idxReg {
-			dst = "r0"
-		} else {
+		chosen := ""
+		for _, cand := range []string{"r0", "r1"} {
+			if cand != baseReg && cand != idxReg {
+				chosen = cand
+				break
+			}
+		}
+		if chosen == "" {
 			return fmt.Errorf("no free destination register for indexed load %%%s", in.Dst)
 		}
+		dst = chosen
 	}
 	sz := in.Ty.Size()
 	op := map[int]string{1: "ldrb", 2: "ldrh", 4: "ldr"}[sz]
+	if in.Op == "sextload" {
+		sz = 1
+		if in.SrcTy != nil {
+			sz = in.SrcTy.Size()
+		}
+		if sz == 2 {
+			op = "ldrsh"
+		} else {
+			op = "ldrsb"
+		}
+	}
 	if shift == 0 {
 		e.line("%s %s, [%s, %s]", op, dst, baseReg, idxReg)
 	} else {

@@ -200,6 +200,37 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		return t32(h1, h2), true, nil
 	}
 
+	if mn == "cbz" || mn == "cbnz" {
+		if len(ops) != 2 {
+			return nil, false, a.errf("%s takes two operands", mn)
+		}
+		rt, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		if rt > 7 {
+			return nil, false, a.errf("%s needs a low register", mn)
+		}
+		base := uint16(0xB100)
+		if mn == "cbnz" {
+			base = 0xB900
+		}
+		if sizeOnly {
+			return t16(base | uint16(rt)), false, nil
+		}
+		s, found := a.obj.Syms[ops[1]]
+		if !found || s.Sec == nil {
+			return nil, false, a.errf("undefined symbol %q", ops[1])
+		}
+		if s.Sec != a.cur {
+			return nil, false, a.errf("%s to another section (%s)", mn, ops[1])
+		}
+		rel := int(s.Value - (off + 4))
+		if rel < 0 || rel > 126 || rel&1 != 0 {
+			return nil, false, a.errf("%s target out of range (%d)", mn, rel)
+		}
+		return t16(base | uint16(rel>>1)<<3 | uint16(rt)), false, nil
+	}
 	switch mn {
 	case "nop":
 		return one(0xBF00)
@@ -522,27 +553,49 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		if err != nil {
 			return nil, false, err
 		}
+		base := uint16(0x4000)
+		wide := uint16(0xEA00)
+		immBase := uint16(0xF000)
+		switch {
+		case strings.HasPrefix(mn, "orr"):
+			base, wide, immBase = 0x4300, 0xEA40, 0xF040
+		case strings.HasPrefix(mn, "eor"):
+			base, wide, immBase = 0x4040, 0xEA80, 0xF080
+		}
+		s := uint16(0x10)
+		if mn[len(mn)-1] != 's' {
+			s = 0
+		}
+		if len(ops) == 3 {
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("%s with three operands needs Thumb-2", mn)
+			}
+			rn, err := reg(1)
+			if err != nil {
+				return nil, false, err
+			}
+			if strings.HasPrefix(strings.TrimSpace(ops[2]), "#") {
+				v, err := imm(2)
+				if err != nil {
+					return nil, false, err
+				}
+				return a.thumbImm12(immBase, s, rn, v, rd, 0)
+			}
+			rm, err := reg(2)
+			if err != nil {
+				return nil, false, err
+			}
+			return t32(wide|s|uint16(rn&15), uint16(rd&15)<<8|uint16(rm&15)), false, nil
+		}
 		rm, err := reg(1)
 		if err != nil {
 			return nil, false, err
-		}
-		base := uint16(0x4000)
-		wide := uint16(0xEA00)
-		switch {
-		case strings.HasPrefix(mn, "orr"):
-			base, wide = 0x4300, 0xEA40
-		case strings.HasPrefix(mn, "eor"):
-			base, wide = 0x4040, 0xEA80
 		}
 		if low(rd) && low(rm) && mn[len(mn)-1] == 's' {
 			return one(base | uint16(rm)<<3 | uint16(rd))
 		}
 		if a.arch != Thumb2 {
 			return nil, false, a.errf("%s needs low registers on ARMv6-M", mn)
-		}
-		s := uint16(0x10)
-		if mn[len(mn)-1] != 's' {
-			s = 0
 		}
 		return two(wide|s|uint16(rd&15), uint16(rd&15)<<8|uint16(rm&15))
 	case "adcs", "sbcs":
@@ -597,7 +650,7 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		if a.arch != Thumb2 {
 			return nil, false, a.errf("%s needs low registers on ARMv6-M", mn)
 		}
-		return two(wide[mn], 0xF000|uint16(rd)<<8|uint16(rm))
+		return two(wide[mn], 0xF080|uint16(rd)<<8|uint16(rm))
 	case "udiv", "sdiv":
 		rd, err := reg(0)
 		if err != nil {
@@ -623,7 +676,7 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			hw1 = 0xFB90
 		}
 		return t32(hw1|uint16(rn), 0xF0F0|uint16(rd)<<8|uint16(rm)), false, nil
-	case "ldr", "str", "ldrb", "strb", "ldrh", "strh":
+	case "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh":
 		return a.thumbLoadStore(mn, ops, off, sizeOnly)
 	}
 	return nil, false, a.errf("unsupported Thumb instruction %q", mn)
@@ -726,7 +779,21 @@ func thumbModImmInverse(v uint32) (uint32, bool) {
 	if v <= 0xff {
 		return v, true
 	}
-	for rot := uint32(1); rot < 32; rot++ {
+	// Four byte-replication encodings (imm12 high nibble 0..3).
+	b := v & 0xff
+	if v == (b<<16)|b {
+		return 0x100 | b, true
+	}
+	hi := (v >> 24) & 0xff
+	if v == (hi<<24)|(hi<<8) {
+		return 0x200 | hi, true
+	}
+	if v == (b<<24)|(b<<16)|(b<<8)|b {
+		return 0x300 | b, true
+	}
+	// Rotated 8-bit constant.  Rotation values 0..7 belong to the
+	// byte-replication forms above, so only 8..31 are encodable this way.
+	for rot := uint32(8); rot < 32; rot++ {
 		u := v<<rot | v>>(32-rot)
 		if u >= 0x80 && u <= 0xff {
 			return rot<<7 | (u & 0x7f), true
@@ -1112,6 +1179,7 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 		"ldr": 0xF8D0, "str": 0xF8C0,
 		"ldrb": 0xF890, "strb": 0xF880,
 		"ldrh": 0xF8B0, "strh": 0xF8A0,
+		"ldrsb": 0xF990, "ldrsh": 0xF9B0,
 	}[mn]
 	return t32(w|uint16(base&15), uint16(rt&15)<<12|uint16(v)), false, nil
 }
@@ -1148,6 +1216,7 @@ func (a *asm) thumbLoadStoreReg(mn string, rt uint32, parts []string) ([]byte, b
 		"ldr": 0xF850, "str": 0xF840,
 		"ldrb": 0xF810, "strb": 0xF800,
 		"ldrh": 0xF830, "strh": 0xF820,
+		"ldrsb": 0xF910, "ldrsh": 0xF930,
 	}[mn]
 	return t32(w|uint16(rn&15), uint16(rt&15)<<12|uint16(shift)<<4|uint16(rm&15)), false, nil
 }
