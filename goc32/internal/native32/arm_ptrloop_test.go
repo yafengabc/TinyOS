@@ -66,6 +66,42 @@ func TestArmPointerizeWriteLoop(t *testing.T) {
 	}
 }
 
+func TestArmPointerizeWriteLoopSeparateScratch(t *testing.T) {
+	// The front end/block allocator may compute i*3 into r3 and the sum with j
+	// into r0; the rewrite replaces the whole body and must not require the
+	// multiply temporary to be r0.
+	src := strings.Join([]string{
+		".Lmain_L11:",
+		"\tcmp r5, #256",
+		"\tbge .Lmain_L14",
+		".Lmain_L12:",
+		"\tadds r3, r5, r5, lsl #1",
+		"\tadds r0, r3, r7",
+		"\tstr r0, [r11, r5, lsl #2]",
+		".Lmain_L13:",
+		"\tadds r5, r5, #1",
+		"\tcmp r5, #256",
+		"\tblt .Lmain_L12",
+		".Lmain_L14:",
+		"\tmovs r0, #0",
+	}, "\n")
+	got := armPointerizeLoops(src, true)
+	for _, want := range []string{
+		"\tlsls r0, r5, #1",
+		"\tadds r0, r0, r5",
+		"\tadds r0, r0, r7",
+		"\tstmia r2!, {r0, r1, r3}",
+		"\tadds r0, r3, #3",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("pointerized entry write loop missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "adds r3, r5, r5, lsl #1") || strings.Contains(got, "[r11, r5, lsl #2]") {
+		t.Errorf("indexed write body survived\n%s", got)
+	}
+}
+
 func TestArmPointerizeReadLoop(t *testing.T) {
 	src := strings.Join([]string{
 		".Lmain_L15:",

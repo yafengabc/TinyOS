@@ -162,3 +162,28 @@ func TestArmPoolDSEKeepsCrossCallSpills(t *testing.T) {
 		}
 	}
 }
+
+func TestArmPoolDSELoopStoreKilledByReusedSlot(t *testing.T) {
+	// The loop block stores its increment temporary into slot 16, then falls
+	// through to a block that overwrites slot 16 before its own load. The
+	// loop store must be removed even though the offset is loaded later.
+	src := strings.Join([]string{
+		"f:",
+		".L1:",
+		"\tadds r0, r5, #1",
+		"\tstr r0, [sp, #16]",
+		"\tmov r5, r0",
+		"\tcmp r5, r6",
+		"\tblt .L1",
+		"\tstr r0, [sp, #16]",
+		"\tldr r1, [sp, #16]",
+		"\tbx lr",
+	}, "\n")
+	got := armPoolDSE(src, 16, 20)
+	if strings.Count(got, "\tstr r0, [sp, #16]") != 1 {
+		t.Fatalf("want only the later store kept:\n%s", got)
+	}
+	if !strings.Contains(got, "\tldr r1, [sp, #16]") {
+		t.Fatalf("load of later store was dropped:\n%s", got)
+	}
+}

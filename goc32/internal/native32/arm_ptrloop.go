@@ -133,23 +133,24 @@ func armMatchPtrWriteBody(body []string, iReg string) (tmp, base, j string, s, k
 		return "", "", "", 0, 0, false
 	}
 	tmp = t0[1]
-	if tmp == iReg || armPtrScratch(tmp) || !armLowReg(tmp) {
+	if tmp == iReg || !armLowReg(tmp) {
 		return "", "", "", 0, 0, false
 	}
 	t1 := armPtrFields(body[1])
-	if len(t1) != 4 || t1[0] != "adds" || t1[1] != tmp || t1[2] != tmp {
+	if len(t1) != 4 || t1[0] != "adds" || t1[2] != tmp {
 		return "", "", "", 0, 0, false
 	}
+	val := t1[1]
 	j = t1[3]
-	if j == tmp || j == iReg || armPtrScratch(j) {
+	if j == "r0" || j == tmp || j == iReg || armPtrScratch(j) || !armLowReg(val) {
 		return "", "", "", 0, 0, false
 	}
 	t2 := armPtrFields(body[2])
-	if len(t2) != 6 || t2[0] != "str" || t2[1] != tmp || t2[3] != iReg || t2[4] != "lsl" {
+	if len(t2) != 6 || t2[0] != "str" || t2[1] != val || t2[3] != iReg || t2[4] != "lsl" {
 		return "", "", "", 0, 0, false
 	}
 	base = t2[2]
-	if armPtrScratch(base) || base == iReg || base == tmp || base == j {
+	if armPtrScratch(base) || base == "r0" || base == iReg || base == tmp || base == val || base == j {
 		return "", "", "", 0, 0, false
 	}
 	k, ok = armPtrImmTok(t2[5])
@@ -198,7 +199,7 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	}
 	iReg := strings.TrimSuffix(cf[1], ",")
 	bound, ok := armPtrImmTok(cf[2])
-	if !ok || bound <= 0 || !armLowReg(iReg) || armPtrScratch(iReg) {
+	if !ok || bound <= 0 || !armLowReg(iReg) || iReg == "r0" || armPtrScratch(iReg) {
 		return nil, 0, false
 	}
 	lPos := -1
@@ -272,7 +273,7 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	}
 
 	// Decide whether this is the write or read shape.
-	writeTmp, writeBase, writeJ, writeS, writeK, isWrite := armMatchPtrWriteBody(body, iReg)
+	_, writeBase, writeJ, writeS, writeK, isWrite := armMatchPtrWriteBody(body, iReg)
 	readTmp, readBase, readAcc, readK, isRead := armMatchPtrReadBody(body, iReg)
 	if !isWrite && !isRead {
 		return nil, 0, false
@@ -322,12 +323,10 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 	// the counter and defer the end pointer to the tail so r1/r3 can hold
 	// values for a three-register stmia/ldmia, cutting instructions per element
 	// from two to four per three.
-	grouped := false
-	if isWrite {
-		grouped = writeTmp == "r0" && iReg != "r0"
-	} else {
-		grouped = iReg != "r0"
-	}
+	grouped := iReg != "r0"
+	// The rewritten write path computes into r0 regardless of the original
+	// scratch register, so grouped triples are always available when the index
+	// register is not r0.
 	rep = append(rep,
 		fmt.Sprintf("\tlsls r2, %s, #%d", iReg, k),
 		fmt.Sprintf("\tadds r2, %s, r2", base))
@@ -336,14 +335,22 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 			fmt.Sprintf("\tmovw r3, #%d", offset),
 			fmt.Sprintf("\tadds r3, %s, r3", base))
 	}
+	// All four low registers r0-r3 are free scratch here (the matchers keep
+	// base, index and offset out of them).  A write loop always computes its
+	// value into r0 regardless of which scratch the body happened to use;
+	// the old body is replaced, so r3 as the multiply temporary is harmless.
+	acc := "r0"
+	if !isWrite {
+		acc = readAcc
+	}
 	delta := 0
 	if isWrite {
 		delta = (1 << writeS) + 1
 		// v = (i << S) + i + j
 		rep = append(rep,
-			fmt.Sprintf("\tlsls %s, %s, #%d", writeTmp, iReg, writeS),
-			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, iReg),
-			fmt.Sprintf("\tadds %s, %s, %s", writeTmp, writeTmp, writeJ))
+			fmt.Sprintf("\tlsls %s, %s, #%d", acc, iReg, writeS),
+			fmt.Sprintf("\tadds %s, %s, %s", acc, acc, iReg),
+			fmt.Sprintf("\tadds %s, %s, %s", acc, acc, writeJ))
 	}
 	countReg := "r1"
 	if grouped {
@@ -389,8 +396,8 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 		for n := 0; n < armPtrUnroll; n++ {
 			if isWrite {
 				rep = append(rep,
-					fmt.Sprintf("\tstmia r2!, {%s}", writeTmp),
-					fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
+					fmt.Sprintf("\tstmia r2!, {%s}", acc),
+					fmt.Sprintf("\tadds %s, %s, #%d", acc, acc, delta))
 			} else {
 				rep = append(rep,
 					"\tldmia r2!, {r0}",
@@ -413,8 +420,8 @@ func armTryPointerize(lines []string, hEnd int, F, cmpLine, exitCC, exitT string
 		tailBody+":")
 	if isWrite && !grouped {
 		rep = append(rep,
-			fmt.Sprintf("\tstmia r2!, {%s}", writeTmp),
-			fmt.Sprintf("\tadds %s, %s, #%d", writeTmp, writeTmp, delta))
+			fmt.Sprintf("\tstmia r2!, {%s}", acc),
+			fmt.Sprintf("\tadds %s, %s, #%d", acc, acc, delta))
 	} else if isWrite {
 		rep = append(rep,
 			"\tstmia r2!, {r0}",

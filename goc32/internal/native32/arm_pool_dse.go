@@ -1,6 +1,7 @@
 package native32
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -12,150 +13,253 @@ import (
 // the pool range [lo, hi): cross-block values, phi destinations, parameters
 // and scalar allocas all have permanent slots outside it, and pool slots are
 // never address-taken (only allocas are). A pool word therefore carries no
-// value across a block boundary and a call cannot observe it. Within a block a
-// store is dead when no load of the same offset follows it before the slot is
-// overwritten or the block ends.
+// value across a real IR block boundary and a call cannot observe it.
+//
+// Liveness is computed over the assembly control-flow graph so that a slot
+// reused by an unrelated value in a later block does not keep an earlier store
+// alive, while a store read through an emitted synthetic label (for example an
+// inline icmp branch) still sees its use. Unusual sp addressing, r4
+// rematerialised frame addresses, and byte/halfword accesses touching the pool
+// pin the affected block (or the function) instead of guessing aliases.
 //
 // The pass is deliberately conservative. It only understands plain
-// `str/ldr rN, [sp, #off]` accesses inside the pool range. Calls are allowed
-// between accesses (pool slots are never address-taken and survive a call). A
-// run that touches a pool offset through a byte/halfword access, an
-// r4-rematerialised address, a double/multi-word op or any other sp addressing
-// form is left untouched, as are stores carrying an annotation (for example
-// @ goc32keep). Offsets outside the pool (allocas, outgoing arguments, saved
-// registers) are never modified.
+// `str/ldr rN, [sp, #off]` accesses inside the pool range. Stores carrying an
+// annotation (for example @ goc32keep) are never removed. Offsets outside the
+// pool (allocas, outgoing arguments, saved registers) are never modified.
 func armPoolDSE(src string, lo, hi int) string {
 	if hi <= lo {
 		return src
 	}
 	lines := strings.Split(src, "\n")
-	drop := map[int]bool{}
 
-	// A pool value can be loaded after a synthetic label emitted inside one IR
-	// block (for example an icmp materialised as a branch to set 0/1), so a
-	// straight-line run does not prove that a store is dead at its end.  Treat
-	// any offset read anywhere in the function as live out of every run; a
-	// later store to the same offset in the same run still kills it.
-	liveOut := map[int]bool{}
-	for _, line := range lines {
-		if !strings.HasPrefix(line, "\t") {
-			continue
-		}
-		body := armStripComment(strings.TrimSpace(line))
-		m := armWordSp.FindStringSubmatch(body)
-		if m == nil || m[1] != "ldr" {
-			continue
-		}
-		off := armPoolOffset(m[3])
+	type access struct {
+		line int
+		off  int
+		load bool
+		keep bool
+	}
+	type block struct {
+		accesses []access
+		pinned   bool
+		end      string // "", "b", "cond", "ret"
+		target   string
+		succs    []int
+	}
+	blocks := []*block{{}}
+	cur := 0
+	ended := false
+	labelBlock := map[string]int{}
+	newBlock := func() int {
+		blocks = append(blocks, &block{})
+		return len(blocks) - 1
+	}
+	inPool := func(off int) bool {
 		if off >= lo && off < hi {
-			liveOut[off] = true
+			return true
 		}
+		base := off &^ 3
+		return base >= lo && base < hi
 	}
 
-	// analyzeBlock marks dead pool stores in one run of straight-line
-	// instructions. Labels, directives and control transfers end a run because
-	// pool values do not survive them.
-	analyzeBlock := func(idxs []int) {
-		if len(idxs) == 0 {
-			return
+	for i, line := range lines {
+		raw := strings.TrimSpace(line)
+		body := armStripComment(raw)
+		if !strings.HasPrefix(line, "\t") {
+			t := strings.TrimSpace(body)
+			if t != "" && strings.HasSuffix(t, ":") && len(t) > 1 &&
+				!strings.ContainsAny(t[:len(t)-1], " \t") {
+				name := t[:len(t)-1]
+				cur = newBlock()
+				labelBlock[name] = cur
+				ended = false
+			}
+			continue
 		}
-		pinned := false
-		type wordAccess struct {
-			line int
-			off  int
-			load bool
+		if body == "" || strings.HasPrefix(body, ".") {
+			continue
 		}
-		var accesses []wordAccess
+		if ended {
+			cur = newBlock()
+			ended = false
+		}
+		f := strings.Fields(body)
+		if len(f) == 0 {
+			continue
+		}
+		op := strings.TrimSuffix(f[0], ".w")
 
-		for _, idx := range idxs {
-			raw := strings.TrimSpace(lines[idx])
-			body := armStripComment(raw)
-			if body == "" {
-				continue
+		// r4 can rematerialise a large sp offset; do not try to alias it.
+		if armAddR4.MatchString(body) || strings.Contains(body, "r4, sp") ||
+			strings.Contains(body, "r4,sp") {
+			return src
+		}
+		// Materialising a stack address other than the plain sp adjust can
+		// alias pool slots through pointer arithmetic the pass cannot see.
+		if strings.Contains(body, "sp") && !strings.Contains(body, "[sp") {
+			ok := (op == "add" || op == "adds" || op == "sub" || op == "subs") &&
+				len(f) >= 2 && strings.TrimSuffix(f[1], ",") == "sp"
+			if !ok {
+				return src
 			}
-			// Pool words are block-local temporaries, never address-taken, and
-			// the outgoing argument area lies below the pool range. A call
-			// returns to the same sp and cannot observe these slots, so the
-			// liveness scan can continue across bl/blx.
-			// Annotated accesses (e.g. @ goc32keep outgoing arguments) are read
-			// by the callee or through a pointer the scan cannot see; leave the
-			// whole block alone.
-			if strings.Contains(raw, "@") && strings.Contains(raw, "[sp") {
-				pinned = true
-			}
-			// r4 can rematerialise a large sp offset; do not try to alias it.
-			if armAddR4.MatchString(body) || strings.Contains(body, "[r4") {
-				pinned = true
-			}
-			if !strings.Contains(body, "[sp") {
-				continue
-			}
+		}
+		if strings.Contains(body, "[sp") {
 			if m := armWordSp.FindStringSubmatch(body); m != nil {
 				off := armPoolOffset(m[3])
 				if off >= lo && off < hi {
-					accesses = append(accesses, wordAccess{
-						line: idx,
+					blocks[cur].accesses = append(blocks[cur].accesses, access{
+						line: i,
 						off:  off,
 						load: m[1] == "ldr",
+						keep: strings.Contains(raw, "@"),
 					})
 				}
-				continue
-			}
-			// A byte/halfword or otherwise unparsed sp access. It only aliases
-			// a pool word when its offset lands in the pool range; such a block
-			// is left alone entirely.
-			if m := armSizeSp.FindStringSubmatch(body); m != nil {
-				off := armPoolOffset(m[3])
-				if off >= lo && off < hi {
-					pinned = true
+			} else {
+				// Any other sp-relative access (byte/halfword, double,
+				// indexed, ...) pins this block when it can touch the pool.
+				m := armDseSpAnyRe.FindStringSubmatch(body)
+				if m == nil {
+					blocks[cur].pinned = true
+				} else {
+					off, err := strconv.Atoi(m[1])
+					if err != nil {
+						off = 0
+					}
+					if inPool(off) {
+						blocks[cur].pinned = true
+					}
 				}
-				continue
 			}
-			pinned = true
-		}
-		if pinned {
-			return
 		}
 
-		// Backward liveness over pool offsets. A load keeps the nearest earlier
-		// store; a store clears the demand because it overwrites the cell; a
-		// store with no pending load is dead. Slots read in another run start
-		// live, because the store may be consumed after a branch or label.
-		live := map[int]bool{}
-		for off := range liveOut {
+		switch {
+		case op == "b" && len(f) >= 2:
+			blocks[cur].end = "b"
+			blocks[cur].target = f[1]
+			ended = true
+		case armCondMnemonics[op] && len(f) >= 2:
+			blocks[cur].end = "cond"
+			blocks[cur].target = f[1]
+			ended = true
+		case (op == "cbz" || op == "cbnz") && len(f) >= 3:
+			blocks[cur].end = "cond"
+			blocks[cur].target = f[2]
+			ended = true
+		case op == "bx" || op == "ret" || (op == "pop" && strings.Contains(body, "pc")):
+			blocks[cur].end = "ret"
+			ended = true
+		}
+	}
+
+	// Resolve branch targets into successor block indices.
+	for bi, b := range blocks {
+		switch b.end {
+		case "b":
+			if ti, ok := labelBlock[b.target]; ok {
+				b.succs = append(b.succs, ti)
+			}
+		case "cond":
+			if ti, ok := labelBlock[b.target]; ok {
+				b.succs = append(b.succs, ti)
+			}
+			if bi+1 < len(blocks) {
+				b.succs = append(b.succs, bi+1)
+			}
+		case "ret":
+		default:
+			if bi+1 < len(blocks) {
+				b.succs = append(b.succs, bi+1)
+			}
+		}
+	}
+
+	allPool := map[int]bool{}
+	for off := lo; off < hi; off += 4 {
+		allPool[off] = true
+	}
+	// transfer computes the live-in set of one block for a given live-out set.
+	transfer := func(b *block, out map[int]bool) map[int]bool {
+		in := make(map[int]bool, len(out))
+		for off := range out {
+			in[off] = true
+		}
+		if b.pinned {
+			// Unknown accesses in this block are treated as reading every
+			// pool word and writing none, keeping predecessors conservative.
+			for off := range allPool {
+				in[off] = true
+			}
+			return in
+		}
+		for i := len(b.accesses) - 1; i >= 0; i-- {
+			a := b.accesses[i]
+			if a.load {
+				in[a.off] = true
+			} else {
+				delete(in, a.off)
+			}
+		}
+		return in
+	}
+	unionLiveIn := func(b *block, liveIn []map[int]bool) map[int]bool {
+		out := map[int]bool{}
+		for _, si := range b.succs {
+			if si < 0 || si >= len(liveIn) {
+				continue
+			}
+			for off := range liveIn[si] {
+				out[off] = true
+			}
+		}
+		return out
+	}
+	sameSet := func(a, b map[int]bool) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for k := range a {
+			if !b[k] {
+				return false
+			}
+		}
+		return true
+	}
+
+	liveIn := make([]map[int]bool, len(blocks))
+	for {
+		changed := false
+		for bi := len(blocks) - 1; bi >= 0; bi-- {
+			in := transfer(blocks[bi], unionLiveIn(blocks[bi], liveIn))
+			if !sameSet(in, liveIn[bi]) {
+				liveIn[bi] = in
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	drop := map[int]bool{}
+	for _, b := range blocks {
+		if b.pinned {
+			continue
+		}
+		live := make(map[int]bool)
+		for off := range unionLiveIn(b, liveIn) {
 			live[off] = true
 		}
-		for i := len(accesses) - 1; i >= 0; i-- {
-			a := accesses[i]
+		for i := len(b.accesses) - 1; i >= 0; i-- {
+			a := b.accesses[i]
 			if a.load {
 				live[a.off] = true
 				continue
 			}
-			if live[a.off] {
-				live[a.off] = false
-			} else {
+			if !a.keep && !live[a.off] {
 				drop[a.line] = true
 			}
+			delete(live, a.off)
 		}
 	}
-
-	var block []int
-	flush := func() {
-		analyzeBlock(block)
-		block = nil
-	}
-	for i, line := range lines {
-		if armPoolBoundary(line) {
-			flush()
-			continue
-		}
-		block = append(block, i)
-		if armPoolControl(strings.TrimSpace(line)) {
-			flush()
-		}
-	}
-	flush()
-
 	if len(drop) == 0 {
 		return src
 	}
@@ -169,6 +273,9 @@ func armPoolDSE(src string, lo, hi int) string {
 	return strings.Join(out, "\n")
 }
 
+// armDseSpAnyRe extracts a constant sp-relative offset when possible.
+var armDseSpAnyRe = regexp.MustCompile(`\[sp(?:, #(-?[0-9]+))?\]`)
+
 func armPoolOffset(s string) int {
 	if s == "" {
 		return 0
@@ -178,34 +285,4 @@ func armPoolOffset(s string) int {
 		return 0
 	}
 	return n
-}
-
-// armPoolBoundary reports a line that cannot be part of a straight-line block:
-// labels, directives, sections and blank lines.
-func armPoolBoundary(line string) bool {
-	if !strings.HasPrefix(line, "\t") {
-		return true
-	}
-	t := strings.TrimSpace(line)
-	if t == "" || strings.HasPrefix(t, ".") {
-		return true
-	}
-	return false
-}
-
-// armPoolControl reports a terminator that leaves the straight-line run
-// without returning (branch, indirect jump, return). A linked call (bl/blx) is
-// deliberately not one: execution comes back and stack slots stay live across
-// it. Runs containing a call are skipped wholesale in analyzeBlock instead.
-func armPoolControl(body string) bool {
-	f := strings.Fields(body)
-	if len(f) == 0 {
-		return false
-	}
-	op := strings.TrimSuffix(f[0], ".w")
-	switch op {
-	case "b", "bx", "bxj", "cbz", "cbnz", "ret", "pop":
-		return true
-	}
-	return armInvert[op] != ""
 }

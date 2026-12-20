@@ -286,6 +286,12 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			if e.poolHi > e.poolLo {
 				txt = armPoolDSE(txt, e.poolLo, e.poolHi)
 				txt = armFoldToFixpointRet(txt, e.wide, retLive)
+				if e.wide {
+					txt = armPointerizeLoops(txt, e.wide)
+					txt = armUnrollLoops(txt, e.wide)
+					txt = armJumpPeephole(txt)
+					txt = armCbzBranches(txt)
+				}
 			}
 			txt = armShrinkFrameSpace(txt)
 		}

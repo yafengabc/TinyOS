@@ -54,12 +54,17 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 		peep = armJumpPeephole(peep)
 		peep = armShrinkWrapEarlyReturn(peep)
 	}
-	// Loop rotation, unrolling and cold-arm movement can expose fresh
-	// store/reload pairs and register copies.  Finish with one cleanup pass
-	// so the hot loop bodies benefit from the same folding.
+	// Loop rotation, unrolling and cold-arm movement can expose loops and
+	// fresh store/reload pairs.  Finish with one cleanup pass so the hot loop
+	// bodies benefit from the same folding; if that cleanup exposes a
+	// pointerizable indexed loop, give it a second chance before cbz lowering.
 	peep = armSlotForward(peep)
 	peep = armFoldReload(peep)
 	peep = armFoldToFixpointRet(peep, wide, keepRet)
+	if wide {
+		peep = armPointerizeLoops(peep, wide)
+		peep = armUnrollLoops(peep, wide)
+	}
 	peep = armJumpPeephole(peep)
 	peep = armCbzBranches(peep)
 	return peep
