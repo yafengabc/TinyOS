@@ -110,6 +110,20 @@ func (e *irEmitter) indexValue(x frontend.Expr) string {
 // callExpr lowers a direct call. Arguments are converted to the parameter types
 // the front end resolved, because IR will not convert them.
 func (e *irEmitter) callExpr(n *frontend.Call) val {
+	// rewriteAsm lowers GNU basic asm statements to this reserved call.  The
+	// template is carried to native32 as an interned byte global passed to an
+	// opaque intrinsic call, so every existing pass already treats it as a
+	// side-effecting call barrier and the emitter can place the raw text.
+	if n.Name == "__goc32_inline_asm" {
+		var tmpl []byte
+		if len(n.Args) > 0 {
+			if sl, ok := n.Args[0].(*frontend.StrLit); ok {
+				tmpl = sl.Bytes
+			}
+		}
+		e.inlineAsm(tmpl)
+		return val{op: "0", ty: frontend.IntType()}
+	}
 	// The same constant-format specialisation the native generator applies in
 	// genCallExpr, from the one shared decision (see printfspec.go). Without
 	// it a hello-world drags in the whole float exponent machine: printf
@@ -342,6 +356,19 @@ func (e *irEmitter) printfQueries() common.PrintfQueries {
 			return ok
 		},
 	}
+}
+
+// inlineAsm lowers a no-operand inline-assembly template to an opaque
+// intrinsic call.  The bytes go in a private global so the IR text carries the
+// exact template (including newlines and tabs) without escaping ambiguity;
+// native32 looks the global up and emits its bytes into the function body.
+func (e *irEmitter) inlineAsm(tmpl []byte) {
+	if len(tmpl) == 0 {
+		return
+	}
+	name := e.c.addString(tmpl)
+	e.c.noteIntrinsic("llvm.goc.inlineasm", "void", []string{"ptr"})
+	e.line("call void @llvm.goc.inlineasm(ptr @%s)", name)
 }
 
 // calleeSig finds a callee's declared signature.

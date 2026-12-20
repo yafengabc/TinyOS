@@ -68,7 +68,7 @@ func (in *irInliner) step() bool {
 				if !callee.Private {
 					continue
 				}
-				if callee.Variadic || callee.Name == "main" || inlineProtected(callee.Name) {
+				if callee.Variadic || callee.Name == "main" || inlineProtected(callee.Name) || funcHasInlineAsm(callee) {
 					continue
 				}
 				n := counts[callee.Name]

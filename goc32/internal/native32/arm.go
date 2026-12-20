@@ -265,7 +265,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.b = &fb
 	defer func() {
 		txt := fb.String()
-		if err == nil {
+		if err == nil && !hasInlineAsmMarker(txt) {
 			// Run the existing peepholes first: store->load forwarding and copy
 			// folding remove real loads, which exposes the leftover stores as
 			// dead. The block-local pool DSE then collects them, and a final fold
@@ -2508,6 +2508,16 @@ func callStackWordsARM(in *Inst) int {
 
 func (e *arm) emitIntrinsic(in *Inst) error {
 	switch {
+	case in.Callee == "llvm.goc.inlineasm":
+		if len(in.Ops) == 0 {
+			return fmt.Errorf("inline asm without template")
+		}
+		tmpl, err := inlineAsmTemplate(e.m, in.Ops[0])
+		if err != nil {
+			return err
+		}
+		writeInlineAsm(e.b, tmpl)
+		return nil
 	case strings.HasPrefix(in.Callee, "llvm.va_start"):
 		if err := e.loadVal(in.Ops[0], "r1"); err != nil {
 			return err

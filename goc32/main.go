@@ -665,10 +665,10 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 		return "", err
 	}
 	// GCC basic/extended asm is not parsed by the front end. The TinyOS
-	// userland uses exactly two shapes: an empty compiler barrier and the
-	// illegal-instruction macro. Both are rewritten to a runtime trap helper
-	// (or dropped, for the empty barrier) before parsing.
-	srcText := "void __goc32_trap(void);\n" + string(raw)
+	// userland uses the empty compiler barrier and the illegal-instruction
+	// macro; basic asm statements with a non-empty template are additionally
+	// routed to the native32 inline-asm intrinsic (no operands yet).
+	srcText := "void __goc32_trap(void);\nvoid __goc32_inline_asm(const char *);\n" + string(raw)
 	text := common.InjectDefines(srcText, defs)
 	toks, err := common.PreprocessTarget(text, src, false, incs...)
 	if err != nil {
@@ -973,10 +973,14 @@ func writeFile(p string, b []byte) error {
 	return nil
 }
 
-// rewriteAsm replaces GCC __asm__/asm constructs with a call to the runtime
-// trap helper, or removes an empty barrier. A file-scope __asm__ block is
-// returned separately and assembled as-is. It works on the preprocessed token
-// stream so macros such as TOS_ILLEGAL_INSN() are already expanded.
+// rewriteAsm lowers GCC __asm__/asm constructs before the C parser, which
+// has no AST node for the GNU statement form.  Empty barriers are dropped,
+// illegal-instruction macros become a call to __goc32_trap, file-scope asm is
+// returned separately for the assembler, and a basic statement with a
+// non-empty template becomes a call to the __goc32_inline_asm intrinsic
+// (translated to @llvm.goc.inlineasm by the IR front end).  Extended operand
+// lists are rejected for now; the supported subset is no output/input operands
+// and only "memory"/"cc" clobbers.
 func rewriteAsm(toks []frontend.Token) ([]frontend.Token, []string, error) {
 	var out []frontend.Token
 	var fileAsm []string
@@ -1012,33 +1016,50 @@ func rewriteAsm(toks []frontend.Token) ([]frontend.Token, []string, error) {
 		open := j
 		d := 0
 		close := -1
-		var body strings.Builder
-		seenColon := false
-		for k := open; k < len(toks); k++ {
-			switch toks[k].Text {
-			case "(":
-				d++
-			case ")":
-				d--
-				if d == 0 {
-					close = k
+		var sections [][]frontend.Token
+		var cur []frontend.Token
+		for k := open + 1; k < len(toks); k++ {
+			t := toks[k]
+			if t.Kind == frontend.TPunct {
+				switch t.Text {
+				case "(":
+					d++
+					cur = append(cur, t)
+					continue
+				case ")":
+					if d == 0 {
+						close = k
+					} else {
+						d--
+						cur = append(cur, t)
+						continue
+					}
+				case ":":
+					if d == 0 {
+						sections = append(sections, cur)
+						cur = nil
+						continue
+					}
 				}
-			case ":":
-				if d == 1 {
-					seenColon = true
-				}
-			}
-			// Only the template is the asm body; after the first ':' come
-			// outputs, inputs and clobbers, which are not assembly text.
-			if d == 1 && !seenColon && toks[k].Kind == frontend.TStr {
-				body.Write(toks[k].Str)
 			}
 			if close >= 0 {
 				break
 			}
+			cur = append(cur, t)
+		}
+		if close >= 0 {
+			sections = append(sections, cur)
 		}
 		if close < 0 {
 			return nil, nil, fmt.Errorf("unterminated inline asm")
+		}
+		var body strings.Builder
+		if len(sections) > 0 {
+			for _, t := range sections[0] {
+				if t.Kind == frontend.TStr {
+					body.Write(t.Str)
+				}
+			}
 		}
 		if depth == 0 {
 			// A file-scope asm block is a piece of an assembly file written
@@ -1072,13 +1093,49 @@ func rewriteAsm(toks []frontend.Token) ([]frontend.Token, []string, error) {
 			i = close
 			continue
 		}
-		if !isTrapAsm(asmBody) {
-			return nil, nil, fmt.Errorf("unsupported inline asm %q", asmBody)
+		if isTrapAsm(asmBody) {
+			line := tk.Line
+			out = append(out,
+				frontend.Token{Kind: frontend.TIdent, Text: "__goc32_trap", Line: line},
+				frontend.Token{Kind: frontend.TPunct, Text: "(", Line: line},
+				frontend.Token{Kind: frontend.TPunct, Text: ")", Line: line},
+			)
+			i = close
+			continue
+		}
+		// Validate optional operand/clobber groups.  Basic asm has none;
+		// accept empty output/input groups and no-op clobbers.  Register
+		// clobbers would require preserving those physical registers around
+		// the block and are a later step, together with %0/%[name] operand
+		// substitution.
+		if len(sections) > 4 {
+			return nil, nil, fmt.Errorf("inline asm has too many ':' sections")
+		}
+		if len(sections) > 1 && len(sections[1]) > 0 {
+			return nil, nil, fmt.Errorf("inline asm output operands are not supported yet (%q)", asmBody)
+		}
+		if len(sections) > 2 && len(sections[2]) > 0 {
+			return nil, nil, fmt.Errorf("inline asm input operands are not supported yet (%q)", asmBody)
+		}
+		if len(sections) > 3 {
+			for _, t := range sections[3] {
+				if t.Kind == frontend.TPunct && t.Text == "," {
+					continue
+				}
+				if t.Kind != frontend.TStr {
+					return nil, nil, fmt.Errorf("unsupported inline asm clobber token %q", t.Text)
+				}
+				clob := string(t.Str)
+				if clob != "memory" && clob != "cc" {
+					return nil, nil, fmt.Errorf("inline asm clobber %q is not supported yet", clob)
+				}
+			}
 		}
 		line := tk.Line
 		out = append(out,
-			frontend.Token{Kind: frontend.TIdent, Text: "__goc32_trap", Line: line},
+			frontend.Token{Kind: frontend.TIdent, Text: "__goc32_inline_asm", Line: line},
 			frontend.Token{Kind: frontend.TPunct, Text: "(", Line: line},
+			frontend.Token{Kind: frontend.TStr, Str: []byte(asmBody), Line: line},
 			frontend.Token{Kind: frontend.TPunct, Text: ")", Line: line},
 		)
 		i = close

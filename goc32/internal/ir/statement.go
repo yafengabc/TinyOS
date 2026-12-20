@@ -63,8 +63,10 @@ func (e *irEmitter) stmt(s frontend.Stmt) {
 	case *frontend.SwitchStmt:
 		e.doSwitch(n)
 	case *frontend.AsmStmt:
-		// Inline assembly is goa assembler text with no IR equivalent; the
-		// eligibility check keeps such functions off this path.
+		// MSVC-style `__asm { ... }` blocks carry raw assembler text.  Emit
+		// them through the same opaque inline-asm intrinsic as the GNU
+		// form after rewriteAsm; the back end emits the template verbatim.
+		e.inlineAsm([]byte(n.Text))
 	}
 }
 

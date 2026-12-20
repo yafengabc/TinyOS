@@ -25,8 +25,6 @@ func usesUnsupportedLLVM(s frontend.Stmt) bool {
 	found := false
 	frontend.WalkStmts(s, func(x frontend.Stmt) {
 		switch n := x.(type) {
-		case *frontend.AsmStmt:
-			found = true
 		case *frontend.DeclStmt:
 			if n.Typ != nil && typUnsupported(n.Typ) {
 				found = true

@@ -107,6 +107,14 @@ func peepholeRV32Func(lines []string) []string {
 }
 
 func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
+	for _, line := range lines {
+		if hasInlineAsmMarker(line) {
+			// Keep user assembly byte-for-byte; a later pass can make this
+			// operand-aware, but a basic template must not be folded or
+			// re-ordered by peepholes that do not understand its semantics.
+			return append([]string(nil), lines...)
+		}
+	}
 	lines = rv32ThreadBlocksFunc(lines)
 	largeFrame := false
 	for _, line := range lines {
@@ -1093,12 +1101,28 @@ var rv32QReg = regexp.MustCompile(`\bq[01]\b`)
 // classification stays unambiguous: a4/a5 are also call arguments, and the
 // peephole must be able to tell the two roles apart.
 func rv32RenameScratch(src string) string {
-	return rv32QReg.ReplaceAllStringFunc(src, func(r string) string {
-		if r == "q0" {
-			return "a4"
+	lines := strings.Split(src, "\n")
+	inAsm := false
+	for i, line := range lines {
+		if strings.Contains(line, inlineAsmBegin) {
+			inAsm = true
+			continue
 		}
-		return "a5"
-	})
+		if strings.Contains(line, inlineAsmEnd) {
+			inAsm = false
+			continue
+		}
+		if inAsm {
+			continue
+		}
+		lines[i] = rv32QReg.ReplaceAllStringFunc(line, func(r string) string {
+			if r == "q0" {
+				return "a4"
+			}
+			return "a5"
+		})
+	}
+	return strings.Join(lines, "\n")
 }
 
 func rv32Move(line string) (dst, src string, ok bool) {

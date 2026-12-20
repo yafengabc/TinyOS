@@ -1851,6 +1851,16 @@ func callStackWords(in *Inst) int {
 
 func (e *rv32) emitIntrinsic(in *Inst) error {
 	switch {
+	case in.Callee == "llvm.goc.inlineasm":
+		if len(in.Ops) == 0 {
+			return fmt.Errorf("inline asm without template")
+		}
+		tmpl, err := inlineAsmTemplate(e.m, in.Ops[0])
+		if err != nil {
+			return err
+		}
+		writeInlineAsm(&e.b, tmpl)
+		return nil
 	case strings.HasPrefix(in.Callee, "llvm.va_start"):
 		// The argument is the address of the va_list object. It points at
 		// the first variadic slot: the register save area at the top of the
