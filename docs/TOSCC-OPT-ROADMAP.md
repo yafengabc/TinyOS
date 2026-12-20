@@ -1,315 +1,446 @@
-# toscc / native32 性能优化路线图
+# toscc / native32 优化路线图（2026-12-20 实测版）
 
-> 日期：2026-12-18  
-> 基线：`105a005`（`native32: RV32 grouped loop unrolling with scalar tail`）  
-> 范围：纯 Go 的 TinyOS 用户态 C 编译器 `toscc`（`goc32/`）及其后端 `goc32/internal/native32`，重点覆盖
-> RV32 和 ARM Thumb-1/Thumb-2。本文是给后续 agent 的交接单，不是对外特性承诺。
+> 范围：Go 实现的 TinyOS 用户态 C 编译器 `toscc`（`goc32/`，后端在
+> `goc32/internal/native32/`），覆盖 RV32 与 ARM Thumb-1/Thumb-2。
+> 本版取代 2026-12-18 的旧路线图，数值全部来自 2026-12-20 真板实测。
+>
+> 硬件验证约定（用户要求，后续优化沿用以避免反复刷板）：
+> - **ARM 版本在 RP2350 Pico 2（COM10，Cortex-M33 @150 MHz）测试**；
+>   本次已把板子从 RV32 镜像刷成单核 ARM 镜像 `rpi-pico2` 并保持该状态，
+>   后续 ARM 只上传测试 `.tos`，不再反复刷写。
+> - **RV32 版本在 ESP32-C6（COM11，CH343 UART0 @115200，160 MHz）测试**；
+>   本次没有重刷 C6，只通过 `tos deploy`/xfer 上传测试程序。
+> - QEMU 只做功能正确性、差分、行为与回归验证，**不用于速度结论**。
+> - 速度基线使用单核镜像/单核板，减少 SMP 调度干扰；CoreMark、生成体积与
+>   各微基准均给出「同一块板、同一份源码、同为 `-O2`」的 clang 对照。
+> - RV32 真板目前仍需手动 `-no-rvc`（见 §4 P0-4）：Hazard3/C6 的 4 KiB PMP
+>   粒度下，RVC 指令跨页会 `instruction access fault`；clang 侧由构建器自动
+>   回退，toscc 尚未实现自动回退。因此下面的 RV32 toscc 数据是
+>   `-O2 -no-rvc`（rv32im），clang 是 `-O2 rv32imac`；这对 toscc 是偏保守的
+>   （体积）且带性能代价的比较，在路线图中把自动 RVC/跨页回退列为 P0。
 
-## 0. 目标与硬约束
+## 0. 本轮结论（2026-12-20）
 
-- 做**通用代码质量优化**，不针对 `fib / loop / array / div` 四个 benchmark 写特判。
-- `toscc` 不链接、不内嵌 LLVM；算法可以参考 rcc / LLVM / GCC 的思路，用纯 Go 自研。
-- 目标是代码执行速度，编译速度不是主要指标；但不要为了优化把编译时间拖到不可用。
-- 生成代码要兼顾**体积**：板上脚本容量以 `rcc` 为界，`toscc` 不能为了跑分无限展开或制造代码膨胀。
-- 不改变 TinyOS 的脚本容量口径：`rvm` / `csc` 的限制不约束 `rcc`；host 侧不设人为程序规模上限。
-- 推送到板子 `/bin` 的 `.tos` 必须是 LZ4TOS 信封；测试部署用 `tos deploy` 或 `shared/tosfmt + tosxfer`。
-- 每次优化必须：
-  1. 有单元测试（覆盖边界值/别名/溢出/非目标目标代码）；
-  2. 过 T0；
-  3. 至少在一个真机目标上做 3 轮测速并检查校验和；
-  4. 记录前后体积（raw `.text` 和 LZ4TOS 大小），避免只报速度不报膨胀。
+1. **正确性先于性能**：本轮把三个真板暴露的代码生成/IR 正确性问题修掉，
+   并补上单测：
+   - ARM `piperace` 失败（`verified 0 KiB`）：`armFoldMoves` / 寄存器折叠
+     把 `r0`（返回值）的赋值折进 `str` 后删掉，共享 epilogue 返回垃圾值。
+     修复为按函数返回类型开启 `armReturnValueLive` 保护，已在 RP2350 上
+     实测 `piperace ok`（64/64 KiB，与 clang 同为 ~64-65 ms）。
+   - RV32 peephole 把 `q0`（`a4`）当成非 call 读取寄存器：`mv q0, a0;
+     sw q0, ...` 被折叠后，后续依赖 `q0` 缓存的下一次 call 参数丢失，
+     导致 toscc 编译出的 `csc` 生成越界 RIR8 记录。修复为
+     `rv32ReadBeforeWrite` 在隐式 call 参数检查时先 `canonReg(q0/q1)`。
+   - ARM 参数寄存器 `paramReg` 没有在 `loadAggWord`（`trunc` 等 cast 路径）
+     读取，参数被当成未初始化的栈槽加载。修复后 `trunc`/cast 走寄存器。
+   - `forwardDirectLoads` 的 must-analysis 从 bottom 改为 top 迭代收敛，
+     使循环内可证明未改写的 alloca load 也能转发；修复了跨循环 load
+     转发缺失。新增 `ir_bool.go`（短路条件临时 alloca 的 CFG 线程化）、
+     `sextload.go`（RV32 `lh/lb` 融合）、`ir_licm.go`（循环不变量外提）。
+2. **RV32 明显缩小差距（真板）**：
+   - CoreMark 旧基线（RP2350 RV32，clang 2215 ticks / 451 it/s）toscc
+     13325 ticks / 75 it/s（**6.02× 慢**）；新版本在 C6 上 clang
+     2163 ticks / 500 it/s、toscc 7977 ticks / 142 it/s（**3.69× 慢**），
+     相对 clang 的差距缩小约 39%。
+   - `bench`（4096 B × 256 reps）旧 151/41/151 ms vs clang 41/10/41；
+     新 83/24/83 ms vs clang 44/8.7/44（a1/a2 从 3.7× 降到
+     ~1.9×，b-word 从 4.1× 降到 ~2.7×）。
+   - `mbench` 相对 clang：memcpy 1.40×、memset 1.60×、memmove 1.24×
+     （旧基线 1.45×/2.69×/1.17×；memset 改善最明显）。
+   - `benchk`：fib 12 ms（clang 13）、loop 11-12 ms（clang 14）、
+     div 13-14 ms（clang 19）、array 16-17 ms（clang 14）。
+     除 array 外已与 clang 持平或更快；div 的常数除法 magic 明显领先。
+   - `smp` worker blocks：725 vs clang 667（旧 503 vs clang 510）；
+     `smpbench` single 45 ms（clang 45）；`piperace` 79 ms（clang 80）。
+   - `floattest` 仍是明显短板：fix16 45 ms（clang 14）、float 332 ms
+     （clang 108），分别约 3.2× / 3.1×。
+   - 体积：64 程序 RV32 `.tos` 341148→338665 B（−0.7%），raw ELF
+     542944→527432 B（−2.9%）；相对 clang O2 仍有 `.tos` +12.4%、
+     raw +28.4% 的差距。
+3. **ARM 仍是大头，且本轮 ARM 收益不均衡**：
+   - CoreMark 25081→23797 ticks（39→43 it/s，约 −5% ticks），但 clang
+     2005 ticks / 500 it/s，仍 **11.9× 慢**；这是当前 P0 第一位。
+   - `bench` 138/35/137→80/19/80 ms（约 −42%），clang 31/7/31，仍
+     2.6–2.7×；`smpbench` single 99→29 ms（clang 29），改善 3.4×；
+     `piperace` 从 FAIL 恢复到 OK。
+   - `mbench` memcpy/memset/memmove 72/34/67→69/37/67 ms（clang
+     21/11/21）：memset 仍 3.4×；`benchk` array 37→38 ms（clang 9，
+     4.2×）；`floattest` 60/416 ms（clang 19/112，3.2×/3.7×）。
+   - 体积：64 程序 ARM `.tos` 375577→361395 B（−3.8%），raw ELF
+     614872→586600 B（−4.6%）；与 clang O2 的 `.tos` 差距缩到 +1.1%，
+     raw 仍 +24.7%。
+4. **实验记录（避免重复踩坑）**：
+   - 去掉 `ssa_alloc.go` 的 `moveUses == 0` 跳过条件（让所有块内标量
+     临时值都占寄存器）在 RV32 上让 `benchk` array 从 ~17 ms 回退到
+     ~32–35 ms、loop 也从 11 ms 回退到 20 ms；虽然 CoreMark/`bench`
+     在某些轮次更快，但综合收益为负，**已回退**，保留更细的
+     type/subword 支持和 call-safe 寄存器，不在本轮做粗暴全分配。
+   - `licmModule` 放进共享 `ParseModule` 会同时作用于 ARM：实测 ARM
+     `mbench` memset 从 35 ms 变 51 ms、`benchk` array 38→43 ms；
+     已将 LICM 做成按目标开关（`ParseModuleWithLICM`，ARM 关闭，RV32
+     保持），并把这一点列入 ARM P1（需要带 cross-block SSA 寄存器后
+     再启用）。
+   - 本轮 `floattest`/`mbench` 在 RV32 上仍明显落后 clang，下一步优先
+     看软浮点与循环体代码生成，而不是只看 CoreMark 单点。
 
-## 1. 当前进度与基线
+## 1. 真板实测环境与原始数据
 
-### 1.1 已落地（按提交顺序）
+### 1.1 ARM：RP2350 Pico 2（Cortex-M33 @150 MHz，单核 `rpi-pico2`）
 
-| 提交 | 内容 |
-|---|---|
-| `319e52f` | Thumb-2 计数指针循环分组、高寄存器 literal 修复 |
-| `38ed719` | ARM 三寄存器 `stmia/ldmia` 指针循环分组、小循环展开 |
-| `11f0efa` | 小循环展开收敛回 4x（后已调整） |
-| `04f0a98` | ARM 通用栈帧收缩 `armShrinkFrameSpace` |
-| `27c3d6e` | ARM 小循环恢复 16x（body <= 4），中等 body 4x / 2x |
-| `b2eb64c` | RV32 条件分支反转、循环旋转 `rv32RotateLoops`、数组循环指针化、循环常量外提、ARM/RV32 叶子函数不保存 `ra/lr`、RV32 栈帧收缩、Thumb1 小循环旋转 |
-| `2b329d8` | RV32 有符号常量除法/取模的 magic multiply（`mulhsu`）、2 的幂移位；汇编器补 `mulh/mulhsu/mulhu` 编码 |
-| `105a005` | RV32 分组循环展开（guarded unroll + scalar tail），阈值：body <=4 → 16x，<=8 → 8x，<=12 → 4x |
+- 镜像：`build/tinyos-rpi-pico2.uf2`，USB CDC console `COM10`。
+  本次只刷写了一次（从旧 RV32 镜像切到 ARM）；所有测试程序通过
+  `tos deploy <x>.tos -port COM10 -remote /bin/<name>` 上传。
+- 测试源码：`user/{bench,mbench,floattest,smpbench,piperace,swcost,smp}.c`、
+  `user/coremark/`、`bench/clang/benchclang.c`（`benchk`）。
+- 编译：
+  - toscc：`-target rp2350 -no-build-defines -O2 -D TOS_KTHREADS
+    -D TOS_PIO -D TOS_RIR -D TOS_USB_PUMP`；
+  - clang：`go run ./cmd/tos deploy <src> -target rpi-pico2 -opt -O2`。
+- 结果（取多次运行稳定值；ticks 为 1 kHz 计时，ms 为取整）：
 
-### 1.2 真机性能基线
-
-测试内核：`D:\projects\tinyos-script\tmp\bench\kernels\benchbig_clang.c`（`fib / loop / array / div`，带 `printf` 和校验和）。  
-脚本：`D:\projects\tinyos-script\tmp\bench\collect-bench.ps1`，3 轮平均；原始日志留在该目录，不提交 git。
-
-| 目标 / 固件 | fib | loop | array | div |
+| 指标 | clang `-O2` | toscc 本轮 | toscc 旧基线* | 本轮/ clang |
 |---|---:|---:|---:|---:|
-| RP2350 **RV32**（Hazard3 RV32IMAC @150 MHz，`rpi-pico2-rv32-smp`，`105a005`） | 383.00 ms | 216.33 ms | 299.00 ms | 408.67 ms |
-| RP2350 **ARM**（Cortex-M33 @150 MHz，`rpi-pico2-smp`，16x + leaf 参考基线） | 260.00 ms | 190.33 ms | 131.00 ms | 283.67 ms |
+| CoreMark 1000 ticks / it/s | 2005 / 500 | 23797 / 43 | 25081 / 39 | 11.9× 慢 |
+| bench a1 / b / a2 (ms/ticks) | 31 / 7 / 31 | 80 / 19 / 80 | 138 / 35 / 137 | 2.6 / 2.7 / 2.6× |
+| mbench memcpy / memset / memmove (ms) | 21 / 11 / 21 | 69 / 37 / 67 | 72 / 34 / 67 | 3.3 / 3.4 / 3.2× |
+| floattest fix16 / float (ms) | 19 / 112 | 60 / 416 | 59 / 436 | 3.2 / 3.7× |
+| benchk fib / loop / array / div (ms) | 13 / 9 / 9 / 33 | 16 / 20 / 38 / 16 | 15 / 19 / 37 / 17 | 1.2 / 2.2 / 4.2 / 0.48× |
+| smp -w 0 50 blocks | 823 | 735 | 724 | 0.89× |
+| smpbench single (ms) | 29 | 29 | 99 | 1.00× |
+| piperace 1×64 KiB (ms / 结果) | 64 / ok | 65 / ok | 85 / **FAIL verified 0** | 约 1.02× / 修复 |
+| swcost getpid / yield (ns) | 5.2k / 43.0k | 5.4k / 43.4k | 5.4k / 43.4k | ~1.0× |
 
-注意：
+\* 旧基线来自 `build/tmp-size/hwlog/rpi-pico2-smp-*` 的历史真板日志
+（Cortex-M33 SMP 镜像）；本轮按新要求改用单核 ARM 镜像 `rpi-pico2`，
+单线程指标不受影响；旧 `smpbench` 99 ms 是单核/多核实现差异较大的项目，
+参考时注意镜像差异。
 
-- 当前 COM27 上的 RP2350 刷的是 **RV32 固件** `build/tinyos-rpi-pico2-rv32-smp.uf2`。要测 ARM 需要重新刷
-  `build/tinyos-rpi-pico2-smp.uf2`（或对应 ARM UF2）。刷机流程见仓库 `docs/RP2040-BOOTSEL.md` 和
-  `docs/TESTING.md`；PowerShell 发送 Ctrl-D 必须用 `$p.BaseStream.Write([byte[]](4),0,1)` + `Flush()`，
-  不要用 `$p.Write([byte[]]@(4))`。
-- `div` 的 RV32 提速来自常量 `% 7` 改 `mulhsu` magic；`array` 的提速来自内循环 16x 展开 + 指针化。
-- **Thumb-1 / RP2040 目前没有同一套 3 轮真机基线**，接手后先补一条基线再动 Thumb-1，否则只能看到“改完后”的结果。
+### 1.2 RV32：ESP32-C6（160 MHz 单核，`esp32c6-generic`）
 
-## 2. 编译器结构地图
+- 板子保持原 `esp32c6-generic` 镜像，未刷写；串口 `COM11`（UART0）。
+  测试 `.tos` 通过 `tos deploy -port COM11 -remote /bin/<name>` 上传。
+- 编译：
+  - toscc：`-target rv32 -no-rvc -no-build-defines -O2 -D TOS_I2C
+    -D TOS_PWM -D TOS_SPI`（遵循 C6 镜像的 user-defines；`-no-rvc` 原因见开头）；
+  - clang：`go run ./cmd/tos deploy <src> -target esp32c6-generic -opt -O2`
+    （coremark 用同源码的既有 RV32 clang `-O2 rv32imac` 产物；
+    均为同一份 `user/` 源码）。
+- 结果：
 
-入口与后端都在 `D:\projects\TinyOS\goc32`：
+| 指标 | clang `-O2` | toscc 本轮（`-O2 -no-rvc`） | 旧 toscc 基线*（RP2350 RV32） | 本轮/ clang |
+|---|---:|---:|---:|---:|
+| CoreMark 1000 ticks / it/s | 2163 / 500 | 7977 / 142 | 13325 / 75 | 3.69× 慢 |
+| bench a1 / b / a2 (ticks) | 44 / 8.7 / 44 | 83 / 24 / 83 | 151 / 41 / 151 | 1.9 / 2.7 / 1.9× |
+| mbench memcpy / memset / memmove (ms) | 25 / 12 / 26 | 35 / 19 / 32 | 32 / 35 / 28 | 1.40 / 1.60 / 1.24× |
+| floattest fix16 / float (ms) | 14 / 108 | 45 / 332 | 48 / 332 | 3.2 / 3.1× |
+| benchk fib / loop / array / div (ms) | 13 / 14 / 14 / 19 | 12 / 11 / 17 / 14 | 13 / 13 / 16 / 14 | 0.92 / 0.81 / 1.19 / 0.72× |
+| smp -w 0 50 blocks | 667 | 725 | 503 | 1.09× |
+| smpbench single (ms) | 45 | 45 | 38 | 1.00× |
+| piperace 1×64 KiB (ms / 结果) | 80 / ok | 79 / ok | 81 / ok | ~0.99× |
+| swcost getpid / yield (ns) | 4.94k / 26.9k | 4.99k / 27.1k | 6.9k / 38.5k | ~1.0× |
 
-- **IR 定义**：`internal/native32/ir.go`（`Module/Func/Block/Inst/Value`）。
-- **模块级 IR pass**：`internal/native32/simplify.go`（目前主要去 no-op cast）、`dce.go`（纯指令 DCE）、
-  `inline.go`（`InlineSmall`，目前只内联**单调用点**的 `static` 函数）。
-- **寄存器/栈分配**：`ssa_alloc.go`（`planBlockAlloc`，块内无 call 的值分配到 caller-saved `a0-a3/a6/a7`）、
-  `allocas.go`（`planRegVars` / `planParamRegs`）、`slots.go`、`frames.go`。
-- **RV32 后端**：`rv32.go`，窥孔管线在 `peephole.go:peepholeRV32Func`，当前顺序大致是：
-  `rv32ThreadBlocksFunc` → slot DSE/forwarding → `rv32FuseSetcc` →
-  `rv32FoldImmediates` → `rv32FoldCopies` → `rv32FoldAllocaAddrs` → `rv32ZeroStores` →
-  `rv32InvertBranches` → `rv32DropJumps` → `rv32RotateLoops` → `rv32TryPointerizeFunc` →
-  `rv32HoistLoopConstants` → `rv32UnrollLoops` → `rv32ShrinkFrameSpace` → `rv32RenameScratch`（`q0/q1` → `a4/a5`）。
-  RV32 专用文件：`rv32_layout.go`（反转/旋转）、`rv32_ptrloop.go`（指针化）、`rv32_hoist.go`（循环常量外提）、
-  `rv32_unroll.go`（分组展开）、`rv32_constdiv.go`（常量除法 magic）、`rv32_frame.go`（栈帧收缩）。
-- **ARM 后端**：`arm.go` + `arm_*.go`，窥孔管线在 `peepholethumb.go:armPeephole`：
-  `armThreadBlocks` / `armSlotForward` / `armFoldReload` / `armFoldToFixpoint` / `armJumpPeephole` /
-  `armRotateLoops`；`wide`（Thumb-2）额外有 `armPointerizeLoops`、`armUnrollLoops`、`armDeferColdArms`、
-  `armShrinkWrapEarlyReturn`。Thumb-1 目前只有旋转、槽转发、跳转窥孔和叶子函数优化。
-- **汇编器**：`internal/as/rv32.go`、`internal/as/thumb.go`；新增指令编码必须同步 `internal/as/as_test.go` 的
-  `TestRV32Encodings` / Thumb 编码测试，并用 clang 反汇编对拍一次。
-- **ABI/布局**：`internal/abi/` 与 `rv32.go`/`arm.go` 的寄存器约定；改 `q0/q1`、`t0-t6`、callee-saved 使用前先确认
-  现有 pass 的占用约定（例如 `rv32PtrLoop`/`rv32Hoist` 会用整个函数内未出现的 `t` 寄存器，窥孔阶段不能随意
-  假定 `t2-t4` 永远空闲）。
+\* 旧 RV32 基线是 RP2350 Hazard3 @150 MHz 上的历史真板日志
+（`build/tmp-size/hwlog/rpi-pico2-rv32-smp-*`）；本轮按用户要求在 C6
+@160 MHz 上测，不把跨板绝对 ms 直接相减；用「相对同板 clang 的比值」
+和归一化趋势对比。`bench` 的 b-word 行本轮 clang 8–9 ticks，取 8.7。
 
-## 3. 优先级总览
+### 1.3 正确性验证状态
 
-| 优先级 | 任务 | 预期收益 | 风险/成本 | 主要文件 |
-|---|---|---|---|---|
-| **P0** | RV32 常量乘法强度削减 | array/指针地址/乘法循环直接收益 | 低 | `rv32.go` 或 RV32 peephole |
-| **P0** | RV32 无符号非 2 幂常量除法/取模补全 | 通用整数算法收益 | 中（需要精确 magic） | `rv32_constdiv.go`、`divmagic.go` |
-| **P0** | 建立 Thumb-1 真机基线 + 补齐 Thumb-1 循环优化 | RP2040 上明显收益 | 中（低寄存器/±254B 风险） | `arm_unroll.go`、`arm_hoist.go`、`arm_ptrloop.go`、`peepholethumb.go` |
-| **P1** | 全局（跨 block）寄存器分配 | 通用最大单点收益之一 | 高 | `ssa_alloc.go`、`rv32.go`、`arm_alloc.go` |
-| **P1** | 标量 alloca 的 mem2reg / SSA 提升 | 全身收益，减少栈访存 | 高 | 新 pass + IR `phi` 支持 |
-| **P1** | IR 通用优化：常量折叠/代数化简/GVN/DSE/LICM、扩展多调用点内联 | 通用收益、减少后端压力 | 中高 | `simplify.go`、`dce.go`、`inline.go` |
-| **P2** | 地址模式/调用开销窥孔、分支布局、代码体积调优 | 中 | 中 | `peephole.go`、`rv32.go`、`arm.go` |
-| **P2** | 扩展通用 benchmark 矩阵与体积看板 | 防止只优化四个内核 | 低 | 本地 bench 脚本（不污染仓库） |
+- QEMU（本轮最终代码）：`toscc-compile-all.py`（rv32/arm 各 53/53
+  顶层 + 11/11 目录）、`toscc-diff.py --arch all`、`toscc-user.py`、
+  `toscc-regress.py`、`toscc-behavior.py --arch all` 全部 PASS；
+  根仓库与 `goc32`/`native32` 单测、`go vet` PASS。详见验收卡。
+- 真板功能：ARM RP2350 上 toscc 程序的 `coremark` 校验通过、
+  `mbench selfcheck ok`、`floattest` 正常、`bench`/`benchk` 校验和
+  与 clang 一致、`piperace` 64 KiB 完整校验通过；RV32 C6 同样全部
+  校验通过（`piperace` 在单核上也能完整验证）。
+- **NOT RUN**：ARM/RV32 全量 T4 soak、内核/文件系统压力、RP2040
+  Thumb-1 真板本轮未测；C6 的 `scripts/esp-c6/accept.py` 本轮未重跑
+  （内核镜像未改，仅验证用户态 toscc 产物；如需登记为 T3 全量，
+  应补跑 `accept.py -p COM11 --no-reset`）。
 
-## 4. P0 详细任务
+## 2. 体积全量对比（64 个用户程序）
 
-### P0-1 RV32 常量乘法强度削减
+口径：53 个顶层 `user/*.c`（含 `main`）+ 11 个目录程序
+（`coremark/cpuprobe/csa/csc/msh/pvm/py/rcc/rvm/sh/tools`）；
+全部用 `toscc -target rv32|arm -tos . [-O2|-Oz]` 与 clang `-O2` 编译
+同一源码。`.tos` 为 LZ4TOS 容器文件字节数，raw 为未压缩 ELF 字节数。
+（完整逐程序 64 行表见 §6；clang 数据来自同树既有 `clang_sizes.json`，
+本轮未改 clang 工具链/源码。）
 
-**现状**：`arm.go` 已有 `armMulByConst`（处理 0/1、2 的幂、以及 `2^a ± 2^b` 形状），RV32 的 `rv32.go:emitBin`
-对所有 `mul` 仍直接发 `mul`。实际汇编里 `array` 内层会出现：
+| 汇总 | toscc 旧 O2 | toscc 本轮 O2 | clang O2 | 本轮 toscc 相对 clang |
+|---|---:|---:|---:|---:|
+| RV32 `.tos`（64 程序合计） | 341,148 | 338,665 (−0.7%) | 301,323 | +12.4% |
+| RV32 raw ELF 合计 | 542,944 | 527,432 (−2.9%) | 410,672 | +28.4% |
+| ARM `.tos` 合计 | 375,577 | 361,395 (−3.8%) | 357,366 | +1.1% |
+| ARM raw ELF 合计 | 614,872 | 586,600 (−4.6%) | 470,560 | +24.7% |
 
-```asm
-li t4, 3        # 已被 hoist 提到循环外
-...
-mul a4, s0, t4  # 每轮仍是 MUL
-```
+- `-Oz`：RV32 本轮 `.tos` 338,443 / raw 524,856（旧 340,875/540,768）；
+  ARM 的 O2 与 Oz 相同（`arm.go` 当前未按 size level 区分展开策略）。
+- 最大下降程序：ARM `csc` −2,498 B（raw −5,760）、`rcc` −1,700 B、
+  `sh` −1,672 B；RV32 `rcc` −1,400 B、`csc` −830 B、`rvm` −541 B。
+- 最大回退：RV32 `py` +762 B（raw +1,584）、`csa` +277 B
+  （raw 反而 −1,728）、`tools` +242 B；多为新 pass 后代码布局变化/对齐，
+  需要 P1 体积专项分析。
+- 结论：ARM `.tos` 已基本追平 clang O2（+1.1%），但 **raw ELF 普遍
+  比 clang 大 25–28%**，说明差距主要来自链接后节区对齐、重定位/符号表、
+  `.rodata`/字符串池与可裁剪项，而非单纯指令数；RV32 `.tos` 仍多 12%，
+  需要同时压指令/常量池/对齐。
 
-**做法建议**：
+## 3. 本轮已落地的优化（工作树）
 
-1. 在 RV32 发射 `mul` 前识别常量操作数（`VInt`，包括负数和 `<= 0xffffffff` 的无符号常量），或复用
-   `armMulPow2` / `armMulTwoPower` 的判定逻辑：
-   - `x*0` → `li 0`；
-   - `x*1` → `mv`；
-   - `x*2^k` → `slli`；
-   - `x*(2^a ± 2^b)` → 移位 + 加减（例如 `x*3 = (x<<1)+x`、`x*7 = (x<<3)-x`、`x*10 = ...`）；
-   - 更一般的小常数可以选择移位加法展开或保留 `mul`，以代码大小为约束。
-2. 注意如果常量在 RV32 被 `rv32HoistLoopConstants` 变成了寄存器 `tN`，发射阶段看到的可能是 `VInt` 已变成局部
-   寄存器；因此建议在**发射阶段做常量操作数识别**（`in.Ops[i].Kind == VInt`），同时如果 IR 里常量被前端提升为
-   临时 `li`，在 RV32 peephole/hoist 前补一个“寄存器常量传播”小 pass，或在 `rv32HoistLoopConstants` 替换
-   使用处时保留常量信息，使 `mul` 能继续强度削减。
-3. 覆盖有符号 32-bit 溢出语义：移位加法按 32 位模运算即可。
+- `ir.go`：`ParseModule` 增加直接 alloca load 转发、短路布尔线程化、
+  重复 CSE/GVN/LICM/fold/mem2reg/dce 流水线；新增 `ParseModuleWithLICM`
+  让 ARM 可选择关闭 LICM（避免循环外提造成的 ARM 退化）。
+- `forward.go`：must-analysis 从 bottom 改 top 乐观初始化 + 迭代收敛，
+  修复循环内 alloca load 不转发；带单测。
+- `ir_bool.go`：短路条件布尔临时 alloca 的 CFG 线程化，删除 join block；
+  带单测。
+- `ir_licm.go`：自然循环检测 + 循环不变量/未写 direct-alloca load 外提；
+  对超大 switch/VM 主循环（rvm 栈帧暴涨问题）加规模上限；带单测。
+- `sextload.go`、`rv32.go`：`sext(load i8/i16)` 融合为 `lb/lh`。
+- `allocas.go`：按循环加权选择热 alloca/参数（cycle block 权重 8）；
+  支持 1/2/4 字节标量 alloca；`planSSARegs` 给跨块热 SSA 值分配
+  未用 callee-saved 寄存器；`analyzeAllocas` 排除 1–3 字节 struct/union
+  被当成标量寄存器。
+- `ssa_alloc.go`：允许块内标量 subword/cast 值进寄存器；call-safe
+  扩展 unused callee-saved；**保留 `moveUses == 0` 跳过策略**（回退
+  全分配实验），并跳过 phi 输入（含单块回环 phi）防止区间回收错误。
+- `arm.go`：新增 ARM `paramReg` 参数寄存器分配；subword store 归一化；
+  `loadAggWord` 读取 `paramReg`；`armPeepholeRet`/`armFoldToFixpointRet`
+  接入返回值存活保护。
+- `peephole.go`：`rv32VolatileReg` 扩展 a0–a7；`rv32ReadBeforeWrite`
+  对 call 隐式参数做 `canonReg(q0/q1)`；返回值寄存器跨标签存活保护。
+- `peepholethumb.go`：修复 `mov r0, rX` 折叠破坏返回值的 `piperace`
+  问题；新增 `armReturnValueLive` 和回归单测。
+- 新增/更新测试：`ir_licm_test.go`、`ir_bool_test.go`、
+  `arm_return_test.go`、`opt_tests_test.go`、`forward_test.go` 等。
+- 硬件测试资产（本地 `build/tmp-size/new-hw/`，不提交）：
+  `measure_new_hw.py` 可重复跑上述 RP2350/C6 真板基准。
 
-**验收**：
+## 4. 下一步路线图（按优先级）
 
-- 新增 `native32` 单测：至少覆盖 0/1/2/3/4/5/7/8/9/10/15/16/17/负常数/`0x40000000`；
-- 生成汇编中 `array` 内层 `mul` 被替换为 `slli`/`add`/`sub`（或 `mul` 次数明显减少）；
-- 真机校验和一致；记录 `bench-rv32.s` 大小和 LZ4TOS 大小变化。
+### P0-1 ARM 代码生成追平（当前最大差距：CoreMark 11.9×）
 
-### P0-2 RV32 无符号非 2 幂常量除法/取模补全
+**现状**：ARM 仍是栈机式 slot 分配；`regVar` 只能保留 7 个热 alloca
+（Thumb-2 r5–r11/r8–r11）且没有 RV32 的跨块 SSA 寄存器分配/LICM+SSA
+组合；循环体大量 `ldr/str` 和每次都计算地址。CoreMark 11.9×、bench
+2.6×、mbench 3.3×、floattest 3.2–3.7×。
 
-**现状**：`rv32_constdiv.go` 已支持：
+**做法**：
+1. 给 ARM 做类似 `planSSARegs` 的跨块 SSA callee-saved 寄存器分配
+   （先做只用剩余 r8–r11/r5–r7 的保守版本），把循环不变量/归纳变量
+   从栈槽提升到寄存器；为 ARM 重新打开 LICM，并用真板回归确认
+   `mbench memset`/`benchk array` 不回退（本轮因无 SSA 寄存器而导致
+   这两项回退，已用目标开关临时关闭）。
+2. 把 RV32 已经有效的循环优化同步到 Thumb-2：`armHoistLoopConstants`
+   条件扩展、`armPointerizeLoops` 覆盖更多数组/结构体寻址、强度削减
+   与指针化在 CoreMark/bench/benchk 上的实测调参。
+3. 逐函数对比 clang `-O2` 汇编，优先消除循环内重复 load/store、重复
+   `lsr/lsl`、重复地址计算和冗余 mov；给 ARM 增加类似 `armFoldCopies`
+   的 copy/coalesce 规则时补 `armReturnValueLive` 类保护。
+4. 目标（RP2350 ARM，对同板 clang -O2）：CoreMark 差距从 11.9× 降到
+   ≤4×；bench ≤1.5×；mbench ≤1.8×；floattest ≤2×；`benchk array`
+   ≤1.5×。每步必须：T0 + toscc-diff/behavior 全过 + RP2350 真板复测。
 
-- 有符号正除数的 magic（复用 `armSignedDivMagic` + `mulhsu`），包括 2 的幂；
-- 无符号 2 的幂；
-- 无符号非 2 幂**仍走硬件 `divu/remu`**。
+### P0-2 RV32 性能剩余差距（CoreMark 3.69×、floattest 3.2×、bench 1.9–2.7×）
 
-**待做**：
+1. **CoreMark/循环体**：分析新版 CoreMark 汇编与 clang 差距热点（链表、
+   矩阵、状态机）；补 RV32 的块间/循环寄存器分配、循环版本化、更多
+   寻址模式融合和分支布局；避免重新引入全局 moveUses=0 分配导致的
+   array 回退，改为只对「高权重循环块 + 有多次 use」的值分配。
+2. **软浮点/floattest**：`fix16`/`float` 差距来自 softfloat 调用约定、
+   传参/返回、临时 spill 与 Q16.16 运算序列；优化 softfloat32.c 的
+   内联边界/调用开销与 RV32 浮点强度削减，目标 fix16 ≤1.8× clang、
+   float ≤1.6× clang。
+3. **bench/memcpy**：字节/字循环继续做范围检查消除、指针化、展开与
+   循环内常量提升；目标 bench a1/a2 ≤1.3×、b-word ≤1.5×、mbench
+   memcpy/memmove ≤1.2×。
+4. **验证**：每轮在 C6 上跑 coremark/bench/mbench/floattest/benchk/
+   piperace；QEMU 差分与行为门禁全过。
 
-1. 补齐全范围 `uint32` 的不精确 magic（参考 clang 对 `unsigned x % 7` 生成的 `mulhu + sub + srli + add`
-   形式，或用 Hacker's Delight 的 `magicu` 生成“add 修正”方案），保证对 `0..0xffffffff` 全范围精确。
-2. 有符号负常数的 strength reduction（至少 `-1` 特殊化为 `neg`/取模 0；其他负常数可转正后按符号修正，
-   注意 `INT_MIN / -1` 的 C 溢出边界）。
-3. 把 `sdiv/srem` 常量 magic 的模型测试扩展到全边界值：`0, ±1, ±d, ±(d-1), ±(2^31-1), INT_MIN` 及随机值。
-4. 若引入新的指令（例如 `mulhu` 已有编码，`mulh` 已有），确认 `internal/as` 编码测试覆盖。
+### P0-3 正确性与回归门禁
 
-**验收**：单测模型 + 真机校验和；改动同时对比 `div` 内核与一个非 7 常量（如 10/100）的小程序，避免只针对 7。
+- 保持本轮新增单测，并把真板发现的三类问题固化为回归：
+  1) ARM `r0` 返回值跨 store/call/标签存活；2) RV32 `q0/q1` 与 a4/a5
+  别名在 call 参数/peephole 缓存中的语义；3) `loadAggWord`/cast 必须
+  走 `paramReg`。
+- 任意 peephole/fold/寄存器分配改动必须同时满足：
+  `toscc-diff --arch all`、`toscc-user`、`toscc-regress`、
+  `toscc-behavior --arch all` 与 `native32` 单测；不得用跳过/删除测试
+  换绿；新增 golden 期望前先确认语义变化。
+- 补一个可重复的随机/差分 C 程序生成回归（尤其结构体返回、短路条件、
+  `char/short` 截断、循环 phi、嵌套 switch），在 QEMU rv32/arm 跑并
+  与 clang 逐行比对输出。
 
-### P0-3 建立 Thumb-1 基线并补齐 Thumb-1 循环优化
+### P0-4 RV32 自动 RVC + 4 KiB 跨页回退
 
-**现状**：
+- 现状：C6/Hazard3 的 PMP 4 KiB 粒度下，`-rvc` 代码跨页会
+  `instruction access fault`；测试只能 `-no-rvc`，失去 RV32C 的体积
+  和速度优势，也造成与 clang `rv32imac` 比较时 toscc 偏保守。
+- 做法：把 `internal/build/codepage.go` 的页边界检测逻辑移植/接入
+  `goc32` 链接流程：默认启用 RVC 编译+汇编；链接后若任一 4 KiB 页
+  边界存在跨页指令（含压缩指令半字对齐），自动重编译该程序为
+  `-no-rvc` 或做页内对齐/填充；在 `.tos` 包头/window hint 记录
+  需要的 grain，真板加载时给出可诊断日志。
+- 验收：C6（COM11）与 RP2350 Hazard3 RV32 上默认参数编译的
+  `coremark`/`benchk`/`floattest`/`splite` 均能加载运行，非法跨页
+  返回明确错误；体积与速度对比同时给 RVC/no-RVC 两列。
 
-- `armUnrollLoops(src, wide)` 在 `!wide` 时直接返回；
-- `armPeephole` 的非 wide 分支只做旋转/转发/跳转窥孔，没有 `armPointerizeLoops`、`armHoistLoopConstants`、
-  `armUnrollLoops`；
-- `armRotateLoops` 已对 Thumb-1 小循环开启（`!wide` 时限制跳转距离 `i-hEnd > 24` 跳过）；
-- Thumb-1 只有低寄存器 `r0-r7`、条件分支范围约 ±254B，任何展开都要先处理分支距离和寄存器压力。
+### P1-1 体积专项（raw +25–28%，RV32 .tos +12%）
 
-**步骤**：
+1. 对比 clang 与 toscc 的 ELF 节区/符号表/重定位大小（`.text`、
+   `.rodata`、`.data`、`.note`、对齐填充），先查清楚 raw ELF 差 25%
+   的来源；优先做：
+   - 字符串常量池去重/合并（重复 `printf` 格式串、`.const.*` 段合并）；
+   - 节区/段合并与对齐收紧（4/8 字节边界按目标对齐，不额外填充）；
+   - 链接期裁剪未引用 static/helper（gc-sections / DCE）、共享运行时
+     按需链接（当前每个 `.tos` 链接的公共 libc/softfloat 代码重复）；
+   - 函数内联阈值按 size level 调整，默认 `-O2` 避免无脑展开导致
+     `.text` 膨胀；`-Oz` 要有明显体积收益（ARM 当前 O2/Oz 相同）。
+2. 目标（64 程序合计）：RV32 `.tos` 差距 ≤5%、raw ≤15%；
+   ARM raw ≤15%；`-Oz` 比 `-O2` 至少小 5%（指令/池/对齐合计）。
+3. 每轮记录 `.text`、raw ELF、LZ4TOS `.tos`、运行时间四列，避免
+   「压了 `.text` 但 LZ4 变差」。
 
-1. **先测基线**：构建/刷写 RP2040 Thumb-1 固件（或对应 RP2350 ARM 镜像），用同一 bench 源码在真机跑 3 轮，
-   记录 `fib/loop/array/div` 与 `.text`/LZ4TOS 大小；把命令和结果写进验收卡。
-2. **常量/字面量外提**：Thumb-1 循环里大常量通过 literal pool `ldr rX, .Llit` 加载，`armHoist` 目前主要依赖
-   Thumb-2 高寄存器。为 Thumb-1 增加低寄存器版：只在有确定空闲低寄存器、循环内无 call、且收益大于 spill 时外提；
-   注意 literal pool 位置和 `.ltorg` 不能跨分支布局破坏。
-3. **指针化**：把 ARM wide 的 `armPointerizeLoops` 思路适配 Thumb-1，但受低寄存器限制，必须做寄存器可用性检查；
-   优先处理简单数组读/写循环（`base + i*scale` → 循环前指针、循环内 `ldr/str + add`）。
-4. **小循环展开**：给 Thumb-1 做分组展开或 2x/4x 安全展开时，必须处理 `b<cc>` 的 ±254B 范围：
-   - 超出范围时用“短条件跳转跨过一条长 `b`”或分支岛；
-   - 保持 `armUnrollUnsafeInsn` 的安全检查（不展开含 call/内部署分支的 body）；
-   - 优先 body <= 4 的小循环，倍数从 4x/8x 起步，不要一开始 16x 造成膨胀。
-5. 每次改动后在 RP2040/RP2350 真机做校验和与 3 轮测速。
+### P1-2 寄存器分配与 IR 质量
 
-**验收**：Thumb-1 前后 3 轮真机数据、`.text`/LZ4TOS 体积、单元测试覆盖分支范围与低寄存器不足时保守放弃。
+- RV32：把 block-local 分配启发式改为基于块权重/循环深度与 use 位置；
+  评估对 `moveUses==0` 值仅在循环块/多 use 时分配；补 phi/循环回边
+  live-range 保守处理（本轮已修 phi 输入跳过）。
+- ARM：先做 P0-1 的跨块 SSA 寄存器 + LICM；补 ARM copy coalescing/
+  寄存器重命名，减少 `mov`/`ldr` 往返；评估 `planParamRegs` 在更多
+  程序上的真实收益（本轮 ARM `bench` 79→80 ms 与旧基线相当，但
+  `piperace` 必需；需在 ARM 真板按程序统计）。
+- IR：增强 `InlineSmall`（多 call-site 小函数）、常量折叠/GVN、跨块
+  DSE、switch/条件分支降级、数组边界与索引强度削减；所有 IR pass
+  都要按目标（ARM 无 LICM/SSA 寄存器时）做真板回归，避免像本轮
+  LICM 一样在 ARM 退步。
 
-## 5. P1 详细任务
+### P1-3 软浮点与运行时
 
-### P1-1 全局寄存器分配（跨 basic block）
+- 优化 `user/softfloat32.c` 在 toscc 下的热点（当前 RV32 float 332 ms vs
+  clang 108 ms，ARM 416 vs 112；fix16 也 ~3×）。先定位是调用约定、
+  参数复制还是具体算子慢，再针对性改内联/寄存器使用。
+- `memset/memcpy/memmove` 的字节/字循环（lib.c）在 RV32/ARM 上分别
+  与 clang 差 1.6×/3.4×，检查编译器对 `volatile`/别名/循环的生成；
+  源码侧可增加对齐分支与字尺寸快路径，同时保留 toscc 优化空间。
 
-**现状**：
+### P2-1 真板基准与持续测量
 
-- RV32 `planBlockAlloc` 只处理单个 block 内、且 block 内无 `call` 的值，使用 caller-saved `a0-a3/a6/a7`；
-- `planRegVars` 只把一部分局部变量提升到 `s0-s7`/参数寄存器；
-- 跨块值仍大量通过栈槽 `lw/sw`，`rv32ThreadBlocksFunc`/窥孔只做局部的槽转发和 DSE。
+- 把本轮本地 `build/tmp-size/new-hw/measure_new_hw.py` 等脚本整理成
+  仓库可复现脚本（带端口/board/镜像参数，默认 ARM RP2350 COM10、
+  RV32 C6 COM11），放到 `scripts/bench/` 或 `scripts/`，每次优化跑
+  固定程序集并输出 JSON/摘要到 `docs/acceptance/`；不提交原始大日志。
+- 基准集稳定版本：CoreMark 1000、bench 4096×256、mbench 4、floattest、
+  benchk（`bench/clang/benchclang.c`）、smpbench、piperace、smp、
+  swcost、swcost；体积跑全量 64 程序。
+- 目标：每轮优化记录「真板 ms/ticks、clang 比值、64 程序 `.tos`/raw」，
+  不再用 QEMU 速度数据做结论。
 
-**建议**：
+### P2-2 Thumb-1（RP2040）与其它目标
 
-1. 先实现保守的**线性扫描/区间分配**：基于 CFG 活跃分析，把跨 block、活跃区间不冲突的 SSA 值分配到 caller-saved
-   或 callee-saved 寄存器；遇到 `call` 时把活跃值 spill 到栈槽，或优先放到 callee-saved（需在函数入口/出口
-   仅保存实际使用的 callee-saved）。
-2. 与现有 `planBlockAlloc` 并存：先用开关/单测验证，命中失败回退旧分配；不要一次性删除旧路径。
-3. ARM 侧可参考 `arm_alloc.go` 的现有思路，保持 ARM/RV32 分配策略一致，避免两后端行为分叉。
-4. 重点测试：含 call 的循环、嵌套循环、if/else、switch、指针参数、可变参数函数、叶子/非叶子函数、栈帧大小。
+- 本轮未刷 RP2040 真板，Thumb-1 的 LICM/跨块寄存器分配/指针化/展开
+  仍为 `NOT RUN` 状态；在 P0-1/P1-1 完成后按 `scripts/rp2040/accept.py`
+  补 RP2040 真板（USB CDC）门禁。
+- 保持 C3/C6/P4 等目标只在有板时做 T3；无板明确写 `NOT RUN`。
 
-**验收**：增加汇编/行为单测；真机 3 轮；体积不能明显失控；`go test` 全绿。
-
-### P1-2 标量 alloca 的 mem2reg / SSA 提升
-
-**现状**：前端把 C 局部变量放在 alloca 里；后端有 `findDirectAllocas`、`planRegVars`、`forwardDirectLoads`
-等局部优化，但地址未逃逸的标量仍可能每个读写都走栈。
-
-**建议**：
-
-1. 在 IR 层做逃逸分析：只对地址未转义、无 `&x` 泄漏的标量 alloca 做 mem2reg；
-2. 构造 SSA 值：普通 block 内直接替换 load/store；跨 block 用现有 IR 的 `phi`（先确认 `ir.go` 的 phi 语义与
-   三后端支持情况）；
-3. 先做单 block 的局部提升，再做带简单 if/loop 的 phi 版本；
-4. 增加别名/逃逸用例（数组、结构体、指针参数、递归地址传参）确认不会被误提升。
-
-**验收**：对比移植前后栈访存指令数和真机性能；对包含指针传递的程序做校验和/回归。
-
-### P1-3 IR 通用优化与内联扩展
-
-**现状**：`simplify.go` 只消除 no-op cast；`dce.go` 只删纯指令；`inline.go` 的 `InlineSmall` 只处理**单调用点**的
-`static` 函数。其余常量折叠、代数化简、GVN、LDS/LICM 基本没有系统实现。
-
-**建议按顺序做**：
-
-1. **常量折叠与代数化简**：`x+0`、`x*1`、`x*0`、`x-0`、`x ^ x`、`and x,-1`、比较常量、可证明的窄化/扩展等；
-2. **局部 CSE/GVN**：消除同一 block（或支配路径）重复的纯运算、重复全局地址计算、重复 load（无别名且中间无
-   store/call 时）；
-3. **DSE**：对非逃逸 alloca、连续 store 到同一地址且中间无 load/call 的情况删除死 store（后端已有部分槽 DSE，
-   IR 层做可减少后端负担并去掉计算）；
-4. **LICM**：把循环内不变的纯表达式/全局符号地址/无别名 load 外提（RV32 已有常量外提，可推广到地址和计算）；
-5. **多调用点内联**：在 `InlineSmall` 上增加“总代码增长预算 + 调用点数量/函数体大小阈值”，允许小 `static`
-   函数在多调用点内联，避免重复展开大函数。
-
-**验收**：每条 pass 单独提交、单独单测；用 3-5 个非 benchmark 程序（指针、结构体、switch、字符串）和四个
-benchmark 一起比较，确认没有用 benchmark 特判。
-
-## 6. P2 候选优化
-
-- **地址模式与栈访问**：
-  - 识别 `la base, sym; addi tmp, i, k; slli ...; add addr, base, tmp; lw/sw 0(addr)` 的组合，做偏移折叠
-    （RV32 `lw/sw` 支持 ±2047 立即数；超出则分两步）；
-  - 复用同一 base 指针的连续 load/store，避免重复 `la`；
-  - 调用参数准备区减少 `sw`/`lw` 往返（当前 printf 调用附近仍可见 `sw a4, 320(sp)` 后立刻 `lw a0, ...` 的模式）。
-- **分支布局与代码体积**：
-  - 冷块/错误路径移出热路径（ARM 已有 `armDeferColdArms`，RV32 尚未做）；
-  - 合并重复的 `li large_const`（同一 block 内或循环外的常量驻留）；
-  - 评估 16x 展开阈值对代码体积的影响，给不同目标设置可调的体积预算。
-- **Thumb-2 / RV32 后端补齐**：例如 RV32 目前没有 ARM 那种 `armMod` 的除法融合/常量 mul 处理，可把成功算法
-  移植到 RV32；Thumb-1 除法/乘法仍走运行时调用，需避免误改 ABI。
-- **扩展 benchmark 矩阵**：除现有 `benchbig_clang.c` 外，补几类通用内核：指针追逐/结构体复制、switch/跳转表、
-  函数调用+内联、字符串/printf、位运算；用来验证优化不是只对四个内核有效。benchmark 放本地 `tinyos-script/tmp/bench`，
-  不要把临时脚本提交到主仓库。
-
-## 7. 测试、基准与提交命令
-
-### 7.1 T0（每次提交前）
+## 5. 每轮执行的验证矩阵（沿用 AGENTS.md）
 
 ```powershell
-$env:GOSUMDB='off'; $env:GOPROXY='off'
-Set-Location D:\projects\TinyOS
-go build ./...
-go vet ./...
-go test ./... -count=1
+# T0
+go build ./...; go vet ./...; go test ./... -count=1
+cd goc32; go test ./... -count=1; cd internal/native32; go test . -count=1; cd ../..
+gofmt -l <modified .go files>
+python scripts/toscc-compile-all.py --keep-log
+python scripts/toscc-diff.py --arch all --keep-log
+python scripts/toscc-user.py --keep-log
+python scripts/toscc-regress.py --keep-log
+python scripts/toscc-behavior.py --arch all --keep-log
 
-Set-Location D:\projects\TinyOS\goc32
-go test ./... -count=1
-Set-Location D:\projects\TinyOS\goc32\internal\native32
-go test ./... -count=1
+# 真板 ARM（RP2350 Pico 2 ARM 单核镜像 rpi-pico2，COM10）
+#   仅首次/必要时刷 build/tinyos-rpi-pico2.uf2；随后只 tos deploy 上传
+python build/tmp-size/measure_new_hw.py COM10 arm-toscc tu
+python build/tmp-size/measure_new_hw.py COM10 arm-clang cl
+
+# 真板 RV32（ESP32-C6，COM11；不重刷）
+python build/tmp-size/measure_new_hw.py COM11 c6-toscc tu
+python build/tmp-size/measure_new_hw.py COM11 c6-clang cl
+# 需要登记 C6 全量验收时另跑：
+python scripts/esp-c6/accept.py -p COM11 --no-reset
+
+# T1（目标/构建变更时）
+go run ./cmd/tos build all
 ```
 
-改汇编器编码时同时跑 `internal/as` 测试；改 ABI/共享头时按 `AGENTS.md` 增加 toscc 单文件样例编译与 QEMU 回归。
+## 6. 附录：64 个用户程序完整体积（本轮 `-O2`）
 
-### 7.2 生成 / 反汇编 / 真机测速（RV32）
+口径：`.tos` 为 LZ4TOS 容器字节数（含 28 B 头）；raw 为未压缩 ELF 字节。
+所有 64 个程序（53 顶层 + 11 目录）均在表中。
 
-```powershell
-$env:GOSUMDB='off'; $env:GOPROXY='off'
-Set-Location D:\projects\TinyOS\goc32
-go run . -target rv32 -tos D:\projects\TinyOS -S `
-  -o D:\projects\tinyos-script\tmp\bench\out\bench-rv32.s `
-  D:\projects\tinyos-script\tmp\bench\kernels\benchbig_clang.c
-
-Set-Location D:\projects\TinyOS\goc32
-go run . -target rv32 -tos D:\projects\TinyOS `
-  -o D:\projects\tinyos-script\tmp\bench\out\bench-new-rv32.tos `
-  D:\projects\tinyos-script\tmp\bench\kernels\benchbig_clang.c
-
-Set-Location D:\projects\TinyOS
-go run ./cmd/tos deploy D:\projects\tinyos-script\tmp\bench\out\bench-new-rv32.tos `
-  -port COM27 -remote /tests/k-rv32
-
-Set-Location D:\projects\tinyos-script\tmp\bench
-.\collect-bench.ps1 -Cmd '/tests/k-rv32' -Rounds 3 -Port COM27 `
-  *> k-rv32-new.log
-Get-Content k-rv32-new.log -Encoding utf8
-```
-
-ARM（RP2350 Cortex-M33）同理把 `-target rv32` 换成 `-target rp2350`，部署名用 `/tests/k-leaf`；但当前 COM27
-刷的是 RV32 固件，**先刷 ARM UF2 再测**。RP2040 Thumb-1 用 `-target rp2040`，需要 RP2040 对应固件/串口。
-
-### 7.3 判定标准
-
-- 3 轮平均，校验和必须全部 `OK`；
-- 任何性能结论都要同时列出 `.text`（或 raw `.tos`）与 LZ4TOS 大小；
-- 对 `benchbig_clang.c` 的成绩下降或体积显著膨胀时，优先回退/调阈值，不用针对某个内核打补丁。
-
-## 8. 交接注意事项与已否决方向
-
-- **本机当前板卡状态（2026-12-18）**：COM27 是 Pico 2 克隆板 RP2350，已刷 `tinyos-rpi-pico2-rv32-smp.uf2`，
-  `/proc/cpuinfo` 显示双 Hazard3 RV32IMAC @150 MHz；测 RV32 可直接用。没有可用 COM19 UART 适配器。
-- **不要提交的脏文件**：`scripts/tmp-cap.py`、`scripts/tmp-p4soak.py`、`tools/tosput/tosput`（以及任何
-  `D:\projects\tinyos-script\tmp\` 下的日志/脚本）。提交前 `git status --short` 只包含本次改动。
-- **已否决/已回退的方向**（不要重复踩坑）：
-  - Thumb-2 用 `it ge / subge` 做无分支循环：实测 `loop` 190.33→更慢，已删除；
-  - 块内跨调用临时值放 callee-saved：`fib` 260.67→272，已回退；
-  - 小循环 24x 展开：用户明确否决，恢复 16x 阈值；
-  - 小循环 4x 展开：太慢，恢复 16x/8x 策略；
-  - 不引入 LLVM 链接/内嵌；
-  - 不为任何瓶颈强行扩大栈帧或牺牲代码体积。
-- **RV32 当前仍缺的能力**（接手时优先确认是否已在后续提交补上）：无符号非 2 幂常量 div/rem、常量 mul 强度削减、
-  跨块全局寄存器分配、Thumb-1 unroll/hoist/pointerize、RP2040 真机基线。
-- **提交规范**：沿用 `native32: ...` 前缀，一个 pass 一个提交；每个提交附命令、目标、3 轮结果与体积对比；
-  新增 pass 必须有独立单测文件（参考 `rv32_constdiv_test.go`、`rv32_unroll_test.go`、`divmagic_test.go`）。
+| program | RV32 toscc O2 .tos | RV32 toscc O2 raw | RV32 clang O2 .tos | RV32 clang O2 raw | ARM toscc O2 .tos | ARM toscc O2 raw | ARM clang O2 .tos | ARM clang O2 raw |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| adc | 2203 | 2972 | 1787 | 2246 | 2234 | 2864 | 2491 | 3136 |
+| bench | 2400 | 3044 | 1722 | 2182 | 2836 | 4116 | 2860 | 3408 |
+| coremark | 13509 | 21732 | 10157 | 12454 | 14250 | 22440 | 15799 | 18944 |
+| cpuprobe | 1162 | 1376 | 1047 | 1318 | 1362 | 1620 | 1319 | 1600 |
+| crash | 478 | 528 | 483 | 710 | 597 | 680 | 464 | 672 |
+| csa | 30383 | 48044 | 35990 | 50662 | 33365 | 62292 | 32314 | 40752 |
+| csc | 48261 | 82488 | 47850 | 64102 | 52882 | 99632 | 53031 | 68432 |
+| deep | 642 | 760 | 545 | 742 | 515 | 556 | 548 | 752 |
+| dhcp | 690 | 788 | 604 | 886 | 860 | 1032 | 686 | 944 |
+| dma | 1828 | 2660 | 1463 | 1862 | 1806 | 2348 | 2525 | 3104 |
+| edit | 6252 | 8868 | 5048 | 6742 | 6970 | 10880 | 8025 | 9712 |
+| fb | 4305 | 5860 | 3315 | 3958 | 4567 | 5940 | 4911 | 5872 |
+| floattest | 6353 | 8136 | 4199 | 4758 | 6815 | 9684 | 5791 | 6896 |
+| fsbench | 2075 | 2844 | 1586 | 2006 | 2111 | 2700 | 2306 | 2912 |
+| gpio | 3849 | 5820 | 3196 | 4438 | 4199 | 6164 | 4515 | 5920 |
+| hello | 829 | 928 | 778 | 1030 | 1052 | 1200 | 989 | 1216 |
+| hello_printf | 1507 | 2164 | 1250 | 1622 | 1594 | 2080 | 1897 | 2448 |
+| help | 2440 | 3240 | 2356 | 3270 | 2951 | 4040 | 2569 | 3360 |
+| hold | 413 | 476 | 423 | 614 | 379 | 408 | 467 | 672 |
+| host | 696 | 800 | 638 | 870 | 796 | 956 | 647 | 864 |
+| http | 769 | 892 | 697 | 934 | 883 | 1048 | 708 | 944 |
+| i2c | 3131 | 4296 | 2842 | 3478 | 3245 | 4256 | 3515 | 4368 |
+| kthreadtest | 427 | 472 | 432 | 662 | 532 | 612 | 420 | 640 |
+| lcdconsole | 1901 | 2716 | 1516 | 1990 | 2050 | 2836 | 2324 | 2944 |
+| ls | 3388 | 4496 | 2646 | 3238 | 3568 | 5000 | 3549 | 4288 |
+| mailtest | 435 | 480 | 439 | 662 | 541 | 620 | 430 | 640 |
+| mbench | 5639 | 7908 | 3534 | 4486 | 6019 | 8588 | 6994 | 8784 |
+| mem | 1837 | 2148 | 1343 | 1654 | 2049 | 2620 | 1830 | 2128 |
+| msh | 6944 | 9992 | 5416 | 6566 | 7490 | 12640 | 6760 | 8176 |
+| net | 581 | 648 | 607 | 854 | 678 | 812 | 578 | 816 |
+| ping | 767 | 920 | 715 | 966 | 885 | 1076 | 756 | 992 |
+| pio | 426 | 468 | 434 | 662 | 527 | 608 | 416 | 640 |
+| piperace | 3675 | 5176 | 2700 | 3254 | 3816 | 5608 | 3893 | 4752 |
+| prodcons | 426 | 468 | 432 | 662 | 527 | 608 | 420 | 640 |
+| prot | 1181 | 1420 | 964 | 1318 | 1260 | 1532 | 974 | 1248 |
+| pvm | 13639 | 24288 | 11068 | 14806 | 13180 | 23520 | 9807 | 11584 |
+| pwm | 2310 | 3220 | 1854 | 2358 | 2479 | 3248 | 2681 | 3360 |
+| py | 39765 | 68520 | 28775 | 40998 | 41413 | 73184 | 34921 | 45712 |
+| rawsink | 1969 | 2732 | 1615 | 2006 | 2095 | 2652 | 2331 | 2912 |
+| rcc | 35016 | 52360 | 43188 | 69766 | 36800 | 58624 | 42622 | 74448 |
+| reboot | 435 | 496 | 425 | 646 | 544 | 620 | 417 | 624 |
+| reloc | 1135 | 1316 | 918 | 1190 | 1284 | 1548 | 1157 | 1424 |
+| rgb | 1351 | 1760 | 1216 | 1702 | 1681 | 2304 | 1324 | 1744 |
+| rselftest | 465 | 528 | 472 | 710 | 590 | 680 | 459 | 672 |
+| rvm | 15409 | 32164 | 9441 | 11398 | 15827 | 29580 | 10811 | 13008 |
+| samp | 1638 | 2280 | 1346 | 1718 | 1700 | 2188 | 1956 | 2512 |
+| screen | 4770 | 7660 | 3816 | 5126 | 5371 | 8048 | 4795 | 6192 |
+| sh | 14540 | 21968 | 11943 | 14342 | 15222 | 24404 | 16199 | 19584 |
+| sleep | 912 | 1068 | 637 | 918 | 1427 | 1848 | 619 | 864 |
+| smp | 3619 | 5200 | 2735 | 3334 | 3724 | 5192 | 4278 | 5536 |
+| smpbench | 3229 | 4708 | 2473 | 2998 | 3245 | 4404 | 3493 | 4928 |
+| spi | 3024 | 4276 | 2366 | 3046 | 3177 | 4336 | 3511 | 4384 |
+| spin | 1488 | 2152 | 1310 | 1718 | 1560 | 2040 | 1991 | 2576 |
+| splash | 1163 | 1540 | 1030 | 1606 | 1326 | 1824 | 1162 | 1712 |
+| stk | 682 | 840 | 584 | 838 | 559 | 648 | 605 | 848 |
+| swcost | 1884 | 2692 | 1508 | 1926 | 1932 | 2496 | 2242 | 2848 |
+| threadbench | 455 | 504 | 464 | 694 | 561 | 644 | 448 | 672 |
+| tools | 14201 | 20456 | 12023 | 15382 | 14725 | 22068 | 15391 | 18768 |
+| top | 2466 | 3408 | 1947 | 2390 | 2565 | 3620 | 2782 | 3408 |
+| uart | 2291 | 3152 | 1890 | 2342 | 2348 | 3036 | 2725 | 3328 |
+| wheap | 2364 | 3248 | 1675 | 2086 | 2391 | 3164 | 3231 | 3968 |
+| wificonn | 778 | 940 | 720 | 982 | 915 | 1112 | 794 | 1040 |
+| wifiscan | 555 | 644 | 523 | 790 | 672 | 836 | 517 | 784 |
+| xfer | 5310 | 7284 | 4207 | 4998 | 5871 | 8636 | 6376 | 7504 |
