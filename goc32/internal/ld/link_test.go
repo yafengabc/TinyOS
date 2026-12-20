@@ -332,3 +332,53 @@ func TestBSSIsInsideTheLoadSegment(t *testing.T) {
 			bssStart, writable.Vaddr+writable.Filesz)
 	}
 }
+
+// TestRV32PagePadding inserts a c.nop before a 32-bit instruction that would
+// cross a 4 KiB page, shifting symbols/relocations in the section with it.
+func TestRV32PagePadding(t *testing.T) {
+	o := obj.New("test")
+	entry := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	// 2047 c.nop = 4094 bytes (0xffe), then a 32-bit addi at 0xffe crosses.
+	code := make([]byte, 0, 0xffe+4)
+	for i := 0; i < 2047; i++ {
+		code = append(code, 0x01, 0x00)
+	}
+	code = append(code, 0x13, 0x00, 0x00, 0x00)
+	entry.Add(code)
+	o.Define("_start", entry, 0, true, true)
+	o.Define("cross", entry, 0xffe, false, false)
+	o.Define("after", entry, 0xffe+4, false, false)
+
+	image, err := Link([]*obj.Object{o}, Options{
+		Machine: EM_RISCV, RVC: true, PadPages: true, Entry: "_start",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Size != 0xffe+6 {
+		t.Fatalf(".text size = %d, want %d", entry.Size, 0xffe+6)
+	}
+	if got := entry.Data[0xffe:0x1000]; !bytes.Equal(got, []byte{0x01, 0x00}) {
+		t.Fatalf("pad bytes = %x, want c.nop", got)
+	}
+	if got := entry.Data[0x1000:0x1004]; !bytes.Equal(got, []byte{0x13, 0x00, 0x00, 0x00}) {
+		t.Fatalf("shifted instruction = %x, want 13000000", got)
+	}
+	if o.Syms["cross"].Value != 0x1000 || o.Syms["after"].Value != 0x1004 {
+		t.Fatalf("symbol shift: cross=%#x after=%#x", o.Syms["cross"].Value, o.Syms["after"].Value)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := f.Section(".text").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(text) != int(entry.Size) || len(text) < 0x1004 {
+		t.Fatalf("output .text len = %d", len(text))
+	}
+	if got := text[0xffe:0x1000]; !bytes.Equal(got, []byte{0x01, 0x00}) {
+		t.Fatalf("output pad bytes = %x", got)
+	}
+}

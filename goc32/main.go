@@ -421,7 +421,8 @@ func run(o options) error {
 		if t.Arch == "arm" {
 			machine = ld.EM_ARM
 		}
-		image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", RVC: rvc, Trim: true, Entry: "_start"})
+		padPages := t.Arch == "rv32" && rvc && (o.rvcFallback || rvcPageFallbackTarget(t))
+		image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", RVC: rvc, PadPages: padPages, Trim: true, Entry: "_start"})
 		if err != nil {
 			return nil, err
 		}

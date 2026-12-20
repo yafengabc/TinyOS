@@ -38,11 +38,12 @@ const (
 
 // Options describes the image to produce.
 type Options struct {
-	Machine uint16
-	Thumb   bool
-	RVC     bool
-	Trim    bool
-	Entry   string
+	Machine  uint16
+	Thumb    bool
+	RVC      bool
+	PadPages bool
+	Trim     bool
+	Entry    string
 }
 
 type symRef struct {
@@ -218,11 +219,18 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if !changed && opt.PadPages && opt.RVC {
+			padded, err := padRV32Pages(text, resolve)
+			if err != nil {
+				return nil, err
+			}
+			changed = padded
+		}
 		if !changed {
 			break
 		}
-		if attempt >= 32 {
-			return nil, fmt.Errorf("RV32 call relaxation did not converge")
+		if attempt >= 256 {
+			return nil, fmt.Errorf("RV32 call relaxation/page padding did not converge")
 		}
 	}
 
@@ -873,6 +881,104 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 			}
 			sym.Value -= shift
 		}
+	}
+	return changed, nil
+}
+
+// padRV32Pages inserts a 2-byte c.nop before any 32-bit instruction (or
+// auipc/jalr PC-rel pair) that would otherwise cross a 4 KiB page boundary.
+// The board PMP mappings on Hazard3/ESP32-C6 split RX runs at page
+// granularity, so such a fetch would fault.  Padding only grows code by two
+// bytes at the boundary, preserving RVC nearly everywhere; symbols and
+// relocation offsets in the same section shift with the inserted bytes.
+func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error)) (bool, error) {
+	changed := false
+	var addr uint32
+	for _, p := range text {
+		sec := p.sec
+		addr = (addr + 3) &^ 3
+		if sec.Flags&obj.SHF_EXECINSTR == 0 || len(sec.Data) == 0 {
+			addr += uint32(sec.Size)
+			continue
+		}
+		if sec.OutAddr != addr {
+			// OutAddr was laid out before an earlier section grew; the next
+			// layout pass will move it, so use the simulated address now.
+		}
+		sizes := map[int]int{}
+		for _, r := range sec.Relocs {
+			switch r.Kind {
+			case obj.RVPCRel, obj.RVCall:
+				sizes[r.Off] = 8
+			case obj.Abs32, obj.RVJal, obj.RVBranch, obj.ARMBl:
+				if sizes[r.Off] != 8 {
+					sizes[r.Off] = 4
+				}
+			case obj.RVCJ, obj.RVCB:
+				if sizes[r.Off] != 8 {
+					sizes[r.Off] = 2
+				}
+			}
+		}
+		data := make([]byte, 0, len(sec.Data)+8)
+		var ins []int
+		shift := 0
+		for off := 0; off < len(sec.Data); {
+			sz := 0
+			if v, ok := sizes[off]; ok {
+				sz = v
+			} else if off+2 <= len(sec.Data) {
+				hw := uint16(sec.Data[off]) | uint16(sec.Data[off+1])<<8
+				sz = 2
+				if hw&3 == 3 {
+					sz = 4
+				}
+			}
+			if sz == 0 || off+sz > len(sec.Data) {
+				data = append(data, sec.Data[off:]...)
+				break
+			}
+			for {
+				va := addr + uint32(off+shift)
+				if va/4096 == (va+uint32(sz)-1)/4096 {
+					break
+				}
+				data = append(data, 0x01, 0x00) // c.nop
+				ins = append(ins, off)
+				shift += 2
+			}
+			data = append(data, sec.Data[off:off+sz]...)
+			off += sz
+		}
+		if len(ins) == 0 {
+			addr += uint32(sec.Size)
+			continue
+		}
+		changed = true
+		for i := range sec.Relocs {
+			d := 0
+			for _, at := range ins {
+				if sec.Relocs[i].Off >= at {
+					d += 2
+				}
+			}
+			sec.Relocs[i].Off += d
+		}
+		for _, sym := range p.o.Syms {
+			if sym.Sec != sec {
+				continue
+			}
+			d := 0
+			for _, at := range ins {
+				if sym.Value >= at {
+					d += 2
+				}
+			}
+			sym.Value += d
+		}
+		sec.Data = data
+		sec.Size = len(data)
+		addr += uint32(sec.Size)
 	}
 	return changed, nil
 }
