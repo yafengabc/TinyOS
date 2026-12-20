@@ -294,6 +294,12 @@ func (e *arm) emitFunc(f *Func) (err error) {
 						txt = armCbzBranches(txt)
 					}
 				}
+				if e.wide && (f.Name == "memcpy" || f.Name == "memmove") {
+					txt = armFoldMemcpyBlocks(txt)
+				}
+				if e.wide && f.Name == "memset" {
+					txt = armFoldMemsetBlocks(txt)
+				}
 				txt = armShrinkFrameSpace(txt)
 			}
 			// Expand conditional-set pseudo instructions only after all

@@ -302,6 +302,130 @@ func TestArmFoldMovesKeepsAddressUsedLater(t *testing.T) {
 	}
 }
 
+func TestArmFoldAddrBasesMultiUse(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{
+			"add immediate across load/add/store",
+			"f:\n\tadds r2, r7, #4\n\tldr r0, [r2]\n\tadds r0, r0, #1\n\tstr r0, [r2]\n\tret",
+			"f:\n\tldr r0, [r7, #4]\n\tadds r0, r0, #1\n\tstr r0, [r7, #4]\n\tret",
+		},
+		{
+			"mov base across uses",
+			"f:\n\tmov r2, r7\n\tldr r0, [r2]\n\tadds r0, r0, #1\n\tstr r0, [r2]\n\tret",
+			"f:\n\tldr r0, [r7]\n\tadds r0, r0, #1\n\tstr r0, [r7]\n\tret",
+		},
+		{
+			"keep address value used as store data",
+			"f:\n\tadds r2, r7, #4\n\tstr r2, [r2]\n\tret",
+			"f:\n\tadds r2, r7, #4\n\tstr r2, [r2]\n\tret",
+		},
+		{
+			"keep when base is overwritten",
+			"f:\n\tadds r2, r7, #4\n\tldr r0, [r2]\n\tmov r7, r0\n\tstr r0, [r2]\n\tret",
+			"f:\n\tadds r2, r7, #4\n\tldr r0, [r2]\n\tmov r7, r0\n\tstr r0, [r2]\n\tret",
+		},
+		{
+			"keep adds when conditional branch may read flags",
+			"f:\n\tadds r2, r7, #4\n\tldr r3, [r2]\n\tstr r3, [r2]\n\tbne target",
+			"f:\n\tadds r2, r7, #4\n\tldr r3, [r2]\n\tstr r3, [r2]\n\tbne target",
+		},
+		{
+			"keep when cbz reads address register",
+			"f:\n\tadds r2, r7, #4\n\tldr r3, [r2]\n\tcbz r2, target",
+			"f:\n\tadds r2, r7, #4\n\tldr r3, [r2]\n\tcbz r2, target",
+		},
+		{
+			"flags rewritten before branch",
+			"f:\n\tadds r2, r7, #4\n\tldr r3, [r2]\n\tadds r0, r0, #1\n\tstr r3, [r2]\n\tbne target",
+			"f:\n\tldr r3, [r7, #4]\n\tadds r0, r0, #1\n\tstr r3, [r7, #4]\n\tbne target",
+		},
+	}
+	for _, c := range cases {
+		if got := armFoldAddrBases(c.in, true); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestArmFoldMovesPeepholes(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{
+			"pointer decrement triple",
+			"f:\n\tmovs r0, r7\n\tsubs r0, #16\n\tmov r7, r0\n\tret",
+			"f:\n\tsubs r7, r7, #16\n\tret",
+		},
+		{
+			"pointer increment triple",
+			"f:\n\tmovs r0, r8\n\tadds r0, #4\n\tmov r8, r0\n\tret",
+			"f:\n\tadds r8, r8, #4\n\tret",
+		},
+		{
+			"load and redundant uxtb",
+			"f:\n\tldrb r0, [r8]\n\tuxtb r6, r0\n\tcmp r6, #44\n\tret",
+			"f:\n\tldrb r6, [r8]\n\tcmp r6, #44\n\tret",
+		},
+		{
+			"load and uxtb same register",
+			"f:\n\tldrb r0, [r8]\n\tuxtb r0, r0\n\tret",
+			"f:\n\tldrb r0, [r8]\n\tret",
+		},
+	}
+	for _, c := range cases {
+		if got := armFoldMoves(c.in, true); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestArmFoldMemcpyBlocks(t *testing.T) {
+	loop := "f:\n\tldr r0, [r9]\n\tstr r0, [r8]\n\tldr r0, [r9, #4]\n\tstr r0, [r8, #4]\n" +
+		"\tldr r0, [r9, #8]\n\tstr r0, [r8, #8]\n\tldr r0, [r9, #12]\n\tstr r0, [r8, #12]\n" +
+		"\tadds r8, r8, #16\n\tadds r9, r9, #16\n\tsubs r5, r5, #16\n\tcmp r5, #16\n\tbhs f\n\tret"
+	want := "f:\n\tldmia r9!, {r0, r1, r2, r3}\n\tstmia r8!, {r0, r1, r2, r3}\n" +
+		"\tsubs r5, r5, #16\n\tcmp r5, #16\n\tbhs f\n\tret"
+	if got := armFoldMemcpyBlocks(loop); got != want {
+		t.Fatalf("folded block:\n got %q\nwant %q", got, want)
+	}
+	// No writeback when the pointer updates are absent.
+	plain := "f:\n\tldr r0, [r9]\n\tstr r0, [r8]\n\tldr r0, [r9, #4]\n\tstr r0, [r8, #4]\n" +
+		"\tldr r0, [r9, #8]\n\tstr r0, [r8, #8]\n\tldr r0, [r9, #12]\n\tstr r0, [r8, #12]\n\tret"
+	wantPlain := "f:\n\tldmia r9, {r0, r1, r2, r3}\n\tstmia r8, {r0, r1, r2, r3}\n\tret"
+	if got := armFoldMemcpyBlocks(plain); got != wantPlain {
+		t.Fatalf("plain block:\n got %q\nwant %q", got, wantPlain)
+	}
+	// Refuse when one of the value registers is still live afterwards.
+	live := "f:\n\tldr r0, [r9]\n\tstr r0, [r8]\n\tldr r0, [r9, #4]\n\tstr r0, [r8, #4]\n" +
+		"\tldr r0, [r9, #8]\n\tstr r0, [r8, #8]\n\tldr r0, [r9, #12]\n\tstr r0, [r8, #12]\n\tadds r0, r1, #0\n\tret"
+	if got := armFoldMemcpyBlocks(live); got != live {
+		t.Fatalf("live value register was clobbered:\n%s", got)
+	}
+	// Descending block (memmove backward copy): loads are still grouped
+	// without writeback; the subs instructions stay in place.
+	desc := "f:\n\tsubs r7, r7, #16\n\tsubs r8, r8, #16\n" +
+		"\tldr r0, [r8, #12]\n\tstr r0, [r7, #12]\n\tldr r0, [r8, #8]\n\tstr r0, [r7, #8]\n" +
+		"\tldr r0, [r8, #4]\n\tstr r0, [r7, #4]\n\tldr r0, [r8]\n\tstr r0, [r7]\n\tret"
+	wantDesc := "f:\n\tsubs r7, r7, #16\n\tsubs r8, r8, #16\n" +
+		"\tldmia r8, {r0, r1, r2, r3}\n\tstmia r7, {r0, r1, r2, r3}\n\tret"
+	if got := armFoldMemcpyBlocks(desc); got != wantDesc {
+		t.Fatalf("descending block:\n got %q\nwant %q", got, wantDesc)
+	}
+}
+
+func TestArmFoldMemsetBlocks(t *testing.T) {
+	in := "f:\n\tmovw r8, #0\n" +
+		".Lmemset_L11:\n\tcmp r5, #16\n\tblo .Lmemset_L14\n.Lmemset_L12:\n" +
+		"\tstr r8, [r7]\n\tstr r8, [r7, #4]\n\tstr r8, [r7, #8]\n\tstr r8, [r7, #12]\n" +
+		"\tadds r7, r7, #16\n\tsubs r5, r5, #16\n\tb .Lmemset_L11\n.Lmemset_L14:\n\tret"
+	want := "f:\n\tmovw r8, #0\n" +
+		".Lmemset_L11:\n\tcmp r5, #16\n\tblo .Lmemset_L14\n" +
+		"\tmov r0, r8\n\tmov r1, r8\n\tmov r2, r8\n\tmov r3, r8\n" +
+		".Lmemset_L12:\n\tstmia r7!, {r0, r1, r2, r3}\n" +
+		"\tsubs r5, r5, #16\n\tcmp r5, #16\n\tbhs .Lmemset_L12\n.Lmemset_L14:\n\tret"
+	if got := armFoldMemsetBlocks(in); got != want {
+		t.Fatalf("memset block:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestArmCondSetPseudoSurvivesPeepholeAndExpands(t *testing.T) {
 	// armFoldToFixpoint used to fold `mov r1, r0` back into the `movs r0,#1`
 	// of an IT block, turning it into a conditional write to r1 while leaving

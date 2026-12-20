@@ -105,48 +105,67 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 	one := func(v uint16) ([]byte, bool, error) { return t16(v), false, nil }
 	two := func(a, b uint16) ([]byte, bool, error) { return t32(a, b), false, nil }
 
-	// Thumb LDMIA/STMIA (16-bit, low registers, writeback).  native32 uses the
-	// single-register form as a post-increment word load/store in pointerized
-	// loops: stmia r2!, {r0} / ldmia r2!, {r1}.
+	// Thumb LDMIA/STMIA.  The 16-bit form handles low registers with
+	// writeback (pointerized loops use the single-register post-increment
+	// form stmia r2!, {r0}); Thumb-2 adds a 32-bit form with any register
+	// base/list and optional writeback, used for block copies.
 	if mn == "stmia" || mn == "ldmia" {
 		if len(ops) != 2 {
-			return nil, false, a.errf("%s: want base! and register list", mn)
+			return nil, false, a.errf("%s: want base[!] and register list", mn)
 		}
 		bs := strings.TrimSpace(ops[0])
-		if !strings.HasSuffix(bs, "!") {
-			return nil, false, a.errf("%s requires base writeback ('!')", mn)
+		writeback := strings.HasSuffix(bs, "!")
+		if writeback {
+			bs = strings.TrimSuffix(bs, "!")
 		}
-		base, err := thReg(strings.TrimSuffix(bs, "!"))
-		if err != nil || !low(base) {
-			return nil, false, a.errf("%s: base must be a low register", mn)
+		base, err := thReg(bs)
+		if err != nil || base >= 13 {
+			return nil, false, a.errf("%s: bad base register %q", mn, ops[0])
 		}
 		ls := strings.TrimSpace(ops[1])
 		if len(ls) < 2 || ls[0] != '{' || ls[len(ls)-1] != '}' {
 			return nil, false, a.errf("%s: bad register list %q", mn, ops[1])
 		}
 		var mask uint16
+		allLow := true
 		for _, part := range strings.Split(ls[1:len(ls)-1], ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				return nil, false, a.errf("%s: empty register list", mn)
 			}
 			r, err := thReg(part)
-			if err != nil || !low(r) {
-				return nil, false, a.errf("%s: register list must use low registers", mn)
+			if err != nil || r >= 15 {
+				return nil, false, a.errf("%s: bad register %q", mn, part)
 			}
 			if r == base {
 				return nil, false, a.errf("%s: base register cannot be in list", mn)
+			}
+			if r > 7 {
+				allLow = false
 			}
 			mask |= 1 << r
 		}
 		if mask == 0 {
 			return nil, false, a.errf("%s: empty register list", mn)
 		}
-		w := uint16(0xC000)
-		if mn == "ldmia" {
-			w = 0xC800
+		if base <= 7 && allLow && writeback {
+			w := uint16(0xC000)
+			if mn == "ldmia" {
+				w = 0xC800
+			}
+			return one(w | uint16(base)<<8 | mask)
 		}
-		return one(w | uint16(base)<<8 | mask)
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s: %s without low-register writeback requires Thumb-2", mn, ops[0])
+		}
+		first := uint16(0xE880) | uint16(base)
+		if mn == "ldmia" {
+			first |= 0x0010
+		}
+		if writeback {
+			first |= 0x0020
+		}
+		return two(first, mask)
 	}
 
 	// Thumb-2 If-Then block.  Subsequent instructions are encoded normally;

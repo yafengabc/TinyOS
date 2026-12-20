@@ -341,6 +341,11 @@ func TestThumb2Encodings(t *testing.T) {
 		{"ite ne", "14bf"},
 		{"itt ne", "1cbf"},
 		{"ittt ne", "1ebf"},
+		// Thumb-2 32-bit LDMIA/STMIA with high base/registers and optional writeback.
+		{"ldmia r9!, {r0, r1, r2, r3}", "b9e80f00"},
+		{"stmia r8!, {r0, r1, r2, r3}", "a8e80f00"},
+		{"ldmia r8, {r0, r1}", "98e80300"},
+		{"stmia r9!, {r0, r1, r8}", "a9e80301"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))
