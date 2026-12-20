@@ -12,6 +12,10 @@
 #include "coremark.h"
 #include "lib.h"
 
+/* toscc's stack-machine lowering of main needs ~5.9 KiB of frame; the
+ * board default is 4 KiB.  The heap is unused (MEM_STATIC). */
+TOS_STACK(8 * 1024);
+
 /* 2K performance run seeds: 0, 0, 0x66, auto iterations, no extra seeds.
  * The resulting seedcrc is 0xe9f5. */
 volatile ee_s32 seed1_volatile = 0x0;

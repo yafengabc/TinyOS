@@ -244,6 +244,21 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 			hasDef[gl.Name] = true
 		}
 	}
+	// C allows several tentative definitions of one file-scope object
+	// ("static int x; static int x;" is common in generated code such as
+	// rcc's thumb2.inc).  They are one object: prefer an initialised
+	// definition when present, otherwise the first tentative one, and emit
+	// the global symbol once.
+	preferred := map[string]*frontend.DeclStmt{}
+	for _, gl := range prog.Globals {
+		if gl.Name == "" || (gl.Storage == "extern" && gl.Init == nil) {
+			continue
+		}
+		if cur := preferred[gl.Name]; cur == nil || (cur.Init == nil && gl.Init != nil) {
+			preferred[gl.Name] = gl
+		}
+	}
+	externEmitted := map[string]bool{}
 	for _, gl := range prog.Globals {
 		// Register the type first, whatever happens to the definition below.
 		// Expression typing looks a name up in tr.globalTyp, and a global that
@@ -272,10 +287,14 @@ func translateProgram(prog *frontend.Program, lib *common.Program, linux bool, o
 			continue
 		}
 		if gl.Storage == "extern" && gl.Init == nil {
-			if !hasDef[gl.Name] {
+			if !hasDef[gl.Name] && !externEmitted[gl.Name] {
 				m.noteExternGlobal("G_"+gl.Name, ty)
+				externEmitted[gl.Name] = true
 			}
 			continue
+		}
+		if preferred[gl.Name] != gl {
+			continue // another tentative definition of the same object
 		}
 		init, ok := m.constInit(gl.Init, gl.Typ)
 		if !ok {
@@ -801,6 +820,16 @@ func (m *irMod) constInitAt(e frontend.Expr, t *frontend.Type, top bool) (string
 	if n, ok := e.(*frontend.NumLit); ok {
 		return m.constScalar(n, t)
 	}
+	// A floating constant expression in a static initialiser, such as the
+	// `1.0f / 3.0f` entry in floattest's table of cases.
+	if t != nil && (t.Kind == frontend.KFloat || t.Kind == frontend.KDouble) {
+		if fv, ok := constFloatValue(e); ok {
+			if t.Kind == frontend.KFloat {
+				fv = float64(float32(fv))
+			}
+			return fmt.Sprintf("0x%016x", f64bits(fv)), true
+		}
+	}
 	// A cast of a constant folds away rather than becoming a runtime value.
 	if c, ok := e.(*frontend.CastExpr); ok && c.Typ != nil {
 		return m.constInitAt(c.E, c.Typ, top)
@@ -880,6 +909,75 @@ func (m *irMod) constInitAt(e frontend.Expr, t *frontend.Type, top bool) (string
 		return m.constScalar(&frontend.NumLit{Val: v, Kind: frontend.TInt}, t)
 	}
 	return "", false
+}
+
+// constFloatValue folds constant floating-point initialiser expressions
+// (literals, unary signs and arithmetic with at least one floating operand).
+func constFloatValue(e frontend.Expr) (float64, bool) {
+	switch n := e.(type) {
+	case *frontend.NumLit:
+		if n.Kind == frontend.TDouble || n.IsFloat || n.IsLongDouble {
+			return n.Fval, true
+		}
+		return float64(n.Val), true
+	case *frontend.CastExpr:
+		if n.Typ != nil && (n.Typ.Kind == frontend.KFloat || n.Typ.Kind == frontend.KDouble) {
+			return constFloatValue(n.E)
+		}
+		if v, ok := constIntValue(n.E); ok {
+			return float64(v), true
+		}
+	case *frontend.Unary:
+		v, ok := constFloatValue(n.E)
+		if !ok {
+			return 0, false
+		}
+		if n.Op == "-" {
+			return -v, true
+		}
+		if n.Op == "+" {
+			return v, true
+		}
+	case *frontend.Binary:
+		lf, lIs := constFloatValue(n.L)
+		rf, rIs := constFloatValue(n.R)
+		if !lIs || !rIs {
+			return 0, false
+		}
+		if !isFloatExpr(n.L) && !isFloatExpr(n.R) {
+			return 0, false // integer division etc. keeps C semantics
+		}
+		switch n.Op {
+		case "+":
+			return lf + rf, true
+		case "-":
+			return lf - rf, true
+		case "*":
+			return lf * rf, true
+		case "/":
+			if rf != 0 {
+				return lf / rf, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isFloatExpr(e frontend.Expr) bool {
+	switch n := e.(type) {
+	case *frontend.NumLit:
+		return n.Kind == frontend.TDouble || n.IsFloat || n.IsLongDouble
+	case *frontend.CastExpr:
+		if n.Typ != nil && (n.Typ.Kind == frontend.KFloat || n.Typ.Kind == frontend.KDouble) {
+			return true
+		}
+		return isFloatExpr(n.E)
+	case *frontend.Unary:
+		return isFloatExpr(n.E)
+	case *frontend.Binary:
+		return isFloatExpr(n.L) || isFloatExpr(n.R)
+	}
+	return false
 }
 
 // constIntValue folds the constant integer expressions that appear in global

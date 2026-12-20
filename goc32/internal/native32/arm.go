@@ -70,6 +70,9 @@ type armBranch struct {
 }
 
 func EmitARM(m *Module, cpu string) (string, error) {
+	if err := lowerOps(m); err != nil {
+		return "", err
+	}
 	e := &arm{m: m, b: &strings.Builder{}}
 	// ARMv6-M has no MOVW/MOVT and only a 1 KiB PC-relative literal-load
 	// range, so a huge basic block can put the next pool out of reach. Take
@@ -198,16 +201,20 @@ func (e *arm) emitInit(t *Type, v Value) {
 			e.b.WriteString(fmt.Sprintf("\t.byte %d\n", c))
 		}
 	case VInt:
+		u := v.U
+		if t != nil && t.Kind == KFloat {
+			u = uint64(float32FromDoubleHex(v.U))
+		}
 		switch t.Size() {
 		case 1:
-			e.b.WriteString(fmt.Sprintf("\t.byte %d\n", byte(v.U)))
+			e.b.WriteString(fmt.Sprintf("\t.byte %d\n", byte(u)))
 		case 2:
-			e.b.WriteString(fmt.Sprintf("\t.hword %d\n", uint16(v.U)))
+			e.b.WriteString(fmt.Sprintf("\t.hword %d\n", uint16(u)))
 		case 4:
-			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U)))
+			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(u)))
 		case 8:
-			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U)))
-			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(v.U>>32)))
+			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(u)))
+			e.b.WriteString(fmt.Sprintf("\t.word %d\n", uint32(u>>32)))
 		default:
 			e.b.WriteString(fmt.Sprintf("\t.zero %d\n", t.Size()))
 		}
@@ -1949,6 +1956,12 @@ func (e *arm) emitICmp64(in *Inst) error {
 
 func (e *arm) emitCast(in *Inst) error {
 	src := in.Ops[0]
+	if bits, ok := floatBitcastConst(in); ok {
+		if err := e.loadVal(Value{Kind: VInt, U: uint64(bits), I: int64(int32(bits))}, "r0"); err != nil {
+			return err
+		}
+		return e.storeDst(in.Dst, "r0")
+	}
 	dstSz := in.Ty.Size()
 	srcSz := 4
 	if in.SrcTy != nil {
@@ -2461,6 +2474,26 @@ func (e *arm) emitCall(in *Inst) error {
 func (e *arm) loadAggWord(v Value, w int, reg string) error {
 	switch v.Kind {
 	case VLocal:
+		// A scalar value may have been block-allocated to a register; the
+		// trunc/staging paths still ask loadAggWord for word 0 of it.
+		if w == 0 {
+			if src, ok := e.alloc[v.Name]; ok {
+				if src != reg {
+					e.line("mov %s, %s", reg, src)
+				}
+				return nil
+			}
+			if src, ok := e.regAlias[v.Name]; ok {
+				if src != reg {
+					e.line("mov %s, %s", reg, src)
+				}
+				return nil
+			}
+			if off, ok := e.allocas[v.Name]; ok {
+				e.addrOf(off, reg)
+				return nil
+			}
+		}
 		off, ok := e.slots[v.Name]
 		if !ok {
 			return fmt.Errorf("aggregate word from unknown local %%%s", v.Name)

@@ -1075,6 +1075,7 @@ func parseInst(line string) (*Inst, error) {
 			ni = nj2
 		}
 	case "add", "sub", "mul", "sdiv", "udiv", "srem", "urem",
+		"fadd", "fsub", "fmul", "fdiv", "frem",
 		"shl", "lshr", "ashr", "and", "or", "xor":
 		rest = skipIRFlags(rest)
 		ty, ni, err := parseTypeAt(rest, 0)
@@ -1097,6 +1098,32 @@ func parseInst(line string) (*Inst, error) {
 		in.Ops = []Value{a, b}
 		in.OpTys = []*Type{ty, ty}
 	case "icmp":
+		ni := 0
+		pred, ni, err := parseWordAt(rest, ni)
+		if err != nil {
+			return nil, err
+		}
+		in.Pred = pred
+		ty, ni, err := parseTypeAt(rest, ni)
+		if err != nil {
+			return nil, err
+		}
+		in.Ty = ty
+		a, ni, err := parseValueAt(rest, ni)
+		if err != nil {
+			return nil, err
+		}
+		ni = skipSpace(rest, ni)
+		if ni < len(rest) && rest[ni] == ',' {
+			ni++
+		}
+		b, _, err := parseValueAt(rest, ni)
+		if err != nil {
+			return nil, err
+		}
+		in.Ops = []Value{a, b}
+		in.OpTys = []*Type{ty, ty}
+	case "fcmp":
 		ni := 0
 		pred, ni, err := parseWordAt(rest, ni)
 		if err != nil {
@@ -1179,6 +1206,19 @@ func parseInst(line string) (*Inst, error) {
 			return nil, err
 		}
 		in.Ty = ty
+		v, _, err := parseValueAt(rest, ni)
+		if err != nil {
+			return nil, err
+		}
+		in.Ops = []Value{v}
+		in.OpTys = []*Type{ty}
+	case "fneg":
+		ty, ni, err := parseTypeAt(rest, 0)
+		if err != nil {
+			return nil, err
+		}
+		in.Ty = ty
+		in.SrcTy = ty
 		v, _, err := parseValueAt(rest, ni)
 		if err != nil {
 			return nil, err

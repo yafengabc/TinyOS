@@ -262,6 +262,9 @@ func TestThumb1Encodings(t *testing.T) {
 		{"add r3, sp, #80", "14ab"},
 		{"add sp, #112", "1cb0"},
 		{"sub sp, #16", "84b0"},
+		// High-register ADD: the ARM emitter uses it after loading a large
+		// frame offset into a low register (rcc/rvm with multi-KiB frames).
+		{"add r4, sp", "6c44"},
 		// Single-register LDMIA/STMIA with writeback act as post-increment
 		// word load/store in pointerized loops.
 		{"stmia r2!, {r0}", "01c2"},
@@ -347,6 +350,20 @@ func TestThumb2RelaxedBranchStaysWide(t *testing.T) {
 		if len(data) != 4 || need {
 			t.Errorf("%s: widened branch emitted %d bytes (needWiden=%v), want 4", insn, len(data), need)
 		}
+	}
+}
+
+func TestThumb2RelaxedBranchDoesNotShiftLiteral(t *testing.T) {
+	// The first sizing pass sizes the forward branch as 16-bit; when it
+	// proves out of range the emit pass widens it.  If that widened branch
+	// shifts a following literal without retrying the sizing pass, the
+	// literal symbol offset is stale and a near ldr gets a negative
+	// displacement ("too far from its ldr").
+	body := "\t.text\n\tb far\n\tldr r0, lit\n\t.balign 4\nlit:\n\t.word 0x12345678\n" +
+		"\t.zero 2100\nfar:\n\tnop\n"
+	out := assemble(t, Thumb2, body)
+	if len(out) != 4+2+2+4+2100+2 {
+		t.Fatalf("relaxed branch function size = %d, want %d", len(out), 4+2+2+4+2100+2)
 	}
 }
 

@@ -127,10 +127,13 @@ func cseValueKey(v Value, size int) string {
 	case VLocal:
 		return "%" + v.Name
 	case VInt, VBool, VNull:
-		if u, ok := irConstU32(v); ok && size <= 4 {
-			return fmt.Sprintf("c%d", u)
+		// A float literal's 64-bit double-hex encoding can have the same low
+		// 32 bits as another value (1.5f and 2.25f are both ...00000000);
+		// keep the full pattern in the key so CSE does not merge them.
+		if size <= 4 && v.U <= 0xffffffff {
+			return fmt.Sprintf("c%d", uint32(v.U))
 		}
-		return fmt.Sprintf("k%d:%s", int(v.Kind), v.String())
+		return fmt.Sprintf("k%d:%x", int(v.Kind), v.U)
 	case VGlobal:
 		return "@" + v.Name
 	case VGlobalOff:

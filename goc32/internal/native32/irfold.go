@@ -258,6 +258,14 @@ func foldInst(in *Inst) (Value, bool) {
 			return ops[1], true
 		}
 	case "trunc", "zext", "sext", "bitcast", "ptrtoint", "inttoptr":
+		if in.Op == "bitcast" && (in.Ty.Kind == KFloat || in.Ty.Kind == KDouble ||
+			(in.SrcTy != nil && (in.SrcTy.Kind == KFloat || in.SrcTy.Kind == KDouble))) {
+			// Float constants use the LLVM textual double-hex spelling;
+			// folding a bitcast through a 32-bit integer constant would
+			// keep only the wrong half. Leave it for emitCast's binary32
+			// conversion.
+			return Value{}, false
+		}
 		if len(ops) < 1 || in.SrcTy == nil || in.SrcTy.Size() > 4 {
 			return Value{}, false
 		}

@@ -38,10 +38,6 @@ func usesUnsupportedLLVM(s frontend.Stmt) bool {
 	frontend.WalkStmts(s, func(x frontend.Stmt) {
 		walkExprsIn(x, func(e frontend.Expr) {
 			switch n := e.(type) {
-			case *frontend.MemberExpr:
-				if memberIsBitField(n) {
-					ok = false
-				}
 			case *frontend.DeclStmt:
 				if n.Typ != nil && typUnsupported(n.Typ) {
 					ok = false
@@ -60,17 +56,6 @@ func usesUnsupportedLLVM(s frontend.Stmt) bool {
 	return !ok
 }
 
-func memberIsBitField(n *frontend.MemberExpr) bool {
-	for _, t := range frontend.Structs() {
-		for _, m := range t.Members {
-			if m.Name == n.Name && m.BitWidth > 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func typUnsupported(t *frontend.Type) bool {
 	if t == nil {
 		return false
@@ -84,9 +69,6 @@ func typUnsupported(t *frontend.Type) bool {
 	if t.Kind == frontend.KStruct || t.Kind == frontend.KUnion {
 		for _, mem := range t.Members {
 			if typUnsupported(mem.Type) {
-				return true
-			}
-			if mem.BitWidth > 0 {
 				return true
 			}
 		}

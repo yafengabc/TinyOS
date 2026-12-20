@@ -820,6 +820,15 @@ func (a *asm) thumbAddSub(mn string, ops []string, off int) ([]byte, bool, error
 		return t32(hw1, hw2), false, nil
 	}
 	if len(ops) == 2 {
+		// add rd, sp / add rd, rM is Thumb's high-register ADD (T1); the
+		// backend uses it after loading a large frame offset into rd and then
+		// adding sp (rcc/rvm with multi-KiB frames).  It does not set flags.
+		if !isSub && !withS && !strings.HasPrefix(strings.TrimSpace(ops[1]), "#") {
+			rm, rerr := thReg(ops[1])
+			if rerr == nil {
+				return t16(0x4400 | uint16((rd>>3)&1)<<7 | uint16(rm&15)<<3 | uint16(rd&7)), false, nil
+			}
+		}
 		// adds rd, #imm / sub sp, #imm
 		v, err := thImm(ops[1])
 		if err != nil {
@@ -1033,7 +1042,7 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 		if low(rt) {
 			imm := (s.Value - base) / 4
 			if imm < 0 || imm > 255 {
-				return nil, false, a.errf("literal %s is too far from its ldr", operand)
+				return nil, false, a.errf("literal %s is too far from its ldr (at %d, literal %d, imm %d)", operand, off, s.Value, imm)
 			}
 			return t16(0x4800 | uint16(rt)<<8 | uint16(imm)), false, nil
 		}

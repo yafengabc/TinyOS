@@ -661,5 +661,8 @@ func (e *irEmitter) member(n *frontend.MemberExpr) val {
 	if ty != nil && ty.Kind == frontend.KArr {
 		return val{op: p, ty: frontend.PtrType(ty.Elem)}
 	}
+	if m, ok := e.tr.memberInfo(n); ok && m.BitWidth > 0 {
+		return e.loadBitField(p, m, ty)
+	}
 	return e.load(p, ty)
 }

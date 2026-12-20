@@ -576,7 +576,7 @@ func (e *irEmitter) logical(n *frontend.Binary, lty, rty *frontend.Type) val {
 func (e *irEmitter) assignStmt(n *frontend.AssignStmt) {
 	p := e.lvalue(n.Lhs)
 	v := e.eval(n.Rhs)
-	e.store(p, e.coerce(v, e.tr.exprType(n.Lhs)))
+	e.storeLValue(n.Lhs, p, e.coerce(v, e.tr.exprType(n.Lhs)))
 }
 
 func (e *irEmitter) assignExpr(n *frontend.AssignExpr) val {
@@ -584,14 +584,14 @@ func (e *irEmitter) assignExpr(n *frontend.AssignExpr) val {
 	if n.Op == "" {
 		p := e.lvalue(n.Lhs)
 		v := e.coerce(e.eval(n.Rhs), t)
-		e.store(p, v)
+		e.storeLValue(n.Lhs, p, v)
 		return v
 	}
 	// A compound assignment evaluates its left operand once. Reading it here and
 	// writing the result back is what keeps "a[i++] += 10" from advancing i
 	// twice, which is why the parser stopped desugaring this.
 	p := e.lvalue(n.Lhs)
-	old := e.load(p, t)
+	old := e.loadLValue(n.Lhs, p, t)
 	cur := e.coerce(old, t)
 	// C performs the operation in the common type of the two operands and then
 	// converts the result back to the left operand's type -- "short s; s += 1"
@@ -661,7 +661,7 @@ func (e *irEmitter) assignExpr(n *frontend.AssignExpr) val {
 		res = lc
 	}
 	res = e.coerce(res, t)
-	e.store(p, res)
+	e.storeLValue(n.Lhs, p, res)
 	return res
 }
 
@@ -820,7 +820,7 @@ func litFloat(x frontend.Expr) (float64, bool) {
 func (e *irEmitter) incDec(n *frontend.IncDecExpr) val {
 	t := e.tr.exprType(n.E)
 	p := e.lvalue(n.E)
-	old := e.load(p, t)
+	old := e.loadLValue(n.E, p, t)
 	one := val{op: "1", ty: frontend.IntType()}
 	step := "add"
 	if n.Op == "--" {
@@ -834,7 +834,7 @@ func (e *irEmitter) incDec(n *frontend.IncDecExpr) val {
 		ctv := e.coerce(old, ct)
 		next = e.coerce(e.arith(ctv, one, step, ct), t)
 	}
-	e.store(p, next)
+	e.storeLValue(n.E, p, next)
 	if n.Prefix {
 		return next
 	}

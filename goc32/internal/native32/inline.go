@@ -399,6 +399,26 @@ func (in *irInliner) inlineOne(caller *Func, bi, ii int, callee *Func) bool {
 	newBlocks = append(newBlocks, cont)
 	newBlocks = append(newBlocks, caller.Blocks[bi+1:]...)
 	caller.Blocks = newBlocks
+	// The terminator that used to leave blk now leaves the continuation
+	// block (cont).  Phi nodes in successor blocks name their predecessor
+	// block, so rewrite the label for every edge that came from blk; without
+	// this, the phi copies for the split edge ran in pre instead of cont and
+	// read values before the inlined body had produced them.
+	for _, b := range caller.Blocks {
+		if b == pre {
+			continue // its incoming edges still target the original label
+		}
+		for _, i := range b.Insts {
+			if i.Op != "phi" {
+				continue
+			}
+			for k, l := range i.Labels {
+				if l == blk.Label {
+					i.Labels[k] = ctx.contLab
+				}
+			}
+		}
+	}
 	if subst {
 		substituteLocal(caller, call.Dst, repl)
 	}

@@ -19,6 +19,29 @@
 
 #define WORK_MS 800
 
+/* The ARM probe needs all four post-SVC registers (r0, r3, r12 and r2) at
+ * once.  Keep the one SVC sequence in a tiny assembly helper instead of GCC
+ * extended inline asm so both clang and toscc can compile this program. */
+#if (defined(__arm__) || defined(__thumb__)) && !defined(TOS_ARM_M0P)
+void __tos_smp_probe(uint32_t sysno, uint32_t *out, uint32_t seq);
+__asm__(
+    "    .syntax unified\n"
+    "    .thumb\n"
+    "    .text\n"
+    "    .globl __tos_smp_probe\n"
+    "    .type __tos_smp_probe, %function\n"
+    "    .thumb_func\n"
+    "__tos_smp_probe:\n"
+    "    svc #0\n"
+    "    str r0, [r1, #0]\n"
+    "    str r3, [r1, #4]\n"
+    "    mov r3, r12\n"
+    "    str r3, [r1, #8]\n"
+    "    str r2, [r1, #12]\n"
+    "    bx lr\n"
+    "    .size __tos_smp_probe, . - __tos_smp_probe\n");
+#endif
+
 /* The library has no itoa (nothing else needs one), and a two-digit number
  * is not worth adding to lib.c: exec() takes the children's arguments as
  * strings, so the worker number and the duration have to be formatted here. */
@@ -50,19 +73,7 @@ static void dec(char *buf, int v)
 static void probe_call(uint32_t seq, uint32_t o[4])
 {
 #if (defined(__arm__) || defined(__thumb__)) && !defined(TOS_ARM_M0P)
-    register int r0 __asm__("r0") = SYS_GETCPU;
-    register uint32_t *p __asm__("r1") = o;
-    register uint32_t r2 __asm__("r2") = seq;
-
-    __asm__ volatile("svc #0\n\t"
-                     "str r0, [r1, #0]\n\t"
-                     "str r3, [r1, #4]\n\t"
-                     "mov r3, r12\n\t"
-                     "str r3, [r1, #8]\n\t"
-                     "str r2, [r1, #12]"
-                     : "+r"(r0), "+r"(r2)
-                     : "r"(p)
-                     : "r3", "r12", "memory");
+    __tos_smp_probe(SYS_GETCPU, o, seq);
 #else
     /* Other ports have no equivalent return path to inspect.  Report the id
      * and leave the tag columns empty so the check below stays a no-op

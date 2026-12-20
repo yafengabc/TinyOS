@@ -78,6 +78,13 @@ func noopCast(in *Inst) bool {
 	case "ptrtoint", "inttoptr":
 		return true
 	case "bitcast":
+		// A float literal is spelled as "bitcast float <double-hex> to
+		// float"; dropping that cast would hand the raw double encoding to
+		// the emitter, so keep it for the emitter's constant conversion.
+		if len(in.Ops) > 0 && in.Ops[0].Kind == VInt &&
+			in.SrcTy != nil && (in.SrcTy.Kind == KFloat || in.SrcTy.Kind == KDouble) {
+			return false
+		}
 		// Equal-sized aggregates also reach 4 bytes, but the back end only
 		// carries scalar values; leave those casts to it.
 		return in.Ty != nil && in.SrcTy != nil &&

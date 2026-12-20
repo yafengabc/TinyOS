@@ -341,11 +341,19 @@ func run(o options) error {
 		return nil
 	}
 
-	// Runtime C: libc and the syscall wrappers.
+	// Runtime C: libc, syscall wrappers, the 64-bit division helpers and the
+	// numeric runtimes.  Mirror the clang user link set: every program links
+	// the same runtime objects, and the linker's reachability pass drops what
+	// it does not use.
 	for _, src := range []string{
 		filepath.Join(tos, "user", "lib.c"),
 		filepath.Join(tos, "user", "syscall.c"),
 		filepath.Join(tos, "user", "heap.c"),
+		filepath.Join(tos, "user", "aeabi.c"),
+		filepath.Join(tos, "user", "fix16.c"),
+		filepath.Join(tos, "user", "floatprint.c"),
+		filepath.Join(tos, "user", "faeabi.c"),
+		filepath.Join(tos, "user", "softfloat32.c"),
 	} {
 		if err := build(src, 0, false); err != nil {
 			return err
@@ -370,17 +378,12 @@ func run(o options) error {
 			return err
 		}
 	}
-	// crt0, the goc syscall entry, and (ARM only) the EABI helpers.
+	// crt0 and the goc syscall entry.
 	if err := buildAsm(filepath.Join(tos, "user", "crt0_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
 		return err
 	}
 	if err := buildAsm(filepath.Join(shim, "syscall_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
 		return err
-	}
-	if t.Arch == "arm" {
-		if err := build(filepath.Join(tos, "user", "aeabi.c"), 0, false); err != nil {
-			return err
-		}
 	}
 
 	// A user program that calls a heap API but declares no TOS_HEAP note gets

@@ -44,18 +44,27 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 	}
 	widen := map[int]bool{}
 	short := map[int]bool{}
-	for attempt := 0; attempt < 32; attempt++ {
+	for attempt := 0; attempt < 1024; attempt++ {
 		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen, short: short, rvc: opt.RVC}
 		if err := a.pass(true); err != nil {
 			return nil, err
 		}
+		retry := false
 		if err := a.pass(false); err != nil {
-			return nil, err
+			if err != errRelaxRetry {
+				return nil, err
+			}
+			// A branch grew during the emit pass; symbol offsets computed
+			// by the sizing pass are now stale for everything after it.
+			// Stop immediately, mark the branch wide, and resize from
+			// scratch instead of reporting a bogus range error on a later
+			// literal or load.
+			retry = true
 		}
-		if len(a.needWiden) == 0 && len(a.needShort) == 0 {
+		if !retry && len(a.needWiden) == 0 && len(a.needShort) == 0 {
 			return a.obj, nil
 		}
-		if opt.Arch == Thumb1 && len(a.needWiden) > 0 {
+		if !retry && opt.Arch == Thumb1 && len(a.needWiden) > 0 {
 			return nil, fmt.Errorf("%s: branch out of Thumb-1 range (the M0+ has no 32-bit B): line %d",
 				opt.File, a.needWiden[0])
 		}
@@ -78,6 +87,8 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 	}
 	return nil, fmt.Errorf("%s: branch relaxation did not converge", opt.File)
 }
+
+var errRelaxRetry = fmt.Errorf("relax retry")
 
 type srcLine struct {
 	n     int    // source line, 1-based
@@ -308,6 +319,9 @@ func (a *asm) pass(define bool) error {
 		}
 		if widen && !a.widen[a.line] {
 			a.needWiden = append(a.needWiden, a.line)
+			if !define {
+				return errRelaxRetry
+			}
 		}
 		if !define {
 			a.put(data)

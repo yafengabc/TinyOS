@@ -66,6 +66,110 @@ uint64_t __ashrdi3(uint64_t v, int n)
     return d.u;
 }
 
+/* 64-bit division helpers used by toscc's native32 lowering. They are built
+ * from 32-bit-friendly 64-bit add/sub/shift/compare only (no 64-bit division
+ * or multiply), so compiling them does not reference itself. */
+static uint64_t tos_udivmod64(uint64_t n, uint64_t d, uint64_t *rem)
+{
+    uint64_t q = 0, r = 0;
+    int i;
+
+    if (d == 0) {
+        if (rem)
+            *rem = 0;
+        return 0;
+    }
+    for (i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) {
+            r -= d;
+            q |= 1ULL << i;
+        }
+    }
+    if (rem)
+        *rem = r;
+    return q;
+}
+
+uint64_t __goc32_udiv64(uint64_t n, uint64_t d)
+{
+    return tos_udivmod64(n, d, 0);
+}
+
+uint64_t __goc32_urem64(uint64_t n, uint64_t d)
+{
+    uint64_t r = 0;
+    (void)tos_udivmod64(n, d, &r);
+    return r;
+}
+
+uint64_t __goc32_sdiv64(int64_t a, int64_t b)
+{
+    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+    uint64_t q = tos_udivmod64(ua, ub, 0);
+    if ((a < 0) != (b < 0))
+        q = (uint64_t)0 - q;
+    return q;
+}
+
+uint64_t __goc32_srem64(int64_t a, int64_t b)
+{
+    uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+    uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+    uint64_t r = 0;
+    (void)tos_udivmod64(ua, ub, &r);
+    if (a < 0)
+        r = (uint64_t)0 - r;
+    return r;
+}
+
+/* libgcc / compiler-rt names clang emits for 64-bit division on RV32 and
+ * Cortex-M (signed and unsigned). */
+uint64_t __udivdi3(uint64_t n, uint64_t d) { return tos_udivmod64(n, d, 0); }
+uint64_t __umoddi3(uint64_t n, uint64_t d)
+{
+    uint64_t r = 0;
+    (void)tos_udivmod64(n, d, &r);
+    return r;
+}
+int64_t __divdi3(int64_t a, int64_t b) { return (int64_t)__goc32_sdiv64(a, b); }
+int64_t __moddi3(int64_t a, int64_t b) { return (int64_t)__goc32_srem64(a, b); }
+
+void tos_aeabi_udivmod64(uint32_t nlo, uint32_t nhi, uint32_t dlo,
+                         uint32_t dhi, uint32_t *out)
+{
+    uint64_t n = ((uint64_t)nhi << 32) | nlo;
+    uint64_t d = ((uint64_t)dhi << 32) | dlo;
+    uint64_t r = 0;
+    uint64_t q = tos_udivmod64(n, d, &r);
+    out[0] = (uint32_t)q;
+    out[1] = (uint32_t)(q >> 32);
+    out[2] = (uint32_t)r;
+    out[3] = (uint32_t)(r >> 32);
+}
+
+void tos_aeabi_sdivmod64(uint32_t nlo, uint32_t nhi, uint32_t dlo,
+                         uint32_t dhi, uint32_t *out)
+{
+    uint64_t n = ((uint64_t)nhi << 32) | nlo;
+    uint64_t d = ((uint64_t)dhi << 32) | dlo;
+    int64_t sn = (int64_t)n, sd = (int64_t)d;
+    int negq = (sn < 0) != (sd < 0);
+    uint64_t un = sn < 0 ? (uint64_t)0 - n : n;
+    uint64_t ud = sd < 0 ? (uint64_t)0 - d : d;
+    uint64_t r = 0;
+    uint64_t q = tos_udivmod64(un, ud, &r);
+    if (negq)
+        q = (uint64_t)0 - q;
+    if (sn < 0)
+        r = (uint64_t)0 - r;
+    out[0] = (uint32_t)q;
+    out[1] = (uint32_t)(q >> 32);
+    out[2] = (uint32_t)r;
+    out[3] = (uint32_t)(r >> 32);
+}
+
 #if defined(__arm__)
 
 /* ARM EABI aliases for the same shifts. */
@@ -159,7 +263,48 @@ __asm__(
     "    subs    r1, r4, r3\n"       /* n - q*d                         */
     "    mov     r0, r2\n"
     "    pop     {r4, r5, pc}\n"
-    "    .size   __aeabi_idivmod, . - __aeabi_idivmod\n");
+    "    .size   __aeabi_idivmod, . - __aeabi_idivmod\n"
+
+    /* r0:r1 = n, r2:r3 = d -> r0:r1 = q, r2:r3 = r */
+    "    .p2align 1\n"
+    "    .globl  __aeabi_uldivmod\n"
+    "    .type   __aeabi_uldivmod, %function\n"
+    "    .thumb_func\n"
+    "__aeabi_uldivmod:\n"
+    "    push    {r4, lr}\n"
+    "    sub     sp, #16\n"
+    "    mov     r4, sp\n"
+    "    sub     sp, #8\n"
+    "    str     r4, [sp]\n"
+    "    bl      tos_aeabi_udivmod64\n"
+    "    add     sp, #8\n"
+    "    ldr     r0, [r4, #0]\n"
+    "    ldr     r1, [r4, #4]\n"
+    "    ldr     r2, [r4, #8]\n"
+    "    ldr     r3, [r4, #12]\n"
+    "    add     sp, #16\n"
+    "    pop     {r4, pc}\n"
+    "    .size   __aeabi_uldivmod, . - __aeabi_uldivmod\n"
+
+    "    .p2align 1\n"
+    "    .globl  __aeabi_ldivmod\n"
+    "    .type   __aeabi_ldivmod, %function\n"
+    "    .thumb_func\n"
+    "__aeabi_ldivmod:\n"
+    "    push    {r4, lr}\n"
+    "    sub     sp, #16\n"
+    "    mov     r4, sp\n"
+    "    sub     sp, #8\n"
+    "    str     r4, [sp]\n"
+    "    bl      tos_aeabi_sdivmod64\n"
+    "    add     sp, #8\n"
+    "    ldr     r0, [r4, #0]\n"
+    "    ldr     r1, [r4, #4]\n"
+    "    ldr     r2, [r4, #8]\n"
+    "    ldr     r3, [r4, #12]\n"
+    "    add     sp, #16\n"
+    "    pop     {r4, pc}\n"
+    "    .size   __aeabi_ldivmod, . - __aeabi_ldivmod\n");
 
 /* Cortex-M0+ has no UMULL either: clang lowers every 64-bit multiply to a
  * call to __aeabi_lmul, and the compiler side (csc's FNV-1a identifier

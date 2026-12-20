@@ -1666,7 +1666,7 @@ func (p *Parser) constPrim() (int, error) {
 	// sizeof(Type) inside a constant expression (the common static_assert use,
 	// e.g. "static_assert(sizeof(int) == 4, ...)").
 	if p.cur().Text == "sizeof" {
-		p.next()
+		line := p.next().Line
 		if p.atPunct("(") && (isTypeName(p.peek()) || isQualifier(p.peek())) {
 			p.next()
 			spec, err := p.parseDeclarationSpecifiers()
@@ -1682,7 +1682,16 @@ func (p *Parser) constPrim() (int, error) {
 			}
 			return sizeOf(dt.typ), nil
 		}
-		return 0, fmt.Errorf("line %d: only sizeof(type) is constant-evaluable here", p.cur().Line)
+		// sizeof(expr) is also an integer constant expression when the
+		// operand's type is known at parse time (varTypes and structs are
+		// tracked here). This covers `assert_static(sizeof(*v) == 4)` etc.
+		e, perr := p.parseUnary()
+		if perr == nil {
+			if t, ok := p.constExprType(e); ok {
+				return sizeOf(t), nil
+			}
+		}
+		return 0, fmt.Errorf("line %d: only sizeof(type) is constant-evaluable here", line)
 	}
 	if p.atPunct("-") {
 		p.next()
@@ -1698,6 +1707,14 @@ func (p *Parser) constPrim() (int, error) {
 	}
 	if p.atPunct("~") {
 		p.next()
+		// ~ on an unsigned int literal (e.g. ~1u in UNLIMITED) is a 32-bit
+		// unsigned complement; folding it as a negative signed int made
+		// (~1u >> 1) > 0 fail. Keep the direct-literal case unsigned and
+		// retain the historical signed folding for everything else.
+		if p.cur().Kind == TNum && !p.cur().IsDbl && p.cur().IsUnsig && !p.cur().IsLong {
+			n := p.next()
+			return int(^uint32(n.Num)), nil
+		}
 		v, err := p.constPrim()
 		if err != nil {
 			return 0, err
@@ -1726,6 +1743,82 @@ func (p *Parser) constPrim() (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("line %d: expected integer constant, got %q", p.cur().Line, p.cur().Text)
+}
+
+// constExprType resolves the type of the small expression shapes that appear
+// as the operand of sizeof in integer constant expressions, using only the
+// parser's typedef/struct/variable tables. It deliberately declines anything
+// that would need full semantic analysis.
+func (p *Parser) constExprType(e Expr) (*Type, bool) {
+	switch n := e.(type) {
+	case *Ident:
+		t, ok := varTypes[n.Name]
+		if !ok {
+			if _, isEnum := enumConsts[n.Name]; isEnum {
+				return IntType(), true
+			}
+		}
+		return t, ok
+	case *CastExpr:
+		return n.Typ, n.Typ != nil
+	case *Unary:
+		t, ok := p.constExprType(n.E)
+		if !ok || t == nil {
+			return nil, false
+		}
+		switch n.Op {
+		case "*":
+			if t.Kind == KPtr || t.Kind == KArr {
+				return t.Elem, t.Elem != nil
+			}
+		case "&":
+			return PtrType(t), true
+		}
+	case *Index:
+		t, ok := p.constExprType(n.Base)
+		if !ok || t == nil {
+			return nil, false
+		}
+		if t.Kind == KPtr || t.Kind == KArr {
+			return t.Elem, t.Elem != nil
+		}
+	case *MemberExpr:
+		t, ok := p.constExprType(n.Base)
+		if !ok || t == nil {
+			return nil, false
+		}
+		if n.Arrow {
+			if t.Kind != KPtr && t.Kind != KArr {
+				return nil, false
+			}
+			t = t.Elem
+		}
+		if t == nil || (t.Kind != KStruct && t.Kind != KUnion) {
+			return nil, false
+		}
+		for _, m := range t.Members {
+			if m.Name == n.Name {
+				return m.Type, true
+			}
+		}
+	case *NumLit:
+		if n.Kind == TF128 || n.IsLongDouble {
+			return LongDoubleType(), true
+		}
+		if n.Kind == TDouble || n.IsFloat {
+			if n.IsFloat {
+				return FloatType(), true
+			}
+			return DoubleType(), true
+		}
+		if n.Long {
+			return &Type{Kind: KInt, Width: 8, Signed: !n.Unsig}, true
+		}
+		return IntType(), true
+	case *SizeofExpr:
+		return &Type{Kind: KInt, Width: 4, Signed: false}, true
+	}
+	return nil, false
 }
 
 // constCastExpr folds a possibly parenthesised cast -- "(T)x", "((T)x)",
@@ -2279,6 +2372,7 @@ func (p *Parser) parseDeclaration() (Stmt, error) {
 // that aborts compilation, exactly like a failed #if. A true condition produces
 // no code (an empty DeclList is a harmless no-op statement).
 func (p *Parser) parseStaticAssert() (Stmt, error) {
+	line := p.cur().Line
 	p.next() // consume "_Static_assert" / "static_assert"
 	if err := p.expect("("); err != nil {
 		return nil, err
@@ -2304,7 +2398,7 @@ func (p *Parser) parseStaticAssert() (Stmt, error) {
 		return nil, err
 	}
 	if val == 0 {
-		return nil, fmt.Errorf("static_assert failed: %s", msg)
+		return nil, fmt.Errorf("line %d: static_assert failed: %s", line, msg)
 	}
 	return &DeclList{}, nil
 }

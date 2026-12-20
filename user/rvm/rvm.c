@@ -2,7 +2,7 @@
 #include "lib.h"
 #include <string.h>
 
-TOS_STACK(8 * 1024);
+TOS_STACK(16 * 1024);
 
 /* Decoded instruction: all five fields are 32-bit.  The dispatcher used to
  * sign-extend 16-bit c/d on every instruction, and the shorter fields saved
@@ -32,7 +32,7 @@ enum {
 
 /* The instruction array is paged in from the file, so a program is limited by
  * the image, not by how many instructions fit in RAM.  The packed page cache
- * lives on the already-declared 8 KiB stack instead of the data window: its
+ * lives on the declared stack instead of the data window: its
  * size is PAGE_IR packed 8-byte records per slot.  On the boards each slot is
  * one decoded chunk (128 records = 1 KiB), so 2 slots cost 2 KiB of stack
  * instead of 4 KiB; the host keeps its larger multi-page cache. */
@@ -53,8 +53,8 @@ static IR8 *cur8;
  * covers one generated function (~98 IR in hugeir), so call/return sequences
  * reuse a chunk instead of forcing re-decodes.  The extra slot holds R_REFILL;
  * map_chunk() is only entered when execution leaves the active chunk.  One
- * window lives in .bss and the other on main's 8 KiB stack so the Thumb-1
- * image stays inside its 32 KiB data window. */
+ * window lives in .bss and the other on main's stack so the Thumb-1
+ * image stays inside its data window. */
 #ifndef DCHUNK
 #define DCHUNK 128
 #endif
