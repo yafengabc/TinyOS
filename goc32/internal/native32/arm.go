@@ -378,6 +378,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.aliasVar = map[string]string{}
 	e.alloc = planARMBlockAlloc(f, first.cross, e.regVar)
 	skip := map[string]string{}
+	for name := range e.regVar {
+		skip[name] = "reg"
+	}
 	for name := range e.alloc {
 		skip[name] = "reg"
 	}

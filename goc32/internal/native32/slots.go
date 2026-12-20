@@ -89,6 +89,250 @@ type slotLayout struct {
 	poolHi int
 }
 
+// instResultType is the type of the value an instruction writes to Dst.
+// A GEP's in.Ty is the pointee/element type used to scale its indices; the
+// GEP result itself is always a 32-bit pointer.  Treating the element type as
+// the result type gave every GEP result a slot as large as the whole struct
+// or array it indexed (tens to hundreds of bytes per expression).
+func instResultType(in *Inst) *Type {
+	if in.Op == "getelementptr" {
+		return &Type{Kind: KPtr}
+	}
+	if in.Ty == nil {
+		return &Type{Kind: KPtr}
+	}
+	return in.Ty
+}
+
+// planPermanentSlots colors non-alloca, non-phi scalar SSA values that cross
+// block boundaries so their frame slots can be reused when their live ranges
+// do not overlap.  Values used by a phi are left alone (the edge copies stage
+// sources through phiTmp, and keeping phi operands out avoids coupling this
+// local liveness graph to edge semantics).  Returns value -> colour, colour
+// count, and value -> type.
+func planPermanentSlots(f *Func, permanent map[string]bool, skipSet map[string]string, phiUses map[string]bool) (map[string]int, int, map[string]*Type) {
+	type cand struct {
+		name string
+		ty   *Type
+	}
+	var cs []cand
+	idx := map[string]int{}
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			if in.Dst == "" || in.Op == "alloca" || in.Op == "phi" ||
+				skipSet[in.Dst] != "" || !permanent[in.Dst] || phiUses[in.Dst] {
+				continue
+			}
+			ty := instResultType(in)
+			if ty.Size() > 4 || ty.Align() > 4 {
+				continue
+			}
+			idx[in.Dst] = len(cs)
+			cs = append(cs, cand{in.Dst, ty})
+		}
+	}
+	n := len(cs)
+	if n < 2 {
+		return nil, 0, nil
+	}
+	words := (n + 63) / 64
+	newBS := func() []uint64 { return make([]uint64, words) }
+	has := func(b []uint64, i int) bool { return b[i>>6]&(uint64(1)<<uint(i&63)) != 0 }
+	set := func(b []uint64, i int) { b[i>>6] |= uint64(1) << uint(i&63) }
+	clr := func(b []uint64, i int) { b[i>>6] &^= uint64(1) << uint(i&63) }
+
+	labelIdx := map[string]int{}
+	for bi, blk := range f.Blocks {
+		labelIdx[blk.Label] = bi
+	}
+	succ := make([][]int, len(f.Blocks))
+	for bi, blk := range f.Blocks {
+		seen := map[int]bool{}
+		for _, l := range blockSuccessors(blk) {
+			if j, ok := labelIdx[l]; ok && !seen[j] {
+				seen[j] = true
+				succ[bi] = append(succ[bi], j)
+			}
+		}
+	}
+
+	useB := make([][]uint64, len(f.Blocks))
+	defB := make([][]uint64, len(f.Blocks))
+	visitUses := func(in *Inst, fn func(int)) {
+		for _, op := range in.Ops {
+			if op.Kind == VLocal {
+				if i, ok := idx[op.Name]; ok {
+					fn(i)
+				}
+			}
+		}
+		for _, c := range in.Cases {
+			if c.Val.Kind == VLocal {
+				if i, ok := idx[c.Val.Name]; ok {
+					fn(i)
+				}
+			}
+		}
+		if in.Indirect && in.Callee != "" {
+			if i, ok := idx[in.Callee]; ok {
+				fn(i)
+			}
+		}
+	}
+	for bi, blk := range f.Blocks {
+		u, d := newBS(), newBS()
+		for _, in := range blk.Insts {
+			visitUses(in, func(i int) {
+				if !has(d, i) {
+					set(u, i)
+				}
+			})
+			if i, ok := idx[in.Dst]; ok {
+				set(d, i)
+			}
+		}
+		useB[bi], defB[bi] = u, d
+	}
+
+	liveIn := make([][]uint64, len(f.Blocks))
+	liveOut := make([][]uint64, len(f.Blocks))
+	for i := range liveIn {
+		liveIn[i], liveOut[i] = newBS(), newBS()
+	}
+	for pass := 0; pass <= len(f.Blocks); pass++ {
+		changed := false
+		for bi := len(f.Blocks) - 1; bi >= 0; bi-- {
+			out := newBS()
+			for _, s := range succ[bi] {
+				for w := range out {
+					out[w] |= liveIn[s][w]
+				}
+			}
+			in := newBS()
+			for w := range in {
+				in[w] = useB[bi][w] | (out[w] &^ defB[bi][w])
+			}
+			same := true
+			for w := range in {
+				if in[w] != liveIn[bi][w] || out[w] != liveOut[bi][w] {
+					same = false
+					break
+				}
+			}
+			if !same {
+				liveIn[bi], liveOut[bi] = in, out
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	adj := make([][]bool, n)
+	for i := range adj {
+		adj[i] = make([]bool, n)
+	}
+	addEdge := func(a, b int) {
+		if a == b {
+			return
+		}
+		adj[a][b], adj[b][a] = true, true
+	}
+	addClique := func(b []uint64) {
+		var live []int
+		for i := 0; i < n; i++ {
+			if has(b, i) {
+				live = append(live, i)
+			}
+		}
+		for i := 0; i < len(live); i++ {
+			for j := i + 1; j < len(live); j++ {
+				addEdge(live[i], live[j])
+			}
+		}
+	}
+	for bi := range f.Blocks {
+		addClique(liveIn[bi])
+		addClique(liveOut[bi])
+	}
+	for bi, blk := range f.Blocks {
+		live := append([]uint64(nil), liveOut[bi]...)
+		for k := len(blk.Insts) - 1; k >= 0; k-- {
+			in := blk.Insts[k]
+			var uses []int
+			visitUses(in, func(i int) { uses = append(uses, i) })
+			if di, ok := idx[in.Dst]; ok {
+				for v := 0; v < n; v++ {
+					if has(live, v) {
+						addEdge(di, v)
+					}
+				}
+				for _, u := range uses {
+					addEdge(di, u)
+				}
+			}
+			if di, ok := idx[in.Dst]; ok {
+				clr(live, di)
+			}
+			for _, u := range uses {
+				set(live, u)
+			}
+		}
+	}
+
+	// DSATUR keeps the colour count small on the small permanent set.
+	color := make([]int, n)
+	for i := range color {
+		color[i] = -1
+	}
+	numColors := 0
+	for step := 0; step < n; step++ {
+		best, bestSat, bestDeg := -1, -1, -1
+		for i := 0; i < n; i++ {
+			if color[i] >= 0 {
+				continue
+			}
+			sat := map[int]bool{}
+			deg := 0
+			for j := 0; j < n; j++ {
+				if !adj[i][j] {
+					continue
+				}
+				deg++
+				if color[j] >= 0 {
+					sat[color[j]] = true
+				}
+			}
+			if len(sat) > bestSat || (len(sat) == bestSat &&
+				(deg > bestDeg || (deg == bestDeg && (best < 0 || i < best)))) {
+				best, bestSat, bestDeg = i, len(sat), deg
+			}
+		}
+		used := map[int]bool{}
+		for j := 0; j < n; j++ {
+			if adj[best][j] && color[j] >= 0 {
+				used[color[j]] = true
+			}
+		}
+		c := 0
+		for used[c] {
+			c++
+		}
+		color[best] = c
+		if c+1 > numColors {
+			numColors = c + 1
+		}
+	}
+	res := map[string]int{}
+	ty := map[string]*Type{}
+	for i, c := range cs {
+		res[c.name] = color[i]
+		ty[c.name] = c.ty
+	}
+	return res, numColors, ty
+}
+
 func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bool) *slotLayout {
 	L := &slotLayout{
 		slots:   map[string]int{},
@@ -98,11 +342,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	}
 
 	dstTy := func(in *Inst) *Type {
-		ty := in.Ty
-		if ty == nil {
-			ty = &Type{Kind: KPtr}
-		}
-		return ty
+		return instResultType(in)
 	}
 
 	// Collect definitions and uses per block.  A value used in another block
@@ -155,80 +395,18 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		}
 	}
 	L.cross = cross
+	// A direct alloca's pointer is always rematerialised as sp+offset; it is
+	// never stored in or reloaded from an SSA slot.  Do not reserve a dead
+	// pointer word when such a scalar alloca is accessed from multiple blocks
+	// (short-circuit booleans, for example, are entry allocas used on both
+	// arms).
+	directAlloca := findDirectAllocas(f)
 
 	cur := base + reserve
 
-	// Estimate the unique-slot frame.  Small functions keep a slot per value:
-	// the assembly peephole can then prove stores dead per value, which is
-	// worth more than a slightly smaller frame.  Large frames (where offsets
-	// need address calculations on Thumb or the t5/t6 helper on RV32) switch
-	// to the pool below.
-	est := cur
-	for _, blk := range f.Blocks {
-		for _, in := range blk.Insts {
-			if in.Op != "alloca" || in.Dst == "" {
-				continue
-			}
-			est = align(est, in.Ty.Align())
-			est += align(in.Ty.Size(), 4)
-			if est < 4 {
-				est = 4
-			}
-			if phiUses[in.Dst] || cross[in.Dst] {
-				est = align(est, 4)
-				est += 4
-			}
-		}
-	}
-	for _, blk := range f.Blocks {
-		for _, in := range blk.Insts {
-			if in.Dst == "" || in.Op == "alloca" || skipSet[in.Dst] != "" {
-				continue
-			}
-			ty := dstTy(in)
-			sz := align(ty.Size(), 4)
-			if sz < 4 {
-				sz = 4
-			}
-			est = align(est, max(4, min(8, ty.Align())))
-			est += sz
-		}
-	}
-	for _, p := range f.Params {
-		sz := align(p.Ty.Size(), 4)
-		if sz < 4 {
-			sz = 4
-		}
-		est = align(est, 4)
-		est += sz
-	}
-	for _, blk := range f.Blocks {
-		for _, in := range blk.Insts {
-			if in.Op != "phi" {
-				continue
-			}
-			sz := align(dstTy(in).Size(), 4)
-			if sz < 4 {
-				sz = 4
-			}
-			est = align(est, 4)
-			est += sz
-		}
-	}
-	// Thumb pays for frame size twice: its sp-relative offsets are short and
-	// its loads/stores become 32-bit once past them, so it always uses the
-	// liveness pool.  RV32 keeps one slot per value in small functions so the
-	// peephole can still prove individual stores dead; its 12-bit offsets are
-	// cheap enough that a larger frame costs less than the lost store removal.
-	limit := 2048
-	if thumb {
-		limit = 0
-	}
-	uniqueMode := est-cur <= limit
-
-	// Mark the values that need dedicated slots.  In unique mode that is every
-	// value; otherwise only values crossing blocks, used by a phi, or wider
-	// than a word.
+	// Mark the values that need permanent slots: values crossing blocks,
+	// used by a phi, or wider/over-aligned than one word.  Everything else
+	// stays in the per-block liveness pool below.
 	permanent := map[string]bool{}
 	for _, blk := range f.Blocks {
 		for _, in := range blk.Insts {
@@ -236,7 +414,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 				continue
 			}
 			ty := dstTy(in)
-			if uniqueMode || ty.Size() > 4 || ty.Align() > 4 || cross[in.Dst] || phiUses[in.Dst] || in.Op == "phi" {
+			if ty.Size() > 4 || ty.Align() > 4 || cross[in.Dst] || phiUses[in.Dst] || in.Op == "phi" {
 				permanent[in.Dst] = true
 			}
 		}
@@ -247,68 +425,81 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	// and RVC have a short load/store offset.  Permanent slots move above it.
 	poolIdx := map[string]int{}
 	maxNext := 0
-	if !uniqueMode {
-		for _, blk := range f.Blocks {
-			lastUse := blockLastUses(blk)
-			if thumb {
-				extendGEPOperandLastUses(blk, lastUse)
+	for _, blk := range f.Blocks {
+		lastUse := blockLastUses(blk)
+		if thumb {
+			extendGEPOperandLastUses(blk, lastUse)
+		}
+		free := []int{}
+		next := 0
+		pool := map[string]int{}
+		freeName := func(name string) {
+			if idx, ok := pool[name]; ok {
+				free = append(free, idx)
+				delete(pool, name)
 			}
-			free := []int{}
-			next := 0
-			pool := map[string]int{}
-			freeName := func(name string) {
-				if idx, ok := pool[name]; ok {
-					free = append(free, idx)
-					delete(pool, name)
-				}
-			}
-			for i, in := range blk.Insts {
-				if in.Dst != "" && !permanent[in.Dst] && in.Op != "alloca" && skipSet[in.Dst] == "" {
-					ty := dstTy(in)
-					if ty.Size() <= 4 && ty.Align() <= 4 {
-						var idx int
-						if len(free) > 0 {
-							idx = free[len(free)-1]
-							free = free[:len(free)-1]
-						} else {
-							idx = next
-							next++
-						}
-						pool[in.Dst] = idx
-						poolIdx[in.Dst] = idx
-						L.slotTy[in.Dst] = ty
+		}
+		for i, in := range blk.Insts {
+			if in.Dst != "" && !permanent[in.Dst] && in.Op != "alloca" && skipSet[in.Dst] == "" {
+				ty := dstTy(in)
+				if ty.Size() <= 4 && ty.Align() <= 4 {
+					var idx int
+					if len(free) > 0 {
+						idx = free[len(free)-1]
+						free = free[:len(free)-1]
+					} else {
+						idx = next
+						next++
 					}
-				}
-				for _, op := range in.Ops {
-					if op.Kind == VLocal && lastUse[op.Name] == i {
-						freeName(op.Name)
-					}
-				}
-				for _, c := range in.Cases {
-					if c.Val.Kind == VLocal && lastUse[c.Val.Name] == i {
-						freeName(c.Val.Name)
-					}
-				}
-				if in.Indirect && in.Callee != "" && lastUse[in.Callee] == i {
-					freeName(in.Callee)
-				}
-				if in.Dst != "" && lastUse[in.Dst] == i {
-					freeName(in.Dst)
+					pool[in.Dst] = idx
+					poolIdx[in.Dst] = idx
+					L.slotTy[in.Dst] = ty
 				}
 			}
-			if next > maxNext {
-				maxNext = next
+			for _, op := range in.Ops {
+				if op.Kind == VLocal && lastUse[op.Name] == i {
+					freeName(op.Name)
+				}
 			}
+			for _, c := range in.Cases {
+				if c.Val.Kind == VLocal && lastUse[c.Val.Name] == i {
+					freeName(c.Val.Name)
+				}
+			}
+			if in.Indirect && in.Callee != "" && lastUse[in.Callee] == i {
+				freeName(in.Callee)
+			}
+			if in.Dst != "" && lastUse[in.Dst] == i {
+				freeName(in.Dst)
+			}
+		}
+		if next > maxNext {
+			maxNext = next
 		}
 	}
 	putAlloca := func(in *Inst) {
+		if skipSet[in.Dst] != "" {
+			return
+		}
 		cur = align(cur, in.Ty.Align())
 		L.allocas[in.Dst] = cur
-		cur += align(in.Ty.Size(), 4)
+		// Word-rounded objects need whole words so aggregate copies cannot
+		// overwrite the next object.  Scalar byte and halfword allocas are
+		// only reached by sized byte/halfword accesses, so pack them at their
+		// real size; a function with many _Bool short-circuit slots otherwise
+		// pays four bytes for every flag.
+		sz := in.Ty.Size()
+		if in.Ty.Kind != KInt || sz >= 4 {
+			sz = align(sz, 4)
+		}
+		if sz < 1 {
+			sz = 1
+		}
+		cur += sz
 		if cur < 4 {
 			cur = 4
 		}
-		if phiUses[in.Dst] || cross[in.Dst] {
+		if (phiUses[in.Dst] || cross[in.Dst]) && !directAlloca[in.Dst] {
 			cur = align(cur, 4)
 			L.slots[in.Dst] = cur
 			L.slotTy[in.Dst] = dstTy(in)
@@ -335,13 +526,8 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	// Thumb and RVC have a short load/store offset.
 	poolBase := align(cur, 4)
 	L.poolLo = poolBase
-	if uniqueMode {
-		cur = poolBase
-		L.poolHi = poolBase
-	} else {
-		cur = poolBase + maxNext*4
-		L.poolHi = cur
-	}
+	cur = poolBase + maxNext*4
+	L.poolHi = cur
 
 	if !thumb {
 		for _, blk := range f.Blocks {
@@ -376,6 +562,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 			items = append(items, permItem{in.Dst, dstTy(in), uses[in.Dst] + 1})
 		}
 	}
+	reuseColor, reuseColors, reuseTy := planPermanentSlots(f, permanent, skipSet, phiUses)
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].freq != items[j].freq {
 			return items[i].freq > items[j].freq
@@ -383,6 +570,9 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		return items[i].name < items[j].name
 	})
 	for _, it := range items {
+		if _, ok := reuseColor[it.name]; ok {
+			continue
+		}
 		sz := align(it.ty.Size(), 4)
 		if sz < 4 {
 			sz = 4
@@ -391,6 +581,15 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		L.slots[it.name] = cur
 		L.slotTy[it.name] = it.ty
 		cur += sz
+	}
+	if reuseColors > 0 {
+		cur = align(cur, 4)
+		reuseBase := cur
+		for name, c := range reuseColor {
+			L.slots[name] = reuseBase + c*4
+			L.slotTy[name] = reuseTy[name]
+		}
+		cur += reuseColors * 4
 	}
 
 	for _, blk := range f.Blocks {

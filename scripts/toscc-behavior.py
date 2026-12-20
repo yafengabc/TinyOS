@@ -14,11 +14,8 @@ Only explicitly dynamic fields are normalised:
 Every table value, checksum, CRC, status line and generated program output
 is compared exactly.
 
-The csc, csa and coremark sources currently need a larger TOS_STACK note
-under toscc than clang (stack-frame allocation is being optimised
-separately).  The script patches only its private build copies of those
-three sources so this check isolates code-generation correctness; the tree
-sources are untouched.
+All programs are compiled from the tree sources with their real TOS_STACK
+declarations.
 
     python scripts/toscc-behavior.py
     python scripts/toscc-behavior.py --arch rv32 --keep-log
@@ -27,7 +24,6 @@ import argparse
 import contextlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -104,57 +100,9 @@ def build_toscc():
     return exe
 
 
-def patch_stack(src, want_bytes, label):
-    """Raise the TOS_STACK() byte count in a private test copy only."""
-    pat = re.compile(r"TOS_STACK\(\s*(\d+)(?:\s*\*\s*(\d+))?\s*\)")
-
-    def repl(m):
-        a = int(m.group(1))
-        b = int(m.group(2)) if m.group(2) else 1
-        if a * b >= want_bytes:
-            return m.group(0)
-        return "TOS_STACK(%d * 1024)" % (want_bytes // 1024)
-
-    new, n = pat.subn(repl, src, count=1)
-    if n != 1:
-        raise SystemExit("%s: no TOS_STACK() found to pad" % label)
-    if new != src:
-        print("NOTE: %s: private test copy pads TOS_STACK to %d KiB "
-              "(tree source unchanged)" % (label, want_bytes // 1024))
-    return new
-
-
-def prepared_source(arch, name):
-    """Return a source path, using private patched copies where needed."""
-    dst_root = WORK / arch / "src"
-    if name == "csc":
-        dst = dst_root / "csc"
-        if not dst.exists():
-            shutil.copytree(ROOT / "user" / "csc", dst)
-            p = dst / "csc.c"
-            p.write_text(patch_stack(p.read_text(encoding="utf-8"),
-                                     64 * 1024, "csc"),
-                         encoding="utf-8")
-        return dst
-    if name == "csa":
-        dst = dst_root / "csa"
-        if not dst.exists():
-            shutil.copytree(ROOT / "user" / "csa", dst)
-            p = dst / "csa.c"
-            p.write_text(patch_stack(p.read_text(encoding="utf-8"),
-                                     64 * 1024, "csa"),
-                         encoding="utf-8")
-        return dst
-    if name == "coremark":
-        dst = dst_root / "coremark"
-        if not dst.exists():
-            shutil.copytree(ROOT / "user" / "coremark", dst)
-            p = dst / "core_portme.c"
-            p.write_text(patch_stack(p.read_text(encoding="utf-8"),
-                                     32 * 1024, "coremark"),
-                         encoding="utf-8")
-        return dst
-    if name in ("rvm", "rcc", "pvm"):
+def source_path(name):
+    """Return the tree source (file or directory) for a program."""
+    if name in ("csc", "rvm", "rcc", "csa", "pvm", "coremark"):
         return ROOT / "user" / name
     if name == "floattest":
         return ROOT / "user" / "floattest.c"
@@ -169,7 +117,7 @@ def compile_one(toscc, arch, name):
     out_dir = WORK / arch / "tos"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / ("tu_" + name + ".tos")
-    src = prepared_source(arch, name)
+    src = source_path(name)
     if out.exists():
         out.unlink()
     rc, log = run([str(toscc), "-target", arch, "-tos", str(ROOT),
@@ -556,11 +504,6 @@ def main():
     rc = 0
     arches = ("rv32", "arm") if args.arch == "all" else (args.arch,)
     for arch in arches:
-        # The private source copies are rebuilt from current tree sources
-        # each invocation so edits are never hidden by a stale copy.
-        src = WORK / arch / "src"
-        if src.exists():
-            shutil.rmtree(src)
         rc |= run_rir(arch, toscc, args.keep_log)
         rc |= run_scripting(arch, toscc, args.keep_log)
     if rc == 0:

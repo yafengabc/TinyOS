@@ -316,7 +316,11 @@ func (e *rv32) emitFunc(f *Func) error {
 	// supplies it.  Blocks with calls may use unused callee-saved registers
 	// for values live across a call; those registers are saved once.
 	freeS := remainingRegs(regs, e.sRegs)
-	first := layoutSlots(f, e.outBytes, 0, nil, false)
+	regSkip := map[string]string{}
+	for name := range e.regVar {
+		regSkip[name] = "reg"
+	}
+	first := layoutSlots(f, e.outBytes, 0, regSkip, false)
 	e.alloc = planBlockAllocCallSafe(f, first.cross, e.regVar, e.paramReg, freeS)
 	usedCallSafe := map[string]bool{}
 	freeSSet := map[string]bool{}
@@ -334,6 +338,9 @@ func (e *rv32) emitFunc(f *Func) error {
 		}
 	}
 	skip := map[string]string{}
+	for name := range regSkip {
+		skip[name] = "reg"
+	}
 	for name := range e.alloc {
 		skip[name] = "reg"
 	}

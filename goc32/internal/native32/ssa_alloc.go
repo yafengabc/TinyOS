@@ -80,7 +80,8 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			if cross[name] || regVar[name] != "" || paramReg[name] != "" {
 				continue
 			}
-			if in.Ty == nil || in.Ty.Size() != 4 || in.Ty.Align() > 4 {
+			ty := instResultType(in)
+			if ty.Size() != 4 || ty.Align() > 4 {
 				continue
 			}
 			// Only values whose uses would need a copy out of q0 profit:

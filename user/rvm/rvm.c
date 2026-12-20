@@ -2,7 +2,7 @@
 #include "lib.h"
 #include <string.h>
 
-TOS_STACK(16 * 1024);
+TOS_STACK(8 * 1024);
 
 /* Decoded instruction: all five fields are 32-bit.  The dispatcher used to
  * sign-extend 16-bit c/d on every instruction, and the shorter fields saved
