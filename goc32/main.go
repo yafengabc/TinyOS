@@ -45,13 +45,14 @@ type target struct {
 }
 
 var targets = map[string]target{
-	"rv32":    {Name: "rv32", Arch: "rv32", IRArch: "riscv32"},
-	"esp32c3": {Name: "esp32c3", Arch: "rv32", IRArch: "riscv32"},
-	"esp32c6": {Name: "esp32c6", Arch: "rv32", IRArch: "riscv32"},
-	"rv32nc":  {Name: "rv32nc", Arch: "rv32", IRArch: "riscv32"},
-	"arm":     {Name: "arm", Arch: "arm", IRArch: "armel", CPU: "cortex-m3"},
-	"rp2040":  {Name: "rp2040", Arch: "arm", IRArch: "armel", CPU: "cortex-m0plus"},
-	"rp2350":  {Name: "rp2350", Arch: "arm", IRArch: "armel", CPU: "cortex-m33"},
+	"rv32":     {Name: "rv32", Arch: "rv32", IRArch: "riscv32"},
+	"esp32c3":  {Name: "esp32c3", Arch: "rv32", IRArch: "riscv32"},
+	"esp32c6":  {Name: "esp32c6", Arch: "rv32", IRArch: "riscv32"},
+	"rp2350rv": {Name: "rp2350rv", Arch: "rv32", IRArch: "riscv32"},
+	"rv32nc":   {Name: "rv32nc", Arch: "rv32", IRArch: "riscv32"},
+	"arm":      {Name: "arm", Arch: "arm", IRArch: "armel", CPU: "cortex-m3"},
+	"rp2040":   {Name: "rp2040", Arch: "arm", IRArch: "armel", CPU: "cortex-m0plus"},
+	"rp2350":   {Name: "rp2350", Arch: "arm", IRArch: "armel", CPU: "cortex-m33"},
 }
 
 // asmArch maps a TinyOS target to the instruction set and the encodings its
@@ -99,6 +100,7 @@ type options struct {
 	noBuildDefs  bool
 	rvcSet       bool
 	rvc          bool
+	rvcFallback  bool
 	sizeLevel    int
 	inputs       []string
 }
@@ -159,6 +161,8 @@ func main() {
 			o.rvcSet, o.rvc = true, true
 		case "-no-rvc":
 			o.rvcSet, o.rvc = true, false
+		case "-rvc-fallback":
+			o.rvcFallback = true
 		case "-O2":
 			o.sizeLevel = 0
 		case "-Os":
@@ -183,7 +187,8 @@ func main() {
 func usage() {
 	fmt.Printf(`usage: %s [options] file.c|dir ...
 
-  -target NAME   rv32 (default), esp32c3, esp32c6, rv32nc, arm, rp2040, rp2350
+  -target NAME   rv32 (default), esp32c3, esp32c6, rp2350rv, rv32nc,
+                 arm, rp2040, rp2350
   -tos DIR       TinyOS checkout (default: find user/lib.c walking up)
   -o FILE        output .tos / .s / .ll / .i (default: <base>.tos)
   -I DIR         extra include directory (repeatable)
@@ -193,6 +198,9 @@ func usage() {
   -rvc           force RV32C compressed encodings on (RV32 targets; default on,
                  off for rv32nc)
   -no-rvc        force RV32C compressed encodings off (RV32 targets)
+  -rvc-fallback  for other RV32 targets, retry without RVC when a linked
+                 instruction crosses a 4 KiB page (esp32c6/rp2350rv do this
+                 by default)
   -O2            default speed-oriented RV32 pipeline
   -Os            cap RV32 loop unrolling at 4x for smaller code
   -Oz            disable RV32 loop unrolling for smallest code
@@ -321,95 +329,123 @@ func run(o options) error {
 	// The shim's usys.h must win over arch/<arch>/usys.h.
 	incs = append([]string{shim}, incs...)
 
-	var objs []*obj.Object
-	build := func(src string, inline int, scanHeap bool) error {
-		text, err := compileOne(src, t, incs, defs, o, inline, scanHeap)
+	compileImage := func(rvc bool) ([]byte, error) {
+		var objs []*obj.Object
+		// Reset per-attempt frame/heap notes so a retry without RVC is identical
+		// to compiling the program that way from the start.
+		native32.ResetFrames()
+		heapUsed = false
+		heapNoteSeen = false
+
+		build := func(src string, inline int, scanHeap bool) error {
+			text, err := compileOne(src, t, incs, defs, o, inline, scanHeap)
+			if err != nil {
+				return err
+			}
+			if o.keep {
+				_ = writeFile(filepath.Join(tmp, replaceExt(filepath.Base(src), ".s")), []byte(text))
+			}
+			if o.verbose {
+				fmt.Printf("  as  %s (%d bytes)\n", src, len(text))
+			}
+			ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src, RVC: rvc})
+			if err != nil {
+				return err
+			}
+			objs = append(objs, ob)
+			return nil
+		}
+
+		// Runtime C: libc, syscall wrappers, the 64-bit division helpers and the
+		// numeric runtimes.  Mirror the clang user link set: every program links
+		// the same runtime objects, and the linker's reachability pass drops what
+		// it does not use.
+		for _, src := range []string{
+			filepath.Join(tos, "user", "lib.c"),
+			filepath.Join(tos, "user", "syscall.c"),
+			filepath.Join(tos, "user", "heap.c"),
+			filepath.Join(tos, "user", "aeabi.c"),
+			filepath.Join(tos, "user", "fix16.c"),
+			filepath.Join(tos, "user", "floatprint.c"),
+			filepath.Join(tos, "user", "faeabi.c"),
+			filepath.Join(tos, "user", "softfloat32.c"),
+		} {
+			if err := build(src, 0, false); err != nil {
+				return nil, err
+			}
+		}
+		// The optional user-space runtime follows the same feature defines as
+		// `tos build`: kernel threads add thread.c.  Protothreads are a header
+		// (user/pt.h), so they need no object.  The linker's reachability pass
+		// drops thread.c when the program does not call into it.
+		if hasDefine(defs, "TOS_KTHREADS") {
+			if err := build(filepath.Join(tos, "user", "thread.c"), 0, false); err != nil {
+				return nil, err
+			}
+		}
+		// The program's own translation units.  Only C `static` functions reach
+		// the inliner (they are `internal` in the IR), so this is safe even when
+		// several input files are linked together: a sibling module cannot name a
+		// static function from another translation unit.
+		programInline := inlineLimit(t)
+		for _, src := range inputs {
+			if err := build(src, programInline, true); err != nil {
+				return nil, err
+			}
+		}
+		// crt0 and the goc syscall entry.
+		if err := buildAsm(filepath.Join(tos, "user", "crt0_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
+			return nil, err
+		}
+		if err := buildAsm(filepath.Join(shim, "syscall_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
+			return nil, err
+		}
+
+		// A user program that calls a heap API but declares no TOS_HEAP note gets
+		// the same default ask the clang build reserves.  The request has to be an
+		// ELF note: exec() reads asked_heap from .note.tos and rejects an envelope
+		// whose header carries a different value, so it cannot be patched into the
+		// LZ4TOS header after linking.  A user-supplied note (including TOS_HEAP(0))
+		// is detected above and wins.
+		if heapUsed && !heapNoteSeen {
+			notePath := filepath.Join(tmp, "tos_default_heap.S")
+			if err := os.WriteFile(notePath, []byte(defaultHeapNoteAsm(defaultHeapAsk)), 0o644); err != nil {
+				return nil, err
+			}
+			if err := buildAsm(notePath, arch, rvc, o, defs, &objs); err != nil {
+				return nil, err
+			}
+		}
+
+		machine := uint16(ld.EM_RISCV)
+		if t.Arch == "arm" {
+			machine = ld.EM_ARM
+		}
+		image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", RVC: rvc, Trim: true, Entry: "_start"})
+		if err != nil {
+			return nil, err
+		}
+		return image, nil
+	}
+	useRVC := rvc
+	var image []byte
+	for attempt := 0; ; attempt++ {
+		img, err := compileImage(useRVC)
 		if err != nil {
 			return err
 		}
-		if o.keep {
-			_ = writeFile(filepath.Join(tmp, replaceExt(filepath.Base(src), ".s")), []byte(text))
+		if t.Arch == "rv32" && useRVC && (o.rvcFallback || rvcPageFallbackTarget(t)) {
+			if addr, size, ok := rv32CodeStraddle(img); ok {
+				fmt.Fprintf(os.Stderr, "%s: %d-byte instruction at 0x%08x crosses a 4 KiB page; rebuilding without RVC\n", inputs[0], size, addr)
+				useRVC = false
+				continue
+			}
 		}
-		if o.verbose {
-			fmt.Printf("  as  %s (%d bytes)\n", src, len(text))
-		}
-		ob, err := as.Assemble([]byte(text), as.Opt{Arch: arch, File: src, RVC: rvc})
-		if err != nil {
-			return err
-		}
-		objs = append(objs, ob)
-		return nil
+		image = img
+		rvc = useRVC
+		break
 	}
 
-	// Runtime C: libc, syscall wrappers, the 64-bit division helpers and the
-	// numeric runtimes.  Mirror the clang user link set: every program links
-	// the same runtime objects, and the linker's reachability pass drops what
-	// it does not use.
-	for _, src := range []string{
-		filepath.Join(tos, "user", "lib.c"),
-		filepath.Join(tos, "user", "syscall.c"),
-		filepath.Join(tos, "user", "heap.c"),
-		filepath.Join(tos, "user", "aeabi.c"),
-		filepath.Join(tos, "user", "fix16.c"),
-		filepath.Join(tos, "user", "floatprint.c"),
-		filepath.Join(tos, "user", "faeabi.c"),
-		filepath.Join(tos, "user", "softfloat32.c"),
-	} {
-		if err := build(src, 0, false); err != nil {
-			return err
-		}
-	}
-	// The optional user-space runtime follows the same feature defines as
-	// `tos build`: kernel threads add thread.c.  Protothreads are a header
-	// (user/pt.h), so they need no object.  The linker's reachability pass
-	// drops thread.c when the program does not call into it.
-	if hasDefine(defs, "TOS_KTHREADS") {
-		if err := build(filepath.Join(tos, "user", "thread.c"), 0, false); err != nil {
-			return err
-		}
-	}
-	// The program's own translation units.  Only C `static` functions reach
-	// the inliner (they are `internal` in the IR), so this is safe even when
-	// several input files are linked together: a sibling module cannot name a
-	// static function from another translation unit.
-	programInline := inlineLimit(t)
-	for _, src := range inputs {
-		if err := build(src, programInline, true); err != nil {
-			return err
-		}
-	}
-	// crt0 and the goc syscall entry.
-	if err := buildAsm(filepath.Join(tos, "user", "crt0_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
-		return err
-	}
-	if err := buildAsm(filepath.Join(shim, "syscall_"+t.Arch+".S"), arch, rvc, o, defs, &objs); err != nil {
-		return err
-	}
-
-	// A user program that calls a heap API but declares no TOS_HEAP note gets
-	// the same default ask the clang build reserves.  The request has to be an
-	// ELF note: exec() reads asked_heap from .note.tos and rejects an envelope
-	// whose header carries a different value, so it cannot be patched into the
-	// LZ4TOS header after linking.  A user-supplied note (including TOS_HEAP(0))
-	// is detected above and wins.
-	if heapUsed && !heapNoteSeen {
-		notePath := filepath.Join(tmp, "tos_default_heap.S")
-		if err := os.WriteFile(notePath, []byte(defaultHeapNoteAsm(defaultHeapAsk)), 0o644); err != nil {
-			return err
-		}
-		if err := buildAsm(notePath, arch, rvc, o, defs, &objs); err != nil {
-			return err
-		}
-	}
-
-	machine := uint16(ld.EM_RISCV)
-	if t.Arch == "arm" {
-		machine = ld.EM_ARM
-	}
-	image, err := ld.Link(objs, ld.Options{Machine: machine, Thumb: t.Arch == "arm", RVC: rvc, Trim: true, Entry: "_start"})
-	if err != nil {
-		return err
-	}
 	hint, err := tosfmt.WindowHint(image)
 	if err != nil {
 		return err
@@ -430,6 +466,14 @@ func run(o options) error {
 	fmt.Printf("%s: %d -> %d bytes (LZ4TOS, hint %d/%d/%d)\n",
 		out, res.RawSize, res.CompSize, res.Hint.Span, res.Hint.StackAsk, res.Hint.HeapAsk)
 	return nil
+}
+
+// rvcPageFallbackTarget reports boards whose RX mapping splits at 4 KiB page
+// granularity (Hazard3 / RP2350 RV32 and ESP32-C6 PMP), so an RVC-enabled
+// instruction may not straddle a page.  Other targets (QEMU/TOR) cannot split a
+// code run and keep RVC even if a page boundary lies inside it.
+func rvcPageFallbackTarget(t target) bool {
+	return t.Name == "esp32c6" || t.Name == "rp2350rv"
 }
 
 func buildAsm(path string, arch as.Arch, rvc bool, o options, defs []string, objs *[]*obj.Object) error {
