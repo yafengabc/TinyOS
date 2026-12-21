@@ -1210,6 +1210,16 @@ func rv32FoldCopies(lines []string) []string {
 					continue
 				}
 			}
+			// The mirrored shape: the move puts the source where the
+			// two-address form of the next instruction expects its own
+			// destination, so it can become that instruction's operand.
+			if _, _, ok := rv32Move(lines[i]); ok {
+				if nd, ok := rv32MoveIntoNext(lines[i], lines[i+1]); ok {
+					out = append(out, nd)
+					i++ // drop the move
+					continue
+				}
+			}
 		}
 		out = append(out, lines[i])
 	}
@@ -1218,6 +1228,89 @@ func rv32FoldCopies(lines []string) []string {
 
 func rv32TmpReg(reg string) bool {
 	return rv32VolatileReg(reg)
+}
+
+// rv32MoveIntoNext folds `mv d, s` into the immediately following instruction
+// when that instruction writes d and also reads d exactly once as a source:
+//
+//	mv   a4, s0        slti a4, s0, 3
+//	slti a4, a4, 3  ->  (in place of both lines)
+//
+// The move exists only because the emitter's two-address form takes its
+// operand in the destination register; folding it back into the source keeps
+// the same value flow while removing one instruction per occurrence.
+func rv32MoveIntoNext(mv, next string) (string, bool) {
+	d, s, ok := rv32Move(mv)
+	if !ok || sameReg(d, s) {
+		return "", false
+	}
+	if _, comment, ok := rv32Body(mv); !ok || comment != "" {
+		return "", false
+	}
+	body, comment, ok := rv32Body(next)
+	if !ok {
+		return "", false
+	}
+	if !sameReg(rv32Writes(next), d) {
+		return "", false
+	}
+	parts := strings.SplitN(body, ",", 2)
+	if len(parts) != 2 {
+		return "", false
+	}
+	head := strings.Fields(parts[0])
+	if len(head) != 2 || !sameReg(head[1], d) {
+		return "", false
+	}
+	switch head[0] {
+	case "call", "jal", "jalr", "ret", "tail", "j",
+		"beq", "bne", "blt", "bge", "bltu", "bgeu",
+		"beqz", "bnez", "bgtz", "blez", "bgt", "ble", "bgtu", "bleu",
+		"sw", "sh", "sb":
+		return "", false
+	}
+	// Exactly one read of d in the operand list, and the emitted register
+	// spelling may be either the scratch name or the physical one.
+	if n := rv32CountReg(parts[1], d); n != 1 {
+		return "", false
+	}
+	nb := head[0] + " " + head[1] + "," + rv32SubReg(parts[1], d, s)
+	if comment != "" {
+		nb += " " + comment
+	}
+	return "\t" + nb, true
+}
+
+// rv32RegAliases lists every spelling of the same physical register: the
+// peephole runs both before and after q0/q1 are renamed to a4/a5.
+func rv32RegAliases(reg string) []string {
+	switch canonReg(reg) {
+	case "a4":
+		return []string{"a4", "q0"}
+	case "a5":
+		return []string{"a5", "q1"}
+	}
+	return []string{canonReg(reg)}
+}
+
+func rv32CountReg(body, reg string) int {
+	n := 0
+	for _, tok := range strings.FieldsFunc(body, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '_'
+	}) {
+		if sameReg(tok, reg) {
+			n++
+		}
+	}
+	return n
+}
+
+func rv32SubReg(body, old, nu string) string {
+	for _, alias := range rv32RegAliases(old) {
+		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(alias) + `\b`)
+		body = re.ReplaceAllString(body, nu)
+	}
+	return body
 }
 
 // canonReg maps the assembler pseudo-temporaries q0/q1 to the physical
