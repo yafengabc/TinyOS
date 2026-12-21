@@ -224,7 +224,7 @@ type NumLit struct {
 	// and is never what codegen materialises.
 	IsLongDouble bool
 	F128         Float128
-	Unsig        bool // u/U suffix: the constant's type is unsigned
+	Unsig        bool // unsigned type (u/U suffix, or non-decimal value only fitting unsigned int)
 	Long         bool // l/L suffix: the constant is at least 64 bits wide
 	// LongLong marks a two-l suffix ("1LL"): type long long, distinct from
 	// long (C11 6.2.5p4) for _Generic purposes even at equal width.

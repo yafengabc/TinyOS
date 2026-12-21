@@ -57,6 +57,25 @@ int main(void) { int x = 1; return check(&x); }
 	}
 }
 
+func TestNonDecimalLiteralFitsUnsignedInt(t *testing.T) {
+	ir := translateTestIR(t, `
+unsigned int mask(unsigned int x) {
+  _Static_assert(_Generic(0xffffffff, unsigned int: 1, default: 0) == 1,
+                 "0xffffffff has type unsigned int");
+  _Static_assert(_Generic(0x80000000, unsigned int: 1, default: 0) == 1,
+                 "0x80000000 has type unsigned int");
+  return x & ~(0xffffffff << 4);
+}
+int main(void) { return (int)mask(1); }
+`)
+	if strings.Contains(ir, "i64") {
+		t.Fatalf("0xffffffff promoted to 64-bit:\n%s", ir)
+	}
+	if !strings.Contains(ir, "and i32") {
+		t.Fatalf("mask did not stay 32-bit:\n%s", ir)
+	}
+}
+
 func TestGlobalFloatConstantExpressionInitialiser(t *testing.T) {
 	ir := translateTestIR(t, `
 static const float t[3] = { 1.5f, -2.25f, 1.0f / 4.0f };

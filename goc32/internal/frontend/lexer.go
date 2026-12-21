@@ -64,7 +64,7 @@ type Token struct {
 	IsLongDouble bool
 	F128         Float128
 	IsChar       bool // a 'x' character literal (carried as an integer constant in Num)
-	IsUnsig      bool // integer literal with a u/U suffix: type is unsigned
+	IsUnsig      bool // unsigned type (u/U suffix, or non-decimal value only fitting unsigned int)
 	IsLong       bool // integer literal with an l/L suffix: at least 64 bits wide
 	// IsLL marks a two-l suffix ("1LL"): the constant's type is long long,
 	// which C keeps distinct from long (6.2.5p4) -- observable through
@@ -471,6 +471,12 @@ func Lex(src string) ([]Token, error) {
 					}
 					i++
 				}
+				// C11 6.4.4.1: an unsuffixed hexadecimal/octal/binary
+				// constant whose value does not fit in int but fits in
+				// unsigned int has type unsigned int, not 64-bit long.
+				if !unsig && !long && !ll && u > 0x7fffffff && u <= 0xffffffff {
+					unsig = true
+				}
 				push(Token{Kind: TNum, Text: text, Num: v, IsUnsig: unsig, IsLong: long, IsLL: ll, Line: line})
 				continue
 			}
@@ -497,6 +503,9 @@ func Lex(src string) ([]Token, error) {
 						long = true
 					}
 					i++
+				}
+				if !unsig && !long && !ll && u > 0x7fffffff && u <= 0xffffffff {
+					unsig = true
 				}
 				push(Token{Kind: TNum, Text: raw, Num: v, IsUnsig: unsig, IsLong: long, IsLL: ll, Line: line})
 				continue
@@ -589,6 +598,9 @@ func Lex(src string) ([]Token, error) {
 						long = true
 					}
 					i++
+				}
+				if base != 10 && !unsig && !long && !ll && u > 0x7fffffff && u <= 0xffffffff {
+					unsig = true
 				}
 				push(Token{Kind: TNum, Text: text, Num: v, IsUnsig: unsig, IsLong: long, IsLL: ll, Line: line})
 			}
