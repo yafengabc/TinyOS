@@ -16,6 +16,7 @@ package native32
 // the vararg register save area are read by the callee, not by a local load.
 
 import (
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -101,6 +102,7 @@ func rv32Writes(line string) string {
 	}
 	return reg
 }
+
 
 func peepholeRV32Func(lines []string) []string {
 	return peepholeRV32FuncOpt(lines, EmitOptions{})
@@ -262,19 +264,29 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
 	out = rv32FoldCopies(out)
 	out = rv32FoldSingleUseCopies(out)
+	if os.Getenv("TOSCC_NO_EXT") == "" {
+		out = rv32DropRedundantExtensions(out)
+	}
 	out = rv32DropRedundantAlu(out)
 	out = rv32FoldAllocaAddrs(out)
 	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
 	out = rv32RotateLoops(out)
 	out = rv32DropJumps(rv32InvertBranches(out))
 	out = rv32TryPointerizeFunc(out)
-	out = rv32PointerizeInducedLoops(out)
+	if os.Getenv("TOSCC_NO_PTRIDX") == "" {
+		out = rv32PointerizeInducedLoops(out)
+	}
 	out = rv32HoistLoopConstants(out)
 	out = rv32HoistLoopInvariants(out)
 	// Hoisting removes the reload of a loop-invariant address, which can leave
 	// two identical computations back to back; catch those.
 	out = rv32DropRedundantAlu(out)
 	out = rv32ScheduleLoadUse(out)
+	// Keep a block-local value in a caller-saved register instead of the frame
+	// pool when the whole function leaves that register alone.
+	if os.Getenv("TOSCC_NO_POOLREG") == "" {
+		out = rv32PromotePoolValues(out)
+	}
 	switch {
 	case opt.SizeLevel >= 2:
 		// Keep the loops rolled for minimum code size.
@@ -283,7 +295,24 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	default:
 		out = rv32UnrollLoops(out)
 	}
+	if os.Getenv("TOSCC_NO_EXT") == "" {
+		out = rv32DropRedundantExtensions(out)
+	}
+	// After unrolling, an accumulator is written back and reloaded once per
+	// element; nothing between the two touches memory, so the reload goes.
+	if os.Getenv("TOSCC_NO_FWDSL") == "" {
+		out = rv32ForwardStoreLoads(out)
+	}
 	out = rv32FoldBlockDeltas(out)
+	// The unrolled body is where the pool spills are actually created: the
+	// accumulator and the loaded element are written back once per copy of the
+	// element, so the promotion has to run again on the unrolled form.
+	if os.Getenv("TOSCC_NO_POOLREG") == "" {
+		out = rv32PromotePoolValues(out)
+		// A promoted pair whose two halves lived in the same register leaves a
+		// `mv x, x` behind once both are renamed to the spare register.
+		out = rv32FoldCopies(out)
+	}
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
 	for _, line := range out {
@@ -1751,3 +1780,4 @@ func rv32HasReg(body, reg string) bool {
 	}
 	return false
 }
+

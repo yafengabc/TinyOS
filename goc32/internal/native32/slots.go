@@ -1,6 +1,8 @@
 package native32
 
-import "sort"
+import (
+	"sort"
+)
 
 // Frame slot planning.  Every SSA value needs a slot, but most are short-lived
 // temporaries inside one basic block.  Giving each a unique slot made frames

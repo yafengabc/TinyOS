@@ -156,8 +156,9 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 		return nil, 0, false
 	}
 	var body []string
+	var bodyCmt []string
 	for j := hEnd + 1; j < lPos; j++ {
-		ib, _, ok := rv32Body(lines[j])
+		ib, cmt, ok := rv32Body(lines[j])
 		if !ok {
 			if strings.TrimSpace(lines[j]) == "" {
 				continue
@@ -169,6 +170,9 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 			return nil, 0, false
 		}
 		body = append(body, ib)
+		// The comment carries the pool tag ("# goc32pool"), which the register
+		// promotion needs to recognise a frame-pool value after unrolling.
+		bodyCmt = append(bodyCmt, cmt)
 	}
 	if len(body) == 0 || len(body) > 24 {
 		return nil, 0, false
@@ -358,7 +362,7 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 					continue
 				}
 			}
-			rep = append(rep, "\t"+ib)
+			rep = append(rep, "\t"+ib+bodyCmt[bi])
 		}
 		rep = append(rep, "\t"+incLine)
 	}
@@ -374,8 +378,8 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 		rep = append(rep, "\t"+cond.setupLine, "\t"+hIns[1])
 	}
 	rep = append(rep, tailBody+":")
-	for _, ib := range body {
-		rep = append(rep, "\t"+ib)
+	for bi, ib := range body {
+		rep = append(rep, "\t"+ib+bodyCmt[bi])
 	}
 	rep = append(rep, "\t"+incLine)
 	if cond.direct {

@@ -736,6 +736,11 @@ func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	foldModule(m)
 	tailRecModule(m)
 	dseModule(m)
+	// Promote allocas to SSA values across blocks first: every later pass (CSE,
+	// GVN, LICM, the emitter's slot allocator) then sees values instead of
+	// reloads from frame slots.  The block-local form stays as the fallback for
+	// cells full SSA construction declines.
+	ssaPromoteModule(m)
 	mem2regModule(m)
 	dceModule(m)
 	// Forward every direct-alloca load that is provably the last stored SSA
@@ -754,6 +759,7 @@ func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	globalCVNModule(m)
 	foldRangeChecks(m)
 	dceModule(m)
+	ssaPromoteModule(m)
 	mem2regModule(m)
 	dceModule(m)
 	return m, nil

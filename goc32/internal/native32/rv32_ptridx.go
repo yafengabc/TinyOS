@@ -57,12 +57,17 @@ func rv32TryPointerizeInduced(lines []string) []string {
 // rv32IndChain is one rewritten address expression inside a loop body.
 type rv32IndChain struct {
 	mem    []int // body indices of the memory accesses that used the address
-	xi     int   // body index of `add x, p, q` (-1 when it must be kept)
+	xi     int   // body index of the induction term (-1 when it must be kept)
 	yi     int   // body index of `slli y, x, k`
 	zi     int   // body index of `add addr, c, y`
 	k      int
 	ptr    string
-	p, q   string // operands of the head add, in source order
+	step   string // register holding the per-iteration step, "" for 1<<k
+	iv     string // the induction variable
+	w      string // multiplier of the induction term, "" for the plain add form
+	mi     int    // body index of the `mul` producing the term, -1 if none
+	mdst   string // destination of that mul
+	q      string // invariant added to the term, "" if none
 	c      string // invariant added by the address add
 	last   int    // body index of the last memory access
 }
@@ -309,11 +314,10 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 			if len(chains) == 0 {
 				continue
 			}
-			// Allocate one free t register per chain.
+			// Allocate one free t register per chain, plus one more for the
+			// per-iteration step when the term is a multiplication.
 			taken := map[string]bool{}
-			okAlloc := true
-			for i := range chains {
-				ptr := ""
+			pickFree := func() string {
 				for _, cand := range []string{"t0", "t1", "t2", "t3", "t4", "t5", "t6"} {
 					if taken[cand] {
 						continue
@@ -326,16 +330,29 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 						}
 					}
 					if !used {
-						ptr = cand
-						break
+						return cand
 					}
 				}
+				return ""
+			}
+			okAlloc := true
+			for i := range chains {
+				ptr := pickFree()
 				if ptr == "" {
 					okAlloc = false
 					break
 				}
 				taken[ptr] = true
 				chains[i].ptr = ptr
+				if chains[i].w != "" {
+					st := pickFree()
+					if st == "" {
+						okAlloc = false
+						break
+					}
+					taken[st] = true
+					chains[i].step = st
+				}
 			}
 			if !okAlloc {
 				continue
@@ -352,6 +369,13 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 				bumpAfter[c.last] = ci
 				if c.xi >= 0 {
 					del[c.xi] = true
+					// The mul that fed the induction term dies with it when the
+					// term had no other reader.
+					if c.mi >= 0 {
+						if n, _ := usesOfDef(c.mdst, c.mi); n == 1 {
+							del[c.mi] = true
+						}
+					}
 				}
 				del[c.yi] = true
 				del[c.zi] = true
@@ -359,11 +383,27 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 			out := make([]string, 0, len(lines)+6)
 			out = append(out, lines[:hPos]...)
 			for _, c := range chains {
-				out = append(out, "\tadd "+c.ptr+", "+c.p+", "+c.q)
+				if c.w != "" {
+					out = append(out, "\tmul "+c.ptr+", "+c.iv+", "+c.w)
+					if c.q != "" {
+						out = append(out, "\tadd "+c.ptr+", "+c.ptr+", "+c.q)
+					}
+				} else if c.q != "" {
+					out = append(out, "\tadd "+c.ptr+", "+c.iv+", "+c.q)
+				} else {
+					out = append(out, "\tmv "+c.ptr+", "+c.iv)
+				}
 				if c.k > 0 {
 					out = append(out, "\tslli "+c.ptr+", "+c.ptr+", "+strconv.Itoa(c.k))
 				}
 				out = append(out, "\tadd "+c.ptr+", "+c.ptr+", "+c.c)
+				if c.step != "" {
+					if c.k > 0 {
+						out = append(out, "\tslli "+c.step+", "+c.w+", "+strconv.Itoa(c.k))
+					} else {
+						out = append(out, "\tmv "+c.step+", "+c.w)
+					}
+				}
 			}
 			out = append(out, lines[hPos:fPos+1]...)
 			bi := 0
@@ -393,7 +433,12 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 				}
 				out = append(out, line)
 				if ci, isLast := bumpAfter[cur]; isLast {
-					out = append(out, "\taddi "+chains[ci].ptr+", "+chains[ci].ptr+", "+strconv.Itoa(1<<chains[ci].k))
+					c := chains[ci]
+					if c.step != "" {
+						out = append(out, "\tadd "+c.ptr+", "+c.ptr+", "+c.step)
+					} else {
+						out = append(out, "\taddi "+c.ptr+", "+c.ptr+", "+strconv.Itoa(1<<c.k))
+					}
 				}
 			}
 			out = append(out, lines[bEnd:]...)
@@ -404,8 +449,9 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 }
 
 // rv32MatchIndChains finds every memory access in body whose address is
-// `c + ((p op q) << k)` with i as the induction variable, and reports the
-// instructions that become dead once the address is carried in a pointer.
+// `c + ((x) << k)` where x is an affine function of the induction variable --
+// either `iv + q` or `iv * w` or `iv * w + q` -- and reports the instructions
+// that become dead once the address is carried in a pointer.
 func rv32MatchIndChains(body []string, iv string,
 	invariant func(string) bool,
 	defBefore func(string, int) int,
@@ -413,17 +459,58 @@ func rv32MatchIndChains(body []string, iv string,
 	usesOfDef func(string, int) (int, []int),
 	readCount func(string, string) int) []rv32IndChain {
 
-	type key struct {
-		zi, yi, xi int
+	// mulSplit reports `mul d, a, b`.
+	mulSplit := func(ib string) (dst, a, b string, ok bool) {
+		f := strings.Fields(ib)
+		if len(f) != 4 || f[0] != "mul" {
+			return "", "", "", false
+		}
+		return strings.TrimSuffix(f[1], ","), strings.TrimSuffix(f[2], ","), f[3], true
+	}
+	// term classifies the head of an address expression into the induction
+	// variable, an optional multiplier, and an optional invariant added to it.
+	// It also reports the `mul` that makes the multiplier, because that
+	// instruction dies once the address is carried in a pointer.
+	term := func(reg string, at int) (ivReg, w, q string, mi int, mdst string, ok bool) {
+		d := defBefore(reg, at)
+		if d < 0 {
+			return "", "", "", -1, "", false
+		}
+		if dst, a, b, okA := rv32SplitAdd(body[d]); okA && sameReg(dst, reg) {
+			for _, pair := range [][2]string{{a, b}, {b, a}} {
+				t, other := pair[0], pair[1]
+				if !invariant(other) {
+					continue
+				}
+				if sameReg(t, iv) {
+					return iv, "", other, -1, "", true
+				}
+				if md := defBefore(t, d); md >= 0 {
+					if mdst2, ma, mb, okM := mulSplit(body[md]); okM && sameReg(mdst2, t) {
+						for _, mp := range [][2]string{{ma, mb}, {mb, ma}} {
+							if sameReg(mp[0], iv) && invariant(mp[1]) {
+								return iv, mp[1], other, md, mdst2, true
+							}
+						}
+					}
+				}
+			}
+			return "", "", "", -1, "", false
+		}
+		if dst, a, b, okM := mulSplit(body[d]); okM && sameReg(dst, reg) {
+			for _, mp := range [][2]string{{a, b}, {b, a}} {
+				if sameReg(mp[0], iv) && invariant(mp[1]) {
+					return iv, mp[1], "", d, dst, true
+				}
+			}
+		}
+		return "", "", "", -1, "", false
 	}
 	byAddr := map[string]*rv32IndChain{}
 	var order []string
 	for m, ib := range body {
 		_, _, base, off, ok := rv32SplitMem(ib)
-		if !ok {
-			continue
-		}
-		if off < -2040 || off > 2040 {
+		if !ok || off < -2040 || off > 2040 {
 			continue
 		}
 		zi := defBefore(base, m)
@@ -437,7 +524,8 @@ func rv32MatchIndChains(body []string, iv string,
 		if !okz || !sameReg(zdst, base) {
 			continue
 		}
-		for _, pair := range [][2]string{{za, zb}, {zb, za}} {			slliReg, cReg := pair[0], pair[1]
+		for _, pair := range [][2]string{{za, zb}, {zb, za}} {
+			slliReg, cReg := pair[0], pair[1]
 			if sameReg(slliReg, cReg) || !invariant(cReg) {
 				continue
 			}
@@ -452,34 +540,34 @@ func rv32MatchIndChains(body []string, iv string,
 			if n, _ := usesOfDef(slliReg, yi); n != 1 {
 				continue
 			}
-			xi := defBefore(ysrc, yi)
-			if xi < 0 {
-				continue
-			}
-			xdst, xa, xb, okx := rv32SplitAdd(body[xi])
-			if !okx || !sameReg(xdst, ysrc) {
-				continue
-			}
-			var p, q string
-			switch {
-			case sameReg(xa, iv) && invariant(xb):
-				p, q = xa, xb
-			case sameReg(xb, iv) && invariant(xa):
-				p, q = xb, xa
-			default:
-				continue
-			}
-			if sameReg(xdst, iv) || sameReg(ysrc, iv) || sameReg(base, iv) {
-				continue
-			}
-			if _, seen := byAddr[canonReg(base)]; !seen {
-				byAddr[canonReg(base)] = &rv32IndChain{
-					xi: xi, yi: yi, zi: zi, k: k,
-					p: p, q: q, c: cReg, last: m,
+			xi := -1
+			ivReg, w, q, mi, mdst := iv, "", "", -1, ""
+			if !sameReg(ysrc, iv) {
+				xi = defBefore(ysrc, yi)
+				if xi < 0 {
+					continue
 				}
-				order = append(order, canonReg(base))
+				var okf bool
+				ivReg, w, q, mi, mdst, okf = term(ysrc, yi)
+				if !okf || !sameReg(ivReg, iv) {
+					continue
+				}
 			}
-			ch := byAddr[canonReg(base)]
+			if sameReg(base, iv) {
+				continue
+			}
+			// One register can hold two different addresses inside a loop body
+			// when it is redefined in between, so the chain is keyed by the
+			// definition that produced the base, not by the register alone.
+			key := canonReg(base) + "/" + strconv.Itoa(zi)
+			if _, seen := byAddr[key]; !seen {
+				byAddr[key] = &rv32IndChain{
+					xi: xi, yi: yi, zi: zi, k: k,
+					iv: iv, w: w, q: q, mi: mi, mdst: mdst, c: cReg, last: m,
+				}
+				order = append(order, key)
+			}
+			ch := byAddr[key]
 			ch.mem = append(ch.mem, m)
 			if m > ch.last {
 				ch.last = m
@@ -491,15 +579,18 @@ func rv32MatchIndChains(body []string, iv string,
 	for _, k := range order {
 		chains = append(chains, *byAddr[k])
 	}
-	// Keep the head add only when every use of it was rewritten.  Two arrays
-	// sharing one index expression produce two chains over the same head, so
-	// this has to be decided across all chains at once.
+	// Drop the induction term only when every use of it was rewritten.  Two
+	// arrays sharing one index expression produce two chains over the same
+	// term, so this has to be decided across all chains at once.
 	allSlli := map[int]bool{}
 	for _, c := range chains {
 		allSlli[c.yi] = true
 	}
 	for i := range chains {
 		c := &chains[i]
+		if c.xi < 0 {
+			continue
+		}
 		_, sites := usesOfDef(rv32SplitAddDst(body[c.xi]), c.xi)
 		keep := false
 		for _, s := range sites {
@@ -523,3 +614,4 @@ func rv32SplitAddDst(body string) string {
 	}
 	return d
 }
+

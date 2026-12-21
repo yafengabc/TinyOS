@@ -214,8 +214,16 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool, hoistAllocaLoads bool
 	if len(lp.body) > 24 {
 		return false
 	}
-	insts := 0
+	// Walk the loop body in block order, not in map order: the hoisted
+	// instructions are appended to the preheader in discovery order, and a
+	// random walk would emit a different (still correct) program on every run.
+	blocks := make([]int, 0, len(lp.body))
 	for bi := range lp.body {
+		blocks = append(blocks, bi)
+	}
+	sort.Ints(blocks)
+	insts := 0
+	for _, bi := range blocks {
 		insts += len(f.Blocks[bi].Insts)
 	}
 	if insts > 192 {
@@ -224,7 +232,7 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool, hoistAllocaLoads bool
 	pre := f.Blocks[lp.preheader]
 	// Cells the loop writes cannot have their loads hoisted.
 	stored := map[string]bool{}
-	for bi := range lp.body {
+	for _, bi := range blocks {
 		for _, in := range f.Blocks[bi].Insts {
 			if in.Op == "store" && len(in.Ops) >= 2 && in.Ops[1].Kind == VLocal {
 				stored[in.Ops[1].Name] = true
@@ -236,7 +244,7 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool, hoistAllocaLoads bool
 	any := false
 	for {
 		changed := false
-		for bi := range lp.body {
+		for _, bi := range blocks {
 			blk := f.Blocks[bi]
 			kept := blk.Insts[:0]
 			for _, in := range blk.Insts {
@@ -269,11 +277,65 @@ func hoistLoop(f *Func, lp irLoop, direct map[string]bool, hoistAllocaLoads bool
 		return false
 	}
 	// Insert in original discovery order before the preheader terminator.
+	moved = orderByDeps(moved)
 	term := pre.Insts[len(pre.Insts)-1]
 	head := append([]*Inst{}, pre.Insts[:len(pre.Insts)-1]...)
 	head = append(head, moved...)
 	pre.Insts = append(head, term)
 	return true
+}
+
+// orderByDeps restores a definition-before-use order inside the hoisted list.
+// A hoisted instruction can consume a value produced by another hoisted
+// instruction (a load and the casts that narrow it, or an address and the GEP
+// on it); the preheader must not read such a value before its producer runs.
+// The original order is kept as far as the dependencies allow.
+func orderByDeps(moved []*Inst) []*Inst {
+	if len(moved) < 2 {
+		return moved
+	}
+	pos := make(map[string]int, len(moved))
+	for i, in := range moved {
+		if in.Dst != "" {
+			pos[in.Dst] = i
+		}
+	}
+	out := make([]*Inst, 0, len(moved))
+	done := make([]bool, len(moved))
+	for len(out) < len(moved) {
+		progress := false
+		for i, in := range moved {
+			if done[i] {
+				continue
+			}
+			ready := true
+			for _, op := range in.Ops {
+				if op.Kind != VLocal {
+					continue
+				}
+				if j, ok := pos[op.Name]; ok && !done[j] {
+					ready = false
+					break
+				}
+			}
+			if !ready {
+				continue
+			}
+			out = append(out, in)
+			done[i] = true
+			progress = true
+		}
+		if !progress {
+			// A cycle cannot be ordered; keep the rest as it came.
+			for i, in := range moved {
+				if !done[i] {
+					out = append(out, in)
+				}
+			}
+			break
+		}
+	}
+	return out
 }
 
 func licmFunc(f *Func) {
