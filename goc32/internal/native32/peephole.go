@@ -264,6 +264,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
 	out = rv32FoldCopies(out)
 	out = rv32FoldSingleUseCopies(out)
+	if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
+		out = rv32FoldMultiUseCopies(out)
+	}
 	if os.Getenv("TOSCC_NO_EXT") == "" {
 		out = rv32DropRedundantExtensions(out)
 	}
@@ -319,8 +322,24 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	if os.Getenv("TOSCC_NO_LOOPSLOT") == "" {
 		out = rv32CacheLoopSlots(out)
 	}
+	// Whatever the pool passes could not lift out of a multi-block loop is a
+	// store whose only reader is the reload right after it.
+	if os.Getenv("TOSCC_NO_SPILLSLOT") == "" {
+		out = rv32ForwardSpillSlots(out)
+	}
 	if os.Getenv("TOSCC_NO_ZBITS") == "" {
 		out = rv32DropRedundantByteMasks(out)
+	}
+	if os.Getenv("TOSCC_NO_ZEXTMASK") == "" {
+		out = rv32FoldMaskBeforeZext(out)
+	}
+	// The pool, loop-slot and spill passes rewrite operands late in the
+	// pipeline and re-expose `mv d, s` copies of a value that already lives in a
+	// register, so fold copies once more on the final form.
+	if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
+		out = rv32FoldCopies(out)
+		out = rv32FoldSingleUseCopies(out)
+		out = rv32FoldMultiUseCopies(out)
 	}
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
@@ -1453,6 +1472,116 @@ func rv32FoldSingleUseCopies(lines []string) []string {
 	return out
 }
 
+// rv32FoldMultiUseCopies removes a `mv d, s` whose value is read more than once
+// before d is rewritten, substituting s at every one of those reads:
+//
+//	mv  a0, a7          lbu a4, 0(a7)
+//	lbu a4, 0(a0)  ->   xor a4, a4, s7
+//	xor a4, a4, s7      sb  a4, 0(a7)
+//	sb  a4, 0(a0)
+//
+// The emitter materialises every operand of a memory operation in its own
+// register, so a pointer that already lives in one is copied before each use.
+// The pass only renames reads inside one basic block: it stops at a label, a
+// branch, a call or a write of s, and it requires d to be dead at that point.
+// A register the ABI treats as block-local (t0-t6, a0-a7, q0/q1) is dead at a
+// block boundary, which is what makes dropping the copy safe there.
+func rv32FoldMultiUseCopies(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		d, s, ok := rv32Move(lines[i])
+		if !ok || sameReg(d, s) {
+			out = append(out, lines[i])
+			continue
+		}
+		if _, comment, ok := rv32Body(lines[i]); !ok || comment != "" {
+			out = append(out, lines[i])
+			continue
+		}
+		switch canonReg(d) {
+		case "sp", "ra", "zero":
+			out = append(out, lines[i])
+			continue
+		}
+		var uses []int
+		dead := false
+		for j := i + 1; j < len(lines) && !dead; j++ {
+			if _, ok := armIsLabelName(lines[j]); ok {
+				dead = rv32VolatileReg(d)
+				break
+			}
+			b, _, ok := rv32Body(lines[j])
+			if !ok {
+				continue
+			}
+			mn := strings.Fields(b)[0]
+			switch mn {
+			case "call", "tail", "jal", "jalr", "ret", "j",
+				"beq", "bne", "blt", "bge", "bltu", "bgeu",
+				"beqz", "bnez", "bgt", "ble", "bgtz", "blez", "bgtu", "bleu":
+				dead = rv32VolatileReg(d)
+			}
+			if dead {
+				break
+			}
+			w := rv32Writes(lines[j])
+			if sameReg(w, s) {
+				break // s changes value: nothing after this can be renamed
+			}
+			reads := rv32CountReg(b, d)
+			if sameReg(w, d) {
+				reads-- // the destination slot is a write
+			}
+			if reads > 0 {
+				if !rv32Renameable(b, d) {
+					break
+				}
+				uses = append(uses, j)
+			}
+			if sameReg(w, d) {
+				dead = true // d overwritten right after its last read
+			}
+		}
+		if !dead || len(uses) < 2 {
+			out = append(out, lines[i])
+			continue
+		}
+		next := make(map[int]string, len(uses))
+		bad := false
+		for _, j := range uses {
+			nb, ok := rv32SubRegRead(lines[j], d, s)
+			if !ok {
+				bad = true
+				break
+			}
+			next[j] = nb
+		}
+		if bad {
+			out = append(out, lines[i])
+			continue
+		}
+		for j, nb := range next {
+			lines[j] = nb
+		}
+		// Nothing to emit for the move itself; its readers were rewritten in
+		// place and are emitted when the scan reaches them.
+	}
+	return out
+}
+
+// rv32Renameable reports an instruction whose reads of reg can be renamed: a
+// load, store or ALU operation, not a control transfer.
+func rv32Renameable(body, reg string) bool {
+	mn := strings.Fields(body)[0]
+	switch mn {
+	case "call", "tail", "jal", "jalr", "ret", "j",
+		"beq", "bne", "blt", "bge", "bltu", "bgeu",
+		"beqz", "bnez", "bgt", "ble", "bgtz", "blez", "bgtu", "bleu":
+		return false
+	}
+	return true
+}
+
 // rv32DropRedundantAlu deletes an arithmetic instruction that recomputes into
 // the same register a value that register already holds, with no operand
 // written in between: `mul a5, s0, t0` twice in a row (the emitter re-derives a
@@ -1567,17 +1696,22 @@ func rv32SubRegRead(line, old, nu string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if rv32CountReg(body, old) != 1 {
-		return "", false
-	}
 	nb := body
 	if sameReg(rv32Writes(line), old) {
 		parts := strings.SplitN(body, ",", 2)
 		if len(parts) != 2 {
 			return "", false
 		}
+		// The destination is the same register, so only the source part has to
+		// name it once: `lbu a4, 0(a4)` becomes `lbu a4, 0(<new>)`.
+		if rv32CountReg(parts[1], old) != 1 {
+			return "", false
+		}
 		nb = parts[0] + "," + rv32SubReg(parts[1], old, nu)
 	} else {
+		if rv32CountReg(body, old) != 1 {
+			return "", false
+		}
 		nb = rv32SubReg(body, old, nu)
 	}
 	if comment != "" {
