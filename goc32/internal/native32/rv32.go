@@ -34,6 +34,11 @@ type rv32 struct {
 	lastUse  map[string]int
 	instIdx  int
 	phiTmp   map[string]int
+	// poolLo/poolHi bound the per-block temporary pool.  A store into that
+	// range is dead at the block boundary, so it is tagged for the peephole,
+	// which may then delete it when the block has no later load of the slot.
+	poolLo   int
+	poolHi   int
 	saveOff  int
 	raOff    int
 	sretOff  int
@@ -376,6 +381,8 @@ func (e *rv32) emitFunc(f *Func) error {
 	e.slots = L.slots
 	e.allocas = L.allocas
 	e.phiTmp = L.phiTmp
+	e.poolLo = L.poolLo
+	e.poolHi = L.poolHi
 	e.slotTy = L.slotTy
 	e.cross = L.cross
 	e.paramTgt, e.skipInst = findParamStores(f, e.direct, e.regVar)
@@ -675,6 +682,16 @@ func (e *rv32) loadSlot(off int, reg string) {
 }
 
 func (e *rv32) storeSlot(off int, reg string) {
+	if off >= e.poolLo && off < e.poolHi {
+		// Filled only for a value that stays inside this block, so the
+		// peephole may drop the store when nothing loads the slot again
+		// before the block ends.  The global "is this offset ever read"
+		// test cannot see that: pool offsets are reused by every block.
+		if off >= -2048 && off <= 2047 {
+			e.line("sw %s, %d(sp) # goc32pool", reg, off)
+			return
+		}
+	}
 	if off >= -2048 && off <= 2047 {
 		e.line("sw %s, %d(sp)", reg, off)
 		return

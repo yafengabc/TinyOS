@@ -19,6 +19,58 @@
 >   `-O2 -no-rvc`（rv32im），clang 是 `-O2 rv32imac`；这对 toscc 是偏保守的
 >   （体积）且带性能代价的比较，在路线图中把自动 RVC/跨页回退列为 P0。
 
+## 0b. 本轮结论（2026-12-21，RV32 池槽 DSE + 指令计数基线）
+
+本轮没有真板（COM10/COM11 都未连接），因此改用**确定性指令计数**作为代码质量的
+量化依据，并据此判断每个改动的去留。指令数与周期数不同源，不能替代 §1 的
+tick 表，但同一份源码、同一个 QEMU，两条路径的比值是可比的，而且完全不依赖板子。
+
+1. **测量链路（新增，可复用）**：QEMU `-icount shift=0,align=off,sleep=off`
+   下 1 条指令 = 1 ns 虚拟时间，而 CoreMark 端口用 `clock_ms()`
+   （`user/coremark/core_portme.c`），所以 guest 毫秒数 / 1e6 = 执行过的指令数。
+   `build/opt/cm_pair.py` 一次 boot 内先后跑 clang 版 `/bin/coremark` 与
+   toscc 版 `files.local/bin/cm_tu`，同时比对四组 CRC。本轮基线
+   （100 迭代，rv32im，两边同为 `-O2`）：
+
+   | 目标 | clang | toscc | 比值 | CRC |
+   |---|---|---|---|---|
+   | rv32（QEMU virt） | 26 ms | 78 ms → **76 ms** | 3.000× → **2.923×** | 四组全等 |
+   | arm（QEMU mps2-an385） | 24 ms | 60 ms | 2.500× | 四组全等 |
+
+2. **一条被测量否掉的路（勿重复）**：跨块 load CSE + store→load 转发
+   （`ir_memcse.go`，基于前驱表交集的 available-definitions 数据流）。IR 指令数
+   确实下降（`core_state_transition` 207→182），但 rv32 CoreMark **78→94 ms
+   （+20%）**：更少的 load 换来了更多的寄存器拷贝与更大的帧（ARM 上帧 40→64 B、
+   保存寄存器 5→11 个）。与 §0 里 LICM 类改动同一模式，已回退，未提交。
+
+3. **本轮落地（RV32）**：
+   - `rv32DropPoolStores`：ARM 早就有 `armPoolDSE`（按汇编 CFG 求活跃性），
+     RV32 一直没有。RV32 的 per-block 池槽被所有块复用，主 peephole 的
+     "这个偏移有没有被读过"是**全函数**判断，于是每个块里死掉的池槽
+     store 都被保留。现在 emitter 给池槽 store 打 `# goc32pool`，peephole 做
+     单块反向扫描（只在**分支目标标签**处重置，合成标签仍然贯穿；`call`
+     不结束块，被调方看不到调用者的帧）。矩阵函数 782→734 条静态指令。
+   - `rv32FoldSelfUpdate`：`mv d, s` + `op d, d, ...`（原地更新）合并为
+     `op d, s, ...`。这是 emitter 把 cast/掩码结果物化到 home 寄存器再原地
+     运算留下的拷贝；被删除的寄存器紧随其后被重定义，因此即使它 live-out
+     也安全。`core_state_transition` 174→167 条。
+   - CoreMark 78→76 ms（−2.6%），CRC 与 clang 逐位相同；
+     `toscc-behavior.py --arch rv32` 全 PASS，`toscc-compile-all.py`/
+     `toscc-user.py` 双架构 PASS。
+
+4. **剩余 2.9× 的静态证据**（同一份产物直接数指令，见 `build/opt/`）：
+   - `matrix_mul_matrix` 内层 27 条/MAC，clang 8 条。逐条看：`lw/sw` 槽流量
+     8 条、`mv` 2 条、地址链 `i*N+k` → `slli` → `add` 每次重算 6 条、
+     累加器 `lw`+`sw` 2 条、循环自增 5 条。
+   - `core_state_transition` 每字符 ~18-20 条，clang ~7 条：状态分派是 6 条
+     线性比较链（二叉决策树已试过，§0 记录为回退），另有 2 条 `mv` 拷贝。
+   - 根因排序：①只有 `q0/q1` 两个 scratch，值只能落槽（`planBlockAlloc`
+     只覆盖块内、且把 `phi` 排除在外，累加器因此每轮 `lw`+`sw`）；
+     ②没有归纳变量强度削减，`a[i*N+j]` 的地址每次重算（`rv32_ptrloop.go`
+     只认"单下标 + 全局基址"的形状）；③home 之间的 `mv` 拷贝（循环携带量的
+     phi 与 regVar 落不同寄存器）。这三件事都不是 peephole 能补的，需要
+     动 `planSSARegs`/`planBlockAlloc` 与 IR 层 LSR。
+
 ## 0. 本轮结论（2026-12-20）
 
 1. **正确性先于性能**：本轮把三个真板暴露的代码生成/IR 正确性问题修掉，

@@ -255,7 +255,8 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		}
 		res = append(res, line)
 	}
-	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldCopies(res)))
+	out = rv32DropPoolStores(out)
+	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(res))))
 	out = rv32FoldCopies(out)
 	out = rv32FoldAllocaAddrs(out)
 	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
@@ -308,6 +309,160 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		aligned = append(aligned, line)
 	}
 	return aligned
+}
+
+// rv32DropPoolStores deletes a store into the per-block temporary pool when
+// nothing later in the same block loads that slot:
+//
+//	sw  a4, 0(sp) # goc32pool
+//	beqz a4, .Lexit                ; now a candidate for a direct branch
+//
+// The emitter tags these stores because a pool offset is reused by every
+// block: the function-wide "is this offset read anywhere" test in the main
+// pass therefore keeps almost all of them, even when the value never leaves
+// the block.  Only a backward scan of one block decides correctly, and a call
+// does not end the block: the caller's frame keeps its contents across one, so
+// a value saved before a call is still there after it.
+func rv32DropPoolStores(lines []string) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	// Only a branch target starts a block that can be entered from another
+	// path; a synthetic label the emitter inserts mid-block still falls
+	// through, so a store before it stays visible to loads after it.
+	targets := map[string]bool{}
+	for _, line := range lines {
+		if body, _, ok := rv32Body(line); ok {
+			if _, target, ok := rv32BranchTarget(body); ok {
+				targets[target] = true
+			}
+			continue
+		}
+		if f := strings.Fields(line); len(f) == 2 && f[0] == ".word" {
+			targets[f[1]] = true
+		}
+	}
+	drop := make([]bool, len(lines))
+	dropped := 0
+	live := map[int]bool{}
+	for i := len(lines) - 1; i >= 0; i-- {
+		body, comment, ok := rv32Body(lines[i])
+		if !ok {
+			if name, ok := rv32BlockName(lines[i]); ok && targets[name] {
+				live = map[int]bool{}
+			}
+			continue
+		}
+		if m := rv32LwSp.FindStringSubmatch(body); m != nil {
+			off, _ := strconv.Atoi(m[2])
+			live[off] = true
+			continue
+		}
+		if m := rv32SwSp.FindStringSubmatch(body); m != nil {
+			off, _ := strconv.Atoi(m[2])
+			if !live[off] && strings.Contains(comment, "goc32pool") {
+				drop[i] = true
+				dropped++
+				continue
+			}
+			// This store is the definition the loads above it read.
+			delete(live, off)
+			continue
+		}
+	}
+	if dropped == 0 {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if drop[i] {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// rv32FoldSelfUpdate drops a copy that only feeds the next instruction's
+// in-place update:
+//
+//	mv   s3, s4            ->   andi s3, s4, 255
+//	andi s3, s3, 255
+//
+// The emitter materialises a cast, a comparison or a masked value in a home
+// register this way whenever the source already lives in a register and the
+// destination is not one of the q0/q1 scratch registers.  The copied register
+// is redefined by the very next instruction, so nothing can observe the copy
+// in between: dropping it stays valid even when the register is live out of
+// the block, because the next instruction overwrites it on every path.
+func rv32FoldSelfUpdate(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if d, s, ok := rv32Move(lines[i]); ok && !sameReg(d, s) && i+1 < len(lines) {
+			if nb, comment, ok := rv32Body(lines[i+1]); ok {
+				if nl, ok := rv32SelfUpdate(nb, d, s); ok {
+					if comment != "" {
+						nl += " " + comment
+					}
+					out = append(out, "\t"+nl)
+					i++
+					continue
+				}
+			}
+		}
+		out = append(out, lines[i])
+	}
+	return out
+}
+
+// rv32SelfUpdate rewrites `op d, ..., d, ...` into `op d, ..., s, ...`: the
+// instruction writes d and reads it at least once, so the copy that defined d
+// is dead whatever follows.  A source that already mentions s is left alone;
+// the two registers would then be interchangeable, and the rewrite would only
+// obscure the dependency.
+func rv32SelfUpdate(body, d, s string) (string, bool) {
+	parts := strings.SplitN(body, ",", 2)
+	head := strings.Fields(parts[0])
+	if len(parts) != 2 || len(head) != 2 || !sameReg(head[1], d) {
+		return "", false
+	}
+	if rv32NoDest[head[0]] {
+		return "", false
+	}
+	src := parts[1]
+	if rv32HasReg(src, s) || !rv32HasReg(src, d) {
+		return "", false
+	}
+	return head[0] + " " + head[1] + "," + rv32SubstReg(src, d, s), true
+}
+
+// rv32SubstReg replaces every whole-token mention of register old with new,
+// leaving identical substrings inside other tokens (offsets, symbol names)
+// untouched.
+func rv32SubstReg(src, old, new string) string {
+	var b strings.Builder
+	tok := make([]rune, 0, 8)
+	flush := func() {
+		if len(tok) == 0 {
+			return
+		}
+		if sameReg(string(tok), old) {
+			b.WriteString(new)
+		} else {
+			b.WriteString(string(tok))
+		}
+		tok = tok[:0]
+	}
+	for _, r := range src {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			tok = append(tok, r)
+			continue
+		}
+		flush()
+		b.WriteRune(r)
+	}
+	flush()
+	return b.String()
 }
 
 // rv32FuseSetcc removes the materialisation of a boolean that is only tested
