@@ -361,6 +361,12 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	if os.Getenv("TOSCC_NO_DEADLI") == "" {
 		out = rv32DropDeadLoadImms(out)
 	}
+	// A mask pair and a copy that only feeds the next branch are what the
+	// allocator leaves behind around the boolean expressions of a state
+	// machine; both fold on the final form.
+	out = rv32FoldAndiChains(out)
+	out = rv32FoldBranchCopies(out)
+	out = rv32RematSpillLoads(out)
 	if os.Getenv("TOSCC_NO_LATCHINV") == "" {
 		out = rv32DropJumps(rv32InvertBranchesLoose(out))
 	}
