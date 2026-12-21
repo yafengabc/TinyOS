@@ -154,6 +154,55 @@ func TestInlineSkipsTwoCallSitesOverBudget(t *testing.T) {
 	}
 }
 
+const inlineSixCalls = `
+define internal i32 @f(i32 %p0) {
+entry:
+  %v = add i32 %p0, 1
+  ret i32 %v
+}
+define i32 @main(i32 %p0, ptr %p1) {
+entry:
+  %a = call i32 @f(i32 1)
+  %b = call i32 @f(i32 2)
+  %c = call i32 @f(i32 3)
+  %d = call i32 @f(i32 4)
+  %e = call i32 @f(i32 5)
+  %g = call i32 @f(i32 6)
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %c, %d
+  %s3 = add i32 %e, %g
+  %s4 = add i32 %s1, %s2
+  %s = add i32 %s4, %s3
+  ret i32 %s
+}
+`
+
+func TestInlineSixCallSitesTinyWithinExtendedBudget(t *testing.T) {
+	m, err := ParseModule(inlineSixCalls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 40)
+	if len(m.Funcs) != 1 {
+		t.Fatalf("tiny six-call-site helper not inlined: %v", funcNames(m))
+	}
+	if n := countCalls(m, "f"); n != 0 {
+		t.Fatalf("call kept after inline: %d", n)
+	}
+}
+
+func TestInlineSixCallSitesOverExtendedBudget(t *testing.T) {
+	m, err := ParseModule(inlineSixCalls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2 instructions * 6 sites = 12 > 3 * limit(3).
+	InlineSmall(m, 3)
+	if len(m.Funcs) != 2 {
+		t.Fatalf("six-call-site function inlined over extended budget: %v", funcNames(m))
+	}
+}
+
 const inlineAddressTaken = `
 define internal i32 @f(i32 %p0) {
 entry:

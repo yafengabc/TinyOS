@@ -752,6 +752,8 @@ func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	}
 	foldModule(m)
 	globalCVNModule(m)
+	foldRangeChecks(m)
+	dceModule(m)
 	mem2regModule(m)
 	dceModule(m)
 	return m, nil

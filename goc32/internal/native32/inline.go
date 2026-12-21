@@ -80,11 +80,18 @@ func (in *irInliner) step() bool {
 					if size > in.limit {
 						continue
 					}
-				} else {
+				} else if n <= 4 {
 					// Multi-call-site inlining: only tiny helpers and only
 					// while the total duplicated instruction estimate fits
 					// the same budget as a single call site.
-					if n > 4 || size*n > in.limit {
+					if size*n > in.limit {
+						continue
+					}
+				} else {
+					// A helper used 5-8 times (e.g. isdigit in a state
+					// machine) may have a slightly larger total budget, but
+					// must still be tiny per copy so code size stays bounded.
+					if n > 8 || size > 16 || size*n > 3*in.limit {
 						continue
 					}
 				}
