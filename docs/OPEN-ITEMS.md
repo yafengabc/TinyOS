@@ -1004,6 +1004,13 @@ TestPinnedToolchainSources ./...` 全绿，所以影响面仅限这一对一致�
 
 **2026-12-18 再次同步：** `03f4880` 把板端 RIR8/板级窗口更新同步进 TinyOS `user/{csc,rvm,rcc}` 后没有同步回兄弟仓库，导致本地 `TestPinnedToolchainSources` 长期报 6 个文件漂移。已把 TinyOS 侧较新的 `rir8.h` 与 `csc.c` / `rvm.c` / `rcc.c` / 三个 `.inc` 模板同步回 `tinyos-script/src/`（提交 `2893575`），并在那里跑通 `python tools/test.py`（`ALL TESTS PASS`）；TinyOS `go test ./... -count=1` 现已全绿。
 
+**2026-12-21 第三次漂移（未解决，仅登记）：** 在 `2849683`/`ed5280e` 上 `go test ./... -count=1` 报
+`pinned_test.go:44: user/rvm/rvm.c differs from tinyos-script/src/rvm.c`。两棵树里这两个文件都没有
+未提交改动（`git status --short` / `git diff` 干净），所以是上游某次只改了一侧的 `rvm.c`（多半是板端
+RIR8/窗口那类改动），与本轮 toscc 后端工作无关——已在本轮 T0 报告里显式写成"除这条既有失败外全绿"，
+没有为了变绿去删或放宽测试。修法同上：把较新的一侧同步到另一侧，两边各提交一次。T1/T2 不受影响
+（该测试只在 `../tinyos-script` 同时检出时生效）。
+
 
 ## 16. 结构性限制清单（2026-11-23）
 
