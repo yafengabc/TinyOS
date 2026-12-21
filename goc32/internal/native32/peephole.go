@@ -268,6 +268,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32RotateLoops(out)
 	out = rv32DropJumps(rv32InvertBranches(out))
 	out = rv32TryPointerizeFunc(out)
+	out = rv32PointerizeInducedLoops(out)
 	out = rv32HoistLoopConstants(out)
 	out = rv32HoistLoopInvariants(out)
 	// Hoisting removes the reload of a loop-invariant address, which can leave
@@ -282,6 +283,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	default:
 		out = rv32UnrollLoops(out)
 	}
+	out = rv32FoldBlockDeltas(out)
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
 	for _, line := range out {
