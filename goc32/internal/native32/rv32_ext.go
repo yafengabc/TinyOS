@@ -45,7 +45,14 @@ const extDropMark = "\x00extdrop"
 
 func rv32DropRedundantExtensions(lines []string) []string {
 	state := map[string]extState{}
-	clearAll := func() { state = map[string]extState{} }
+	globals := rv32ConstantRegs(lines)
+	clearAll := func() {
+		state = map[string]extState{}
+		for r, v := range globals {
+			state[r] = extState{constVal: v, isConst: true}
+		}
+	}
+	clearAll()
 
 	// Count readers per register so a mask constant can be dropped when the
 	// `and` was its only consumer.
@@ -133,9 +140,9 @@ func rv32DropRedundantExtensions(lines []string) []string {
 			}
 		}
 		// `and d, d, r` where r holds a mask the value already fits.
-		if fields[0] == "and" && len(fields) == 4 && sameReg(fields[1], fields[2]) {
+		if fields[0] == "and" && len(fields) == 4 {
 			if m, okc := state[canonReg(fields[3])]; okc && m.isConst {
-				if extCovered(state[canonReg(fields[1])], m.constVal) {
+				if sameReg(fields[1], fields[2]) && extCovered(state[canonReg(fields[1])], m.constVal) {
 					if cr := canonReg(fields[3]); readers[cr] <= 1 {
 						if p, okp := liAt[cr]; okp {
 							drop[p] = true
@@ -144,6 +151,11 @@ func rv32DropRedundantExtensions(lines []string) []string {
 					out = append(out, extDropMark+line)
 					continue
 				}
+				// Masking always yields a value that fits the mask, whatever the
+				// source held, so the destination's shape is known from here on.
+				out = append(out, line)
+				state[canonReg(fields[1])] = extForMask(m.constVal)
+				continue
 			}
 		}
 		// `andi d, s, mask` narrows the value, and disappears entirely when
@@ -222,6 +234,72 @@ func rv32DropRedundantExtensions(lines []string) []string {
 		res = append(res[:at], append(pad, res[at:]...)...)
 	}
 	return res
+}
+
+// rv32ConstantRegs finds the registers a function loads with `li` in its
+// prologue and never writes again.  Loop-invariant constants (`li t0, 65535`
+// for a 16-bit mask) are hoisted above the first branch target, so the per-block
+// state cannot see them; knowing them everywhere lets a later `and` establish
+// the value's shape and makes the extension pair around it removable.
+func rv32ConstantRegs(lines []string) map[string]int {
+	targets := map[string]bool{}
+	writes := map[string]int{}
+	for _, line := range lines {
+		body, _, ok := rv32Body(line)
+		if !ok {
+			continue
+		}
+		for _, t := range rv32JumpTargets(body) {
+			targets[t] = true
+		}
+		if r := rv32Writes(line); r != "" {
+			writes[canonReg(r)]++
+		}
+	}
+	out := map[string]int{}
+	for _, line := range lines {
+		name, ok := armIsLabelName(line)
+		if ok {
+			if targets[name] {
+				break
+			}
+			continue
+		}
+		body, _, ok := rv32Body(line)
+		if !ok {
+			continue
+		}
+		f := strings.Fields(strings.ReplaceAll(body, ",", " "))
+		if len(f) != 3 || f[0] != "li" {
+			continue
+		}
+		v, err := strconv.Atoi(f[2])
+		if err != nil || v < 0 {
+			continue
+		}
+		cr := canonReg(f[1])
+		if writes[cr] == 1 {
+			out[cr] = v
+		}
+	}
+	return out
+}
+
+// rv32JumpTargets lists the labels a body may jump to.
+func rv32JumpTargets(body string) []string {
+	f := strings.Fields(strings.ReplaceAll(body, ",", " "))
+	if len(f) < 2 {
+		return nil
+	}
+	switch f[0] {
+	case "j", "jal":
+		return f[1:2]
+	case "beq", "bne", "blt", "bge", "bltu", "bgeu", "bgt", "ble", "bgtu", "bleu":
+		return f[len(f)-1:]
+	case "beqz", "bnez", "bgtz", "blez":
+		return f[len(f)-1:]
+	}
+	return nil
 }
 
 // extImplies reports whether a value in state k already satisfies target.
@@ -319,4 +397,5 @@ func extForMask(m int) extState {
 	}
 	return extState{kind: extZero, width: bits}
 }
+
 
