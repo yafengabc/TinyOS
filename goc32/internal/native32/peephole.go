@@ -261,6 +261,8 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32DropPoolStores(res)
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
 	out = rv32FoldCopies(out)
+	out = rv32FoldSingleUseCopies(out)
+	out = rv32DropRedundantAlu(out)
 	out = rv32FoldAllocaAddrs(out)
 	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
 	out = rv32RotateLoops(out)
@@ -268,6 +270,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32TryPointerizeFunc(out)
 	out = rv32HoistLoopConstants(out)
 	out = rv32HoistLoopInvariants(out)
+	// Hoisting removes the reload of a loop-invariant address, which can leave
+	// two identical computations back to back; catch those.
+	out = rv32DropRedundantAlu(out)
 	out = rv32ScheduleLoadUse(out)
 	switch {
 	case opt.SizeLevel >= 2:
@@ -1311,6 +1316,234 @@ func rv32SubReg(body, old, nu string) string {
 		body = re.ReplaceAllString(body, nu)
 	}
 	return body
+}
+
+// rv32FoldSingleUseCopies removes a `mv d, s` whose value is read exactly once
+// in the rest of the function before d is rewritten, substituting s at that one
+// read.  The emitter loads every operand of a memory or arithmetic operation
+// into a fresh virtual register, so a value already sitting in a register still
+// gets copied before use; when that copy has a single reader the copy is pure
+// overhead.
+//
+// The pass is deliberately syntactic and conservative: it stops at the first
+// write of s, at any call/jump/return, and at the second read of d, and it
+// insists that d is rewritten (or never read again) before the function ends.
+func rv32FoldSingleUseCopies(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		d, s, ok := rv32Move(lines[i])
+		if !ok || sameReg(d, s) {
+			out = append(out, lines[i])
+			continue
+		}
+		if _, comment, ok := rv32Body(lines[i]); !ok || comment != "" {
+			out = append(out, lines[i])
+			continue
+		}
+		switch canonReg(d) {
+		case "sp", "ra", "zero":
+			out = append(out, lines[i])
+			continue
+		}
+		useIdx := -1
+		abort := false
+		for j := i + 1; j < len(lines); j++ {
+			// A label can be reached from elsewhere with d live, so the copy is
+			// only foldable inside the block that contains it.
+			if _, ok := armIsLabelName(lines[j]); ok {
+				break
+			}
+			b, _, ok := rv32Body(lines[j])
+			if !ok {
+				continue
+			}
+			mn := strings.Fields(b)[0]
+			switch mn {
+			case "call", "tail", "jal", "jalr", "ret", "j",
+				"beq", "bne", "blt", "bge", "bltu", "bgeu",
+				"beqz", "bnez", "bgt", "ble", "bgtz", "blez", "bgtu", "bleu":
+				// Control flow leaves the straight line we can reason about,
+				// and the copy's destination may be live on the other side.
+				abort = true
+			}
+			if abort {
+				break
+			}
+			w := rv32Writes(lines[j])
+			if sameReg(w, s) {
+				abort = true // s changes value before the single use
+				break
+			}
+			reads := rv32CountReg(b, d)
+			if sameReg(w, d) {
+				reads-- // the destination operand is a write, not a read
+			}
+			if reads <= 0 {
+				if sameReg(w, d) {
+					break // d rewritten without being read: the move is dead
+				}
+				continue
+			}
+			if useIdx >= 0 || reads > 1 {
+				abort = true
+				break
+			}
+			useIdx = j
+			if sameReg(w, d) {
+				break // d rewritten right after its only read
+			}
+		}
+		if abort || useIdx < 0 {
+			out = append(out, lines[i])
+			continue
+		}
+		nb, ok := rv32SubRegRead(lines[useIdx], d, s)
+		if !ok {
+			out = append(out, lines[i])
+			continue
+		}
+		// Emit everything between the move and its use, then the rewritten use;
+		// the move itself is dropped.
+		for k := i + 1; k < useIdx; k++ {
+			out = append(out, lines[k])
+		}
+		out = append(out, nb)
+		i = useIdx
+	}
+	return out
+}
+
+// rv32DropRedundantAlu deletes an arithmetic instruction that recomputes into
+// the same register a value that register already holds, with no operand
+// written in between: `mul a5, s0, t0` twice in a row (the emitter re-derives a
+// GEP for both sides of an assignment) collapses to one instruction.
+//
+// Only pure register/immediate ALU operations are considered; loads, stores,
+// branches, calls and anything carrying a marker comment are skipped.
+func rv32DropRedundantAlu(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	hold := map[string]string{} // register -> canonical text of the value it holds
+	for _, line := range lines {
+		if _, ok := armIsLabelName(line); ok {
+			hold = map[string]string{}
+			out = append(out, line)
+			continue
+		}
+		body, comment, ok := rv32Body(line)
+		if !ok {
+			out = append(out, line)
+			continue
+		}
+		mn := strings.Fields(body)[0]
+		w := rv32Writes(line)
+		pure := w != "" && rv32PureAlu(mn)
+		canon := ""
+		selfRef := false
+		if pure {
+			canon = rv32CanonExpr(body)
+			selfRef = rv32HasReg(canon, w)
+			// An expression that reads w computes a new value even when the text
+			// is identical, so it can never be redundant.
+			if prev, ok := hold[w]; ok && prev == canon && !selfRef && comment == "" {
+				continue // same value, same register, nothing changed in between
+			}
+		}
+		// Every write to a register makes the value it held stale, and so does
+		// every value whose expression mentions it.  This has to happen for any
+		// instruction with a destination -- a load or a move included -- or a
+		// record survives an overwrite and a later duplicate is dropped.
+		if w != "" {
+			for r, k := range hold {
+				if sameReg(r, w) || rv32HasReg(k, w) {
+					delete(hold, r)
+				}
+			}
+		}
+		if mn == "call" || mn == "tail" || mn == "jal" || mn == "jalr" {
+			hold = map[string]string{}
+		}
+		if pure && !selfRef {
+			hold[w] = canon
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func rv32PureAlu(mn string) bool {
+	switch mn {
+	case "add", "sub", "and", "or", "xor", "sll", "srl", "sra",
+		"slt", "sltu", "div", "divu", "rem", "remu", "mul",
+		"addi", "andi", "ori", "xori", "slli", "srli", "srai",
+		"slti", "sltiu", "li", "lui":
+		return true
+	}
+	return false
+}
+
+// rv32CanonExpr renders an instruction without its destination, with every
+// register spelled canonically, so the same computation compares equal.
+func rv32CanonExpr(body string) string {
+	parts := strings.SplitN(body, ",", 2)
+	if len(parts) != 2 {
+		return body
+	}
+	mn := strings.Fields(parts[0])[0]
+	var b strings.Builder
+	b.WriteString(mn)
+	for _, tok := range strings.Split(parts[1], ",") {
+		b.WriteByte('|')
+		b.WriteString(strings.Join(rv32CanonTokens(strings.TrimSpace(tok)), " "))
+	}
+	return b.String()
+}
+
+func rv32CanonTokens(s string) []string {
+	var out []string
+	cur := make([]rune, 0, 8)
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, canonReg(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
+			cur = append(cur, r)
+			continue
+		}
+		flush()
+		out = append(out, string(r))
+	}
+	flush()
+	return out
+}
+
+// rv32SubRegRead replaces the read of old in one instruction with nu.  When the
+// instruction also writes old (the two-address form) only the operand list is
+// rewritten, never the destination.
+func rv32SubRegRead(line, old, nu string) (string, bool) {
+	body, comment, ok := rv32Body(line)
+	if !ok {
+		return "", false
+	}
+	if rv32CountReg(body, old) != 1 {
+		return "", false
+	}
+	nb := body
+	if sameReg(rv32Writes(line), old) {
+		parts := strings.SplitN(body, ",", 2)
+		if len(parts) != 2 {
+			return "", false
+		}
+		nb = parts[0] + "," + rv32SubReg(parts[1], old, nu)
+	} else {
+		nb = rv32SubReg(body, old, nu)
+	}
+	if comment != "" {
+		nb += " " + comment
+	}
+	return "\t" + nb, true
 }
 
 // canonReg maps the assembler pseudo-temporaries q0/q1 to the physical
