@@ -137,7 +137,11 @@ func allLiveMasks(n int, mask uint8) []uint8 {
 }
 
 // rv32SplitHoistAtom recognises a loop-invariant materialisation into one of
-// the block-local scratch registers: `li qX, imm` or `la qX, sym`.
+// the block-local scratch registers: `li qX, imm`, `la qX, sym`, or one of the
+// two forms the emitter also writes into a t register for a repeated operand --
+// `li tX, imm` and `addi tX, sp, imm`.  The last two need the extra
+// rv32HoistTAtomOk check, because hoisting them means taking the register away
+// from the code that would have written it inside the loop.
 func rv32SplitHoistAtom(body string) (reg, key string, ok bool) {
 	if reg, imm, ok := rv32SplitLi(body); ok {
 		return reg, "i:" + imm, true
@@ -145,7 +149,105 @@ func rv32SplitHoistAtom(body string) (reg, key string, ok bool) {
 	if reg, sym, ok := rv32SplitLa(body); ok && (reg == "q0" || reg == "q1") {
 		return reg, "a:" + sym, true
 	}
+	if reg, imm, ok := rv32SplitLiT(body); ok {
+		return reg, "i:" + imm, true
+	}
+	if reg, off, ok := rv32SplitAddiSp(body); ok {
+		return reg, "s:" + off, true
+	}
 	return "", "", false
+}
+
+// rv32SplitLiT matches `li tX, imm`, the form the emitter uses when it folds a
+// constant into a multiply or shift operand.
+func rv32SplitLiT(body string) (reg, imm string, ok bool) {
+	f := strings.Fields(body)
+	if len(f) != 3 || f[0] != "li" {
+		return "", "", false
+	}
+	reg = strings.TrimSuffix(f[1], ",")
+	if !rv32TReg(reg) {
+		return "", "", false
+	}
+	if _, err := strconv.ParseInt(f[2], 0, 64); err != nil {
+		return "", "", false
+	}
+	return reg, f[2], true
+}
+
+// rv32SplitAddiSp matches `addi d, sp, imm`: the frame address of an alloca,
+// materialised again for every access.  sp does not move inside a function
+// body, so the value is loop invariant.  d may be a scratch register (a4/a5,
+// i.e. q0/q1 before renaming) or a t register.
+func rv32SplitAddiSp(body string) (reg, off string, ok bool) {
+	f := strings.Fields(body)
+	if len(f) != 4 || f[0] != "addi" {
+		return "", "", false
+	}
+	reg = strings.TrimSuffix(f[1], ",")
+	if !rv32TReg(reg) && !rv32ScratchReg(reg) || strings.TrimSuffix(f[2], ",") != "sp" {
+		return "", "", false
+	}
+	if _, err := strconv.ParseInt(f[3], 0, 64); err != nil {
+		return "", "", false
+	}
+	return reg, f[3], true
+}
+
+func rv32ScratchReg(r string) bool {
+	switch r {
+	case "q0", "q1", "a4", "a5":
+		return true
+	}
+	return false
+}
+
+func rv32TReg(r string) bool {
+	switch r {
+	case "t0", "t1", "t2", "t3", "t4", "t5", "t6":
+		return true
+	}
+	return false
+}
+
+// rv32HoistTSafe reports, for every t register, whether its uses inside the
+// loop span can be redirected to a hoisted copy.  The rewrite deletes each
+// in-loop materialisation and replaces the register in later operands, so a
+// register is only safe when the first mention in *every* block of the loop is
+// one of those materialisations: a block that reads the register before
+// writing it would read the hoisted value, which is not what the code meant.
+func rv32HoistTSafe(lines []string, hPos, backIdx int) map[string]bool {
+	safe := map[string]bool{}
+	blocked := map[string]bool{}
+	first := map[string]bool{} // name -> this block already saw a mention
+	for j := hPos; j <= backIdx && j < len(lines); j++ {
+		if _, ok := armIsLabelName(lines[j]); ok {
+			first = map[string]bool{}
+			continue
+		}
+		ib, _, ok := rv32Body(lines[j])
+		if !ok {
+			continue
+		}
+		for _, r := range []string{"t0", "t1", "t2", "t3", "t4", "t5", "t6"} {
+			if !rv32HasReg(ib, r) {
+				continue
+			}
+			if !first[r] {
+				first[r] = true
+				reg, _, isAtom := rv32SplitHoistAtom(ib)
+				if !isAtom || reg != r {
+					blocked[r] = true
+				}
+			}
+		}
+	}
+	for _, r := range []string{"t0", "t1", "t2", "t3", "t4", "t5", "t6"} {
+		if !blocked[r] {
+			safe[r] = true
+		}
+	}
+	return safe
 }
 
 func rv32SplitLi(body string) (reg, imm string, ok bool) {
@@ -312,9 +414,11 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 		if outsideJump {
 			continue
 		}
-		// Collect constants and check for calls in the loop.
+		// Collect constants and check for calls in the loop.  A materialisation
+		// into a t register only counts when the whole loop can be rewritten.
 		counts := map[string]int{}
 		hasCall := false
+		tsafe := rv32HoistTSafe(lines, hPos, backIdx)
 		for j := hPos; j <= backIdx; j++ {
 			ib, _, ok := rv32Body(lines[j])
 			if !ok {
@@ -325,7 +429,10 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 				hasCall = true
 				break
 			}
-			if _, key, ok := rv32SplitHoistAtom(ib); ok {
+			if reg, key, ok := rv32SplitHoistAtom(ib); ok {
+				if rv32TReg(reg) && !tsafe[reg] {
+					continue
+				}
 				counts[key]++
 			}
 		}
@@ -376,6 +483,13 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 				continue
 			}
 			if reg, key, ok := rv32SplitHoistAtom(ib); ok {
+				// A t-register materialisation that the loop was not proved
+				// safe for stays put; reading it later is then still correct.
+				if rv32TReg(reg) && !tsafe[reg] {
+					delete(active, reg)
+					newLoop = append(newLoop, lines[j])
+					continue
+				}
 				if t, yes := chosen[key]; yes {
 					active[reg] = t
 					changed = true
@@ -417,9 +531,12 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 		out := make([]string, 0, len(lines)+len(cands))
 		out = append(out, lines[:hPos]...)
 		for k, c := range cands {
-			if strings.HasPrefix(c.key, "a:") {
+			switch {
+			case strings.HasPrefix(c.key, "a:"):
 				out = append(out, "\tla "+free[k]+", "+strings.TrimPrefix(c.key, "a:"))
-			} else {
+			case strings.HasPrefix(c.key, "s:"):
+				out = append(out, "\taddi "+free[k]+", sp, "+strings.TrimPrefix(c.key, "s:"))
+			default:
 				out = append(out, "\tli "+free[k]+", "+strings.TrimPrefix(c.key, "i:"))
 			}
 		}
