@@ -36,7 +36,7 @@ T0:                PASS（goc32 全模块 go build/vet/test -count=1；toscc-com
                    全量 diff `NOT RUN`：本机 TCG 下单例 300 s 超时）
 T1:                PASS：`go run ./cmd/tos build all` -> all 21 targets built
 T2:                PASS：QEMU smoke rv32/arm 均 `SMOKE TEST OK`
-T3:                PASS（CoreMark valid，crcfinal 0x4983 与 clang 逐位相同）
+T3:                PASS：RV32 与 ARM(M33) 两个镜像都上板跑过 CoreMark 2000 迭代，crcfinal 0x4983 与 clang 逐位相同；ARM 侧基线与本轮 ticks 相同（无回归）
 T4:                NOT RUN（soak 未跑）
 logs:              build/opt/{board_measure.py,board_cm.log,board_rep.log,
                    board_base.log,tu_coremark_board.tos,tu_base.tos}；本机工具与产物，
@@ -57,6 +57,24 @@ final=0x4983`）在 clang、基线、本轮三者上完全一致，`Correct oper
 
 同一天 QEMU icount 的读数是 2.577× -> 2.423×（−6.0%），方向与真板一致，但绝对值
 比真板高约 0.06——QEMU 的 TCG 指令计数没有建模真板的 cache/取指行为，只能看趋势。
+
+## ARM（M33）侧回归核查：无回归
+
+同一块板刷 `tinyos-atk-dnr2350am-smp.uf2`（Cortex-M33 ×2 @150 MHz，tick Hz 1000，
+同样是 USB CDC COM26），2000 迭代：
+
+| 版本 | ticks | iter/s | 相对 clang |
+|---|---|---|---|
+| clang -O2（`/bin/coremark`，跑两次） | 4087 / 4085 | 489 | 1.000× |
+| toscc `64434a7` 基线 | 10902 | 183 | 2.668× |
+| toscc `5ed2262`（本轮） | 10902 | 183 | **2.668×** |
+
+两者 ticks 完全相同，`crcfinal 0x4983`、`Correct operation validated`。代码层面更强
+的证据：`user/coremark/*.c` **7 个 TU** 用两个编译器各出一份 ARM 汇编，**逐字节相同**
+（`Compare-Object` 无差异）。本轮两个 pass 只挂在 RV32 流水线里，ARM 后端没有入口。
+
+ARM 的真板比值是 2.668×，而 QEMU 一直报 2.500×——和 RV32 一样，QEMU 的指令计数
+高估了 toscc 的相对表现（这次低估了差距，方向相反）。
 
 ## 静态指令数
 
@@ -83,3 +101,4 @@ go run ./cmd/tostest smoke -target rv32 -commands "ps, ls /bin | wc, cat /proc/e
 
 基线复现：`git worktree add build\wt-base 64434a7`，在 `build/wt-base/goc32` 里
 `go build`，再用它编 `user/coremark` 得 `tu_base.tos`，同样 tosput 进 `/bin/cm_base`。
+
