@@ -255,8 +255,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		}
 		res = append(res, line)
 	}
-	out = rv32DropPoolStores(out)
-	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(res))))
+	// The filtered slice is what continues down the pipeline; passing `out`
+	// here would hand the pool DSE the stale tail of the reused backing array,
+	// and folding from `res` afterwards would throw the DSE result away.
+	out = rv32DropPoolStores(res)
+	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
 	out = rv32FoldCopies(out)
 	out = rv32FoldAllocaAddrs(out)
 	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
