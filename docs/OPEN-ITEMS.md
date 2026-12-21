@@ -5328,3 +5328,8 @@ kernel/arch/user），清洁重建 `build/user` 后同样复现，因此与 tosc
 改动无关。后续需检查 QEMU loopback lower 的 `remote_selftest()` 返回码并
 修正期望或实现；本轮在验收卡 `2026-12-20-toscc-arm-p0-1-round3-98492ee.md`
 中如实记录，不将 `rselftest` 记为 PASS。
+
+## 64. toscc RV32：热点内联外部链接的叶函数会变慢（2026-12-22，6c71d33）
+
+放宽 inline.go 的 callee.Private 门禁，允许把外部链接的叶函数（core_list_find/core_list_reverse）复制进 core_bench_list 的元素环，CRC 全对，但同一次上电内交错测三轮：pf（不内联）9331 ticks 恒定，带内联的版本 9455 ticks 恒定，即 **慢 1.33%**。静态证据：core_bench_list 296 行 / 56 条栈访问 / 7 次 call，对照 219 行 / 35 条 / 9 次 call——省下的两次 call 被多出的 21 条 sp 访问吃掉。根因是本后端的寄存器分配没有 spill 代价模型，环内活值集合已经饱和。代码已回退，未提交；下一轮要动 P0 应先降 core_bench_list 环内的活值压力，而不是先内联。
+
