@@ -62,8 +62,12 @@ have to read them from somewhere anyway.
   second 8 KiB kernel stack makes the image 8 KiB larger and it still has to
   stay below the ROM's data at `0x4FFBC000`; 12 KiB keeps the measured peak
   (3888 B under the SMP soak: help/dd/exec/littlefs) at 3x.
-- **rp2350 family**: 60 KiB on ARM (validated size), 32 KiB on the RISC-V
-  image.  `atk-dnr2350am-rv32-smp` keeps the same 32 KiB: the second kernel stack comes
-  out of .bss, not the heap.
+- **rp2350 family**: `rpi-pico2` / `rpi-pico2-smp` use a **16 KiB shared arena**
+  (validated 2026-12-21 with 10 min soak + 1 MiB dd/pipe stress; see
+  `docs/acceptance/2026-12-21-pico2-heap16-8b31221.md`).  `atk-dnr2350am`,
+  `atk-dnr2350am-smp` and `rp2350-generic` still use 60 KiB pending a
+  same-board run; the RISC-V images use 32 KiB.  `atk-dnr2350am-rv32-smp`
+  keeps the same 32 KiB: the second kernel stack comes out of .bss, not the
+  heap.
 - **rv32nc** exists so the cost of RVC can be measured; it is `rv32im`, no C
   extension, everything else identical to `rv32`.

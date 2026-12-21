@@ -102,13 +102,22 @@
 |---|---:|---:|---|
 | `esp32c3-generic` | 15 KiB | **7.8 KiB** | 1.96× |
 | `rpi-pico` / `rpi-pico-smp` | 8 KiB | — | — |
-| `rpi-pico2` / `-smp` / `atk-*`（M33） | 60 KiB | — | — |
+| `rpi-pico2` / `rpi-pico2-smp` | 16 KiB | 5.8 KiB（T4 基线）/ 11.4 KiB（UP 压力）/ 16.1 KiB（SMP 并发压力） | 极端并发仅 ~240 B |
+| `atk-dnr2350am*` / `rp2350-generic`（M33） | 60 KiB | — | — |
 | `rpi-pico2-rv32*` / `atk-*-rv32*` | 32 KiB | — | — |
 | QEMU `rv32` / `arm` / `x86` | 256 KiB / 128 KiB / 256 KiB | — | 模拟目标，不参考 |
 
 **C3 的 15 KiB 不是按峰值定的，是按 `__app_base` 的 16 KiB 边界定的**
 （见 §2 的警告）。峰值 7.8 KiB 是 3 条并发 pipe + 全 fd 表 + exec argv 的压力实测，
 含 8 B 块头记账。**不要按"峰值 2.2×"把它改回 16k——那会把任务区弄丢 16 KiB。**
+
+**RP2350 M33（2026-12-21）**：`rpi-pico2` / `rpi-pico2-smp` 已从 60 KiB 降到
+**16 KiB**（共享 arena，不是每核）；`free` 在旧 60 KiB 10 分钟 T4 的峰值为
+5,968 B，新 16 KiB 单核 10 分钟 soak peak 11,440 B，双核并发
+`piperace 2×1 MiB &` + 5 级管道压力 peak **16,144 B / 16,384 B**（used 回到 0）。
+任务区由 400/384 KiB 增至 **432 KiB**（`__app_base=0x20014000`）。16 KiB 通过
+验证但极端并发余量只有 240 B；若需更宽余量再评估 24–32 KiB。ATK/generic M33
+仍为 60 KiB，RISC-V 仍为 32 KiB。详见 `acceptance/2026-12-21-pico2-heap16-8b31221.md`。
 
 分配器：静态 `.bss` arena 上的 first-fit + 空闲块合并，8 B 块头
 （`heap.c`）。**运行期不增长**，用满即 `kmalloc` 返回 NULL，

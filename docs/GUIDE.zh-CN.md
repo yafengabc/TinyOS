@@ -1317,8 +1317,8 @@ QEMU 退出即丢失（真机换成 SPI flash 驱动即可持久化）。
 - 同一时刻最多 28 个嵌套任务窗口（x86：112 MiB / 4 MiB）、16 个（RV32：16 MiB / 1 MiB）
   或 14 个（ARM：3.5 MiB / 256 KiB），同时活着的任务超过这个数会报 `out of task windows`。
 - 内核堆是静态 arena（`.bss`），first-fit **且合并相邻空闲块**；大小由板子决定
-  （`-DTOS_HEAP_BYTES`：x86 / rv32 256 KiB、arm 128 KiB、rp2350 60 KiB、
-  esp32c3 8 KiB、其余默认 32 KiB）。`exec` 不再分配「文件大小」的加载缓冲，
+  （`-DTOS_HEAP_BYTES`：x86 / rv32 256 KiB、arm 128 KiB、rp2350 Pico 2 16 KiB、
+  ATK/generic M33 60 KiB、esp32c3 8 KiB、其余默认 32 KiB）。`exec` 不再分配「文件大小」的加载缓冲，
   堆峰值只剩 littlefs 的缓存与临时缓冲区（C3 实测 768 B，跑完 `py` 1 024 B）。
 - 内核栈每 CPU 16 KiB（x86 32 KiB），栈底哨兵见「内核栈守卫」。
 - 没有浮点/SIMD（`-mno-sse -mno-80387`）。
