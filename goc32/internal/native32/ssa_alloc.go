@@ -59,9 +59,9 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			}
 		}
 		hasCall := len(callIdx) > 0
-		if hasCall && len(callSafe) == 0 {
-			continue
-		}
+		// A call block without a spare callee-saved register still allocates
+		// the values whose live range sits inside one call-free stretch: they
+		// use caller-saved registers, which no call in that stretch touches.
 		defIdx := map[string]int{}
 		def := map[string]*Inst{}
 		last := map[string]int{}
@@ -92,8 +92,10 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 		type iv struct {
 			name       string
 			start, end int
+			span       bool
 		}
 		var ivs []iv
+		span := map[string]bool{}
 		for name, in := range def {
 			if cross[name] || phiUsed[name] || regVar[name] != "" || paramReg[name] != "" {
 				continue
@@ -113,16 +115,22 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 				if !ok {
 					continue
 				}
+				// A value read *at* a call is an argument: the argument
+				// setup writes a0-a7 in ascending order, so a home in one
+				// of those registers could be clobbered before it is read.
+				// Such a value takes a callee-saved register like one that
+				// lives across the call.
 				across := false
 				for _, c := range callIdx {
-					if start < c && c < end {
+					if start < c && c <= end {
 						across = true
 						break
 					}
 				}
-				if !across {
+				if !across && end == start {
 					continue
 				}
+				span[name] = across
 			} else if moveUses[name] == 0 {
 				continue
 			}
@@ -140,7 +148,7 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			if !ok {
 				continue
 			}
-			ivs = append(ivs, iv{name, defIdx[name], end})
+			ivs = append(ivs, iv{name, defIdx[name], end, span[name]})
 		}
 		if len(ivs) == 0 {
 			continue
@@ -152,37 +160,57 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 			return ivs[i].name < ivs[j].name
 		})
 		type active struct {
-			end int
-			reg string
+			end  int
+			reg  string
+			span bool
 		}
 		var act []active
-		// Caller-saved scratch registers come first; once those are
-		// holding block-local values, unused callee-saved registers
-		// (saved once in the prologue) cover the rest of the block.
-		avail := append([]string{}, callSafe...)
-		avail = append(avail, "a7", "a6", "a3", "a2", "a1", "a0")
+		// availC holds caller-saved registers in pop order; availS holds the
+		// unused callee-saved ones, saved once in the prologue.
+		//
+		// In a block with a call, a0 and a1 stay out of availC: they carry
+		// call results (including the a0 alias the emitter keeps for a result
+		// whose last use is in the same block), so handing them to a
+		// block-local value would collide with that shortcut.  a2/a3/a6/a7
+		// are plain argument registers and safe once the value's live range
+		// stops short of any call.
+		availC := []string{"a7", "a6", "a3", "a2", "a1", "a0"}
 		if hasCall {
-			avail = append([]string{}, callSafe...)
+			availC = []string{"a7", "a6", "a3", "a2"}
 		}
+		availS := append([]string{}, callSafe...)
 		for _, v := range ivs {
 			kept := act[:0]
 			for _, a := range act {
 				if a.end < v.start {
-					avail = append(avail, a.reg)
+					if a.span {
+						availS = append(availS, a.reg)
+					} else {
+						availC = append(availC, a.reg)
+					}
 					continue
 				}
 				kept = append(kept, a)
 			}
 			act = kept
-			if len(avail) == 0 {
+			var r string
+			if v.span {
+				if len(availS) == 0 {
+					continue
+				}
+				r = availS[len(availS)-1]
+				availS = availS[:len(availS)-1]
+			} else if len(availC) > 0 {
+				r = availC[len(availC)-1]
+				availC = availC[:len(availC)-1]
+			} else if len(availS) > 0 {
+				r = availS[len(availS)-1]
+				availS = availS[:len(availS)-1]
+			} else {
 				continue
 			}
-			// avail holds caller-saved regs in pop order (a0 first), with
-			// callee-saved ones pushed before them.
-			r := avail[len(avail)-1]
-			avail = avail[:len(avail)-1]
 			alloc[v.name] = r
-			act = append(act, active{v.end, r})
+			act = append(act, active{v.end, r, v.span})
 		}
 	}
 	return alloc
