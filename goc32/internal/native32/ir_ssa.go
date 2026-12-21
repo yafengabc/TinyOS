@@ -46,6 +46,21 @@ func ssaPromoteFunc(f *Func) {
 		idx[b.Label] = i
 	}
 	preds := irPredecessors(f)
+	// Blocks the entry can reach.  Anything outside this set is dead code that
+	// a later pass may or may not remove; the promotion below must treat it as
+	// untouched rather than as part of the dominator tree.
+	reach := make([]bool, n)
+	reach[0] = true
+	for queue := []int{0}; len(queue) > 0; {
+		b := queue[0]
+		queue = queue[1:]
+		for _, s := range blockSuccessors(f.Blocks[b]) {
+			if j, ok := idx[s]; ok && !reach[j] {
+				reach[j] = true
+				queue = append(queue, j)
+			}
+		}
+	}
 
 	cells := map[string]*ssaCell{}
 	for _, b := range f.Blocks {
@@ -125,6 +140,22 @@ func ssaPromoteFunc(f *Func) {
 		}
 	}
 
+	// A cell mentioned in a block that the entry cannot reach cannot be
+	// promoted: the rename walks the dominator tree, so it never visits that
+	// block, and deleting the alloca would leave the mention dangling.
+	for bi, b := range f.Blocks {
+		if reach[bi] {
+			continue
+		}
+		for _, in := range b.Insts {
+			for _, op := range in.Ops {
+				if op.Kind == VLocal && cells[op.Name] != nil {
+					bad[op.Name] = true
+				}
+			}
+		}
+	}
+
 	// Drop cells with no store, an escaped address, or a read that a path can
 	// reach before the first store.
 	for name, c := range cells {
@@ -136,17 +167,22 @@ func ssaPromoteFunc(f *Func) {
 		return
 	}
 
-	// Dominators, immediate dominators and dominance frontiers.
+	// Dominators, immediate dominators and dominance frontiers.  Only blocks
+	// the entry reaches take part: irDominators leaves a dead block with the
+	// optimistic "dominated by everything" set, which is harmless for the
+	// intersections of live blocks but would give the dead block an arbitrary
+	// immediate dominator, and with it a cycle of immediate dominators that the
+	// frontier walk below follows forever.
 	dom := irDominators(f, preds)
 	idom := make([]int, n)
 	for i := 0; i < n; i++ {
 		idom[i] = -1
-		if i == 0 {
+		if i == 0 || !reach[i] {
 			continue
 		}
 		best, bestSize := -1, 0
 		for d := range dom[i] {
-			if d == i {
+			if d == i || !reach[d] {
 				continue
 			}
 			if sz := len(dom[d]); sz > bestSize {
@@ -157,15 +193,25 @@ func ssaPromoteFunc(f *Func) {
 	}
 	df := make([]map[int]bool, n)
 	for b := 0; b < n; b++ {
-		if len(preds[b]) < 2 {
+		if !reach[b] || len(preds[b]) < 2 {
 			continue
 		}
 		for _, p := range preds[b] {
+			if !reach[p] {
+				continue
+			}
+			steps := 0
 			for r := p; r != -1 && r != idom[b]; r = idom[r] {
+				if r < 0 || r >= n {
+					break
+				}
 				if df[r] == nil {
 					df[r] = map[int]bool{}
 				}
 				df[r][b] = true
+				if steps++; steps > n {
+					break // a cycle in idom would otherwise spin forever
+				}
 			}
 		}
 	}

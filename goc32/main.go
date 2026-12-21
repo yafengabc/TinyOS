@@ -758,6 +758,7 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	}
 	if inlineLimit > 0 {
 		native32.InlineSmall(m, inlineLimit)
+		native32.ReoptimizeAfterInline(m, t.Arch, true)
 	}
 	if scanHeap {
 		scanProgramHeap(m)

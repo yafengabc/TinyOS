@@ -31,7 +31,15 @@ func InlineSmall(m *Module, limit int) {
 	for _, f := range m.Funcs {
 		in.fmap[f.Name] = f
 	}
-	for pass := 0; pass < 256; pass++ {
+	// Both analyses are whole-module and were previously recomputed on every
+	// pass, i.e. once per inlined call site.  On a large translation unit
+	// (user/edit.c: ~200 functions) that is quadratic enough to turn a
+	// one-second compile into minutes.  Recursion is monotone here -- inlining
+	// only removes call edges -- and the call counts are kept up to date below.
+	in.recursive = in.recursiveSet()
+	in.counts = in.callCounts()
+	in.hot = map[*Func][]bool{}
+	for pass := 0; pass < 512; pass++ {
 		if !in.step() {
 			break
 		}
@@ -43,17 +51,100 @@ func InlineSmall(m *Module, limit int) {
 }
 
 type irInliner struct {
-	m       *Module
-	fmap    map[string]*Func
-	seq     int
-	inlined map[string]bool
-	limit   int
+	m         *Module
+	fmap      map[string]*Func
+	seq       int
+	inlined   map[string]bool
+	limit     int
+	counts    map[string]int
+	recursive map[string]bool
+	hot       map[*Func][]bool
+}
+
+// loopBlocks returns the loop-membership map of f, cached until f itself is
+// rewritten.
+func (in *irInliner) loopBlocks(f *Func) []bool {
+	if h, ok := in.hot[f]; ok {
+		return h
+	}
+	h := inLoopBlocks(f)
+	in.hot[f] = h
+	return h
+}
+
+// hotInlineLimit is the size cap for a callee inlined at a call site that sits
+// inside a loop.  The ordinary size budget bounds code growth, which is the
+// right trade for a cold call; in a loop the same call is paid per iteration,
+// so the trade flips and a helper of a couple of hundred instructions is still
+// worth duplicating at every hot site.
+const hotInlineLimit = 240
+
+func hotInlineSite(hot []bool, bi int) bool {
+	return bi >= 0 && bi < len(hot) && hot[bi]
+}
+
+// inLoopBlocks marks the blocks that lie on a cycle of the control-flow graph:
+// those run more than once per call of the enclosing function.  A block whose
+// terminator is not a branch (a return) cannot be on a cycle.
+func inLoopBlocks(f *Func) []bool {
+	idx := map[string]int{}
+	for i, b := range f.Blocks {
+		idx[b.Label] = i
+	}
+	succ := make([][]int, len(f.Blocks))
+	for i, b := range f.Blocks {
+		if len(b.Insts) == 0 {
+			continue
+		}
+		last := b.Insts[len(b.Insts)-1]
+		if last.Op != "br" {
+			continue
+		}
+		for _, l := range last.Labels {
+			if j, ok := idx[l]; ok {
+				succ[i] = append(succ[i], j)
+			}
+		}
+	}
+	out := make([]bool, len(f.Blocks))
+	seen := make([]bool, len(f.Blocks))
+	for i := range f.Blocks {
+		for j := range seen {
+			seen[j] = false
+		}
+		stack := append([]int{}, succ[i]...)
+		for len(stack) > 0 {
+			j := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if j == i {
+				out[i] = true
+				break
+			}
+			if seen[j] {
+				continue
+			}
+			seen[j] = true
+			stack = append(stack, succ[j]...)
+		}
+	}
+	return out
+}
+
+// noteInline records the effect of one inline on the cached analyses: the call
+// site is gone, and the caller's block list was rewritten.
+func (in *irInliner) noteInline(caller *Func, callee *Func) {
+	in.inlined[callee.Name] = true
+	if in.counts[callee.Name] > 0 {
+		in.counts[callee.Name]--
+	}
+	delete(in.hot, caller)
 }
 
 func (in *irInliner) step() bool {
-	counts := in.callCounts()
-	recursive := in.recursiveSet()
+	counts := in.counts
+	recursive := in.recursive
 	for _, caller := range in.m.Funcs {
+		hot := in.loopBlocks(caller)
 		for bi, blk := range caller.Blocks {
 			for ii, call := range blk.Insts {
 				if call.Op != "call" || call.Indirect {
@@ -77,6 +168,19 @@ func (in *irInliner) step() bool {
 					continue
 				}
 				size := funcInsts(callee)
+				// A call inside a loop pays its frame, its callee-saved
+				// spills, its pool copy and its return address once per
+				// iteration, so a callee that is far too big to duplicate at
+				// a cold site is still worth inlining there.  This is how a
+				// per-element helper (a state-machine step, a small
+				// predicate) leaves the inner loop.
+				if hotInlineSite(hot, bi) && n <= 4 && size <= hotInlineLimit && size*n <= 3*hotInlineLimit {
+					if in.inlineOne(caller, bi, ii, callee) {
+						in.noteInline(caller, callee)
+						return true
+					}
+					continue
+				}
 				if n == 1 {
 					if size > in.limit {
 						continue
@@ -92,12 +196,17 @@ func (in *irInliner) step() bool {
 					// A helper used 5-8 times (e.g. isdigit in a state
 					// machine) may have a slightly larger total budget, but
 					// must still be tiny per copy so code size stays bounded.
-					if n > 8 || size > 16 || size*n > 3*in.limit {
+					// The per-copy cap is 32 instead of 16 because a 20-30
+					// instruction predicate is what a per-element helper
+					// usually compiles to, and inlining every copy of it is
+					// also what makes its caller a leaf function - no frame,
+					// no callee-saved spills, no save of ra per call.
+					if n > 8 || size > 32 || size*n > 6*in.limit {
 						continue
 					}
 				}
 				if in.inlineOne(caller, bi, ii, callee) {
-					in.inlined[callee.Name] = true
+					in.noteInline(caller, callee)
 					return true
 				}
 			}

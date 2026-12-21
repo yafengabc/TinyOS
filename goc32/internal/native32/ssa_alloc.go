@@ -178,6 +178,23 @@ func planBlockAllocCallSafe(f *Func, cross map[string]bool, regVar, paramReg map
 		if hasCall {
 			availC = []string{"a7", "a6", "a3", "a2"}
 		}
+		// A register that already holds a variable for the whole function is
+		// not free for a block-local value: a leaf function keeps its locals
+		// in caller-saved registers, and writing one of them here would
+		// destroy the variable across the rest of the function.
+		busy := map[string]bool{}
+		for _, r := range regVar {
+			busy[r] = true
+		}
+		if len(busy) > 0 {
+			var free []string
+			for _, r := range availC {
+				if !busy[r] {
+					free = append(free, r)
+				}
+			}
+			availC = free
+		}
 		availS := append([]string{}, callSafe...)
 		for _, v := range ivs {
 			kept := act[:0]

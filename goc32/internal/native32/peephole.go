@@ -313,6 +313,15 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		// `mv x, x` behind once both are renamed to the spare register.
 		out = rv32FoldCopies(out)
 	}
+	if os.Getenv("TOSCC_NO_LOOPACC") == "" {
+		out = rv32PromoteLoopAccumulators(out)
+	}
+	if os.Getenv("TOSCC_NO_LOOPSLOT") == "" {
+		out = rv32CacheLoopSlots(out)
+	}
+	if os.Getenv("TOSCC_NO_ZBITS") == "" {
+		out = rv32DropRedundantByteMasks(out)
+	}
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
 	for _, line := range out {

@@ -104,10 +104,27 @@ type allocaCand struct {
 	n    int
 }
 
+// isCalleeSavedReg reports whether reg must be preserved across a call.  Only
+// s0-s11 are; the caller-saved pool a leaf function draws its variables from
+// costs nothing to use.
+func isCalleeSavedReg(reg string) bool {
+	return len(reg) >= 2 && reg[0] == 's' && reg[1] >= '0' && reg[1] <= '9'
+}
+
+func calleeSavedOnly(regs []string) []string {
+	var out []string
+	for _, r := range regs {
+		if isCalleeSavedReg(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // planRegVars picks the hottest non-escaping scalar locals and gives each a
-// callee-saved register for the whole function.  Because the address never
-// escapes, every load and store of that object is visible here, so a register
-// is a faithful replacement for its memory cell across calls and blocks.
+// register for the whole function.  Because the address never escapes, every
+// load and store of that object is visible here, so a register is a faithful
+// replacement for its memory cell across calls and blocks.
 func planRegVars(f *Func, regs []string, minCount int) (map[string]string, []string) {
 	cs := allocaCandidates(f, minCount)
 	vars := map[string]string{}
@@ -326,6 +343,66 @@ func findParamStores(f *Func, direct map[string]bool, regVar map[string]string) 
 		}
 	}
 	return out, skip
+}
+
+// wordAllocas reports the allocas that hold a single 4-byte scalar.  Only those
+// can be given a caller-saved register: a byte or half local is written through
+// a truncating store and a two-word local is a pair, and neither shape is what
+// the register-var path emits for a plain word.
+func wordAllocas(f *Func) map[string]bool {
+	out := map[string]bool{}
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			if in.Op != "alloca" || in.Ty == nil || in.Dst == "" {
+				continue
+			}
+			if in.Ty.Kind == KInt || in.Ty.Kind == KPtr || in.Ty.Kind == KFunc || in.Ty.Kind == KFloat {
+				if in.Ty.Size() == 4 {
+					out[in.Dst] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// paramReceivingLocals is the set of locals that a word parameter is stored
+// into at function entry.  Those locals are written straight from the incoming
+// argument register by the prologue (`mv reg, a<i>`), so they cannot be given a
+// caller-saved register: with two such locals the copies would form a cycle or
+// an overwrite of an argument that a later copy still has to read.
+func paramReceivingLocals(f *Func) map[string]bool {
+	out := map[string]bool{}
+	if len(f.Blocks) == 0 {
+		return out
+	}
+	isParam := map[string]bool{}
+	uses := map[string]int{}
+	for _, p := range f.Params {
+		isParam[p.Name] = true
+	}
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			for _, op := range in.Ops {
+				if op.Kind == VLocal {
+					uses[op.Name]++
+				}
+			}
+		}
+	}
+	for _, in := range f.Blocks[0].Insts {
+		if in.Op != "store" || len(in.Ops) < 2 || in.Ops[0].Kind != VLocal || in.Ops[1].Kind != VLocal {
+			continue
+		}
+		name := in.Ops[0].Name
+		if !isParam[name] || uses[name] != 1 {
+			continue
+		}
+		if in.Ty != nil && in.Ty.Size() == 4 {
+			out[in.Ops[1].Name] = true
+		}
+	}
+	return out
 }
 
 func analyzeAllocas(f *Func) (map[string]bool, map[string]int, map[string]int) {

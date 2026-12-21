@@ -723,6 +723,34 @@ func ParseModuleForTarget(src, arch string, licm bool) (*Module, error) {
 	return parseModuleOpts(src, licm, arch != "arm")
 }
 
+// ReoptimizeAfterInline reruns the analysis and promotion passes on a module the
+// inliner has changed.  Inlining is the moment a local stops escaping: before
+// it, the address of the variable went into a call and had to live in a frame
+// slot, so every use in the loop was a reload and every update a store; after
+// it, the callee's loads and stores name the alloca directly and the value can
+// be promoted.  Running the passes again is what turns that into registers.
+func ReoptimizeAfterInline(m *Module, arch string, licm bool) {
+	simplifyModule(m)
+	foldModule(m)
+	ssaPromoteModule(m)
+	mem2regModule(m)
+	dceModule(m)
+	forwardDirectLoads(m, 12, 4)
+	threadBoolLoads(m)
+	localCSEModule(m)
+	globalCVNModule(m)
+	if licm {
+		licmModuleOpts(m, arch != "arm")
+	}
+	foldModule(m)
+	globalCVNModule(m)
+	foldRangeChecks(m)
+	dceModule(m)
+	ssaPromoteModule(m)
+	mem2regModule(m)
+	dceModule(m)
+}
+
 func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	m, err := parseModuleRaw(src)
 	if err != nil {

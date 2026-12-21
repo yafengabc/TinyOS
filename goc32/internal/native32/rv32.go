@@ -8,8 +8,28 @@ package native32
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
+
+// leafRegPool is the caller-saved register set a leaf function may keep its
+// variables in.  t4/t5 are deliberately absent: the constant-hoisting and
+// multiply-by-constant passes pick their scratch from t0-t6 whenever the
+// register is not mentioned in the window they are looking at, which would
+// clobber a function-wide variable.
+var leafRegPool = func() []string {
+	if v := os.Getenv("TOSCC_LEAFP"); v != "" {
+		if v == "none" {
+			return nil
+		}
+		var out []string
+		for _, r := range strings.Split(v, ",") {
+			out = append(out, r)
+		}
+		return out
+	}
+	return []string{"a2", "a3", "a6", "a7"}
+}()
 
 type rv32 struct {
 	m        *Module
@@ -311,11 +331,50 @@ func (e *rv32) emitFunc(f *Func) error {
 	// share a per-block pool.  Alloca pointers are rematerialised as
 	// sp+offset unless a phi copies them.
 	e.direct = findDirectAllocas(f)
-	regs := []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+	sRegPool := []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
 		"s8", "s9", "s10", "s11"}
-	e.regVar, e.sRegs = planRegVars(f, regs, rv32RegVarMinUse)
+	regs := sRegPool
+	// A leaf function has nothing to preserve across a call, so its variables
+	// can live in caller-saved registers: no save, no restore, and no frame
+	// slot when they all fit.  The pool is the registers the emitter itself
+	// never names — a0/a1 carry the return value, a4/a5 are the q0/q1 pair and
+	// t0-t6 are the constant, multiply and division scratch.  A local that a
+	// parameter is stored into stays callee-saved: the prologue copies it
+	// straight from a<i>, and two such copies could overwrite an argument a
+	// later copy still has to read.
+	leafLeft := leafRegPool
+	if !e.leaf || f.Variadic {
+		leafLeft = nil
+	}
+	e.regVar = map[string]string{}
+	var usedVars []string
+	saved := 0
+	paramLocal := paramReceivingLocals(f)
+	wordLocal := wordAllocas(f)
+	for _, c := range allocaCandidates(f, rv32RegVarMinUse) {
+		var r string
+		switch {
+		case paramLocal[c.name] || !wordLocal[c.name] || len(leafLeft) == 0:
+			if saved >= len(sRegPool) {
+				continue
+			}
+			r = sRegPool[saved]
+			saved++
+		default:
+			r = leafLeft[0]
+			leafLeft = leafLeft[1:]
+		}
+		e.regVar[c.name] = r
+		usedVars = append(usedVars, r)
+	}
+	if e.leaf && !f.Variadic {
+		regs = append(append([]string{}, leafRegPool...), sRegPool...)
+	}
+	e.sRegs = calleeSavedOnly(usedVars)
+	taken := append([]string{}, usedVars...)
 	var usedParams []string
-	e.paramReg, usedParams = planParamRegs(f, remainingRegs(regs, e.sRegs), 3)
+	e.paramReg, usedParams = planParamRegs(f, remainingRegs(sRegPool, e.sRegs), 3)
+	taken = append(taken, usedParams...)
 	e.sRegs = append(e.sRegs, usedParams...)
 	e.regAlias = map[string]string{}
 	e.aliasVar = map[string]string{}
@@ -323,7 +382,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	// does not depend on the slot layout, so the first layout pass only
 	// supplies it.  Blocks with calls may use unused callee-saved registers
 	// for values live across a call; those registers are saved once.
-	freeS := remainingRegs(regs, e.sRegs)
+	freeS := remainingRegs(regs, taken)
 	regSkip := map[string]string{}
 	for name := range e.regVar {
 		regSkip[name] = "reg"
@@ -350,7 +409,20 @@ func (e *rv32) emitFunc(f *Func) error {
 	for name, r := range ssaReg {
 		blockSkip[name] = r
 	}
-	e.alloc = planBlockAllocCallSafe(f, first.cross, e.regVar, blockSkip, freeS)
+	// A register that already holds a variable or a cross-block SSA value for
+	// the whole function is not available to a block-local value: a leaf
+	// function keeps both in caller-saved registers, and handing the same
+	// register to a temporary inside a block would destroy the lifetime value.
+	blockRegs := map[string]string{}
+	for name, r := range e.regVar {
+		blockRegs[name] = r
+	}
+	for name, r := range ssaReg {
+		if blockRegs[name] == "" {
+			blockRegs[name] = r
+		}
+	}
+	e.alloc = planBlockAllocCallSafe(f, first.cross, blockRegs, blockSkip, freeS)
 	for name, r := range ssaReg {
 		e.alloc[name] = r
 	}
@@ -368,7 +440,7 @@ func (e *rv32) emitFunc(f *Func) error {
 		}
 	}
 	for _, r := range regs {
-		if usedCallSafe[r] {
+		if usedCallSafe[r] && isCalleeSavedReg(r) {
 			e.sRegs = append(e.sRegs, r)
 		}
 	}
