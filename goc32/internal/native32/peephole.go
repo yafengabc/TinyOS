@@ -341,6 +341,29 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = rv32FoldSingleUseCopies(out)
 		out = rv32FoldMultiUseCopies(out)
 	}
+	// The loop-slot and spill passes leave the induction register copied back
+	// from a temporary at the bottom of every iteration, and they make the
+	// branch tail read that temporary instead of the register.  Coalesce the
+	// copy, then invert the branch (after the mask work below) so the loop ends
+	// in a single taken branch and the exit block falls through.
+	if os.Getenv("TOSCC_NO_LATCHCOPY") == "" {
+		out = rv32FoldLatchCopies(out)
+		out = rv32FoldCopies(out)
+	}
+	// Masks that a narrower mask already implies only appear once the pool
+	// passes have moved the wide mask next to the narrow one.
+	if os.Getenv("TOSCC_NO_MASKSUB") == "" {
+		out = rv32FoldSubsumedMasks(out)
+		out = rv32FoldCopies(out)
+		out = rv32FoldSingleUseCopies(out)
+		out = rv32FoldMultiUseCopies(out)
+	}
+	if os.Getenv("TOSCC_NO_DEADLI") == "" {
+		out = rv32DropDeadLoadImms(out)
+	}
+	if os.Getenv("TOSCC_NO_LATCHINV") == "" {
+		out = rv32DropJumps(rv32InvertBranchesLoose(out))
+	}
 	out = rv32ShrinkFrameSpace(out)
 	targets := map[string]bool{}
 	for _, line := range out {
