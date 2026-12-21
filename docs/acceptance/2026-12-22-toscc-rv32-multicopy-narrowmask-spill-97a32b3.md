@@ -69,7 +69,7 @@
 | 样例编译 `user/csc`（rv32 + arm）、`user/sh`（rv32）、`user/coremark`（rv32 + arm） | PASS |
 | T2 QEMU | **NOT RUN**（按用户要求：QEMU 不作性能/正确性判据） |
 | T3 真板 RV32 CoreMark 2000 迭代 ×5 | PASS，CRC 全对（见上表） |
-| T3 真板 ARM（M33）CoreMark | **NOT RUN**（本轮改动均为 RV32 专用 pass，ARM 侧未上板） |
+| T3 真板 ARM（M33，`build/tinyos-atk-dnr2350am-smp.uf2`）CoreMark 2000 迭代 | PASS，**10843 ticks**，CRC 全对；第十轮同口径 `6b29e82` 为 10696 → **+1.37 %，在漂移内，无回归**（本轮三个 pass 全在 `peepholeRV32` 流水线，ARM 不受影响）。镜像自带 `/bin/coremark` 同板为 4086 ticks，是另一份构建（非 toscc 本轮产物），不作为对照 |
 | T4 soak / RP2040 行 / T1 21 目标 / `toscc-behavior` rv32 全表 / `toscc-diff` | **NOT RUN** |
 
 ## 复现
