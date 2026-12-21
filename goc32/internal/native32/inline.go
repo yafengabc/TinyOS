@@ -37,6 +37,7 @@ func InlineSmall(m *Module, limit int) {
 		}
 	}
 	in.removeInlinedAway()
+	threadBoolPhis(m)
 	dseModule(m)
 	dceModule(m)
 }
