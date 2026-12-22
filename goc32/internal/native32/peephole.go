@@ -421,6 +421,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// then reloaded over itself, and a store whose slot is read straight back.
 	out = rv32DropPoolDuplicates(out)
 	out = rv32ForwardPoolLoads(out)
+	// Same leftovers, but the value never left its register: the slot is read
+	// back only to compare against a register that still holds it.
+	out = rv32ForwardLiveSpills(out)
 	// `li r, 0` in front of a compare is a branch against `zero`.
 	out = rv32UseZeroReg(out)
 	// the branch reads the masked value.
