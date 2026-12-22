@@ -5587,3 +5587,21 @@ available"，`serial.Serial` 打开即 `PermissionError(13)`，`pnputil` 无
 
 风险记录：非 static 内联是"复制但不删"，代码增长是纯成本，还可能让栈帧变大
 （`core_bench_list` 96→128 B），栈小的板上要留神。
+
+补充（同日，第二次）：重插/自发重枚举后板子回到 `tos>`，把 `build\opt\cj3.tos`
+推回去跑，得到 `5938` / `6134`（双模态，CRC 一致），确认基线没问题；随后推
+`ki80` 再跑，`mode COM26` 又变成"not currently available"，`runline.py` 留了个
+阻塞在驱动里的 python（`taskkill` 能杀掉进程，但端口仍然没回来）。即
+**ki80 两次都让串口 CDC 掉线，cj3 不会**，所以优先怀疑内联后的代码，而不是线。
+
+QEMU 侧线索：用 `TOSCC_KEEPINLINE=80` 重建 rv32 镜像后，`tu_coremark 50`
+（toscc 编译的 coremark）在 QEMU 里能跑完、`crclist/crcmatrix/crcstate` 与已知
+值一致，只有 50 迭代的 `crcfinal` 不同并报 `Errors detected`（迭代数不同时属于
+预期，需要基线镜像对拍确认）。也就是说**这不是一条稳定复现的编译错误**，更像是
+板上特定路径（栈/中断/长时运行）才暴露的问题。
+
+下一步（板子重新上电后）：
+1. 先跑 `cj3 2000` 确认 5938，排除环境。
+2. 跑 `ki80 20`（几十毫秒的短跑），只看提示符是否回来与 CRC 是否
+   `e9f5,e714,1fd7,8e3a,4983`；短跑也挂就说明是代码不是时长。
+3. 若短跑能过、长跑才挂，再用 `ki80 200/500` 递增二分。
