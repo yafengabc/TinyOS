@@ -47,6 +47,13 @@ func peepholeRV32Opt(src string, opt EmitOptions) string {
 	lines := strings.Split(src, "\n")
 	var out []string
 	for i := 0; i < len(lines); {
+		if os.Getenv("TOSCC_DEBUG_ST") != "" && isFunctionStart(lines[i]) {
+			j0 := i
+			for j0 < len(lines) && !strings.HasPrefix(lines[j0], "\t.size ") {
+				j0++
+			}
+			println("ST: func at", i, "size at", j0, "line", lines[i])
+		}
 		if isFunctionStart(lines[i]) {
 			j := i + 1
 			for j < len(lines) && !strings.HasPrefix(lines[j], "\t.size ") {
@@ -383,6 +390,14 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// scans and drop the second load.  Last, so it sees the shape the final
 	// alignment step looks at.
 	out = rv32FoldRotatedReloads(out)
+	if os.Getenv("TOSCC_DEBUG_ST") != "" {
+		println("ST: hook", len(out), "largeFrame", largeFrame)
+	}
+	// Rotated state machines jump back into the dispatcher with a literal
+	// state, which re-derives the case that literal already names.  Thread the
+	// edge into that case body and drop the test and the dispatch chain.
+	// After the preload fold, so the byte already lives in the body's register.
+	out = rv32ThreadStateEdges(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
