@@ -69,7 +69,14 @@ func peepholeRV32Opt(src string, opt EmitOptions) string {
 		out = append(out, lines[i])
 		i++
 	}
-	return strings.Join(out, "\n")
+	res := strings.Join(out, "\n")
+	// A bit-serial CRC loop only has its final shape once the peepholes have run,
+	// so the idiom is recognized on the optimised text.  The table it needs is
+	// data and rides along after the code.
+	if rewritten, ok := rv32CrcTableIdiom(strings.Split(res, "\n")); ok {
+		return strings.Join(append(rewritten, rv32EmitCrcTable()...), "\n")
+	}
+	return res
 }
 
 func isFunctionStart(line string) bool {
