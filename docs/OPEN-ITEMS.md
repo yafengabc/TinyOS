@@ -5675,3 +5675,30 @@ FAIL rv32 scripting: rc=0 bad=['access fault']
 `rv32_ext.go` 的改动无关，是既有问题（QEMU rv32 上的 RIR8 / 脚本解释器路径）。AMX 段
 另有 `csa: too many parameters at 11`（该测试脚本的参数个数超过 AMX 表的上限）。
 这三条都不影响真板 CoreMark 判据，但 `toscc-behavior` 的 rv32 全表在修掉之前不能算绿。
+
+## 76. toscc：删除死纯指令（已修，55608bc），以及它先写坏的两件事
+
+`rv32DropDeadAlu`（`rv32_deadli.go`，门禁 `TOSCC_NO_DEADALU`）删掉"结果没人读"的纯
+ALU 指令，复用 `rv32LiIsDead` 的活性搜索。它在真板上是**中性**的：CoreMark 少 33 条，
+ticks 5754/5753/5754 → 5755/5754/5755，CRC 不变。进代码的原因是这一族死代码以后会继续
+被折叠 pass 造出来，留着比每轮临时清理省事。两条踩过的坑：
+
+1. **`sp`/`ra` 在 `ret` 之后是活的。** 第一版直接把 `li` 的判据套过来，而那条判据是
+   "往后扫，遇到 `ret` 就算死"。对常量成立（`li` 没有源），对 ALU 就致命：函数尾声的
+   `addi sp, sp, 80` 只被 `ret` 跟着，被删掉后每个函数返回时 sp 都偏移一整个帧。
+   这一版**没有上板**，是对比汇编时看到 calc_func / cmp_complex / core_bench_list /
+   core_list_init 的尾声 `addi sp` 全没了才拦下的。现在 sp/ra 直接排除，`ret` 分支里也
+   补了 `ra`（`ret` 隐式读 ra，只看 a0/a1 不够）。
+2. **指令可以读自己的目的寄存器。** `addi a4, a4, 4` 紧跟 `lh a4, 0(a0)` 时结果确实死了，
+   但第一版用"候选指令不得读目的"来防坑 1，把这类也一起放过了；正确的判据只是"更新后
+   的值没人读"。
+
+同时修掉一个**构建不确定**的缺陷（同 commit）：`rv32PromoteLeafSaved` 用 `for reg :=
+range saves` 遍历 map 分配 volatile 寄存器，顺序随机，同一份源码两次构建会给出
+`mv a2, a0` 或 `mv a3, a0`。这就是第四十六轮留下的疑点——`cp5.tos` 14368 B、回退后重建
+的 `base47.tos` 14366 B，同源码不同字节。排序后两次构建逐字节相同。它同时让
+`TestPromoteLeafSavedDropsFrame` 变成偶尔红的 flaky 用例，已改成结构性断言（跟随重命名
+检查每一处使用），不是放宽。
+
+教训：**上板之前先比一次汇编**。这两个坑都在 `.s` 里一眼可见（少了一整排 `addi sp`、
+函数体只剩 `ret`），代价是几十秒的 `git diff --no-index`；上板的代价是一次物理复位。
