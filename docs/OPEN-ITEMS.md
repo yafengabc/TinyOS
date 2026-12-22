@@ -5358,13 +5358,43 @@ kernel/arch/user），清洁重建 `build/user` 后同样复现，因此与 tosc
 `lh`（本轮的 load-LICM 已把 find 环从 6 条降到 5 条，同板 7939→7904，
 仅 0.44%）。
 
-结论：剩下的 1.7× 不是“少几条指令”能拿回来的，需要先弄清这 5 条指令的
-环为何只跑到 0.6 IPC。可疑方向（均未验证）：`-no-rvc` 下 24 字节环体与
-取指组的对齐关系（clang 侧带 RVC，环体只 20 字节）、store→load 转发在
-`core_list_reverse` 连续 `sw/lw` 上的代价、本后端环内每步两条分支的
-布局。顺带记录：给 rv32 打开 RVC 会编译通过但**上板立刻
-`instruction access fault at 0x20023ffe`**（`rvc 2000`），说明 RVC 路径
-（或 `.option norvc` 缺失导致的混编）本身是坏的，短期不能作为性能手段。
+结论：剩下的 1.7× 不是“少几条指令”能拿回来的。同板分项（同一次上电、
+N=2000、`clock_ms` 只放在每段两端，计时开销可忽略）：
+
+| 段 | clang | toscc | 比 | 每次 `core_bench_list` 的调用数 |
+|---|---|---|---|---|
+| list（整段） | 4669 ms | 7871 ms | 1.69× | — |
+| `core_bench_state` | 347 ms | 739 ms | 2.13× | 2 |
+| 其中 `core_init_state` | 87 ms | 124 ms | 1.43× | 2 |
+| `core_bench_matrix` | 395 ms | 531 ms | 1.34× | 2 |
+
+按调用数折算，7871−4669=3202 ms 的差距里 **state 占 1568 ms（49%）、
+matrix 占 544 ms（17%）**，list 自身只剩 1089 ms（34%，1.23×）。即下一步
+该压 `core_state_transition` 的每字符路径（状态分派 6~7 层 `beq` 链 +
+同一字节 `lbu` 两次），而不是继续抠指针环。
+
+## 65b. RVC 上板 fault 的根因：32 位指令跨 PMP 页取指（2026-12-22，已确认）
+
+上一节记的 `instruction access fault at 0x20023ffe` 不是 RVC 编码本身坏，
+而是 **32 位指令落在页末前 2 字节**：Hazard3 的 PMP 按 4 KiB 分页授权，
+一条跨页的取指即使两页都可执行也会 fault。证据三条，互相独立：
+
+1. 观察到的 fault PC 全部 ≡ 0xffe (mod 0x1000)：`0x20021ffe`、`0x20023ffe`。
+   全 4 字节对齐的 `-no-rvc` 代码不可能把指令放在 …ffe 上。
+2. 用 `%TEMP%\pgchk.py`（按 ELF program header 走指令流，`low2&3==3` 判
+   4 字节）扫当前 RVC 镜像：恰好一条 32 位指令在 vaddr `0x1ffe`
+   （`637b8608`，一条分支），装载到 `0x20020000` 就是 `0x20021ffe`。
+3. 用 `-target rp2350rv`（同名 rv32，但打开 `ld.Options.PadPages`）重链，
+   同一条指令前插入 2 字节 `c.nop`，扫描结果 0 条跨页；**同一个 RVC 镜像
+   上板直接跑通**：`p3 2000 → ticks=8110 crc=e9f5,e714,1fd7,8e3a,4983 ok=True`。
+
+代价结论：RVC 让镜像 17268 → 12131 字节（−30%），但**更慢**：8110 vs
+`-no-rvc` 的 7871（+3.0%）。因此 toscc RV32 继续默认 `-no-rvc`；页补齐只
+在需要 RVC 密度时开。顺带发现：`tos deploy` 不带 `-config` 时拿不到板级
+`[user] rvc = auto` 策略，clang 参考镜像同样会随机踩这个坑（本轮一次
+`qC` 就死在 `0x20021ffe`），所以临时基准要么加 `-no-rvc`、要么用
+`rp2350rv` 目标重链。
+
 
 ## 66. toscc：隐式声明函数的取址得到 0（2026-12-22）
 

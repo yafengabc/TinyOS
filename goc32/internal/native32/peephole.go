@@ -840,6 +840,7 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 		var chain []int
 		cur := off
 		abort := false
+		clobber := -1
 		for j := i + 1; j < len(lines); j++ {
 			nb, _, ok := rv32Body(lines[j])
 			if !ok || strings.HasPrefix(nb, ".") || rv32BranchOrCall(nb) {
@@ -860,11 +861,10 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 				if w == base {
 					// The folded instruction writes the base register (for
 					// example "lw a4, 0(a0)" folded to "lw a4, 4(a4)").
-					// Then the materialised pointer is no longer valid for
-					// later uses, and dropping its addi would leave those
-					// uses reading an unwritten register.  Abandon the whole
-					// run instead of committing a partial fold.
-					abort = true
+					// The folds committed so far are still correct — they all
+					// precede this write — but later uses through the pointer
+					// cannot be folded, and the pointer must not stay live.
+					clobber = j
 					break
 				}
 				continue
@@ -873,12 +873,30 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 				break
 			}
 			if w := rv32Writes(lines[j]); w == base {
-				abort = true
+				clobber = j
 				break
 			}
 			if rv32ReadsReg(nb, p) {
 				abort = true
 				break
+			}
+		}
+		if clobber >= 0 {
+			// Dropping the addi leaves the pointer holding a stale value until
+			// it is written again, so no read of it may follow the clobber
+			// inside this straight-line run.
+			for j := clobber + 1; j < len(lines); j++ {
+				nb, _, ok := rv32Body(lines[j])
+				if !ok || strings.HasPrefix(nb, ".") || rv32BranchOrCall(nb) {
+					break
+				}
+				if w := rv32Writes(lines[j]); w == p {
+					break
+				}
+				if rv32ReadsReg(nb, p) {
+					abort = true
+					break
+				}
 			}
 		}
 		if abort || len(folds) == 0 {
