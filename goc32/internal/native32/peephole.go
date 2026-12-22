@@ -281,6 +281,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	}
 	out = rv32HoistLoopConstants(out)
 	out = rv32HoistLoopInvariants(out)
+	out = rv32HoistInvariantLoads(out)
 	// Hoisting removes the reload of a loop-invariant address, which can leave
 	// two identical computations back to back; catch those.
 	out = rv32DropRedundantAlu(out)

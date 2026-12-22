@@ -5333,3 +5333,45 @@ kernel/arch/user），清洁重建 `build/user` 后同样复现，因此与 tosc
 
 放宽 inline.go 的 callee.Private 门禁，允许把外部链接的叶函数（core_list_find/core_list_reverse）复制进 core_bench_list 的元素环，CRC 全对，但同一次上电内交错测三轮：pf（不内联）9331 ticks 恒定，带内联的版本 9455 ticks 恒定，即 **慢 1.33%**。静态证据：core_bench_list 296 行 / 56 条栈访问 / 7 次 call，对照 219 行 / 35 条 / 9 次 call——省下的两次 call 被多出的 21 条 sp 访问吃掉。根因是本后端的寄存器分配没有 spill 代价模型，环内活值集合已经饱和。代码已回退，未提交；下一轮要动 P0 应先降 core_bench_list 环内的活值压力，而不是先内联。
 
+## 65. toscc RV32：紧凑指针环每节点 9 周期 vs clang 3.4，差距不在指令数（2026-12-22）
+
+同板上把 CoreMark 计时段拆到函数级（临时副本 + `clock_ms`，非仓库）
+后，clang -O2 与 toscc 的分项（N=2000）：
+
+| 分项 | clang | toscc | 比 |
+|---|---|---|---|
+| `core_bench_state`（calc_func flag 0） | 337 ms | 740 ms | 2.20× |
+| `core_bench_matrix`（flag 1） | 397 ms | 531 ms | 1.34× |
+| `core_list_find` + `core_list_reverse` | 235 ms | 730 ms | 3.11× |
+| `core_list_mergesort`(cmp_complex，热) | 125 ms | 177 ms | 1.42× |
+| `core_list_mergesort`(cmp_idx) | 67 ms | 129 ms | 1.93× |
+
+同 boot 的整机参考：clang 4495 / toscc 7939 ticks（约 1.77×）。按上表
+反推，1.77× 里约 65% 来自 `calc_func` 冷路径（即 state/matrix），约 29%
+来自 find+reverse 环，mergesort 只占 6%——**CRC 查表、mergesort 结构都
+不是投入方向**。
+
+把 find/reverse 抠成独立最小程序（`%TEMP%\chase.c`，同一份 C，两边都带
+步数计数器，2000×102 次调用）后，遍历步数两边完全相同（10,962,000），
+耗时 clang 249 ms / toscc 658 ms；即便把计数器编进去也是 614 / 1439 ms。
+即**每节点 3.4 周期 vs 9.0 周期**，而两条内环的汇编差别最多只有一条
+`lh`（本轮的 load-LICM 已把 find 环从 6 条降到 5 条，同板 7939→7904，
+仅 0.44%）。
+
+结论：剩下的 1.7× 不是“少几条指令”能拿回来的，需要先弄清这 5 条指令的
+环为何只跑到 0.6 IPC。可疑方向（均未验证）：`-no-rvc` 下 24 字节环体与
+取指组的对齐关系（clang 侧带 RVC，环体只 20 字节）、store→load 转发在
+`core_list_reverse` 连续 `sw/lw` 上的代价、本后端环内每步两条分支的
+布局。顺带记录：给 rv32 打开 RVC 会编译通过但**上板立刻
+`instruction access fault at 0x20023ffe`**（`rvc 2000`），说明 RVC 路径
+（或 `.option norvc` 缺失导致的混编）本身是坏的，短期不能作为性能手段。
+
+## 66. toscc：隐式声明函数的取址得到 0（2026-12-22）
+
+临时基准里 `core_list_mergesort(list, cmp_complex, &res)` 用了未声明的
+`cmp_complex`/`cmp_idx`/`core_list_mergesort`（coremark.h 里没有这些
+原型），clang 只给 warning 并按真实符号取址，toscc 生成的代码把函数指针
+取成 0，运行到 `jalr` 即 `illegal instruction at 0x00000000`。上板最小
+复现：`phT`（`%TEMP%\chase`/`phbench` 系列）。补上原型后正常。真
+CoreMark 不受影响（原型齐全），但隐式声明应当报错而不是静默取值 0。
+
