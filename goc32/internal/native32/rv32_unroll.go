@@ -322,12 +322,12 @@ func rv32TryUnroll(lines []string, hEnd int, F string, hIns []string, labels map
 
 	rep := make([]string, 0, len(body)*factor+factor+16)
 	// Fast-loop guard: run a full group only when at least `factor` iterations
-	// remain, otherwise drop into the scalar tail.
-	if cond.direct {
+	// remain, otherwise drop into the scalar tail.  `bound < i + factor` is the
+	// same test as `bound - i < factor` and needs one instruction less.
+	if cond.direct || cond.boundReg != "" {
 		rep = append(rep,
-			fmt.Sprintf("\tsub q0, %s, %s", cond.boundReg, cond.idxReg),
-			fmt.Sprintf("\tslti q0, q0, %d", factor),
-			"\tbnez q0, "+tail,
+			fmt.Sprintf("\taddi q0, %s, %d", cond.idxReg, factor),
+			fmt.Sprintf("\tblt %s, q0, %s", cond.boundReg, tail),
 		)
 	} else if cond.boundImm != "" {
 		if lim, ok := rv32UnrollImmGuard(cond.boundImm, factor); ok {

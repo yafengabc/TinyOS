@@ -20,7 +20,8 @@ func TestRV32UnrollDirectHeader(t *testing.T) {
 	if n := strings.Count(out, "\tadd s1, s1, s0\n"); n != 17 {
 		t.Fatalf("want 16x body plus scalar tail, got %d:\n%s", n, out)
 	}
-	if strings.Count(out, "\tsub q0, t1, s0\n") != 1 {
+	// `bound < i + factor` is the whole guard: two instructions, no subtract.
+	if strings.Count(out, "\taddi q0, s0, 16\n\tblt t1, q0, .L2_ut\n") != 1 {
 		t.Fatalf("missing group guard:\n%s", out)
 	}
 	if strings.Count(out, "\tj .L2\n") != 1 {
