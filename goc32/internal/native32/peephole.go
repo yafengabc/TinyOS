@@ -276,6 +276,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// and folding from `res` afterwards would throw the DSE result away.
 	out = rv32DropPoolStores(res)
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
+	// A boolean that only feeds `beq/bne` against 0 or 1 is that branch's own
+	// test, once the constant is gone.
+	out = rv32FoldBoolCompare(out)
 	out = rv32FoldCopies(out)
 	out = rv32FoldSingleUseCopies(out)
 	if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
