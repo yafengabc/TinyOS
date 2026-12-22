@@ -5642,3 +5642,36 @@ tos>
    定位到具体哪条指令写错了地址；
 2. 背板栈区峰值已 16 KiB 打满，任何会增加帧深的改动都必须先抬 `stack area` 或者
    把内联的帧复用做出来。
+
+## 74. toscc：扩展消除的宽度比较方向写反了（已修，de57026）
+
+`extImplies(k, target)` 原来统一用 `k.width >= target.width`。`width` 的语义是"这个值
+需要多少个低位"，所以冗余判据是**源不比目标宽**（`k.width <= target.width`），等于写反
+了方向：只有"宽度正好相等"这一种情形会命中（`andi d,s,65535` 之后再来一次 16 位零扩展
+正是这一种，所以历轮没见过问题）。
+
+修正后要分别处理三种组合，`sext` 那一栏不能想当然：
+
+| 源 | 目标 | 冗余条件 |
+|---|---|---|
+| zero | zero | `k.width <= target.width` |
+| zero | sign | `k.width <  target.width`（低于 2^(w-1) 的值符号扩展是恒等） |
+| sign | sign | `k.width <= target.width`（高位全等于 bit w-1，而 bit w-1 在新字段里） |
+
+第一版把 `sign -> sign` 直接判成恒真，被新增的性质测试抓住：两位值 `1` 满足 `sext2`，
+但 `sext1(1) = 0xFFFFFFFF`。`TestExtImpliesIsSound` 现在枚举全部 (kind,width) 组合，
+对每种组合取样值数值校验"丢掉这一对不会改变任何符合源状态的值"。
+
+## 75. toscc-behavior（QEMU rv32）：`rir`、`scripting` 两个用例 `access fault`（2026-12-23）
+
+跑 `python scripts\toscc-behavior.py --arch rv32` 报：
+
+```
+FAIL rv32 rir: rc=0 bad=['access fault']
+FAIL rv32 scripting: rc=0 bad=['access fault']
+```
+
+同一套用例在 `TOSCC_NO_EXT=1`（扩展消除整体关掉）下**同样失败、同样两条**，因此与本轮
+`rv32_ext.go` 的改动无关，是既有问题（QEMU rv32 上的 RIR8 / 脚本解释器路径）。AMX 段
+另有 `csa: too many parameters at 11`（该测试脚本的参数个数超过 AMX 表的上限）。
+这三条都不影响真板 CoreMark 判据，但 `toscc-behavior` 的 rv32 全表在修掉之前不能算绿。
