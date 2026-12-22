@@ -401,6 +401,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// In the case bodies that remain, the hot range test sits behind an equality
 	// test; promoting it to the front costs nothing when it is taken.
 	out = rv32PromoteRangeTests(out)
+	// A byte test that clobbers the byte it tests forces the emitter to reload
+	// it on the arm behind the branch; compare into an unused register instead.
+	out = rv32KeepTestValue(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
@@ -2004,3 +2007,4 @@ func rv32HasReg(body, reg string) bool {
 	}
 	return false
 }
+
