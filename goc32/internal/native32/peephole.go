@@ -411,6 +411,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A byte test that clobbers the byte it tests forces the emitter to reload
 	// it on the arm behind the branch; compare into an unused register instead.
 	out = rv32KeepTestValue(out)
+	// A 16-bit field swapped through masked halves collapses to one load, two
+	// shifts and a store; the mask-and-shift shape is the spill pool's doing.
+	out = rv32RegenLowByteIdiom(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
