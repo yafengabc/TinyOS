@@ -368,6 +368,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FoldBranchCopies(out)
 	out = rv32RematSpillLoads(out)
 	out = rv32FoldSatisfiedAndis(out)
+	out = rv32ThreadBoolBranches(out)
 	out = rv32FoldSubsumedMasks(out)
 	out = rv32FoldBranchCopies(out)
 	out = rv32FoldCopies(out)
