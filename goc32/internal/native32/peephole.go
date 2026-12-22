@@ -446,6 +446,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	if os.Getenv("TOSCC_NO_EXT") == "" {
 		out = rv32FoldCopies(rv32DropRedundantExtensions(out))
 	}
+	// A 16-bit value whose readers all truncate anyway does not have to be
+	// truncated where it is produced.  Measured on the board once and dropped:
+	// the counter stops being re-truncated, which is two instructions fewer per
+	// iteration of core_bench_list but 26 ticks slower, because the update then
+	// sits on the loop-carried path of the compare.  See docs/OPEN-ITEMS.md §77.
 	// The branch copies the late passes leave behind (`mv a5, s6` in front of
 	// `blt s7, a5, ...`) are copies like any other; they just appear after the
 	// last fold above.
