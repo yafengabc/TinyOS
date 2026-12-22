@@ -378,6 +378,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	if os.Getenv("TOSCC_NO_LATCHINV") == "" {
 		out = rv32DropJumps(rv32InvertBranchesLoose(out))
 	}
+	// The rotation preloads the next byte at the bottom of the loop; the body
+	// then re-reads it.  Carry the preloaded byte in the register the body
+	// scans and drop the second load.  Last, so it sees the shape the final
+	// alignment step looks at.
+	out = rv32FoldRotatedReloads(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
