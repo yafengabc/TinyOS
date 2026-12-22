@@ -5405,3 +5405,51 @@ matrix 占 544 ms（17%）**，list 自身只剩 1089 ms（34%，1.23×）。即
 复现：`phT`（`%TEMP%\chase`/`phbench` 系列）。补上原型后正常。真
 CoreMark 不受影响（原型齐全），但隐式声明应当报错而不是静默取值 0。
 
+
+## 67. toscc：汇编码层面的 load-CSE 不成立（MMIO 双读），必须在 IR 层做（2026-12-22）
+
+`core_state_transition` 的每字符路径里同一个地址被连读两次（循环条件
+`*str` 一次、`NEXT_SYMBOL = *str` 一次，落在两个不同寄存器），看起来是
+纯冗余。第 30 轮按"同一基本块内、无 store/call 夹在中间"的规则做了一个
+汇编级 `rv32FoldRepeatedLoads`，单测 5 例全过，整份 coremark 只少了 4 条
+指令（14032 → 14037 B，因为 `.balign 4` 补齐回吐了空间），但**上板立刻
+读不到计时器**：
+
+```
+cse1 2000 -> "Total time (secs): 0" / "ERROR! Must execute for at least 10 secs" / Errors detected
+```
+
+CRC 全对，只有时间塌成 0。差异落在 `core_portme.s`（521 → 520 行）——被
+折掉的第二次 `lw` 是 `clock_ms` 对硬件计时寄存器的**必须重读**。汇编文本
+里已经没有任何 volatile 信息，所以"两条相邻 load 同址即可合并"是错的：
+MMIO、状态寄存器、清中断寄存器都靠重读取值。结论：
+
+- 汇编层的 load/load 合并要整类放弃，而不是加白名单（`N(sp)` 之外都可能
+  是 MMIO；`N(sp)` 又基本被 `rv32PromotePoolValues` 覆盖）。
+- 正确位置是 IR：`goc32/internal/ir` 里还有类型和 `volatile` 信息，在
+  那里做 (addr → value) 的表，遇 volatile load、store、call 就清表。
+  这是缩小 `core_state_transition` 2.13× 差距的前置条件之一（另一个是
+  状态机 unswitching/threading）。
+
+## 68. toscc：各优化 pass 在 CoreMark 上的实测贡献（2026-12-22，5137775）
+
+基线 `p2` = 7871 ticks（2000 迭代，ATK-DNRP2350AM RV32-SMP，COM26）。
+逐个用 `TOSCC_NO_<PASS>=1` 重编、重推、上板，CRC 全部保持
+`e9f5,e714,1fd7,8e3a,4983`：
+
+| 关掉的 pass | ticks | 相对基线 | 镜像 |
+|---|---|---|---|
+| （无，基线） | 7871 | — | 14032 B |
+| `POOLREG` | 8098 | **+227** | 14021 B |
+| `BOOLTHREAD` | 7971 | +100 | 14031 B |
+| `LICMLOAD` | 7927 | +56 | 14035 B |
+| `LOOPACC` | 7909 | +38 | 14047 B |
+| `MULTICOPY` | 7873 | +2 | 14044 B |
+
+也就是：没有哪个 pass 在当前形态下是负收益，关掉任何一个都不会变快。
+反过来看，投入产出最高的方向是**把 pool 值提升铺到更多形状**（一个
+POOLREG 值≈227 ticks/整份基准），其次是把布尔/分支线程化铺得更广。另一个
+失败的尝试：在 spill-slot 之后再加一遍 `rv32PromotePoolValues`
+（`TOSCC_NO_POOLREG2`）与把 spare 候选扩到 `a0/a1/t0/t1/t2`，两者在
+coremark 上都是 0 变化（14032 B / 7871 ticks），说明该基准里剩下的
+pool 对已经都被现有条件覆盖，卡的不是候选寄存器数量。
