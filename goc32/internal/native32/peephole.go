@@ -367,6 +367,10 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FoldAndiChains(out)
 	out = rv32FoldBranchCopies(out)
 	out = rv32RematSpillLoads(out)
+	out = rv32FoldSatisfiedAndis(out)
+	out = rv32FoldSubsumedMasks(out)
+	out = rv32FoldBranchCopies(out)
+	out = rv32FoldCopies(out)
 	if os.Getenv("TOSCC_NO_LATCHINV") == "" {
 		out = rv32DropJumps(rv32InvertBranchesLoose(out))
 	}
@@ -1952,4 +1956,3 @@ func rv32HasReg(body, reg string) bool {
 	}
 	return false
 }
-

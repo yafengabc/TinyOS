@@ -171,6 +171,15 @@ func rv32DropRedundantExtensions(lines []string) []string {
 					out = append(out, extDropMark+line)
 					continue
 				}
+				// A mask the source already satisfies is only a copy; leaving a
+				// `mv` lets the copy folds move the value straight into the next
+				// use, which is usually a branch.
+				src := canonReg(fields[2])
+				if extCovered(state[src], imm) {
+					out = append(out, "\tmv "+d+", "+fields[2])
+					state[canonReg(d)] = state[src]
+					continue
+				}
 				out = append(out, line)
 				state[canonReg(d)] = extForMask(imm)
 				continue
@@ -178,8 +187,44 @@ func rv32DropRedundantExtensions(lines []string) []string {
 		}
 		if d := rv32Writes(line); d != "" {
 			st := extFromLoad(fields[0])
-			if fields[0] == "mv" && len(fields) == 3 {
-				st = state[canonReg(fields[2])]
+			switch fields[0] {
+			case "mv":
+				if len(fields) == 3 {
+					st = state[canonReg(fields[2])]
+				}
+			case "xor", "or":
+				// Both operands zero above their own width, so the result is
+				// zero above the wider of the two.  crcu8's `xori`-style bit
+				// juggling relies on this: the `andi` after the xor of two 0/1
+				// values is a mask the value already satisfies.
+				if len(fields) == 4 {
+					a, b := state[canonReg(fields[2])], state[canonReg(fields[3])]
+					if a.kind == extZero && b.kind == extZero {
+						w := a.width
+						if b.width > w {
+							w = b.width
+						}
+						st = extState{kind: extZero, width: w}
+					}
+				}
+			case "and":
+				// The result fits the narrower operand, and its shape follows
+				// whichever side is known.
+				if len(fields) == 4 {
+					a, b := state[canonReg(fields[2])], state[canonReg(fields[3])]
+					switch {
+					case a.kind == extZero && b.kind == extZero:
+						w := a.width
+						if b.width < w {
+							w = b.width
+						}
+						st = extState{kind: extZero, width: w}
+					case a.kind == extZero:
+						st = a
+					case b.kind == extZero:
+						st = b
+					}
+				}
 			}
 			out = append(out, line)
 			state[canonReg(d)] = st
