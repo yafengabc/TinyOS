@@ -309,3 +309,33 @@ func countCalls(m *Module, callee string) int {
 	}
 	return n
 }
+
+// A non-static function may be inlined at a call site as well, but its
+// out-of-line copy has to stay: another translation unit can still call it.
+func TestInlineKeepsExternalCopy(t *testing.T) {
+	t.Setenv("TOSCC_KEEPINLINE", "40")
+	m, err := ParseModule(inlineExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 1000)
+	if len(m.Funcs) != 2 {
+		t.Fatalf("out-of-line copy removed: %v", funcNames(m))
+	}
+	if n := countCalls(m, "helper"); n != 0 {
+		t.Fatalf("call site not inlined: %d calls remain", n)
+	}
+}
+
+// Without a budget for keeping copies, an external call is left alone.
+func TestInlineExternalNeedsBudget(t *testing.T) {
+	t.Setenv("TOSCC_KEEPINLINE", "0")
+	m, err := ParseModule(inlineExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 1000)
+	if n := countCalls(m, "helper"); n != 1 {
+		t.Fatalf("external call changed without a budget: %d", n)
+	}
+}
