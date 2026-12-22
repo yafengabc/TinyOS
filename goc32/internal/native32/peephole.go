@@ -368,6 +368,8 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FoldBranchCopies(out)
 	out = rv32RematSpillLoads(out)
 	out = rv32FoldSatisfiedAndis(out)
+	out = rv32FoldBitXor(out)
+	out = rv32CoalesceCopies(out)
 	out = rv32ThreadBoolBranches(out)
 	out = rv32FoldSubsumedMasks(out)
 	out = rv32FoldBranchCopies(out)
@@ -376,6 +378,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = rv32DropJumps(rv32InvertBranchesLoose(out))
 	}
 	out = rv32ShrinkFrameSpace(out)
+	// Last, so it sees every fold: a register the folds made dead is exactly a
+	// register whose save and restore are the only two references left.
+	out = rv32DropUnusedSaves(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
