@@ -420,10 +420,14 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32ForwardPoolLoads(out)
 	// `li r, 0` in front of a compare is a branch against `zero`.
 	out = rv32UseZeroReg(out)
+	// the branch reads the masked value.
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
 	out = rv32DropUnusedSaves(out)
+	// A constant nothing reads any more is what one of the folds above left
+	// behind, so this runs after all of them.
+	out = rv32DropDeadLi(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
