@@ -5453,3 +5453,20 @@ POOLREG 值≈227 ticks/整份基准），其次是把布尔/分支线程化铺�
 （`TOSCC_NO_POOLREG2`）与把 spare 候选扩到 `a0/a1/t0/t1/t2`，两者在
 coremark 上都是 0 变化（14032 B / 7871 ticks），说明该基准里剩下的
 pool 对已经都被现有条件覆盖，卡的不是候选寄存器数量。
+
+## 69. toscc：旋转循环头部的重复 load（已修，c559413）
+
+`for (; *p; p++)` 旋转后，尾部预取的字节会被循环体再读一次（预取寄存器
+一条指令后就被比较用的 `xori` 占用）。新 pass `rv32FoldRotatedReloads`
+把预取与入口 load 都改名到循环体扫描的寄存器，删掉重载：
+真板 CoreMark 2000 迭代 7871 → **7699 ticks（−2.19%）**，CRC 全对，
+整份镜像只命中 `core_state_transition` 一处。细节与前提条件见
+`docs/acceptance/2026-12-22-toscc-rv32-rotated-reload-c559413.md`。
+
+挂载点必须在管线**末尾**（`rv32ShrinkFrameSpace` 之前）：在
+`rv32RotateLoops` 之后立刻挂一份完全不命中，那时文本还是 `beqz + j` 的
+未定形状态。两份同时挂与只挂末尾结果相同（14034 B / 7699）。
+
+仍未合并的同类冗余（每字符 1 条）：入口 load 之前的 `beq a2, t2`
+（`state != CORE_INVALID`）和 3 层状态分派链；要消掉得做状态机
+unswitching/threading（块复制 + 常量状态传播）。
