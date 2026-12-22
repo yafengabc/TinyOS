@@ -446,6 +446,13 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	if os.Getenv("TOSCC_NO_EXT") == "" {
 		out = rv32FoldCopies(rv32DropRedundantExtensions(out))
 	}
+	// The branch copies the late passes leave behind (`mv a5, s6` in front of
+	// `blt s7, a5, ...`) are copies like any other; they just appear after the
+	// last fold above.
+	if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
+		out = rv32FoldCopies(out)
+		out = rv32FoldSingleUseCopies(out)
+	}
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
