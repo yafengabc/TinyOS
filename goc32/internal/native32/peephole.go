@@ -437,6 +437,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A constant nothing reads any more is what one of the folds above left
 	// behind, so this runs after all of them.
 	out = rv32DropDeadLi(out)
+	// A leaf function has no callee that could observe its callee-saved
+	// registers, so they can move to volatile ones and the saves disappear.
+	out = rv32PromoteLeafSaved(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
