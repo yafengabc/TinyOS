@@ -398,6 +398,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// edge into that case body and drop the test and the dispatch chain.
 	// After the preload fold, so the byte already lives in the body's register.
 	out = rv32ThreadStateEdges(out)
+	// In the case bodies that remain, the hot range test sits behind an equality
+	// test; promoting it to the front costs nothing when it is taken.
+	out = rv32PromoteRangeTests(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
