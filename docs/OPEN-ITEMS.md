@@ -5562,3 +5562,28 @@ python 进程 `Stop-Process` 不掉是正常现象。
    `5970 / 5970 / 5970 / 6166 / 6167`，CRC 全部相同；`bc` 系列早前也见过
    `5945 / 6140` 交替。看起来是板子/主机侧某种低速档，与代码无关。判据取
    重复出现的那一档，**单次结果不作数**；报告里写区间而不是单值。
+
+## 73. toscc：非 static 被调函数的内联（`TOSCC_KEEPINLINE`）尚无真板数据
+
+`InlineSmall` 原本只内联 `static` 函数，因为只有它能被删掉。第四十二轮之后加了一条
+可选路径：非 static 被调函数也可以在每个调用点复制一份，函数体照旧保留。这是让
+`calc_func` 进到 `cmp_func`（同一 TU）的唯一办法——coremark 的 mergesort 比较点
+每个比较要 2 次 `call calc_func`，每个都带 6 条序言和一次 pool 拷贝。
+
+现状：**默认关闭**（budget 0，行为与之前完全一致），有 3 个单测（含"外部副本必须
+保留"）。预算扫描（80/120/160/240/400）在真板上**没有跑完**：
+`ki80` 镜像推到 `/bin/ki80` 后串口 CDC 掉了（`mode COM26` 报"not currently
+available"，`serial.Serial` 打开即 `PermissionError(13)`，`pnputil` 无
+`/restart-device`，`Disable-PnpDevice` 报"常规故障"），需要物理重插。
+
+因此**下一步**（板子回来后按此顺序做，别跳过）：
+
+1. 先重插，确认 `tos>` 提示符；把已知良好的 `build\opt\cj3.tos` 推回 `/bin/cj3`
+   并跑一次，确认 5938/5939，排除环境因素。
+2. 再推 `ki80`（`TOSCC_KEEPINLINE=80`）跑一次。**如果它挂死或 CRC 不符，先查
+   inline 把哪个函数复制进了哪个循环**（`core_bench_list` 帧 96→128 B 是
+   `core_list_reverse`/`core_list_remove` 被复制进去的结果），不要再去调预算。
+3. 只有 `ki80` 干净通过，才往 240/400 走（400 会动更大的函数体，镜像 15163 B）。
+
+风险记录：非 static 内联是"复制但不删"，代码增长是纯成本，还可能让栈帧变大
+（`core_bench_list` 96→128 B），栈小的板上要留神。
