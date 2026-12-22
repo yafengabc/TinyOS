@@ -36,7 +36,10 @@ func TestPromoteLeafSavedDropsFrame(t *testing.T) {
 		}
 	}
 	// The values moved into caller-saved registers the body did not name.
-	if !strings.Contains(text, "mv a3, a0") || !strings.Contains(text, "lw a4, 4(a3)") {
+	if strings.Contains(text, "s0") || strings.Contains(text, "s1") {
+		t.Fatalf("saved registers still named:\n%s", text)
+	}
+	if !strings.Contains(text, "mv a2, a0") || !strings.Contains(text, "lw a4, 4(a2)") {
 		t.Fatalf("registers not renamed:\n%s", text)
 	}
 }

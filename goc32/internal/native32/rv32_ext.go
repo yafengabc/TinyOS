@@ -119,8 +119,15 @@ func rv32DropRedundantExtensions(lines []string) []string {
 						prev := state[canonReg(s)]
 						state[canonReg(d)] = target
 						i++
-						if sameReg(d, s) && extImplies(prev, target) {
-							out = append(out, extDropMark+line)
+						if extImplies(prev, target) {
+							if sameReg(d, s) {
+								out = append(out, extDropMark+line)
+								continue
+							}
+							// Different destination: the pair still has to put the
+							// value somewhere else, but one `mv` does that now.
+							// The copy folds can push it into the reader.
+							out = append(out, "\tmv "+d+", "+s)
 							continue
 						}
 						out = append(out, line, lines[i])
@@ -348,14 +355,31 @@ func rv32JumpTargets(body string) []string {
 }
 
 // extImplies reports whether a value in state k already satisfies target.
+//
+// The width is how many low bits the value needs, so a *narrower* known value
+// satisfies a wider zero extension: `andi d, s, 15` leaves d below 16, which is
+// what `slli d, d, 16` / `srli d, d, 16` would have produced anyway.  The
+// reverse (a wider value) does not: 20 bits do not survive a 16-bit truncation.
+// A sign-extended value keeps the property through any re-extension, because
+// bits at or above its width all copy the top bit, so the shift pair is
+// defined by bit width-1 -- and that bit is inside every wider field too.
 func extImplies(k, target extState) bool {
 	if target.kind == extNone || k.kind == extNone {
 		return false
 	}
-	if k.kind != target.kind {
-		return false
+	switch {
+	case k.kind == extZero && target.kind == extZero:
+		return k.width <= target.width
+	case k.kind == extZero && target.kind == extSign:
+		// Sign-extending a value below 2^(width-1) is the identity.
+		return k.width < target.width
+	case k.kind == extSign && target.kind == extSign:
+		// Re-extending to a field at least as wide keeps every high bit equal to
+		// bit width-1, which is inside the new field.  Truncating first does not:
+		// with a two-bit value, bit 0 is free, so `sext1` is not the same value.
+		return k.width <= target.width
 	}
-	return k.width >= target.width
+	return false
 }
 
 // extCovered reports whether masking with m leaves a value in state k

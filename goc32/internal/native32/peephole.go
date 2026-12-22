@@ -440,6 +440,12 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A leaf function has no callee that could observe its callee-saved
 	// registers, so they can move to volatile ones and the saves disappear.
 	out = rv32PromoteLeafSaved(out)
+	// The mask and extension passes above move masks and shifts around, so a
+	// pair that only now became redundant has to be looked at again on this
+	// final form.
+	if os.Getenv("TOSCC_NO_EXT") == "" {
+		out = rv32FoldCopies(rv32DropRedundantExtensions(out))
+	}
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
