@@ -424,6 +424,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// Same leftovers, but the value never left its register: the slot is read
 	// back only to compare against a register that still holds it.
 	out = rv32ForwardLiveSpills(out)
+	// Argument setup for a call: the key need not be copied out of its scratch
+	// register, and the call need not go through a copy either.
+	out = rv32FoldCallArgs(out)
 	// `li r, 0` in front of a compare is a branch against `zero`.
 	out = rv32UseZeroReg(out)
 	// the branch reads the masked value.
