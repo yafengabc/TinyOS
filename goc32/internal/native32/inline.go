@@ -1,10 +1,6 @@
 package native32
 
-import (
-	"fmt"
-	"os"
-	"strconv"
-)
+import "fmt"
 
 // Small-helper inlining.
 //
@@ -26,19 +22,11 @@ func InlineSmall(m *Module, limit int) {
 	if limit <= 0 {
 		return
 	}
-	// dupLimit bounds inlining a callee whose out-of-line copy has to stay
-	// (a non-static function): the copy at the call site is pure code growth,
-	// so it is only worth it where the call is paid per iteration.
-	dupLimit := 0
-	if v := os.Getenv("TOSCC_KEEPINLINE"); v != "" {
-		dupLimit, _ = strconv.Atoi(v)
-	}
 	in := &irInliner{
 		m:       m,
 		fmap:    map[string]*Func{},
 		inlined: map[string]bool{},
 		limit:   limit,
-		keepLimit: dupLimit,
 	}
 	for _, f := range m.Funcs {
 		in.fmap[f.Name] = f
@@ -68,7 +56,6 @@ type irInliner struct {
 	seq       int
 	inlined   map[string]bool
 	limit     int
-	keepLimit int
 	counts    map[string]int
 	recursive map[string]bool
 	hot       map[*Func][]bool
@@ -168,25 +155,19 @@ func (in *irInliner) step() bool {
 					continue
 				}
 				// Only a translation-unit-local (C static) function can be
-				// inlined *and dropped*, because an external symbol may be
+				// inlined and dropped safely: an external symbol may be
 				// referenced from another object that this module never sees.
-				// A non-static callee may still be inlined - the out-of-line
-				// copy stays, so the call site saves the frame, the spills and
-				// the return address - but every copy is pure code growth,
-				// which is why it has its own budget.
-				size := funcInsts(callee)
-				n := counts[callee.Name]
-				if n <= 0 || recursive[callee.Name] {
-					continue
-				}
 				if !callee.Private {
-					if in.keepLimit <= 0 || size > in.keepLimit || size*n > 2*in.keepLimit {
-						continue
-					}
+					continue
 				}
 				if callee.Variadic || callee.Name == "main" || inlineProtected(callee.Name) || funcHasInlineAsm(callee) {
 					continue
 				}
+				n := counts[callee.Name]
+				if n <= 0 || recursive[callee.Name] {
+					continue
+				}
+				size := funcInsts(callee)
 				// A call inside a loop pays its frame, its callee-saved
 				// spills, its pool copy and its return address once per
 				// iteration, so a callee that is far too big to duplicate at

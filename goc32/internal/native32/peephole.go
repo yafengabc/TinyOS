@@ -455,9 +455,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		if name, ok := armIsLabelName(line); ok {
 			// Align branch/jump targets and labels after unconditional
 			// transfers; un-targeted fallthrough labels would only execute
-			// padding NOPs.  Aligning loop headers further (16/8 bytes) was
-			// measured and costs 60-280 ticks here; see the acceptance card for
-			// the fourth round on call arguments.
+			// padding NOPs.
 			if targets[name] || strings.HasPrefix(lastInsn, "j ") || lastInsn == "ret" || strings.HasPrefix(lastInsn, "jr ") {
 				aligned = append(aligned, "\t.balign 4")
 			}
