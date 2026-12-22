@@ -39,6 +39,57 @@ func rv32DropDeadLi(lines []string) []string {
 	return out
 }
 
+// A pure instruction whose result nothing reads is the same kind of leftover as
+// the orphaned constant above: the masks and shifts the emitter wraps around a
+// narrow value get rewritten by the fold passes, and one of them is left writing
+// a register that is overwritten before anybody looks at it.  `calc_func` had
+// `andi a4, s3, 7` immediately followed by `srli a4, s3, 3`.
+//
+// The same liveness rule as the constant case applies, and it is what makes this
+// safe: the search stops at any instruction whose register use the pass does not
+// model, at any label, and at the function's own `ret` unless the register is
+// not a return value.
+func rv32DropDeadAlu(lines []string) []string {
+	if os.Getenv("TOSCC_NO_DEADALU") != "" {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		body, comment, ok := rv32Body(lines[i])
+		if ok && comment == "" {
+			op, ops := rv32Operands(body)
+			// sp and ra are live out of `ret` whatever the text says: the caller
+			// gets its frame pointer and its return address from them.  Every
+			// other register is judged by the text alone, so an op that reads its
+			// own destination (`addi a4, a4, 4`) can still go when the result is
+			// never looked at.
+			if rv32DeadAluOp(op) && len(ops) > 0 && !sameReg(ops[0], "sp") && !sameReg(ops[0], "ra") &&
+				rv32LiIsDead(lines, i, ops[0]) {
+				if os.Getenv("TOSCC_DBG_DEADALU") != "" {
+					println("deadalu: drop [" + strings.TrimSpace(lines[i]) + "]")
+				}
+				continue
+			}
+		}
+		out = append(out, lines[i])
+	}
+	return out
+}
+
+// rv32DeadAluOp lists the instructions this pass is willing to delete: the ones
+// that only compute into their destination, with every register they read named
+// in the text.  `li` has its own pass above.
+func rv32DeadAluOp(op string) bool {
+	switch op {
+	case "add", "addi", "sub", "and", "andi", "or", "ori", "xor", "xori",
+		"sll", "slli", "srl", "srli", "sra", "srai", "slt", "slti", "sltu", "sltiu",
+		"mul", "mulh", "mulhu", "mulhsu", "div", "divu", "rem", "remu",
+		"lui", "mv", "neg", "not", "seqz", "snez":
+		return true
+	}
+	return false
+}
+
 func rv32LiIsDead(lines []string, i int, reg string) bool {
 	seen := map[int]bool{}
 	at := i + 1
@@ -66,8 +117,9 @@ func rv32LiIsDead(lines []string, i int, reg string) bool {
 		}
 		switch op {
 		case "ret":
-			// The return registers are read by the caller.
-			return !rv32ReturnReg(reg)
+			// The return value and the return address are read by the caller, and
+			// `ret` reads ra itself.
+			return !rv32ReturnReg(reg) && !sameReg(reg, "ra")
 		case "j":
 			next, ok := rv32LabelAt(lines, ops[0])
 			if !ok {

@@ -35,12 +35,31 @@ func TestPromoteLeafSavedDropsFrame(t *testing.T) {
 			t.Fatalf("%q survived:\n%s", gone, text)
 		}
 	}
-	// The values moved into caller-saved registers the body did not name.
+	// The values moved into caller-saved registers the body did not name.  Which
+	// one is the pass's choice, so follow the rename through its uses instead of
+	// naming it here.
 	if strings.Contains(text, "s0") || strings.Contains(text, "s1") {
 		t.Fatalf("saved registers still named:\n%s", text)
 	}
-	if !strings.Contains(text, "mv a2, a0") || !strings.Contains(text, "lw a4, 4(a2)") {
-		t.Fatalf("registers not renamed:\n%s", text)
+	const from = "mv "
+	found := false
+	for _, line := range out {
+		body := strings.TrimSpace(line)
+		if !strings.HasPrefix(body, from) {
+			continue
+		}
+		f := strings.SplitN(strings.TrimPrefix(body, from), ",", 2)
+		if len(f) != 2 || strings.TrimSpace(f[1]) != "a0" {
+			continue
+		}
+		reg := strings.TrimSpace(f[0])
+		if !strings.Contains(text, "lw a4, 4("+reg+")") || !strings.Contains(text, "lw "+reg+", 0("+reg+")") {
+			t.Fatalf("%q did not replace s0 at every use:\n%s", reg, text)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatalf("no rename of s0 from a0:\n%s", text)
 	}
 }
 

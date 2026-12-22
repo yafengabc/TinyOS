@@ -92,16 +92,18 @@ func TestPeepholeKeepsZeroReadByLaterInstruction(t *testing.T) {
 	}
 }
 
+// The result is consumed, not left in t0, and a single-use copy afterwards may
+// retarget the fold onto a0 -- so only the fold itself is asserted here.
 func TestPeepholeFoldsImmediateIntoAdd(t *testing.T) {
-	out := peepholeRV32(funcText("\tli t1, 4\n\tadd t0, t0, t1\n\tret\n"))
-	if !strings.Contains(out, "addi t0, t0, 4") || strings.Contains(out, "li t1, 4") {
+	out := peepholeRV32(funcText("\tli t1, 4\n\tadd t0, t0, t1\n\tsw t0, 0(sp)\n\tlw a0, 0(sp)\n\tret\n"))
+	if !strings.Contains(out, "addi ") || !strings.Contains(out, ", t0, 4") || strings.Contains(out, "li t1, 4") {
 		t.Fatalf("immediate not folded:\n%s", out)
 	}
 }
 
 func TestPeepholeTurnsMultiplyByPowerOfTwoIntoShift(t *testing.T) {
-	out := peepholeRV32(funcText("\tli t1, 4\n\tmul t0, t0, t1\n\tret\n"))
-	if !strings.Contains(out, "slli t0, t0, 2") {
+	out := peepholeRV32(funcText("\tli t1, 4\n\tmul t0, t0, t1\n\tsw t0, 0(sp)\n\tlw a0, 0(sp)\n\tret\n"))
+	if !strings.Contains(out, "slli ") || !strings.Contains(out, ", t0, 2") || strings.Contains(out, "mul ") {
 		t.Fatalf("multiply not turned into a shift:\n%s", out)
 	}
 }

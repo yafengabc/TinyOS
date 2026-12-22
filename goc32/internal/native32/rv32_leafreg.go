@@ -2,6 +2,7 @@ package native32
 
 import (
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -136,7 +137,14 @@ func rv32PromoteLeafBody(body []string) []string {
 		taken[r] = true
 	}
 	rename := map[string]string{}
+	// Sorted, not map order: the same source has to name the same registers on
+	// every build, or two builds of one image differ byte for byte.
+	savedNames := make([]string, 0, len(saves))
 	for reg := range saves {
+		savedNames = append(savedNames, reg)
+	}
+	sort.Strings(savedNames)
+	for _, reg := range savedNames {
 		picked := ""
 		for _, cand := range rv32LeafSavedRegs {
 			if !taken[cand] {

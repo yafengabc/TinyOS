@@ -453,6 +453,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = rv32FoldCopies(out)
 		out = rv32FoldSingleUseCopies(out)
 	}
+	// A pure instruction nothing reads any more is the last thing the folds
+	// above leave behind, so it is looked for on the final form.
+	out = rv32DropDeadAlu(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
