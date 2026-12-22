@@ -5487,3 +5487,50 @@ case 体用 `li a2, K` 写回状态再跳回预取块，于是回边上的状态
   上板验收要跑两遍再取值。
 
 剩余：`xori('.')` 与 `bgeu(数字)` 互斥，把数字判定提前可让数字路径只付 2 条。
+
+## 71. toscc：CoreMark 剩余 1.64× 差距的分布与下一步（2026-12-22，be1dc52）
+
+真板 RV32 CoreMark 2000 迭代：toscc **7371** vs clang -O2 **4495**（1.64×，
+自 10388 起累计 −29%）。逐段（`%TEMP%\cmQ`，N=2000）：
+
+| 段 | clang | toscc | 比值 | 剩余差距 |
+|---|---|---|---|---|
+| core_bench_state | 347 | 615 | 1.77× | 268 ms |
+| core_bench_matrix | 395 | 531 | 1.34× | 136 ms |
+| core_list_init | 87 | 200 | 2.30× | 113 ms |
+| core_init_state | 87 | 124 | 1.43× | 37 ms |
+| core_bench_list 整段 | 4669 | 7375 | 1.58× | 2706 ms |
+
+已经查明的结论，避免下一轮重走：
+
+1. **字符循环不再是瓶颈**。`core_state_transition` 的数字循环现在 7 条/字符，
+   clang 同一循环是 10 条（`li a4,44`/`beq` 链），单看这条内环 toscc 已经更快。
+   state 段的 1.77× 因此不在内环，而在 `core_bench_state` 的按 token 调用包装
+   （每 token：地址重算 3 条 + 计数更新 3 条 + 调用的 prologue/epilogue）与
+   `crcu32` 收尾。
+2. **matrix 内环 4 元素一组**：元素本体 5 条/元素（`lh`/`lh`/`add`/`mul`/`add`），
+   与 clang 持平；多出来的是每组 3 条余量守卫
+   （`sub q0,b,i; slti q0,q0,4; bnez q0,tail`，来自 `rv32UnrollLoops`）加
+   `sw t4,0(s5)`/`lw t4,0(s5)` 各一次（累加器跨回边落内存，
+   `rv32PromoteLoopAccumulators` 因为该函数里没有"整函数未使用"的寄存器可用
+   而没有提升）。守卫可以直接改成 2 条
+   （`addi q0,i,factor; bltu bound,q0,tail`，无需夹取），预计 −25 ms。
+3. **`core_list_init` 的 2.30× 几乎全是调用开销**：每节点 29 次
+   `core_list_insert_new`，6 个实参 mv + prologue 3 sw + epilogue 3 lw。clang 把
+   这个小函数内联掉了。掩码冗余（`and s2,a2,a5` 里 `a2` 已知 7 位）只有 2~3 条
+   /节点，量级 1 ms，不是主因。
+4. **栈机代码形状**：`cmp_complex`/`calc_func`/`core_list_mergesort` 里仍能看到
+   `sw a5,0(sp) # goc32pool` + `lw a0,0(sp)` 之类往返（每比较 ~2 条）、
+   `mv t2,s10; jalr ra,t2,0`（间接调用多一条 mv）。这些是"每个调用/每次比较"
+   的固定税，单靠汇编级 pass 已接近榨干。
+
+**下一步的性价比排序**（都是多轮工作）：
+
+1. 内联"极小叶子函数"（≤12 条、单 return、无内存副作用可证），先覆盖
+   `core_list_insert_new`/`copy_info`/`core_list_remove` 这类；这是 list 段
+   1.58× 的主因，收益预计 300~600 ms。
+2. `rv32UnrollLoops` 守卫改 2 条 + 让 `rv32PromoteLoopAccumulators` 在寄存器紧张
+   时能复用循环内已死的 s 寄存器（matrix ~80 ms）。
+3. `crcu8` 的位循环 if-conversion（两条臂合流成 `xor` 掩码形式，
+   `t=(s1^s0)&1; s0=(s0>>1)^(-t & 0xA001)`），位循环 10 → 7 条（~40 ms）。
+4. IR 层 load-CSE（带 volatile 标注）才能安全地收拾 pool 往返（§67 只记了结论）。
