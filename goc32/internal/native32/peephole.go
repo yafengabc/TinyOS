@@ -414,6 +414,12 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A 16-bit field swapped through masked halves collapses to one load, two
 	// shifts and a store; the mask-and-shift shape is the spill pool's doing.
 	out = rv32RegenLowByteIdiom(out)
+	// Two leftovers of the pool: a value recomputed after it was spilled and
+	// then reloaded over itself, and a store whose slot is read straight back.
+	out = rv32DropPoolDuplicates(out)
+	out = rv32ForwardPoolLoads(out)
+	// `li r, 0` in front of a compare is a branch against `zero`.
+	out = rv32UseZeroReg(out)
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
 	// register whose save and restore are the only two references left.
