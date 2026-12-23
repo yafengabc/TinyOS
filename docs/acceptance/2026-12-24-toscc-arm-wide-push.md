@@ -1,7 +1,7 @@
 # toscc ARM 第 72 轮：宽 PUSH/POP 序言（Thumb-2 T2 编码）
 
 - 日期：2026-12-24
-- 提交：`ARM_PUSH_COMMIT`
+- 提交：`3158051`
 - 目标：`arm`（Cortex-M33 / Thumb-2，`thumbv8m.main-none-eabi`）
 - 板子：ATK-DNRP2350AM（Cortex-M33×2）—— **本轮真板 `NOT RUN`**，见文末
 
