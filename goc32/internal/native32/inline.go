@@ -1,6 +1,10 @@
 package native32
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+	"strings"
+)
 
 // Small-helper inlining.
 //
@@ -44,6 +48,13 @@ func InlineSmall(m *Module, limit int) {
 			break
 		}
 	}
+	if want := os.Getenv("TOSCC_DBG_INLINE_CALLER"); want != "" {
+		for _, f := range m.Funcs {
+			if f.Name == want {
+				dumpFunc(f)
+			}
+		}
+	}
 	in.removeInlinedAway()
 	threadBoolPhis(m)
 	dseModule(m)
@@ -59,6 +70,7 @@ type irInliner struct {
 	counts    map[string]int
 	recursive map[string]bool
 	hot       map[*Func][]bool
+	addr      map[string]bool
 }
 
 // loopBlocks returns the loop-membership map of f, cached until f itself is
@@ -140,8 +152,34 @@ func (in *irInliner) noteInline(caller *Func, callee *Func) {
 	delete(in.hot, caller)
 }
 
-func (in *irInliner) step() bool {
-	counts := in.counts
+// dumpFunc prints one function's IR; TOSCC_DBG_INLINE_CALLER=<name> asks for it
+// after inlining, which is how the missing-definition bug of §94 was found.
+func dumpFunc(f *Func) {
+	fmt.Fprintf(os.Stderr, "func %s {\n", f.Name)
+	for _, b := range f.Blocks {
+		fmt.Fprintf(os.Stderr, "%s:\n", b.Label)
+		for _, i := range b.Insts {
+			s := ""
+			if i.Dst != "" {
+				s += i.Dst + " = "
+			}
+			s += i.Op
+			if i.Callee != "" {
+				s += " " + i.Callee
+			}
+			for _, v := range i.Ops {
+				s += " " + v.String()
+			}
+			if len(i.Labels) > 0 {
+				s += " -> " + strings.Join(i.Labels, ", ")
+			}
+			fmt.Fprintf(os.Stderr, "  %s\n", s)
+		}
+	}
+	fmt.Fprintln(os.Stderr, "}")
+}
+
+func (in *irInliner) step() bool {	counts := in.counts
 	recursive := in.recursive
 	for _, caller := range in.m.Funcs {
 		hot := in.loopBlocks(caller)
@@ -154,10 +192,21 @@ func (in *irInliner) step() bool {
 				if callee == nil || len(callee.Blocks) == 0 || callee == caller {
 					continue
 				}
+				dbg := os.Getenv("TOSCC_DBG_INLINE") == callee.Name
+				if dbg {
+					fmt.Fprintf(os.Stderr, "inline %s in %s: private=%v variadic=%v n=%d size=%d hot=%v recursion=%v ret=%v ops=%d params=%d\n",
+						callee.Name, caller.Name, callee.Private, callee.Variadic, counts[callee.Name],
+						funcInsts(callee), hotInlineSite(hot, bi), recursive[callee.Name], callee.Ret, len(call.Ops), len(callee.Params))
+				}
 				// Only a translation-unit-local (C static) function can be
 				// inlined and dropped safely: an external symbol may be
 				// referenced from another object that this module never sees.
-				if !callee.Private {
+				// An external symbol can still be *copied* -- the out-of-line
+				// definition stays -- under the narrow rule below.
+				if !callee.Private && !in.externalCopyOK(callee) {
+					if dbg {
+						fmt.Fprintln(os.Stderr, "  refused: external symbol")
+					}
 					continue
 				}
 				if callee.Variadic || callee.Name == "main" || inlineProtected(callee.Name) || funcHasInlineAsm(callee) {
@@ -213,6 +262,44 @@ func (in *irInliner) step() bool {
 		}
 	}
 	return false
+}
+
+// externalCopyLimit is the size cap for copying a non-static callee.  The
+// out-of-line definition is kept, so the only cost is code size, and the only
+// shapes worth taking are the ones a caller cannot do without: a two-store
+// helper like coremark's copy_info, which is what keeps core_list_insert_new
+// a leaf function (no ra save, no frame, no argument spills).
+const externalCopyLimit = 12
+
+// externalCopyOK reports whether an external symbol may be copied into its
+// call site.  Single call site and a handful of instructions: a copy that
+// cannot pay for itself is just code bloat, and the general case of letting
+// arbitrary external calls inline was measured as a crash (§67 of
+// docs/OPEN-ITEMS.md), so the rule stays narrow on purpose.
+func (in *irInliner) externalCopyOK(callee *Func) bool {
+	// Off by default: copying an external symbol is correct in principle (the
+	// definition stays) and the copy of coremark's copy_info is correct and
+	// board-neutral, but enabling it for every external together crashes the
+	// board with the same signature as §67 (see §94 of docs/OPEN-ITEMS.md), so
+	// the rule is a probe a developer turns on by name until that is fixed.
+	only := os.Getenv("TOSCC_EXTINLINE_ONLY")
+	if only == "" || (only != "*" && callee.Name != only) {
+		return false
+	}
+	if in.counts[callee.Name] != 1 {
+		return false
+	}
+	if funcInsts(callee) > externalCopyLimit {
+		return false
+	}
+	return !in.addrTakenCache()[callee.Name]
+}
+
+func (in *irInliner) addrTakenCache() map[string]bool {
+	if in.addr == nil {
+		in.addr = in.addressTaken()
+	}
+	return in.addr
 }
 
 func funcInsts(f *Func) int {

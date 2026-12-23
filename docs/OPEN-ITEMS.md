@@ -6182,3 +6182,60 @@ A/B 过，没有剩下的免费收益**；剩余差距不在这些形状里。
 
 **展开是净收益**：不展开省下 382 B 静态代码，换来 +167 ticks，说明这里的瓶颈是循环
 开销而不是取指带宽/流水线填充。`-Os` 与 `-Oz` 都不是杠杆，默认 `-O2` 保持 16× 展开。
+
+## §94 为什么 `copy_info` 从来不被内联：不是尺寸，是 `private=false`；放行外部符号仍有崩溃（第 71 轮）
+
+动机：`core_list_insert_new` 是我们 47 条、clang 24 条的函数，每迭代调 1000 次。
+差在它调用 `copy_info`（一个 5 条的两 store 辅助函数）：因为那次调用，整个函数要
+存 `ra`、要 64 B 帧、要把 `a0/a1/a4/a5` 四个入口参数各存一次再读回来。
+把 `copy_info` 内联进来，这个函数就变成叶子——`ra` 不存、帧缩到 48 B，47+6 → 39 条动态。
+
+**但内联器从来没考虑它。** 为了不靠猜，给 `InlineSmall` 的 step() 加了一条 gated 打印
+（`TOSCC_DBG_INLINE=<callee>`）：
+
+```
+inline copy_info in core_list_insert_new: private=false variadic=false n=1 size=7
+  hot=false recursion=false ret=void ops=2 params=2
+```
+
+`size=7`、`n=1`、不是递归、不是可变参——唯一原因就是 **`private=false`**。
+`user/coremark/core_list_join.c:145` 的 `void copy_info(...)` 没有 `static`，goc32 按
+外部链接标记，而内联器对非 static 一律 `continue`（外部符号可能被别的目标文件引用，
+删掉不安全）。
+
+正确的做法不是"禁用"，而是**只复制、不删除**：定义留在模块里，别的目标文件照样能链。
+于是加了一条极窄的规则 `externalCopyOK`（`inline.go`）：单个调用点、≤12 条 IR、
+地址从未被取。落在 `removeInlinedAway` 之外，定义一定保留。
+
+结果（`TOSCC_EXTINLINE_ONLY=copy_info`，镜像 `t93`）：
+
+- `core_list_insert_new`：64 B 帧 → 48 B，`ra` 不再存，`call copy_info` 消失，
+  47 → 39 条；`call copy_info` 只剩定义处一个。
+- IR 克隆本身是对的（`TOSCC_DBG_INLINE_CALLER=core_list_insert_new` 打的
+  `inl1.entry/inl1.cont` 与手工推演一致，参数 `%p1` 绑定正确）。
+- 真板：**`t90` 5573 / 5756 / 5574 vs `t93` 5573 / 5574 / 5574 —— 中性**。
+  每迭代省 14 条、1000 次调用，真板零收益。这是"指令数不是判据"的又一例，
+  也说明 init 阶段不是热点（`core_bench_list` 分项里 listinit 只占 131/5733）。
+
+**但把规则放开到所有外部符号就会崩**（`TOSCC_EXTINLINE_ONLY='*'`，镜像 `t92`）：
+真板上 CoreMark 打完横幅就不再出数，串口开始无限吐 `0xEF` 字节，和 §67 的
+`[[[CTTIE[ICCMs[[[[E` 是同一类故障（进程跑飞、CDC 被拖挂，重插/重开端口才恢复）。
+本轮命中的三个复制点是 `copy_info`（core_list_join）、`crcu16 → crc16`（core_util）、
+`strnlen → ee_vsprintf`（ee_printf）。只开 `copy_info` 正常，全开崩，所以缺陷在那两个
+复制点里，还没定位。
+
+因此这条规则**默认关闭**，只留一个按名字打开的探针：
+
+```
+TOSCC_EXTINLINE_ONLY=copy_info toscc.exe -target rv32 -no-rvc -tos . -o out.tos user\coremark
+TOSCC_EXTINLINE_ONLY='*'                    # 复现崩溃
+```
+
+关闭状态下镜像与 `t90` 逐字节相同（`t95` 与 `t90` SHA-256 相等），默认路径不受影响。
+新增单测：`TestInlineSkipsExternalByDefault`、`TestInlineCopiesSmallExternal`、
+`TestInlineSkipsLargeExternal`、`TestInlineSkipsMultiSiteExternal`。
+
+下一步的入口很清楚：`crc16` 里那条被复制的 body 出现了 `sw a0, 0(sp) # goc32pool`
+——**池槽**。`crcu16` 被复制进 `crc16` 后，帧里同时要放"池常量"和普通 spill，
+怀疑是池槽与帧布局在"函数体在池扫描之后被改写"时的时序问题；`strnlen` 那条则
+形如 `mv s11, s4` + `lw s6, 120(sp)`，像是同一个根因（参数/池槽取值落在错误位置）。

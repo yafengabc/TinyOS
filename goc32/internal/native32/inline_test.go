@@ -274,17 +274,104 @@ entry:
 }
 `
 
-func TestInlineSkipsExternal(t *testing.T) {
+const inlineLargeExternal = `
+define i32 @helper(i32 %p0) {
+entry:
+  %a = add i32 %p0, 1
+  %b = add i32 %a, 2
+  %c = add i32 %b, 3
+  %d = add i32 %c, 4
+  %e = add i32 %d, 5
+  %f = add i32 %e, 6
+  %g = add i32 %f, 7
+  %h = add i32 %g, 8
+  %i = add i32 %h, 9
+  %j = add i32 %i, 10
+  %k = add i32 %j, 11
+  %l = add i32 %k, 12
+  %m = add i32 %l, 13
+  ret i32 %m
+}
+define i32 @main(i32 %p0, ptr %p1) {
+entry:
+  %r = call i32 @helper(i32 5)
+  ret i32 %r
+}
+`
+
+const inlineTwoSiteExternal = `
+define i32 @helper(i32 %p0) {
+entry:
+  %v = add i32 %p0, 1
+  ret i32 %v
+}
+define i32 @main(i32 %p0, ptr %p1) {
+entry:
+  %r = call i32 @helper(i32 5)
+  %s = call i32 @helper(i32 %r)
+  %t = add i32 %r, %s
+  ret i32 %t
+}
+`
+
+func TestInlineSkipsExternalByDefault(t *testing.T) {
+	// Copying an external symbol is a probe (TOSCC_EXTINLINE_ONLY), off by
+	// default until the crash recorded in OPEN-ITEMS §94 is understood.
 	m, err := ParseModule(inlineExternal)
 	if err != nil {
 		t.Fatal(err)
 	}
 	InlineSmall(m, 1000)
 	if len(m.Funcs) != 2 {
-		t.Fatalf("external function was inlined or removed: %v", funcNames(m))
+		t.Fatalf("external function was removed: %v", funcNames(m))
 	}
 	if n := countCalls(m, "helper"); n != 1 {
-		t.Fatalf("external call changed: %d", n)
+		t.Fatalf("external call touched by default: %d", n)
+	}
+}
+
+func TestInlineCopiesSmallExternal(t *testing.T) {
+	// An external symbol is never dropped (another object may reference it),
+	// but a single call site of a two-instruction helper is copied when the
+	// probe names it: this is what turns coremark's core_list_insert_new into a
+	// leaf function.
+	t.Setenv("TOSCC_EXTINLINE_ONLY", "*")
+	m, err := ParseModule(inlineExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 1000)
+	if len(m.Funcs) != 2 {
+		t.Fatalf("external function was removed: %v", funcNames(m))
+	}
+	if n := countCalls(m, "helper"); n != 0 {
+		t.Fatalf("small external call not copied: %d", n)
+	}
+}
+
+func TestInlineSkipsLargeExternal(t *testing.T) {
+	// Same shape, but too big to duplicate: the call stays.
+	t.Setenv("TOSCC_EXTINLINE_ONLY", "*")
+	m, err := ParseModule(inlineLargeExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 1000)
+	if n := countCalls(m, "helper"); n != 1 {
+		t.Fatalf("large external call copied: %d", n)
+	}
+}
+
+func TestInlineSkipsMultiSiteExternal(t *testing.T) {
+	// Two call sites: a copy would double the helper's code for nothing.
+	t.Setenv("TOSCC_EXTINLINE_ONLY", "*")
+	m, err := ParseModule(inlineTwoSiteExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	InlineSmall(m, 1000)
+	if n := countCalls(m, "helper"); n != 2 {
+		t.Fatalf("multi-site external copied: %d", n)
 	}
 }
 
