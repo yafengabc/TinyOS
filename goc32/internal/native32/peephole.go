@@ -465,6 +465,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// looked for on the final form because the mask passes above are what turn
 	// the source into this exact shape.
 	out = rv32FoldHalfwordSwap(out)
+	// A load repeated on the fallthrough side of a branch that only tested it
+	// is a copy, when no branch targets that label.
+	out = rv32FoldReloadAfterBranch(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
