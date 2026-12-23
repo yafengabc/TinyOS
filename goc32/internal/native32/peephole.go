@@ -475,6 +475,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A branch over a tiny arm that jumps to the join anyway: sink the arm to the
 	// end of the function so the common path stops paying the taken jump.
 	out = rv32SinkColdArms(out)
+	// A hot `j` that lands on one or two tests: copy the tests into the jump site
+	// so the common path skips the redirect.
+	out = rv32DupJumpTail(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
