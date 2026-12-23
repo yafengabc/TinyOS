@@ -5928,3 +5928,35 @@ asm 里那两对 `slli/srli` 并不来自 IR 的 `zext`，而是 `store` 到一�
 
 代码与测试全部回退（工作树干净）。**结论：不要再从"删掩码"这条路上找收益**；
 `calc_func` 那 3 条（`li 65535`+`and`+`mv`）如果要动，得和"下游 pass 的稳定性"一起改。
+## §87 把比较链的 default 分支提到链后（块搬移）：省 1 条 taken 跳转，但真板更慢，且和 sink/jdup 互斥（第 63 轮）
+
+`calc_func` 的 switch 是 `beqz case0` / `beq case1` / `j default`，default 占 6/8 的调用，
+却排在布局最末，每次调用都付一条 taken `j`。第 63 轮写了 `rv32PullDefaultArms`
+（`rv32_layout2.go`）：若某块以无条件 `j T` 结尾、且块内含条件分支（即比较链末跳），
+把 `T` 连同它的 fall-through 链（要求链尾是硬转移: `j`/`ret`/`jr`/`tail`）整体搬到
+`j` 原来的位置并删掉这条 `j`。`calc_func` 83 → 82，整镜像 9405 → 9399。
+
+踩到的两个建模错误（都已修，但记录在这里）：
+1. `rv32BlockEndsFlow` 把 `call`、以及**条件分支**都算成"没有 fall-through"。用它的第一版
+   把"以 `call` 结尾"和"以 `bnez` 结尾"的块当成链尾，链外的 fall-through 块被落在后面 →
+   镜像上板直接复位循环（`t72/t73/t74` 全是这个现象）。正确判据只能是 `j/ret/jr/tail`。
+2. 修好①之后仍然复位，是 `sink`/`jdup` 三个布局 pass 同时开启才复现（见下表）。
+
+真板 A/B（2000 迭代，同一晚，CRC 全为 `e9f5,e714,1fd7,8e3a,4983` 除非注明）：
+
+| 版本 | 整镜像 | 真板 ticks | 说明 |
+|---|---|---|---|
+| HEAD（sink + jdup 全开） | 9405 | **5690** | 对照 |
+| 关 sink + 关 jdup | 14299 B | 5710 | 说明这两个 pass 本身值 −20 |
+| 本 pass 开、关 sink + 关 jdup | 14338 B | **5737** | 比同条件的 5710 还慢 27 |
+| 本 pass 开 + jdup | 14308 B | 5727 | 慢 |
+| 本 pass 开 + sink | 14355 B | 5915 | 明显慢 |
+| 本 pass 全开 | 14374 B | **复位循环** | sink/jdup 假设了旧布局 |
+
+结论：**default 提前并不是收益**。`calc_func` 省下的那条 taken `j` 抵不过布局扰动对
+`core_list_mergesort` 热循环的影响（这几轮反复看到：踩到 16 字节边界就是 ±50~200 ticks）。
+代码已全部回退。
+
+遗留（值得单独立项）：`rv32SinkColdArms` / `rv32DupJumpTail` / （新）块搬移三者
+**假设互斥**：任何一个改变了块顺序，另两个就会生成错误代码（本轮是无限复位）。这两个 pass
+目前都没有"输入布局已变"的自检，属于潜在缺陷，不只是性能问题。
