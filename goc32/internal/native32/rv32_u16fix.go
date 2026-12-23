@@ -28,7 +28,105 @@ func rv32FixU16Shapes(lines []string) []string {
 	}
 	lines = rv32CollapseBitTests(lines)
 	lines = rv32DropMaskBeforeHalfStore(lines)
+	lines = rv32FoldSextLoadPair(lines)
 	return lines
+}
+
+// rv32FoldSextLoadPair turns
+//
+//	lhu y, off(r)          # the zero-extending load
+//	sw  y, k(sp)           # 16-bit local spilled into its 32-bit slot
+//	slli z, y, 16
+//	srai z, z, 16          # sign extension for the use
+//
+// into
+//
+//	lh  z, off(r)
+//	sw  z, k(sp)
+//
+// A signed halfword load produces the sign-extended value in one instruction
+// instead of a load plus a two-instruction shift pair, and the slot keeps the
+// same low 16 bits - every reader of a `short` local truncates, and
+// truncating a sign-extended word gives back exactly the zero-extended word.
+// The rewrite needs `y` to be dead after the pair, which is checked.
+func rv32FoldSextLoadPair(lines []string) []string {
+	if os.Getenv("TOSCC_NO_SEXTSTORE") != "" {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if i+3 < len(lines) {
+			if _, load, store, ok := rv32SextLoadShape(lines[i : i+4]); ok {
+				if y := rv32LoadDst(lines[i]); y != "" && rv32DeadUntilRedef(lines, i+4, y) {
+					out = append(out, "\t"+load, "\t"+store)
+					i += 3
+					continue
+				}
+			}
+		}
+		out = append(out, lines[i])
+	}
+	return out
+}
+
+// rv32SextLoadShape matches the four-line pattern above and returns the load
+// and store lines rewritten to use the sign-extended destination.
+func rv32SextLoadShape(w []string) (y, load, store string, ok bool) {
+	op, ops, okLoad := rv32LoadOperands(w[0])
+	if !okLoad || (op != "lhu" && op != "lbu") || len(ops) != 2 {
+		return "", "", "", false
+	}
+	y = ops[0]
+	off := ops[1]
+	sop, sops := rv32LoadOperands2(w[1])
+	if sop != "sw" || len(sops) != 2 || sops[0] != y {
+		return "", "", "", false
+	}
+	sd, src, k, okSh := rv32ShiftOperands(w[2], "slli")
+	if !okSh || k != "16" || len(src) != 1 || src[0] != y {
+		return "", "", "", false
+	}
+	body, _, okB := rv32Body(w[3])
+	if !okB {
+		return "", "", "", false
+	}
+	op4, ops4 := rv32Operands(body)
+	if op4 != "srai" || len(ops4) != 3 || ops4[0] != sd || ops4[1] != sd || ops4[2] != "16" {
+		return "", "", "", false
+	}
+	signed := "lh"
+	if op == "lbu" {
+		signed = "lb"
+	}
+	return y, signed + " " + sd + ", " + off, sop + " " + sd + ", " + sops[1], true
+}
+
+// rv32LoadDst returns the destination register of a load line.
+func rv32LoadDst(line string) string {
+	op, ops, ok := rv32LoadOperands(line)
+	if !ok || len(ops) == 0 {
+		return ""
+	}
+	switch op {
+	case "lw", "lh", "lhu", "lb", "lbu":
+		return ops[0]
+	}
+	return ""
+}
+
+// rv32LoadOperands parses `op d, off(base)`.
+func rv32LoadOperands(line string) (op string, ops []string, ok bool) {
+	body, _, ok := rv32Body(line)
+	if !ok {
+		return "", nil, false
+	}
+	op, ops = rv32Operands(body)
+	return op, ops, true
+}
+
+func rv32LoadOperands2(line string) (string, []string) {
+	op, ops, _ := rv32LoadOperands(line)
+	return op, ops
 }
 
 // rv32DeadUntilRedef reports whether reg is neither read nor written between
@@ -56,7 +154,7 @@ func rv32CollapseBitTests(lines []string) []string {
 		if i+2 < len(lines) {
 			if z, y, k, ok := rv32BitTestShape(lines[i], lines[i+1], lines[i+2]); ok {
 				if rv32DeadUntilRedef(lines, i+3, z) {
-					out = append(out, "\tandi "+z+", "+y+", "+strconv.Itoa(k)+"\n")
+					out = append(out, "\tandi "+z+", "+y+", "+strconv.Itoa(k))
 					out = append(out, lines[i+2])
 					i += 2
 					continue
