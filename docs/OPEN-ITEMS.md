@@ -6023,3 +6023,24 @@ loop pointerisation 重新拆开**（实测：第 291 行的调试输出 `folds=
 
 遗留的有用事实（写给下一个改这些 pass 的人）：**`rv32FoldAllocaAddrs` 在第 291 行的结果
 不可信** —— 后面的指针化会把它拆回去；要看它的真实效果，必须在流水线末尾再跑一次。
+
+## §90 把跨调用槽搬进空闲 callee-saved 寄存器：单条 store/load 不值得（第 66 轮）
+
+动机：`calc_func` 的 `val` / 字节值因为跨块（`cross`）永远拿不到寄存器，只能落槽
+（`sw a0,20(sp)` / `sw s3,24(sp)`），而 clang 把同样的值放在 `s0`/`s1`。查过分配器侧：
+`planBlockAllocCallSafe`（`ssa_alloc.go`）只在**块内**工作，`cross[name]` 直接被排除，
+`slots.go` 给它们分配永久槽——这条线要动就得改槽布局 + 发射器两处，不是 peephole 能补的。
+
+于是先做 asm 级替代：`rv32SlotToReg`，把"整函数只写一次、有 ≥2 个读者、未被窄访问/未逃逸、
+且搬运路径上无外部入口"的槽搬进一个**整函数从未出现过的** callee-saved 寄存器，
+槽本身复用为它的 save/restore（帧不长大）。
+
+实测（`t83`，14362 B）：整镜像 **9405 → 9443（+38）**，`calc_func` 仍 83 —— 因为 `calc_func`
+那两条槽各只有 1 个读者，达不到门槛，被提升的全是别的函数，纯亏 +2/函数。
+`calc_func` 的两处 frame 往返本来就只有 1 store + 1 load（2 条），换成
+`mv` + save + restore（4 条）账不划算。**代码已回退，不再走这条路。**
+
+另外记一笔，避免下次重复劳动：`rv32_callarg.go` 里已经写明了**`lw a5,MEM` + `mv a1,a5`
+折成 `lw a1,MEM` 是实测亏 26 ticks（5970 vs 5944）**，而我在 `core_list_mergesort`
+里看到的"每元素多 2 条 `mv`"正是这个形状。也就是说：**归并热循环的每条指令都已经被
+A/B 过，没有剩下的免费收益**；剩余差距不在这些形状里。
