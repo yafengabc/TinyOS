@@ -61,6 +61,9 @@ type arm struct {
 	needR4   bool
 	body     int
 	pushRegs []string
+	// crcTable records that this assembly file already grew the CRC-16 table;
+	// the label is local, but emitting it twice in one file would collide.
+	crcTable bool
 	brCond   map[string]armBranch
 	skipCmp  map[*Inst]bool
 }
@@ -278,6 +281,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		txt := fb.String()
 		if err == nil {
 			if !hasInlineAsmMarker(txt) {
+				// The CRC bit loop is recognised before any other pass: the
+				// later ones unroll and rename pieces of it, and the rewrite
+				// wants the emitter's original shape.
+				if e.wide && !e.crcTable {
+					if out, ok := armCrcTableIdiom(txt); ok {
+						txt = out
+						e.crcTable = true
+					}
+				}
 				// Run the existing peepholes first: store->load forwarding and copy
 				// folding remove real loads, which exposes the leftover stores as
 				// dead. The block-local pool DSE then collects them, and a final fold
@@ -308,6 +320,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armExpandCondSet(txt)
 		}
 		parentB.WriteString(txt)
+		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
+			parentB.WriteString(strings.Join(rv32EmitCrcTable(), "\n") + "\n")
+		}
 		e.b = parentB
 	}()
 	e.fn = f

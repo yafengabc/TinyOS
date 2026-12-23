@@ -6309,4 +6309,36 @@ python scripts\toscc-behavior.py --arch arm
 （clang 把 `matrix_mul_matrix` 展到 225 条、`matrix_test` 1551 条，我们 67/88 —— 这是
 ARM 侧**最大的一处结构差**，但展开度必须在真板 A/B 上选，QEMU 定不了）。
 
+## 96. ARM：CRC-16 位循环 → 字节查表（`crcu8` 57 → 8 条）
+
+clang 在 ARM 上把 CoreMark 的 `crcu8` 编成 8 条查表指令（`movw/movt :lower16:.L.crctable` +
+`ldrh.w`），我们是 57 条的位循环、每比特三条分支。RV32 早就有这个变换
+（`rv32_crc.go`，`TOSCC_NO_CRCTABLE` 关），但那是针对 RV32 文本形状写的，ARM 侧没有。
+
+恒等式和表都是同一份（同一段 C 源码、同一个 0x4002 反射多项式，见 `rv32_crc.go` 开头的
+推导，`TestCrcTableMatchesBitLoop` 已在 RV32 侧逐值证明），所以只补一个 ARM 形状的识别器
+`arm_crc.go:armCrcTableIdiom`，复用 `rv32EmitCrcTable()` 的 256 项半字表：
+
+```
+eors r2, r0, r1 / uxtb r2, r2 / ldr r3, =__toscc_crc16_tbl
+ldrh r2, [r3, r2, lsl #1] / lsrs r1, r1, #8 / uxtb r1, r1 / eors r0, r2, r1 / bx lr
+```
+
+`uxtb r1, r1` 是 RV32 版 `slli 16 / srli 24` 的对应物：调用者传进来的 `crc` 高位可能是脏的，
+截成 16 位再取高字节。
+
+**门禁**（都是必须项，缺一不动）：函数体里没有 `bl`/`blx`（否则 `bx lr` 回不到调用者）、
+序言没有把 `lr` 推进栈、尾声没有 `pop {..., pc}`；并且命中位循环的常量
+`#16386`(0x4002) + `#32767`(0x7FFF) + `cmp ..., #8`。只重写整个函数体（保留 `.type`/
+`.globl`/标签/`.size`），只用调用者保存的 r2/r3。
+
+本轮位置在 `emitFunc` 的所有 peephole **之前**：后面的展开/指针化会把这个循环改形状。
+表在文件级只发一次（`e.crcTable` + 文本里已有标签的判断）。
+
+效果（ARM coremark）：`crcu8` 57 → 8 条，整镜像 11938 → 11889 条，镜像 12685 → 13104 B
+（多出的 419 B 是 512 字节表被 LZ4 压过之后）。单测 5 条（重写、非叶子跳过、存了 lr 跳过、
+无位循环跳过、`TOSCC_NO_CRCTABLE` 关）。**真板性能仍 `NOT RUN`**；QEMU(mps2) 侧 CRC 与
+clang 版逐位相同，`toscc-behavior.py --arch arm` 全绿。
+
+
 
