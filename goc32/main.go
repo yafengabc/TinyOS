@@ -625,6 +625,15 @@ func evalAsmTerm(term string, known map[string]bool) bool {
 // removed call.  The pass is also limited to a single input file, where a
 // function cannot be referenced from a sibling translation unit.
 func inlineLimit(t target) int {
+	// TOSCC_INLINE_LIMIT overrides the budget for experiments: raising it is the
+	// only way to learn whether a single-call-site helper (CoreMark's calc_func,
+	// ~69 IR instructions) is worth moving into its caller now that the values
+	// it adds are register allocated rather than spilled.
+	if v := os.Getenv("TOSCC_INLINE_LIMIT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
 	if t.Arch == "rv32" {
 		return 40
 	}

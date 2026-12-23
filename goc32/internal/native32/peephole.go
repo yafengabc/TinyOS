@@ -458,6 +458,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = rv32FoldCopies(out)
 		out = rv32FoldSingleUseCopies(out)
 	}
+	// Two u16 shapes that only appear once the masks and extensions above have
+	// settled: a bit test that can lose its shift, and a truncation in front of a
+	// halfword store.  Both leave dead constants behind, so they run before the
+	// dead-ALU sweep.
+	out = rv32FixU16Shapes(out)
 	// A pure instruction nothing reads any more is the last thing the folds
 	// above leave behind, so it is looked for on the final form.
 	out = rv32DropDeadAlu(out)
