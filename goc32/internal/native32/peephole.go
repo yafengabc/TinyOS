@@ -461,6 +461,10 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A pure instruction nothing reads any more is the last thing the folds
 	// above leave behind, so it is looked for on the final form.
 	out = rv32DropDeadAlu(out)
+	// A halfword written as `(v & 0xff00) | (v >> 8)` is one byte move; it is
+	// looked for on the final form because the mask passes above are what turn
+	// the source into this exact shape.
+	out = rv32FoldHalfwordSwap(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
