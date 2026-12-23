@@ -42,6 +42,8 @@ pop  {r4,r5,r6,r7,pc}                f0 bd
 | goc32 单测 | `go test -count=1 ./...`（`goc32/`） | `goc32/internal/as` PASS（含新增 7 条 PUSH/POP 编码例）、`goc32/internal/native32` PASS |
 | 大程序冒烟 | `toscc -target arm -tos . -o out.tos user\sh`、`user\py` | PASS（16595 B / 38455 B；py 是最大用户程序，宽 PUSH 大量命中） |
 | T1/T2/T3 真板 | ATK-DNRP2350AM ARM 镜像 | **NOT RUN** |
+| ARM 功能对照（QEMU mps2，非性能） | `tos build -target arm` + `tostest smoke -target arm -commands "aimark 100"` | PASS：CRC 与同镜像 clang 版逐位相同（`0xe9f5/0xe714/0x1fd7/0x8e3a/0x988c`） |
+| ARM 行为套件（QEMU mps2，非性能） | `python scripts\toscc-behavior.py --arch arm` | PASS：csc/rvm/rcc、coremark、floattest、mbench、smp、csa/pvm 全绿 |
 
 静态效果（`user\coremark`，ARM）：
 

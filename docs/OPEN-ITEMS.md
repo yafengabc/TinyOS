@@ -6286,6 +6286,27 @@ RP2350 换镜像必须 BOOTSEL（固件没有 1200-baud、也没有 bootsel 命�
 （用户程序 clang `-O2`，即 `/bin/coremark` 为 clang 基线）与 `build/opt/a2.tos`
 （toscc，推 `/tests/a2`）已就绪，等板子进 ARM 后第一件事就是交替 A/B。
 
-下一步候选（都还没做）：`uxth`/`sxth` 冗余消除（`ands r0, r8, #7` 后面还跟 `uxth`）、
-`asrs`+`ands` → `ubfx`、`it` 块折条件存储（clang 的 `strheq`）、`ldrd/strd` 成对访存。
+**ARM 的正确性可以不上板就验（本轮发现，以后每轮都先用它）**：`qemu-mps2`
+（Cortex-M3）跑得动 toscc 的 `thumbv8m.main` 目标码，而且
+`files.local/bin/<name>` 会被 `collectFiles` 装进 ramdisk，所以：
+
+```
+copy build\opt\a2.tos files.local\bin\aimark
+go run ./cmd/tos build -target arm          # 必须显式 build，见下
+go run ./cmd/tostest smoke -target arm -commands "aimark 100"
+python scripts\toscc-behavior.py --arch arm
+```
+
+`aimark 100` 的 `seedcrc/crclist/crcmatrix/crcstate/crcfinal` 与同镜像里 clang 编的
+`coremark` 逐位相同（`0xe9f5 / 0xe714 / 0x1fd7 / 0x8e3a / 0x988c`），
+`toscc-behavior.py --arch arm` 全绿（csc/rvm/rcc、coremark、floattest、mbench、smp、csa/pvm）。
+**注意 `tostest smoke -target arm` 不会自己重建镜像**：它直接开
+`build/kernel-arm.elf`，不先跑 `tos build` 就会用到几天前的旧镜像（本轮第一次就踩了，
+表现为 `unknown applet aimark`）。QEMU 的 `ticks`/`iterations/sec` 一律不作性能判据。
+
+下一步候选（都还没做）：`uxth`/`sxth` 冗余消除（`ands r0, r8, #7` 后面还跟 `uxth`，
+整镜像 6 处 `ands` 前驱）、`asrs`+`ands` → `ubfx`（5 处）、矩阵内层循环的展开度
+（clang 把 `matrix_mul_matrix` 展到 225 条、`matrix_test` 1551 条，我们 67/88 —— 这是
+ARM 侧**最大的一处结构差**，但展开度必须在真板 A/B 上选，QEMU 定不了）。
+
 
