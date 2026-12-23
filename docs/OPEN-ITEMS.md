@@ -6124,3 +6124,61 @@ A/B 过，没有剩下的免费收益**；剩余差距不在这些形状里。
 单测：`TestCrcUnrollWrappers`（识别 + 帧/调用必须消失）、`TestCrcUnrolledBodyMatchesSteps`
 （用一个只认 mv/la/slli/srli/xor/add/andi/lhu 的小寄存器机跑生成的 body，与"链式表步"
 逐值比对；这一步能把任何寄存器/移位错误抓在编译期，不用上板）。
+
+## §93 末尾补一次死 ALU 清扫不值得；叶子函数返回不再跳到共享尾声；`-Oz`/`-Os` 都不是杠杆（第 69–70 轮）
+
+三件事，一负两中性，一行是真的：
+
+### 1. 末尾重跑 `rv32DropDeadAlu`（负结果，已回退）
+
+动机：`calc_func` 尾部有一条死 `slli a2, s0, 16`（`a2` 紧接着被 `and a2, s3, a5` 覆盖）。
+既有 `rv32DropDeadAlu` 在流水线中段跑，可它后面的
+`rv32FoldHalfwordSwap` / `rv32FoldReloadAfterBranch` / `rv32ThreadCondJumps` /
+`rv32SinkColdArms` / `rv32DupJumpTail` 又会把复制、下沉出来的死指令带回来。于是在
+`rv32DupJumpTail` 之后再补一次清扫。
+
+- 只补 `rv32DropDeadAlu`：`TestPeepholeKeepsZeroReadByLaterInstruction`、
+  `TestPeepholeKeepsImmediateUsedTwice` 失败——**第二次 `rv32DropDeadLi` 会级联**：
+  DeadAlu 把 `add t0,t0,t1` 判死删掉之后，`li t1, 4` 才变成死码，`TOSCC_DBG_DEADALU`
+  直接打出 `deadalu: drop [add t0,t0,t1] / deadli: drop [li t1,4]`。改成只重跑 DeadAlu 后全绿，
+  而那条 `slli` 照样被删（`t87` 9428 条，−3）。
+- 真板 `t87` = **5605 / 5789** vs `t86` 5579：**不回本，第二档还慢 210 ticks**。回退。
+
+### 2. 叶子函数返回：`j .Lret_fn` → `ret`（第 70 轮，−6 ticks）
+
+发射器给每个函数一个共享尾声，返回是 `j .Lret_<fn>`。尾声只有一条 `ret` 时（无帧、
+无 save），这条跳转什么也没买到：每次调用多一条 taken 分支、多一条指令，而且该函数
+所有返回点最后都落到同一个 `ret` 地址。
+
+新增 `rv32InlineLeafRet`（`rv32_leaflen.go`），挂在 `rv32DupJumpTail` 之后：
+
+- 只认"标号 + 可选 `.balign` + `ret`"的三行尾声，**带帧 teardown 的一律不动**——把
+  N 条 restore 复制到返回点等于用一条跳转换 N 条指令，动态更亏。
+- `j .Lret_x` → `ret`；若该 `j` 正好落在尾声前（fall-through），整条删掉。
+- 尾声只在两件事同时成立时删除：没有别的指令再引用它（条件分支不行），且**重写后的**
+  流里它前面最后一条指令是无条件跳转或 return（不能用原始流判——被删掉的 fall-through
+  `j` 恰恰会把块打开，这一版第一稿就在这上面写错了，单测 `TestInlineLeafRetKeepsFallThrough`
+  抓出来的）。
+- 顺带把要删的标号前面的 `.balign` 一起删掉。
+
+命中面：整镜像 `j .Lret_` 97 → 90，`core_list_find` 两处（它是无帧叶子，每节点调一次）。
+真板交替 A/B 三轮：`t86` 5580/5579/5579 → **`t90` 5573/5573/5572（−6~7 ticks）**，CRC 逐位相同。
+静态条数不变（`j`→`ret` 是一比一），省的是动态那条 taken 分支。
+
+顺带修正一条观测习惯：**紧跟 `tosput` 的第一次运行会偏快**（`t90` 首跑 5573，之后出现过
+5757；`t87` 首跑 5605 之后 5789），所以 A/B 必须"同一会话内交替、各跑 3 次"，否则会
+把刷机后的第一跑当成稳态。`t86` 三轮 5580/5579/5579 是本轮基准。
+
+### 3. 代码体积不是差距来源（`-Oz` / `-Os` 实测）
+
+曾怀疑 22% 的均匀差距来自 XIP 取指：toscc 的 asm 文本 336 KB vs clang 282 KB（+19%），
+且我们把 `matrix_mul_matrix` 展开 4×、`core_init_state` 展开 16×。实测否定：
+
+| 版本 | 展开 | 镜像 | 真板 ticks |
+|---|---|---|---|
+| `t86` | 16× | 14351 B | 5579 |
+| `t88`（`-Oz`，不展开） | 1× | 13969 B | 5746 / 5746（慢 167） |
+| `t89`（`-Os`，≤4×） | 4× | 14254 B | 5589（慢 10） |
+
+**展开是净收益**：不展开省下 382 B 静态代码，换来 +167 ticks，说明这里的瓶颈是循环
+开销而不是取指带宽/流水线填充。`-Os` 与 `-Oz` 都不是杠杆，默认 `-O2` 保持 16× 展开。

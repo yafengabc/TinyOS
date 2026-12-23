@@ -485,6 +485,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A hot `j` that lands on one or two tests: copy the tests into the jump site
 	// so the common path skips the redirect.
 	out = rv32DupJumpTail(out)
+	// A leaf function's `j .Lret_fn` costs a taken branch to reach a bare `ret`;
+	// give the return site its own `ret` and drop the shared epilogue.
+	out = rv32InlineLeafRet(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
