@@ -5789,3 +5789,16 @@ SHA-256 `4E52A232…A5F03`。与 §77 合起来看：第 49、50 两轮分别从
 
 第 52 轮最终只留下一条中性的改写：`lw`+`beqz` 落空侧对同一地址的重复读取折成 `mv`
 （`rv32_reload.go`，`TOSCC_NO_RELOAD`），5730 = 5753→5730 基线持平，少一次访存。
+
+## §80 toscc 前端两个静默错误代码（第 53 轮测量时撞到）
+
+用 `core_bench_list` 的分片副本做动态测量时撞到，两处都不报错、只出错代码：
+
+1. **未声明的函数名当值使用 → 地址发成 0。**
+   `zz_split.c` 里调用 `core_list_mergesort(list, cmp_complex, res)`，而 `cmp_complex`
+   未在该 TU 声明（`coremark.h` 里也没有）。后端生成 `li a1, 0`，板上
+   `illegal instruction at 0x00000000`。补上 `extern ee_s32 cmp_complex(...);` 即正常。
+   隐式声明至少应当按符号取址，而不是常量 0。
+2. **`extern int a[];` 的下标访问读垃圾。** `m = g_masks[k]` 读出 `-268435456`；
+   把同一组掩码改成函数参数传入就正确。函数内 `static const int m[] = {…}` 也触发过一次
+   （改成参数后消失）。待复现最小例后再定位是 `extern` 不完全数组类型还是局部数组初始化。
