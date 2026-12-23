@@ -1,6 +1,6 @@
 # toscc RV32 第 71 轮：`copy_info` 不被内联的原因是链接标记，不是尺寸；外部符号复制默认关闭
 
-- commit:        `(本条 push)`
+- commit:        `a9eb194`
 - change:        `inline.go`——`externalCopyOK` 探针（默认关闭）、`TOSCC_DBG_INLINE` /
   `TOSCC_DBG_INLINE_CALLER` 诊断打印、`inline_test.go` 四例外部符号内联单测
 - build config:  toscc 自身 `go build`；被测镜像 `toscc -target rv32 -no-rvc -tos`
