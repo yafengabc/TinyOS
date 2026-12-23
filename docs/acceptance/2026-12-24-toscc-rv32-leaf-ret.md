@@ -1,6 +1,6 @@
 # toscc RV32 第 69–70 轮：叶子函数返回不再跳共享尾声（同类负结果与 `-Oz`/`-Os` 一并记录）
 
-- commit:        `579720a`（代码与本文同一次 push）
+- commit:        `49a2370`（代码与本文同一次 push）
 - change:        `rv32InlineLeafRet`——`j .Lret_<fn>` 在尾声只有一条 `ret` 时直接改成
   `ret`，无引用的尾声整块删除（`goc32/internal/native32/rv32_leaflen.go`，
   挂载点在 `peephole.go` 的 `rv32DupJumpTail` 之后）
