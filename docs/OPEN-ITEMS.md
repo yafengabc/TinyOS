@@ -6044,3 +6044,34 @@ loop pointerisation 重新拆开**（实测：第 291 行的调试输出 `folds=
 折成 `lw a1,MEM` 是实测亏 26 ticks（5970 vs 5944）**，而我在 `core_list_mergesort`
 里看到的"每元素多 2 条 `mv`"正是这个形状。也就是说：**归并热循环的每条指令都已经被
 A/B 过，没有剩下的免费收益**；剩余差距不在这些形状里。
+
+## §91 内联：抬 `TOSCC_INLINE_LIMIT` 中性，放行外部符号直接跑崩（第 67 轮）
+
+用户提出"试一下内联"。内联框架本来就有：`inline.go` 的 `InlineSmall(m, limit)`，
+`hotInlineLimit=240`，多调用点按 `size*n` 做预算；`main.go:627 inlineLimit()` 对 rv32
+默认 **40**（`TOSCC_INLINE_LIMIT` 可覆盖）。
+
+**实验 A（只抬门槛，不改代码）**：`TOSCC_INLINE_LIMIT=200` → `t84`，整镜像
+9405 → **9291**，`calc_func` 仍在（它是外部符号，被闸门挡住）。真板
+`t84 2000` = **5689 / 5689**（对照 `t63` 5689/5689）——**完全中性**：被多内联进去的
+全是冷函数，热路径没变。
+
+**实验 B（放行非 Private 被调函数）**：把 `step()` 里的闸门改成
+`if !callee.Private && os.Getenv("TOSCC_INLINE_EXTERNAL") == "" { continue }`，
+`removeInlinedAway` 仍只丢 Private，所以 out-of-line 副本保留、语义上安全。
+用 `TOSCC_INLINE_EXTERNAL=1 TOSCC_INLINE_LIMIT=200` 编出 `t85`：
+- `cmp_complex` 19 → **168**（`calc_func` 被内联两次），整镜像 **10500**（+1095），
+  `calc_func` 符号仍在。
+- 真板 `t85 2000`：**连续两次都没有 RESULT**，只吐一串乱码
+  `[[[CTTIE[ICCMs[[[[E` 就回到提示符 —— 进程崩了（CDC 也被拖到
+  `PermissionError(13,'连到系统上的设备没有发挥作用')`，需要等设备自己恢复/重开）。
+  即"外部符号内联"这条路径本身有正确性缺陷，不只是一次跑慢。
+
+**结论**：内联不是这个差距的来源，也和 clang 的做法不同 —— clang -O2 的
+`cmp_complex` 只有 20 条、`calc_func` 61 条，**它压根没内联 `calc_func`**。
+`inline.go` 的改动已回退，`TOSCC_INLINE_LIMIT` 默认仍 40。
+留一条待办：外部符号内联的崩因没定位（闸门放开后 `cmp_complex` 里两份内联副本
+与保留的 `calc_func` 之间有 ABI/分支标签问题？），要做得先有 asm 级 diff 和单测。
+
+**判据备忘（写给下一次）**：`t85` 这次崩之前，整镜像 10500 条已明显比基线大；
+这个 coremark 上"更大的代码"从未赢过，只有"热循环少一条 taken 分支"才稳定见效。
