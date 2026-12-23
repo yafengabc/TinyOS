@@ -5993,3 +5993,33 @@ asm 里那两对 `slli/srli` 并不来自 IR 的 `zext`，而是 `store` 到一�
    会读到前一个寄存器的值）。第一版缺这两条，CRC 算错（5715 以外还出现过 17144 ticks）。
 4. 序言保存的寄存器在尾声被 `lw` 恢复，这条 `lw` 不是重新定义，否则 `stable()` 永远为假
    （`writes[s3]==2`，pass 一条也不生效）。判据：只跳过函数尾部那段纯结束序列里的 restores。
+
+## §89 把 `addi base,K` 折进访问（末尾再折一次）：省 3 条热路径指令，真板仍 +18（第 65 轮）
+
+`calc_func` 里有 `addi s11, s2, 56` … `call crcu16` … `sh a0, 0(s11)`，本该是
+`sh a0, 56(s2)`。`rv32FoldAllocaAddrs` 在第 291 行就跑了，但**它折掉的东西被后面的
+loop pointerisation 重新拆开**（实测：第 291 行的调试输出 `folds=1`、无 abort，最终 asm
+里 `addi s11, s2, 56` 又回来了）。原因是那个 pass 只接受 caller-saved 指针（跨 `call` 会失效），
+而这里 `s11` 是 callee-saved。
+
+第 65 轮做了两件事：
+
+1. 放宽该 pass：允许 **callee-saved 指针**（要求 base 是 `sp` 或 callee-saved），run 可以跨
+   `call`，并用"整函数不再有别的读"作为交换条件；`sw p,off(sp)` / `lw p,off(sp)` 这种自身
+   存/取不算"别的读"。
+2. 在流水线**末尾**（对齐之前）再跑一次 `rv32FoldAllocaAddrs`，并在其后重跑一次
+   `rv32DropUnusedSaves`。
+
+真板 A/B（2000 迭代，CRC 全为 `e9f5,e714,1fd7,8e3a,4983`）：
+
+| 版本 | 整镜像 | `calc_func` | 真板 ticks |
+|---|---|---|---|
+| HEAD `236e106`（对照） | 9405 | 83 | **5690 / 5690** |
+| 末尾再折（`t81`，14341 B） | 9392 | 82 | **5725** |
+| 再折 + 重跑 DropUnusedSaves（`t82`，14327 B） | 9390 | 80 | **5708 / 5709** |
+
+**结论：`calc_func` 少 1~3 条（其中一条是热路径上的 `addi`，还省掉一对 save/restore）
+换来 +18~35 ticks。** 与前几轮同型：这个 coremark 的 tik 不跟指令数走。代码全部回退。
+
+遗留的有用事实（写给下一个改这些 pass 的人）：**`rv32FoldAllocaAddrs` 在第 291 行的结果
+不可信** —— 后面的指针化会把它拆回去；要看它的真实效果，必须在流水线末尾再跑一次。
