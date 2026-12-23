@@ -74,6 +74,8 @@ func peepholeRV32Opt(src string, opt EmitOptions) string {
 	// so the idiom is recognized on the optimised text.  The table it needs is
 	// data and rides along after the code.
 	if rewritten, ok := rv32CrcTableIdiom(strings.Split(res, "\n")); ok {
+		// The wrappers of the new leaf are now straight-line byte steps.
+		rewritten, _ = rv32CrcUnrollWrappers(rewritten)
 		return strings.Join(append(rewritten, rv32EmitCrcTable()...), "\n")
 	}
 	return res
