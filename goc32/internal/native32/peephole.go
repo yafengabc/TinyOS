@@ -468,6 +468,10 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A load repeated on the fallthrough side of a branch that only tested it
 	// is a copy, when no branch targets that label.
 	out = rv32FoldReloadAfterBranch(out)
+	// `bCC r,L` + `j M` where M starts by testing r again: the second test is
+	// decided by the first branch's fallthrough, so the jump can go straight to
+	// M's target.  core_list_mergesort pays this per merged element.
+	out = rv32ThreadCondJumps(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
