@@ -6239,3 +6239,53 @@ TOSCC_EXTINLINE_ONLY='*'                    # 复现崩溃
 ——**池槽**。`crcu16` 被复制进 `crc16` 后，帧里同时要放"池常量"和普通 spill，
 怀疑是池槽与帧布局在"函数体在池扫描之后被改写"时的时序问题；`strnlen` 那条则
 形如 `mv s11, s4` + `lw s6, 120(sp)`，像是同一个根因（参数/池槽取值落在错误位置）。
+
+## 95. ARM（Cortex-M33/Thumb-2）后端起步：宽 PUSH/POP 序言（真板数字 NOT RUN）
+
+RV32 的边际收益已经到 1.240×，第 72 轮起转向 ARM 后端。先把"和 clang 的结构差"
+量出来（同一次 `-O2`、同一份 coremark 源码，函数体指令数）：
+
+| 函数 | toscc | clang | 差 |
+|---|---|---|---|
+| `calc_func` | 110 | 52 | +58 |
+| `core_init_state` | 197 | 99 | +98 |
+| `core_list_mergesort` | 194 | 104 | +90 |
+| `crcu8` | 65 | 7 | +58 |
+| `core_list_insert_new` | 55 | 25 | +30 |
+| `cmp_idx` | 30 | 9 | +21 |
+| `core_bench_list` | 187 | 442 | −255 |
+| `matrix_test` | 88 | 1551 | −1463 |
+
+`core_bench_list` / `matrix_test` 反而比 clang 小得多（clang 把后者整个展开到 1551 条），
+所以 ARM 这边的静态指令数和 RV32 一样不能当判据。真正的结构差是**序言/尾声**：
+`calc_func` 开头是 7 条 `str r5..r11` + `mov r3, lr` + `str r3`，结尾 7 条 `ldr`，
+clang 是 `push.w {r4-r8, lr}` / `pop.w {...}` 两条。
+
+**根因**：`arm.go` 的 PUSH 路径（`e.pushRegs`）原来只认 r4-r7（那段判断用字符串比较
+`r < "r4" || r > "r7"`，`r10 < r4` 因此必然 miss），一旦分配器用到 r8+ 就退回"一寄存器
+一条 STR/LDR"。**改动**：`armPushReg` 放行 r4-r11（r12 仍然不行，它是调用者保存、
+调用后重载），列表按 r4..r11 升序拼，`lr` 收尾；寄存器清单里出现 r8-r11 时由汇编器
+自动选 32 位编码，文本层仍是 `push {…}`/`pop {…}`，所以 `arm_frame`、`arm_shrinkwrap`
+等按文本解析的 pass 不受影响。
+
+`goc32/internal/as/thumb.go` 原来只实现 T1 编码（r0-r7 + lr/pc），遇到 r8 就报
+`push cannot move r8`（`user/lib.c:637` 先撞上）。补 T2：
+`push` = `0xE92D | lr<<14`，`pop` = `0xE8BD | pc<<15`，16 位清单字段使用 `1<<n`；
+非 Thumb2 架构仍报错。字节与 clang 对照（`pushchk.o` 的 `.text`）：
+`2d e9 f0 4f` / `bd e8 f0 8f` / 16 位 `f0 b5` / `f0 bd` 全部一致。
+新增单测在 `TestThumb2Encodings`（7 条：16 位、宽、只含高位寄存器、`pop` 变体）。
+
+效果（静态、coremark ARM）：`calc_func` 110 → 94，`core_list_mergesort` 194 → 176，
+`core_bench_list` 187 → 169，`matrix_test` 88 → 76，`crcu8` 65 → 57；
+镜像 `a1` 13283 B → `a2` 12685 B。`calc_func` 现在是
+`push {r5-r11, lr}` / `sub sp, #48` … `add sp, #48` / `pop {r5-r11, pc}`。
+
+**真板数字 `NOT RUN`**：ARM 性能只能用 ARM 镜像量，而当前板子跑的是 RV32 镜像；
+RP2350 换镜像必须 BOOTSEL（固件没有 1200-baud、也没有 bootsel 命令，板上没有 SWD 探针），
+本轮这一侧拿不到授权路径，所以 T1/T2/T3 全部 `NOT RUN`。镜像 `build/tinyos-atk-dnr2350am-smp.uf2`
+（用户程序 clang `-O2`，即 `/bin/coremark` 为 clang 基线）与 `build/opt/a2.tos`
+（toscc，推 `/tests/a2`）已就绪，等板子进 ARM 后第一件事就是交替 A/B。
+
+下一步候选（都还没做）：`uxth`/`sxth` 冗余消除（`ands r0, r8, #7` 后面还跟 `uxth`）、
+`asrs`+`ands` → `ubfx`、`it` 块折条件存储（clang 的 `strheq`）、`ldrd/strd` 成对访存。
+

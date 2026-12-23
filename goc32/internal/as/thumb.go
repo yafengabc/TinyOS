@@ -312,17 +312,39 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		if err != nil {
 			return nil, false, err
 		}
+		// T1 encodes r0-r7 plus lr/pc in one 16-bit instruction.  T2 (the
+		// wide form) reaches r8-r12 as well, which is what a Thumb-2
+		// prologue needs once the allocator runs out of low registers: the
+		// alternative is one STR/LDR per register.
 		mask := uint16(0)
+		wmask := uint16(0)
+		wide := false
 		for _, r := range list {
-			if r < 8 {
+			switch {
+			case r < 8:
 				mask |= 1 << r
-			} else if r == 14 && mn == "push" {
-				mask |= 0x100
-			} else if r == 15 && mn == "pop" {
-				mask |= 0x100
-			} else {
+				wmask |= 1 << r
+			case r <= 12:
+				wide = true
+				wmask |= 1 << r
+			case r == 14 && mn == "push":
+				mask |= 1 << 8
+				wmask |= 1 << 14
+			case r == 15 && mn == "pop":
+				mask |= 1 << 8
+				wmask |= 1 << 15
+			default:
 				return nil, false, a.errf("%s cannot move %s", mn, regName(r))
 			}
+		}
+		if wide {
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("%s of a high register needs ARMv7-M", mn)
+			}
+			if mn == "push" {
+				return t32(0xE92D, wmask), false, nil
+			}
+			return t32(0xE8BD, wmask), false, nil
 		}
 		if mn == "push" {
 			return one(0xB400 | mask)

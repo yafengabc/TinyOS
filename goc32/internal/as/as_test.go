@@ -341,6 +341,17 @@ func TestThumb2Encodings(t *testing.T) {
 		{"ite ne", "14bf"},
 		{"itt ne", "1cbf"},
 		{"ittt ne", "1ebf"},
+		// Thumb-2 PUSH/POP: the assembler picks the wide form once the list
+		// reaches r8, so a Thumb-2 prologue stays two instructions even when
+		// the allocator has run out of low registers.  clang's bytes for the
+		// same lists.
+		{"push {r4, r5, r6, r7, lr}", "f0b5"},
+		{"pop {r4, r5, r6, r7, pc}", "f0bd"},
+		{"push {r4, r5, r6, r7, r8, lr}", "2de9f041"},
+		{"push {r4, r5, r6, r7, r8, r9, r10, r11, lr}", "2de9f04f"},
+		{"pop {r4, r5, r6, r7, r8, r9, r10, r11, pc}", "bde8f08f"},
+		{"push {r8, r9}", "2de90003"},
+		{"pop {r10, r11}", "bde8000c"},
 		// Thumb-2 32-bit LDMIA/STMIA with high base/registers and optional writeback.
 		{"ldmia r9!, {r0, r1, r2, r3}", "b9e80f00"},
 		{"stmia r8!, {r0, r1, r2, r3}", "a8e80f00"},

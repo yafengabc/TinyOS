@@ -504,11 +504,14 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	cur = L.end
 	e.sRegOff = map[string]int{}
 
-	// Thumb-2 PUSH/POP can save low callee-saved registers and LR in one
-	// 16-bit instruction.  For small functions whose saved registers all fit
-	// r4-r7, keep the locals in a frame below the pushed block and return with
-	// a single POP {..., pc}.  fib is the motivating case: two instructions
-	// for the whole prologue/epilogue instead of eight.
+	// Thumb-2 PUSH/POP save the callee-saved block and LR in one instruction.
+	// Fitting r4-r7 keeps both instructions 16-bit; a register above r7 makes
+	// the assembler pick the wide form automatically (PUSH.W/POP.W), which is
+	// still one instruction instead of up to ten separate STRs/LDRs.  Either
+	// way the locals stay in a frame below the pushed block and the function
+	// returns with a single POP {..., pc}.  fib is the small case; calc_func
+	// (which needs r5-r11) is the one that motivates covering the wide form:
+	// its prologue+epilogue drops from fourteen memory instructions to four.
 	var pushList []string
 	lrOff := 0
 	hasSret := sretType(f.Ret)
@@ -516,14 +519,14 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	if pushOK {
 		seen := map[string]bool{}
 		for _, r := range e.sRegs {
-			if r < "r4" || r > "r7" {
+			if !armPushReg(r) {
 				pushOK = false
 				break
 			}
 			seen[r] = true
 		}
 		for _, h := range e.hoist {
-			if h.reg < "r4" || h.reg > "r7" {
+			if !armPushReg(h.reg) {
 				pushOK = false
 				break
 			}
@@ -533,7 +536,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			seen["r4"] = true
 		}
 		if pushOK {
-			for _, r := range []string{"r4", "r5", "r6", "r7"} {
+			for _, r := range []string{"r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"} {
 				if seen[r] {
 					pushList = append(pushList, r)
 				}
@@ -1124,6 +1127,17 @@ func (e *arm) addrOf(off int, reg string) {
 		e.line("adds %s, #%d", reg, n)
 		off -= n
 	}
+}
+
+// armPushReg reports whether r can ride the prologue's PUSH/POP pair.  The
+// wide form covers r4-r11; r12 is caller-saved and is reloaded after calls
+// instead of being preserved, so it never belongs in the list.
+func armPushReg(r string) bool {
+	switch r {
+	case "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11":
+		return true
+	}
+	return false
 }
 
 // adjustSP moves sp by n bytes. Thumb-1's ADD/SUB SP immediate is only seven
