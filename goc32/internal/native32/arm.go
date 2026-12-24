@@ -322,6 +322,13 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			// registers or a frame; promote them to caller-saved registers the body
 			// never mentions, exactly as the RV32 back end does.
 			txt = armPromoteLeafRegs(txt)
+			// The invariant-hoist passes deliberately keep a value in a
+			// caller-saved register across a loop label, which the earlier
+			// peephole passes assume never happens.  Run them last, after every
+			// pass that relies on volatile values dying at labels.
+			retWide := f.Ret != nil && f.Ret.Size() > 4
+			txt = armHoistLoopMulScratchRet(txt, retWide)
+			txt = armHoistLoopAddrSeq(txt)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {

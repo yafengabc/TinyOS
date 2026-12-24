@@ -142,6 +142,27 @@ func TestHoistAddsNeedsFlagKill(t *testing.T) {
 	}
 }
 
+func TestHoistAddsKeepsFlagReader(t *testing.T) {
+	src := hoistBody(
+		"f:",
+		".Lh:",
+		"\tcmp r8, r6",
+		"\tbhs .Lx",
+		".Lb:",
+		"\tadds r3, r9, r7",
+		"\tbne .Lx",
+		"\tldr r12, [r3]",
+		"\tadds r8, r8, #1",
+		"\tcmp r8, r6",
+		"\tblo .Lb",
+		".Lx:",
+		"\tbx lr",
+	)
+	if got := armHoistLoopInvariants(src); got != src {
+		t.Fatalf("adds flags are read by the following branch; it must stay:\n%s", got)
+	}
+}
+
 func TestHoistKillSwitch(t *testing.T) {
 	t.Setenv("TOSCC_NO_ARMLOOPHOIST", "1")
 	src := hoistBody(

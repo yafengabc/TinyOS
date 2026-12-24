@@ -210,10 +210,12 @@ func armHoistRegion(body []string, start, end int) ([]string, bool) {
 		}
 		b := armStripComment(t)
 		var dst, a, c string
+		isAdds := false
 		if m := armHoistMulRe.FindStringSubmatch(b); m != nil {
 			dst, a, c = m[1], m[2], m[3]
 		} else if m := armHoistAddsRe.FindStringSubmatch(b); m != nil && addsOK {
 			dst, a, c = m[1], m[2], m[3]
+			isAdds = true
 		} else {
 			continue
 		}
@@ -244,6 +246,21 @@ func armHoistRegion(body []string, start, end int) ([]string, bool) {
 		}
 		if !dup || len(keep) == 0 {
 			continue
+		}
+		// Removing an `adds` also removes the flags it sets.  Reject unless
+		// every copy's flags are overwritten by another flag-setting
+		// instruction before any branch or conditional consumer.
+		if isAdds {
+			flagsOK := true
+			for _, j := range keep {
+				if !armLoopFlagsDie(body, j+1, end, nil) {
+					flagsOK = false
+					break
+				}
+			}
+			if !flagsOK {
+				continue
+			}
 		}
 		// The definition must precede every use on the entry path.
 		first := keep[0]
