@@ -1,0 +1,96 @@
+package native32
+
+import "testing"
+
+// The emitter materialises &slot in a scratch register and then accesses it,
+// which is the shape core_bench_state's byte loop is built out of.
+func TestArmSpAddrFoldFoldsDeadTemp(t *testing.T) {
+	src := "\tf:\n" +
+		"\tadd r0, sp, #4\n" +
+		"\tldr r2, [r0]\n" +
+		"\tldrb r0, [r2]\n" +
+		"\tcmp r0, #44\n" +
+		"\tbne g\n" +
+		"g:\n"
+	got := armSpAddrFold(src)
+	want := "\tf:\n" +
+		"\tldr r2, [sp, #4]\n" +
+		"\tldrb r0, [r2]\n" +
+		"\tcmp r0, #44\n" +
+		"\tbne g\n" +
+		"g:\n"
+	if got != want {
+		t.Fatalf("fold:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+// A store through the temp folds the same way, and the store's value register
+// is untouched.
+func TestArmSpAddrFoldStore(t *testing.T) {
+	src := "\tadd r1, sp, #4\n\tstr r7, [r1]\n\tmov r0, r7\n"
+	got := armSpAddrFold(src)
+	want := "\tstr r7, [sp, #4]\n\tmov r0, r7\n"
+	if got != want {
+		t.Fatalf("store fold:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+// The address register must not be dropped when it is still needed.
+func TestArmSpAddrFoldKeepsLiveTemp(t *testing.T) {
+	src := "\tadd r0, sp, #4\n\tldr r2, [r0]\n\tmov r1, r0\n\tbl core_state_transition\n"
+	got := armSpAddrFold(src)
+	if got != src {
+		t.Fatalf("live temp folded:\ngot  %q\nwant %q", got, src)
+	}
+}
+
+// A byte access cannot take an offset beyond 31 in the narrow form.
+func TestArmSpAddrFoldSkipsWideByteOffset(t *testing.T) {
+	src := "\tadd r0, sp, #64\n\tldrb r2, [r0]\n\tcmp r2, #0\n"
+	got := armSpAddrFold(src)
+	if got != src {
+		t.Fatalf("wide byte offset folded:\ngot  %q\nwant %q", got, src)
+	}
+}
+
+// Word offsets must stay 4-byte aligned for the narrow sp-relative form.
+func TestArmSpAddrFoldSkipsUnalignedWord(t *testing.T) {
+	src := "\tadd r0, sp, #6\n\tldr r2, [r0]\n\tcmp r2, #0\n"
+	got := armSpAddrFold(src)
+	if got != src {
+		t.Fatalf("unaligned word fold:\ngot  %q\nwant %q", got, src)
+	}
+}
+
+// A flag-setting add is left alone: removing it would change a later branch.
+func TestArmSpAddrFoldSkipsAdds(t *testing.T) {
+	src := "\tadds r0, sp, #4\n\tldr r2, [r0]\n\tbeq g\n"
+	got := armSpAddrFold(src)
+	if got != src {
+		t.Fatalf("adds folded:\ngot  %q\nwant %q", got, src)
+	}
+}
+
+// A callee-saved register may carry a variable across a label, so a fold on it
+// is never taken even when the block itself looks dead.
+func TestArmSpAddrFoldSkipsCalleeSaved(t *testing.T) {
+	src := "\tadd r6, sp, #4\n\tldr r2, [r6]\n\tcmp r2, #0\n"
+	got := armSpAddrFold(src)
+	if got != src {
+		t.Fatalf("callee-saved temp folded:\ngot  %q\nwant %q", got, src)
+	}
+}
+
+// The fold must stop at a label: the temp's value may be needed by a later
+// block.
+func TestArmSpAddrFoldStopsAtLabel(t *testing.T) {
+	src := "\tadd r0, sp, #4\n\tldr r2, [r0]\n" +
+		"h:\n\tldr r3, [r0]\n"
+	got := armSpAddrFold(src)
+	if got == src {
+		t.Fatalf("expected the first pair to fold")
+	}
+	if got != "\tldr r2, [sp, #4]\n"+"h:\n\tldr r3, [r0]\n" {
+		t.Fatalf("unexpected result %q", got)
+	}
+}

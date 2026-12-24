@@ -6391,3 +6391,25 @@ victim 后立刻拒绝 `!victim->proc`（纵深防御，`kill(2)` 同一入口�
 
 **没做**：T4 soak 没跑（改动只碰信号目标选择）；RP2040 的 `scripts/rp2040/accept.py`
 本轮无板可跑，记 `NOT RUN`。卡片见 `docs/acceptance/2026-12-24-ctrl-c-kernel-thread.md`。
+
+## §99 ARM 帧地址临时折叠与 slot 转发逃逸漏洞（已修）
+
+**做了什么**：`armSpAddrFold` 把 `add rT, sp, #K` + `ldr/str [rT]` 折成 `[sp, #K]`；
+`armSlotForward` 的死存储判据补上"地址逃逸"——以前只统计本函数内的 load，`add r1, sp, #4`
+把槽地址交给被调函数时那次读是看不见的，折叠后 store 被整条删除，`crcfinal` 从 0x4983
+变 0xcc42。现在凡 `add rX, sp, #off`（非 r4）出现即标 `used[off]`，r4 窗口里的非访问性
+r4 引用同样处理。
+
+**真板**：a3 8226 → a8 8199（只折 load）→ a9 8197（含 store）。收益很小，但那是**正确的
+起点**：store 侧此前是被一个 miscompile 挡住的。
+
+**否掉的实验**：回边复制 header 测试（`.Lhdr: ldr/ldrb/cbz` + `b .Lhdr` → 回边放 `cbnz`）
+在测试是访存时净打平，真板反而 +2.4%（8396），整段回退不留代码。寄存器 `cmp` 的形状
+`armRotateLoops` 已经覆盖。
+
+**下轮落点**：热循环 14 条 vs clang 11 条，差在两处——帧内数组基址每迭代重算
+（`add r0, sp, #48` + `adds r4, r0, r10, lsl #2` vs clang 的 `ldr.w r2, [r7, r0, lsl #2]`）、
+以及调用结果先 `mov` 到变量寄存器再用。根因是 8 个被调保存寄存器被变量占满，没有余量放
+一个帧基址：要么让 r0-r3 参与"不跨调用"的短活区间，要么让帧内数组基址参与 hoist 竞争。
+
+**没做**：`armFoldAddrBases` 仍显式跳过 `base=="sp"`，与新 pass 职责相邻，边界待合并。

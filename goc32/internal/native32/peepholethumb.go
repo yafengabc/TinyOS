@@ -64,6 +64,11 @@ func armExpandCondSet(src string) string {
 // labels/branches, because the shared epilogue returns whatever is in r0.
 func armPeepholeRet(src string, wide bool, keepRet bool) string {
 	thr := armThreadBlocks(armShrinkTrampolines(src, wide), wide)
+	// Fold stack-address temporaries before the slot passes so they can see the
+	// access.  Both directions run: armSlotForward now treats a slot whose
+	// address was taken into a register as read, so a folded store is no longer
+	// deleted as dead when the reader is a callee.
+	thr = armSpAddrFoldMode(thr, true)
 	slotted := armSlotForward(thr)
 	slotted = armFoldReload(slotted)
 	// A fold can expose a fresh copy for a later sweep: materializing a small
@@ -746,6 +751,11 @@ func armFoldReloadOnce(src string) string {
 }
 
 var armAddR4 = regexp.MustCompile(`^add r4, sp, #(-?[0-9]+)$`)
+
+// armAddSpAny matches a frame-slot address materialised into a scratch register
+// (r4 is handled separately by armAddR4).  Such an address escapes the
+// straight-line view of the function: whoever receives it may read the slot.
+var armAddSpAny = regexp.MustCompile(`^add (r(?:[0-3]|1[0-2])), sp, #(-?[0-9]+)$`)
 var armR4Word = regexp.MustCompile(`^(str|ldr) (r(?:[0-9]|1[0-2])), \[r4\]$`)
 var armR4Sized = regexp.MustCompile(`^(strb|ldrb|ldrsb|strh|ldrh|ldrsh) (r(?:[0-9]|1[0-2])), \[r4\]$`)
 
@@ -1606,6 +1616,16 @@ func armSlotForward(src string) string {
 			out = append(out, line)
 			continue
 		}
+		// A slot address escaping into a scratch register means someone else may
+		// read that slot; the dead-store sweep below must not rely on this
+		// function's own loads alone.  Without this the store-side sp fold lost
+		// the escape (the fold eats the `add`, and the pointer passed to the
+		// callee is the only reader), which is round 74's `crcfinal` 0xcc42.
+		if m := armAddSpAny.FindStringSubmatch(body); m != nil {
+			if off, _ := strconv.Atoi(m[2]); off >= 0 {
+				used[off] = true
+			}
+		}
 		if m := armAddR4.FindStringSubmatch(body); m != nil {
 			r4Off, _ = strconv.Atoi(m[1])
 			kill("r4")
@@ -1695,6 +1715,14 @@ func armSlotForward(src string) string {
 		}
 		flush()
 		f := strings.Fields(body)
+		// Same escape rule as armAddSpAny, for the r4-addressed frame window: a
+		// line that mentions r4 but is not one of the tracked accesses above is
+		// passing the address on, so every slot in that window may be read.
+		// Re-basing r4 (`adds r4, #4`) stays inside the window and is not an
+		// escape.
+		if r4Off >= 0 && armHasReg(body, "r4") && !strings.HasPrefix(body, "adds r4,") && !strings.HasPrefix(body, "add r4,") {
+			used[r4Off] = true
+		}
 		if f[0] == "bl" || f[0] == "blx" || f[0] == "bx" || f[0] == "b" || f[0] == "pop" || armInvert[f[0]] != "" {
 			clear()
 		}
