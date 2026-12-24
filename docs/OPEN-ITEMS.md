@@ -7011,19 +7011,45 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 121. toscc/ARM：core_bench_list 预排序循环清理与 cmp_complex 判定收紧（第 96 轮，`a7f929c`）
+
+- `arm_benchlist.go`（`armOptimizeBenchList`，开关
+  `TOSCC_NO_ARMBENCHLIST`）：`core_bench_list` 预排序循环中 i 保持符号扩展
+  （`cmp r9,r4`、`(i&0xff)` 直接 `ands r0,r9,#255`、尾部
+  `adds r9,r9,#1; sxth r9,r9`）；`found/missed/retval` 循环内保持普通
+  32 位整数（find_num 是 signed16，最多 32767 次，无 16 位回绕），去掉每
+  次 `uxth` 双写，最后 `found*4-missed` 公式只截断一次；info.idx 直接访问
+  `[sp,#38]` 去掉指针槽重载；删去 `ands r0,#1` 后多余 `cmp #0`。3 例新单测。
+- `arm_cmpcomplex.go`：缓存判定改为
+  `ands r3,r3,r12; ands r3,r3,#128`，复用 r12 里的 B 数据，快速路径只重载
+  A（12→10 条）。单独真板测量中性（5504 vs 5505 ticks），保留以减少指令/
+  重载；更新单测。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`4c1eb8e 5503/5507/5505` → **`a7f929c 5469/5469/5470`**（均 −35.7 ticks，
+−0.65%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.324×→**1.315×**；
+镜像 12880→12854 B（−26 B）。新增 3 例单测并更新 cmp_complex 单测。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§120，第 83–95 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§121，第 83–96 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
 > 指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后 6013 ticks；
 > §116 状态机头部/bench_state 后 5916 ticks；§117 状态机后变址后 5760 ticks；
 > §118 matrix_sum/merge 哑尾后 5710 ticks；§119 状态机同状态数字紧循环后
-> 5559 ticks；§120 首字符拆分/紧循环 cbz 后 5505 ticks（1.324× clang），
-> 并记 Thumb cbz/cbnz 仅前向及高寄存器 SP-add 编码修复。
+> 5559 ticks；§120 首字符拆分/紧循环 cbz 后 5505 ticks；§121 bench_list 预
+> 排序清理后 5469 ticks（1.315× clang），并记 Thumb cbz/cbnz 仅前向及高寄存器
+> SP-add 编码修复。
 
 按"没做什么"如实记，不写成 PASS。
 
