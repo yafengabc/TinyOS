@@ -6455,3 +6455,22 @@ a16 8198/8198 对 a15 8184/8185，**稳定慢 14 ticks**。结论：在这个目
 外提不动；真正要做的是归纳变量强度削减（把 `mul`/`add` 链换成指针自增），
 现有 `armPointerizeLoops` 认不出这个形状。`core_state_transition` 的 7 路比较链
 （每字节一次）也需要 switch 跳转表才能压下去。
+
+## 102. toscc/ARM：冗余零/符号扩展消除（第 77 轮，`ARM_EXTEND`）
+
+`trunc` 到 i16/i8 与符号扩展都由发射器显式生成，于是"上一条指令已经保证范围"
+的值会被再扩展一次（`ands r0, r0, #127` + `uxth r0, r0`）。`armDropRedundantExtend`
+在同一基本块内回看至多 8 条找定义：`ands` 掩码够窄、`uxtb` 之后再来 `uxth`、
+`ldrb/ldrh/ldrsb/ldrsh` 之后的扩展都删。16 位 UXTB/UXTH 不置标志，ARMv7-M
+也没有置标志形式，删掉不会影响后续条件跳转。真板 8171 → 8166（−5 ticks）。
+
+**负结果（已删除，代码零残留）**：标签透明槽转发——`armSlotForward` 遇到
+"没有分支能跳到"的标签时不清缓存，本可省掉函数入口 `str r0,[sp,#36]` /
+`ldr r0,[sp,#36]` 这类成对访问（静态少 367 条指令、84 字节），但真板
+a24 = 8186/8188 对 a25 = 8166/8168（各跑两次），**+19 ticks**。
+
+**下轮落点**：`ldr rT, [sp, #K]` 在循环体内重复出现、而该槽在循环内不被写
+（CoreMark 里 349 处，`core_matrix` 19、`core_list_join` 24、`core_state` 6），
+最热的 `matrix_mul_matrix_bitextract` 内层每轮都 `ldr r3, [sp, #36]` 重新载入
+B 指针——可以把这类载入提到回边区域之前，条件是目标寄存器在区域内除这些载入外
+不被写、槽不被写、区域内无调用。再往后才是归纳变量强度削减与 switch 跳转表。

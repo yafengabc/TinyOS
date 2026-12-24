@@ -98,6 +98,7 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 	peep = armSlotForward(peep)
 	peep = armFoldReload(peep)
 	peep = armFoldToFixpointRet(peep, wide, keepRet)
+	peep = armDropRedundantExtend(peep)
 	if wide {
 		peep = armPointerizeLoops(peep, wide)
 		peep = armUnrollLoops(peep, wide)
