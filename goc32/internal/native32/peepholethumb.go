@@ -104,6 +104,7 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 		peep = armUnrollLoops(peep, wide)
 	}
 	peep = armHoistLoopInvariants(peep)
+	peep = armHoistLoopSlotLoads(peep)
 	peep = armJumpPeephole(peep)
 	peep = armCbzBranches(peep)
 	return peep
