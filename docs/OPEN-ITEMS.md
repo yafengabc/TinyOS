@@ -7055,11 +7055,35 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+
+## 123. toscc/ARM：CRC 表 wrapper 展开（第 98 轮，`ae83aac`）
+
+`arm_crcwrap.go`（`armCrcUnrollWrappers`，在 `EmitARM` 末尾对 wide 目标运行）：
+`armCrcTableIdiom` 把 `crcu8` 改成查表叶后，识别只围绕该叶（或 `crc16:
+goc32jmp crcu16` 这种已解析转发器）做参数字节提取、CRC 结果搬运和自身栈槽
+访问的 wrapper，将整个函数体替换为 2/4 段连续字节查表（只用 caller-saved
+r0-r3，无 push/pop、无 bl），`crcu8` 与纯 `goc32jmp` 转发器保持原样。带抽象
+解释器：追踪原始 r0 的字节窗口和 CRC 步数，只有每次 `bl` 的 r0 恰为下一个
+字节窗口且 r1 为当前 CRC 结果时才接受；错误字节序、非栈内存副作用、额外保存
+寄存器均拒绝。kill switch `TOSCC_NO_CRCUNROLL` / `TOSCC_NO_CRCTABLE`，6 例
+新单测（含寄存器机对照 2–4 字节链式结果）。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`e1eb6f8 5408/5409/5411` → **`ae83aac 5288/5288/5285`**（均 −122.3 ticks，
+−2.26%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.301×→**1.272×**；镜像
+12847→12824 B（−23 B）。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§122，第 83–97 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§123，第 83–98 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
