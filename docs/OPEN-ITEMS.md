@@ -6768,14 +6768,57 @@ arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
 toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 113. toscc/ARM：分支越过分支折叠与状态机热路径重写（第 88 轮，`d144c1a`）
+
+1. **`arm_brfold.go`**（`armFoldBranchPairs`，开关 `TOSCC_NO_ARMBRFOLD`）：
+   把 `b<cc> Lskip; b Ltarget; Lskip:` 折成 `b<!cc> Ltarget; Lskip:`；
+   标志位与 `Lskip` 标签不变。`cbz`/`cbnz` 不折（没有宽编码，反转后跳到远处
+   会超出 16 位范围；初版曾在 `lib.c:1470` 触发 `cbz target out of range`）。
+   4 例单测。单步真板 `7074/7075/7075 → 6892/6892/6895`（约 −181 ticks）。
+2. **`arm_statedispatch.go`**（`armOptimizeStateDispatch`，开关
+   `TOSCC_NO_ARMSTATEDISPATCH`）：状态比较链由 `2,4,5,3,6,7` 重排为
+   `4,5,7,2,3,6`；要求每个目标块首条为 `cmp`/`subs` 以覆盖到达时的标志。
+   3 例单测。单步约 −18 ticks。
+3. **`arm_statecases.go`**（`armOptimizeStateCases`，开关
+   `TOSCC_NO_ARMSTATECASES`）：内联后的 CORE_INT/CORE_FLOAT case 先测
+   数字区间，热路径落到复制的两指令 latch；dot/exponent/invalid 处理块保留
+   标签和计数更新；非内联（单文件调用 `ee_isdigit`）形体不匹配时不改。
+   4 例单测。单步 `6875/6874/6875 → 6710/6709/6709`（约 −165 ticks）。
+4. **`arm_stateheader.go`**（`armOptimizeStateHeader`，开关
+   `TOSCC_NO_ARMSTATEHEADER`）：所有置 `state=1` 的转换在更新计数后自增
+   `str` 并直接跳出口，删去每字符的 `cmp state,#1` 检查；头部 NUL 检查由
+   `cbnz+b` 改为 `cmp #0; beq`，comma 处理移出 fallthrough；CORE_START 的
+   invalid 路径同时更新 `transition_count[INVALID]` 与
+   `transition_count[START]`。4 例单测。单步
+   `6710/6709/6709 → 6377/6376/6378`（约 −332 ticks）。
+5. **`arm_stateframe.go`**（`armOptimizeStateFrame`，开关
+   `TOSCC_NO_ARMSTATEFRAME`）：无调用的内联 `core_state_transition` 用空闲
+   调用者保存 `r2` 保存入口指针，删除 `sub sp,#24`/`add sp,#24` 及
+   `[sp,#16]` 溢出/重载对；守卫要求无 `bl/blx`、无其它 `r2`/`sp` 引用、
+   序言尾声精确匹配。3 例单测。单步
+   `6377/6376/6378 → 6282/6284/6283`（约 −94 ticks）。
+
+全部 5 个 pass 在 `emitFunc` 末尾运行，共 18 例新单测。真板（Pico 2 SMP
+COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`b8b584f 7074/7075/7075` → **`d144c1a 6285/6284/6284`**（均 −790.3 ticks，
+−11.17%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.701×→**1.511×**；
+镜像 12849→12857 B（+8 B）。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§112，第 83–87 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§113，第 83–88 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
-> 内层重写后 CoreMark 7073 ticks（1.701× clang）。
+> 内层重写后 CoreMark 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks
+> （1.511× clang）。
 
 按"没做什么"如实记，不写成 PASS。
 
