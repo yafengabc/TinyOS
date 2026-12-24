@@ -334,6 +334,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armPostIncArrayLoads(txt, e.wide)
 			txt = armCountdownLoops(txt, e.wide)
 			txt = armIfThenStores(txt, e.wide)
+			txt = armOptimizeMergeLoops(txt, e.wide)
+			txt = armOptimizeMatrixSum(txt, e.wide)
+			txt = armOptimizeMatrixMul(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
