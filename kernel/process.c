@@ -2106,24 +2106,45 @@ static int foreground_job(void)
  * The listing is by priority, so a machine whose only task is the shell
  * yields 0 and the key expires as it always did.
  *
- * The first task is never a target: it is what reports the kill (and
- * process_signal refuses it anyway). */
+ * Only user tasks are ever named.  The first task is what reports the kill, and
+ * a kernel thread - `usbpump` is one, and on the RP2350 it outranks the shell -
+ * must survive a key press: a ^C that retired one took the console's USB pump
+ * down with it and left the port dead until the board was power-cycled.
+ */
+static int ctrl_user_target(int pid)
+{
+    if (pid <= 0)
+        return 0;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        thread_t *p = &threads[i];
+
+        if (p->state == ST_FREE || thread_pid(p) != pid)
+            continue;
+        if (p == init_proc || !p->proc)
+            return 0;
+        return pid;
+    }
+    return 0;
+}
+
 int process_ctrl_target(void)
 {
-    int pid = process_console_reader();
+    int pid = ctrl_user_target(process_console_reader());
 
-    if (pid > 0 && (!init_proc || pid != thread_pid(init_proc)))
+    if (pid > 0)
         return pid;
 
-    pid = foreground_job();
-    if (pid > 0 && (!init_proc || pid != thread_pid(init_proc)))
+    pid = ctrl_user_target(foreground_job());
+    if (pid > 0)
         return pid;
 
     thread_t *best = NULL;
     for (int i = 0; i < MAX_THREADS; i++) {
         thread_t *p = &threads[i];
 
-        if (p == init_proc || (p->state != ST_READY && p->state != ST_RUNNING))
+        if (p == init_proc || !p->proc)
+            continue;
+        if (p->state != ST_READY && p->state != ST_RUNNING)
             continue;
         if (!best || p->prio < best->prio ||
             (p->prio == best->prio && p->cpu_ms > best->cpu_ms))
@@ -4235,6 +4256,17 @@ int process_signal(int pid, int sig)
         return -1;
     }
 
+    /* A kernel thread has no process, no window and no user frame to unwind:
+     * no signal may retire it.  The CPU-bound fallback in
+     * process_ctrl_target() used to hand ^C the highest-priority runnable
+     * task, which on the RP2350 is `usbpump`; killing it took the console's
+     * USB pump down with the key press and left the port dead until the board
+     * was power-cycled. */
+    if (!victim->proc) {
+        plat_spin_unlock_irqrestore(&proc_lock, irq);
+        return -1;
+    }
+
 #ifdef TOS_KTHREADS
     /* A signal aimed at a worker acts on its process - that is what ^C and a
      * shell `kill <pid>` mean for a multithreaded program.  The exception is
@@ -4245,8 +4277,8 @@ int process_signal(int pid, int sig)
         victim = victim->proc->main;
 #endif
 
-    /* SIGSTOP and SIGCONT park or release a whole process.  A kernel thread
-     * has no process to park, so only SIGKILL applies to it. */
+    /* SIGSTOP and SIGCONT park or release a whole process; the kernel-thread
+     * case was rejected above, so every survivor here has one. */
     if (sig != SIGKILL && !victim->proc) {
         plat_spin_unlock_irqrestore(&proc_lock, irq);
         return -1;

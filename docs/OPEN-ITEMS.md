@@ -6370,3 +6370,24 @@ ldrh r2, [r3, r2, lsl #1] / lsrs r1, r1, #8 / uxtb r1, r1 / eors r0, r2, r1 / bx
 
 
 
+
+## §98 ^C 杀掉内核线程 `usbpump`（已修）
+
+**症状**：提示符下按 ^C，板子的 USB CDC 立刻死，主机侧 COM26 从此 `Access denied`，
+只有断电重插才好；`/proc/ktask` 里 `usbpump` 消失。
+
+**根因**：`process_ctrl_target()` 第三级回退挑"优先级最高的可运行任务"作为 ^C 目标，
+`usbpump`（内核线程，`process_ktask_create("usbpump", usb_pump_task, ...)`，
+在 `board/rp2350-generic/platform.c`）优先级高于 shell，于是提示符 ^C 就打在它身上；
+`process_signal()` 当时只拒绝内核线程的 SIGSTOP/SIGCONT，SIGKILL 放行。
+
+**修法**：`process_ctrl_target()` 新增 `ctrl_user_target()`（只认 `proc != NULL` 且非
+`init_proc`），三条来源全部过滤、回退循环加 `!p->proc`；`process_signal()` 在解析出
+victim 后立刻拒绝 `!victim->proc`（纵深防御，`kill(2)` 同一入口）。
+
+**副作用纠正**：本轮早前把"串口 Access denied"归因为"kill 掉持有 COM26 的主机进程"，
+是错的——那些 ^C 是 `runline.py` 超时自己发的。以后跑板子 A/B 的 runner 不要在超时后
+补发 `0x03`（`%TEMP%\runq.py` 就不发）。
+
+**没做**：T4 soak 没跑（改动只碰信号目标选择）；RP2040 的 `scripts/rp2040/accept.py`
+本轮无板可跑，记 `NOT RUN`。卡片见 `docs/acceptance/2026-12-24-ctrl-c-kernel-thread.md`。

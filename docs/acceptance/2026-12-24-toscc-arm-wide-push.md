@@ -81,5 +81,9 @@ ARM SMP 镜像 `build/tinyos-atk-dnr2350am-smp.uf2`（用户程序 clang `-O2`�
 板上 RV32 镜像里串口发 `0x04`（`%TEMP%\bootsel.py`）→ 出现 `F:` 卷 `RP2350`
 （134 MB）→ 拷 `build\tinyos-atk-dnr2350am-smp.uf2`（3,146,240 B）→ 盘符消失即刷完
 → `serping.py` 见 `tos>` 确认启动。之后 `tosput` 推镜像、`runline.py` 跑。
-注意：**不要 kill 正在持 COM26 的进程**（`runline.py` / `tosput.exe`），
-Windows 的 CDC 句柄会卡成 `Access denied`，非管理员只能请人拔插 USB。
+
+取数过程中有好几次"串口突然 `Access denied`"，当时记成了"kill 掉持有 COM26 的进程会拖挂
+CDC"，**这个结论是错的**：真因是 `runline.py` 超时收尾会发 `0x03`（^C），而 ^C 的目标
+回退到"优先级最高的可运行任务"时命中了内核线程 `usbpump`，泵被杀、USB CDC 就死了。
+修在 `docs/acceptance/2026-12-24-ctrl-c-kernel-thread.md`（`kernel/process.c`）。
+刷机进 BOOTSEL 走串口 `0x04`，不需要人工按 BOOTSEL。
