@@ -67,6 +67,17 @@ func armOptimizeStateFastFunc(body []string) []string {
 	if lNear == "" || lComma == "" {
 		return body
 	}
+	lExit := ""
+	for i := 0; i+2 < len(body); i++ {
+		if body[i] == lNear+":" && body[i+1] == "\tsubs r8, r8, #1" &&
+			strings.HasPrefix(body[i+2], "\tb ") {
+			lExit = strings.TrimSpace(strings.TrimPrefix(body[i+2], "\tb "))
+			break
+		}
+	}
+	if lExit == "" {
+		return body
+	}
 	used := map[string]bool{}
 	for _, line := range body {
 		if n, ok := armIsLabelName(line); ok {
@@ -86,17 +97,24 @@ func armOptimizeStateFastFunc(body []string) []string {
 				fast += "x"
 			}
 			used[fast] = true
+			near := fast + "_near"
+			for used[near] {
+				near += "x"
+			}
+			used[near] = true
 			fastLines := []string{
 				fast + ":",
 				"\tldrb r6, [r8], #1",
-				"\tcmp r6, #0",
-				"\tbeq " + lNear,
+				"\tcbz r6, " + near,
 				"\tcmp r6, #44",
 				"\tbeq " + lComma,
 				"\tsubs r0, r6, #48",
 				"\tcmp r0, #9",
 				"\tbhi " + inv,
 				"\tb " + fast,
+				near + ":",
+				"\tsubs r8, r8, #1",
+				"\tb " + lExit,
 			}
 			// INT/FLOAT: b Lloop directly follows.
 			if i+4 < len(body) && body[i+4] == "\tb .Lcore_state_transition_L1" {
