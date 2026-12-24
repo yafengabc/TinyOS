@@ -307,6 +307,19 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		}
 		a.addReloc(obj.ARMBl, off, e.sym, e.add)
 		return t32(0xF000, 0xF800), false, nil
+	case "goc32jmp":
+		// Tail branch to a symbol defined in another object/section (B.W T4).
+		// A plain `b` to a symbol the assembler cannot see in the current
+		// section is rejected, so the emitter uses this pseudo op instead.
+		e, err := parseExpr(ops[0])
+		if err != nil || !e.hasSym {
+			return nil, false, a.errf("goc32jmp needs a symbol")
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("goc32jmp needs Thumb-2")
+		}
+		a.addReloc(obj.ARMB, off, e.sym, e.add)
+		return t32(0xF000, 0x9000), false, nil
 	case "push", "pop":
 		list, err := thRegList(ops[0])
 		if err != nil {

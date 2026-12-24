@@ -38,6 +38,7 @@ const (
 	RVCJ                    // c.j/c.jal S+A (RVC CJ-type immediate)
 	RVCB                    // c.beqz/c.bnez S+A (RVC CB-type immediate)
 	ARMBl                   // bl S+A (Thumb BL, PC relative)
+	ARMB                    // b.w S+A (Thumb-2 B.W, PC relative; tail branch)
 )
 
 // Reloc is one unresolved reference.

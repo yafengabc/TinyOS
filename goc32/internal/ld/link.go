@@ -413,11 +413,16 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				if err := put16(p.sec, r.Off, encCB(off, rs1, f3)); err != nil {
 					return nil, err
 				}
-			case obj.ARMBl:
+			case obj.ARMBl, obj.ARMB:
 				off := (S &^ 1) + r.Addend - (P + 4)
 				a, b, err := encThumbBL(off)
 				if err != nil {
 					return nil, fmt.Errorf("%s: %v", p.o.Path, err)
+				}
+				if r.Kind == obj.ARMB {
+					// B.W T4 has the same immediate split as BL, but its
+					// second halfword base is 10 J1 1 J2 instead of 11 J1 1 J2.
+					b &^= 0x4000
 				}
 				if err := put16(p.sec, r.Off, a); err != nil {
 					return nil, err
