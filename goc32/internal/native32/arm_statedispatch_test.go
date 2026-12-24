@@ -62,11 +62,11 @@ func TestArmStateDispatchRewrite(t *testing.T) {
 			"\tcmp r5, #6\n\tbeq .Ls6\n"+
 			"\tcmp r5, #7\n\tbeq .Ls7\n",
 		"\tcbz r5, .Lstart\n"+
-			"\tcmp r5, #4\n\tbeq .Ls4\n"+
 			"\tcmp r5, #5\n\tbeq .Ls5\n"+
-			"\tcmp r5, #7\n\tbeq .Ls7\n"+
+			"\tcmp r5, #4\n\tbeq .Ls4\n"+
 			"\tcmp r5, #2\n\tbeq .Ls2\n"+
 			"\tcmp r5, #3\n\tbeq .Ls3\n"+
+			"\tcmp r5, #7\n\tbeq .Ls7\n"+
 			"\tcmp r5, #6\n\tbeq .Ls6\n", 1)
 	if got := armOptimizeStateDispatch(stateDispatchFixture(), true); got != want {
 		t.Fatalf("state dispatch:\n got:\n%s\nwant:\n%s", got, want)

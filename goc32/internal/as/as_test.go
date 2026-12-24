@@ -262,6 +262,7 @@ func TestThumb1Encodings(t *testing.T) {
 		{"add r3, sp, #80", "14ab"},
 		{"add sp, #112", "1cb0"},
 		{"sub sp, #16", "84b0"},
+		{"add r0, sp, #48", "0ca8"},
 		// High-register ADD: the ARM emitter uses it after loading a large
 		// frame offset into a low register (rcc/rvm with multi-KiB frames).
 		{"add r4, sp", "6c44"},
@@ -287,6 +288,9 @@ func TestThumb2Encodings(t *testing.T) {
 		{"ldr r8, [sp, #176]", "ddf8b080"},
 		{"str r10, [sp, #132]", "cdf884a0"},
 		{"cmp r10, #1", "baf1010f"},
+		// add rd,sp,#imm must use the 32-bit T3 form for high rd (clang).
+		{"add r10, sp, #48", "0df1300a"},
+		{"add r11, sp, #84", "0df1540b"},
 		// Modified immediate: cmp r5,#256 is a rotated 0x80, not plain imm12.
 		{"cmp r5, #256", "b5f5807f"},
 		{"cmp r10, #256", "baf5807f"},

@@ -1087,7 +1087,7 @@ func (a *asm) thumbAddSub(mn string, ops []string, off int) ([]byte, bool, error
 		if err != nil {
 			return nil, false, err
 		}
-		if !isSub && rn == 13 && v >= 0 && v%4 == 0 && v <= 1020 {
+		if low(rd) && !isSub && rn == 13 && v >= 0 && v%4 == 0 && v <= 1020 {
 			return t16(0xA800 | uint16(rd)<<8 | uint16(v/4)), false, nil
 		}
 		if rd == 13 && !isSub && v >= 0 && v%4 == 0 && v <= 508 {

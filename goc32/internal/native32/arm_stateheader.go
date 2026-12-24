@@ -238,11 +238,14 @@ func armRewriteStateHeaderAt(body []string, i int) ([]string, string, string, st
 			}
 		}
 	}
+	lNear := lLoop + "_near"
+	for present[lNear] {
+		lNear += "x"
+	}
 	rep := []string{
 		lLoop + ":",
 		"\tldrb " + rChar + ", [" + rStr + "]",
-		"\tcmp " + rChar + ", #0",
-		"\tbeq " + lExit,
+		"\tcbz " + rChar + ", " + lNear,
 		"\tcmp " + rChar + ", #44",
 		"\tbeq " + lComma,
 		"\t" + t14,
@@ -252,6 +255,8 @@ func armRewriteStateHeaderAt(body []string, i int) ([]string, string, string, st
 		"\tb "+lCommon,
 		lComma+":",
 		"\tadds "+rStr+", "+rStr+", #1",
+		"\tb "+lExit,
+		lNear+":",
 		"\tb "+lExit,
 	)
 	return rep, lExit, lLoop, lCommon, rStr, rState, true

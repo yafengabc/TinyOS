@@ -33,7 +33,7 @@ var (
 	armStateBRe   = regexp.MustCompile(`^b (\.L\S+)$`)
 )
 
-var armStateOrder = []int{4, 5, 7, 2, 3, 6}
+var armStateOrder = []int{5, 4, 2, 3, 7, 6}
 
 func armOptimizeStateDispatch(src string, wide bool) string {
 	if !wide || os.Getenv("TOSCC_NO_ARMSTATEDISPATCH") != "" {

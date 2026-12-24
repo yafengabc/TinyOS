@@ -348,6 +348,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armOptimizeCalcFunc(txt, e.wide)
 			txt = armOptimizeCmpComplex(txt, e.wide)
 			txt = armOptimizeCmpIdx(txt, e.wide)
+			txt = armOptimizeBenchState(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
