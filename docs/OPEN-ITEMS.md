@@ -6612,11 +6612,49 @@ peephole/fold pass 之后，因为它故意让易失寄存器跨循环标签存�
 - 未跑：T1 镜像矩阵、T2 内核 smoke/soak、T4 soak、RP2040 / ATK / ESP32-C6 /
   RP2350-RV32 真板。
 
+## 109. toscc/ARM：栈槽往返与循环头重复 load 消除（第 84 轮，`4d0b236`）
+
+- `arm_slotrt.go`（`armEliminateSlotRoundtrip`）：识别
+  `ldr rT, [src]; str rT, [sp,#K]; ...; ldr rD, [sp,#K]`，当该槽在本函数中
+  只被这一对访问、源/目标窗口内无分支/调用、rD 未被触碰、帧地址未逃逸
+  （任何 `add rX,sp,#` / `add r4,sp,#` / `mov rX,sp` 即拒绝）且没有未建模的
+  `[sp` 访问时，改成在第一条 load 直接写 rD 并删掉 store 与 reload。对
+  `core_list_mergesort` 的比较器调用省 2 条（`ldr r0,[r7,#4]; ldr r1,[r5,#4]`），
+  中间态 r86 真板约 7843–7849 ticks（对 r83 7854 约 −7～−11）。
+- `arm_reload.go`（`armEliminateRedundantLoad`）：识别循环头
+  `ldrb rA,[rB]; cbnz rA,L1; b Lexit; L1: ...; L2: ldrb rD,[rB]`（L1 仅一个
+  入边、路径无访存/调用/写 rB/读 rD、Lexit/L2 块是直线到返回且不读 rA/rD），
+  改成头部直接 `ldrb rD,[rB]; cbnz rD,L1` 并删掉重复 load。
+  `core_state_transition` 每字符少一次 load；中间态 r87 真板 7672–7674 ticks。
+  **关键坑**：镜像/目录构建会把同 TU 的 `ee_isdigit` 内联，函数尾声变成
+  `pop {r5-r8}` + `bx lr`（不是 `pop {…,pc}`）；exit 检查最初把无 pc 的 pop
+  当失败，导致目录构建实际没应用这个 pass（`-S` 单文件 inline=0 看不出），
+  已修复并加单测。新 pass 均放在所有 peephole/hoist 之后。
+- 最终真板 A/B（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）：CoreMark
+  2000 交替 `f04e660 7853/7855/7854` → **`4d0b236 7675/7677/7676`**
+  （均 −178 ticks，−2.27%，CRC 均 `0x4983`）；同板 clang `-O2` 4158，
+  比值 1.889× → **1.846×**；镜像 12880→12869 B。
+- 被否并把整段代码回退（零残留）：
+  1. **`tbh` 跳转表**：给汇编器加 `tbb/tbh` 编码、`.tbhword` 内联表指令、
+     Thumb `.balign` 的 NOP 填充，并在 `core_state_transition` 把 7 路线性
+     compare 链换 `cmp/bhi/tbh`。CRC 正确但真板 7970/7968/7969 vs r83
+     7853–7856，**慢 116 ticks**（表 load 延迟/控制流安排不如现有链）。
+  2. **冷块下沉**（`armSinkColdBlocks`）：把 mergesort merge 循环里的
+     `.L36`/`.L33` 冷臂搬到函数末尾，让热臂直落 join。CRC 正确但真板
+     7913/7911/7915 vs r83 7854，**慢 59 ticks**；实验中途还撞到
+     `aeabi.c` 的 `cbz` 越界（短分支无宽形式），加守卫后依然负收益，整段删除。
+- 门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l`
+  空；compile-all arm 53/53+11/11；regress rv32 8 + arm 3；user arm；
+  behavior arm ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/
+  64 对 PASS。T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32
+  真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108，第 83 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；其余项仍有效。
+> 更新（§108/§109，第 83–84 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；§109
+> 另记两个 ARM 负结果（tbh 跳转表、冷块下沉）与 `ee_isdigit` 内联后尾声差异。
 
 按"没做什么"如实记，不写成 PASS。
 
