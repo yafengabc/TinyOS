@@ -7105,11 +7105,44 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+
+## 125. toscc/ARM：展开循环的早退累加器提升（第 100 轮，`dc009c6`）
+
+`arm_loopacc_unroll.go`（`armPromoteUnrolledLoopBody`，由
+`armPromoteLoopAccumulators` 在单拷贝路径不匹配时调用，kill switch 同
+`TOSCC_NO_ARMLOOPACC`）：处理 `armUnrollLoops` 生成的双拷贝早退循环
+（头标签 + 第一拷贝后 `beq exit` + 条件回边 + 紧跟 exit 标签）。要求各拷贝
+写同一 word 地址/同一 store 源寄存器、每拷贝唯一匹配 `ldr tmp,[base]`、
+update 紧邻 `str acc,[base]`、无 call/间接分支/其他 store。把累加器提升到
+store 源寄存器 `acc`：头前插入 `ldr acc,[base]`，各拷贝删 load/store，update
+改读/写 `acc`；若拷贝内 `acc` 先被临时写（如 `ubfx r0,r10,#5,#7`），把该
+clobber 活段重命名到环内下一写前无读的寄存器（bitextract 中为 `r10`），并
+把最终的 `str acc` 放到 exit 标签前的汇合出口 `.Lx_accst`，早退分支改指该
+标签、外部跳 exit 仍跳过回写。3 例新单测（5 种拒绝形状 + kill switch）。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`ccbe6e1 5165/5165/5167` → **`dc009c6 5127/5127/5129`**（均 −38.0 ticks，
+−0.74%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.242×→**1.233×**；镜像
+12812→12811 B（−1 B）。
+
+另记负结果：在所有 late 重写后重跑通用清理（`armSlotForward`/`armFoldReload`/
+`armFoldToFixpointRet`/`armPropagateMoves`/`armShrinkBitfields`/
+`armDropRedundantExtend`/`armShrinkFrameSpace`/`armPromoteLeafRegs`/
+`armCbzBranches`）虽省 19 B 并删掉若干指令（calc_func `ubfx`、bitextract
+`mla`、core_bench_list 死 store），真板测 5198/5200/5198（相对 5166 +32 ticks），
+判定为布局不利，已回退。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§124，第 83–99 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§125，第 83–100 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
