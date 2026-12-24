@@ -340,6 +340,8 @@ func TestThumb2Encodings(t *testing.T) {
 		{"it eq", "08bf"},
 		{"ite ne", "14bf"},
 		{"itt ne", "1cbf"},
+		{"itt eq", "04bf"},
+		{"ite eq", "0cbf"},
 		{"ittt ne", "1ebf"},
 		// Thumb-2 PUSH/POP: the assembler picks the wide form once the list
 		// reaches r8, so a Thumb-2 prologue stays two instructions even when
@@ -455,6 +457,15 @@ func TestThumb2HardwareDivideEncodings(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: got %s, want %s", c.insn, got, c.want)
 		}
+	}
+}
+
+func TestThumb2ITBlockPredication(t *testing.T) {
+	body := "\t.text\n\tcmp r10, #0\n\tite eq\n\tstreq r9, [sp, #4]\n\tstrne r9, [r10]\n\tbx lr\n"
+	got := hex(assemble(t, Thumb2, body))
+	want := "baf1000f0cbfcdf80490caf800907047"
+	if got != want {
+		t.Fatalf("IT block predication = %s, want %s", got, want)
 	}
 }
 

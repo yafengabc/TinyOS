@@ -333,6 +333,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armEliminateRedundantLoad(txt)
 			txt = armPostIncArrayLoads(txt, e.wide)
 			txt = armCountdownLoops(txt, e.wide)
+			txt = armIfThenStores(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {

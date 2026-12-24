@@ -70,6 +70,29 @@ func memThumb(s string) (base uint32, off int64, err error) {
 	return base, 0, err
 }
 
+// thumbCondBase strips an IT-block condition suffix from an instruction
+// mnemonic.  Branch spellings are excluded (they are condition codes of B,
+// not IT-predicated instructions).
+func thumbCondBase(mn string) (string, bool) {
+	if len(mn) < 4 {
+		return "", false
+	}
+	cc := mn[len(mn)-2:]
+	if _, ok := condCodes[cc]; !ok {
+		return "", false
+	}
+	base := mn[:len(mn)-2]
+	switch base {
+	case "str", "strb", "strh", "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh",
+		"mov", "movs", "add", "adds", "sub", "subs", "mul", "mla", "mls",
+		"movw", "movt", "lsl", "lsr", "asr", "lsls", "lsrs", "asrs",
+		"cmp", "cmn", "tst", "teq", "eor", "eors", "and", "ands", "orr", "orrs",
+		"bic", "bics", "mvn", "mvns", "uxtb", "uxth", "sxtb", "sxth":
+		return base, true
+	}
+	return "", false
+}
+
 func low(r uint32) bool { return r < 8 }
 
 // thumbInsn encodes one Thumb instruction.
@@ -81,6 +104,11 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 	mn := fields[0]
 	rest := strings.TrimSpace(strings.TrimPrefix(text, mn))
 	ops := splitOps(rest)
+	// Conditional suffixes are controlled by the preceding IT block; the
+	// instruction encoding itself is unchanged.
+	if base, ok := thumbCondBase(mn); ok {
+		mn = base
+	}
 
 	get := func(i int) (string, error) {
 		if i >= len(ops) {
@@ -190,12 +218,19 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			if !ok || cond >= 14 {
 				return nil, false, a.errf("%s: bad condition %q", mn, ops[0])
 			}
+			// Mask bits are the low condition bit for each subsequent
+			// instruction: T keeps firstcond<0>, E inverts it; the first
+			// zero bit terminates the IT block.  Verified against clang for
+			// it eq/ne, itt eq/ne and ite eq/ne.
 			bits := uint16(0)
+			cbit := uint16(cond & 1)
 			for i := 0; i < len(pat); i++ {
 				bits <<= 1
-				if pat[i] == 't' {
-					bits |= 1
+				b := cbit
+				if pat[i] == 'e' {
+					b ^= 1
 				}
+				bits |= b
 			}
 			p := len(pat)
 			mask := bits<<uint(4-p) | 1<<uint(3-p)
