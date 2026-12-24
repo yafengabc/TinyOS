@@ -345,6 +345,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armOptimizeMatrixWalks(txt, e.wide)
 			txt = armOptimizeListFind(txt, e.wide)
 			txt = armFoldMovCmpBranches(txt, e.wide)
+			txt = armOptimizeCalcFunc(txt, e.wide)
+			txt = armOptimizeCmpComplex(txt, e.wide)
+			txt = armOptimizeCmpIdx(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
