@@ -87,7 +87,9 @@ func armOptimizeMatrixSumFunc(body []string) []string {
 		out := make([]string, 0, len(body))
 		out = append(out, body[:i]...)
 		out = append(out, rep...)
-		out = append(out, body[i+48:]...)
+		out = append(out, body[i+48:i+50]...)
+		out = append(out, "\tuxth r0, r0")
+		out = append(out, body[i+50:]...)
 		body = out
 		i += len(rep)
 	}
@@ -403,26 +405,23 @@ func armRewriteMatrixSumAt(body []string, i int) ([]string, bool) {
 		lOuter + ":",
 		"\tcmp " + rO + ", " + rN,
 		"\tbhs " + lExit,
-		"\tmovs " + rJ + ", #0",
+		"\tmov " + rJ + ", " + rN,
 		lBody + ":",
 		"\tldr " + rCur + ", [" + rC + "], #4",
 		"\tadds " + rTmp + ", " + rTmp + ", " + rCur,
 		"\tcmp " + rTmp + ", " + rClip,
 		"\tble " + lElseNew,
 		"\tadds " + rRet + ", " + rRet + ", #10",
-		"\tuxth " + rRet + ", " + rRet,
 		"\tmovs " + rTmp + ", #0",
 		"\tb " + lAppend,
 		lElseNew + ":",
 		"\tcmp " + rCur + ", " + rPrev,
 		"\tit gt",
 		"\taddgt " + rRet + ", " + rRet + ", #1",
-		"\tuxth " + rRet + ", " + rRet,
 		lAppend + ":",
 		"\tmov " + rPrev + ", " + rCur,
-		"\tadds " + rJ + ", " + rJ + ", #1",
-		"\tcmp " + rJ + ", " + rN,
-		"\tblo " + lBody,
+		"\tsubs " + rJ + ", " + rJ + ", #1",
+		"\tbne " + lBody,
 		"\tadds " + rO + ", " + rO + ", #1",
 		"\tb " + lOuter,
 	}

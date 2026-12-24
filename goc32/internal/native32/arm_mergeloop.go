@@ -83,7 +83,7 @@ func armOptimizeMergeLoops(src string, wide bool) string {
 
 func armOptimizeMergeFunc(body []string) []string {
 	for i := 0; i+56 < len(body); {
-		rep, ok := armRewriteMergeAt(body, i)
+		rep, tailInit, tailInitLine, ok := armRewriteMergeAt(body, i)
 		if !ok {
 			i++
 			continue
@@ -93,12 +93,15 @@ func armOptimizeMergeFunc(body []string) []string {
 		out = append(out, rep...)
 		out = append(out, body[i+54:]...)
 		body = out
+		if tailInit >= 0 && tailInit < len(body) {
+			body[tailInit] = tailInitLine
+		}
 		i += len(rep)
 	}
 	return body
 }
 
-func armRewriteMergeAt(body []string, i int) ([]string, bool) {
+func armRewriteMergeAt(body []string, i int) ([]string, int, string, bool) {
 	labelAt := func(off int) (string, bool) {
 		if i+off >= len(body) {
 			return "", false
@@ -129,7 +132,7 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 
 	lTop, ok := labelAt(0)
 	if !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 	lNext, ok3 := labelAt(3)
 	lQNZ, ok7 := labelAt(7)
@@ -146,191 +149,191 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 	lExit, ok54 := labelAt(54)
 	if !(ok3 && ok7 && ok10 && ok12 && ok17 && ok20 && ok22 && ok27 &&
 		ok35 && ok40 && ok44 && ok49 && ok54) {
-		return nil, false
+		return nil, 0, "", false
 	}
 
 	m, ok := match(armMergeCmpZeroRe, 1)
 	if !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 	P := m[1]
 	m, ok = match(armMergeCmpZeroRe, 4)
 	if !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 	Q := m[1]
 	m, ok = match(armMergeBgtRe, 2)
 	if !ok || m[1] != lBody {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBgtRe, 5)
 	if !ok || m[1] != lQNZ {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBRe, 6)
 	if !ok || m[1] != lExit {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCbnzRe, 8)
 	if !ok || m[2] != lBody {
-		return nil, false
+		return nil, 0, "", false
 	}
 	qptr := m[1]
 	m, ok = match(armMergeBRe, 9)
 	if !ok || m[1] != lExit {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCbnzRe, 11)
 	if !ok || m[1] != P || m[2] != lCmp {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeMovRe, 13)
 	if !ok || m[2] != qptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	E := m[1]
 	m, ok = match(armMergeLdrRe, 14)
 	if !ok || m[1] != qptr || m[2] != qptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeSubsRe, 15)
 	if !ok || m[1] != Q || m[2] != Q {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBRe, 16)
 	if !ok || m[1] != lAppend {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCmpZeroRe, 18)
 	if !ok || m[1] != Q {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBeqRe, 19)
 	if !ok || m[1] != lPTake {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCbnzRe, 21)
 	if !ok || m[1] != qptr || m[2] != lCall {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeMovRe, 23)
 	if !ok || m[1] != E {
-		return nil, false
+		return nil, 0, "", false
 	}
 	pptr := m[2]
 	m, ok = match(armMergeLdrRe, 24)
 	if !ok || m[1] != pptr || m[2] != pptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeSubsRe, 25)
 	if !ok || m[1] != P || m[2] != P {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBRe, 26)
 	if !ok || m[1] != lAppend {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeLdrOffRe, 28)
 	if !ok || m[1] != "r0" || m[2] != pptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	infoOff := m[3]
 	m, ok = match(armMergeLdrOffRe, 29)
 	if !ok || m[1] != "r1" || m[2] != qptr || m[3] != infoOff {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeSpLoadRe, 30)
 	if !ok || m[1] != "r2" {
-		return nil, false
+		return nil, 0, "", false
 	}
 	resOff := m[2]
 	m, ok = match(armMergeSpLoadRe, 31)
 	if !ok || m[1] != "r12" {
-		return nil, false
+		return nil, 0, "", false
 	}
 	cmpOff := m[2]
 	m, ok = match(armMergeBlxRe, 32)
 	if !ok || m[1] != "r12" {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCmpZeroRe, 33)
 	if !ok || m[1] != "r0" {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBgtRe, 34)
 	if !ok || m[1] != lQTake {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeMovRe, 36)
 	if !ok || m[1] != E || m[2] != pptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeLdrRe, 37)
 	if !ok || m[1] != pptr || m[2] != pptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeSubsRe, 38)
 	if !ok || m[1] != P || m[2] != P {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBRe, 39)
 	if !ok || m[1] != lAppend {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeMovRe, 41)
 	if !ok || m[1] != E || m[2] != qptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeLdrRe, 42)
 	if !ok || m[1] != qptr || m[2] != qptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeSubsRe, 43)
 	if !ok || m[1] != Q || m[2] != Q {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCmpZeroRe, 45)
 	if !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 	tail := m[1]
 	if _, ok = match(armMergeIteEqRe, 46); !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeStrEqSpRe, 47)
 	if !ok || m[1] != E {
-		return nil, false
+		return nil, 0, "", false
 	}
 	listOff := m[2]
 	m, ok = match(armMergeStrNeRe, 48)
 	if !ok || m[1] != E || m[2] != tail {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeMovRe, 50)
 	if !ok || m[1] != tail || m[2] != E {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeCmpZeroRe, 51)
 	if !ok || m[1] != P {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBleRe, 52)
 	if !ok || m[1] != lNext {
-		return nil, false
+		return nil, 0, "", false
 	}
 	m, ok = match(armMergeBRe, 53)
 	if !ok || m[1] != lBody {
-		return nil, false
+		return nil, 0, "", false
 	}
 
 	// The exit follows the loop skeleton.  It must be the real merge exit
 	// (`p = q;`), not another consumer of the condition flags.
 	t55, ok := insnAt(55)
 	if !ok || t55 != "mov "+pptr+", "+qptr {
-		return nil, false
+		return nil, 0, "", false
 	}
 	if _, ok = match(armMergeBRe, 56); !ok {
-		return nil, false
+		return nil, 0, "", false
 	}
 
 	// The data registers must stay live across the indirect comparator call
@@ -339,7 +342,7 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 	seen := map[string]bool{}
 	for _, r := range regs {
 		if !armCalleeSavedReg(r) || seen[r] {
-			return nil, false
+			return nil, 0, "", false
 		}
 		seen[r] = true
 	}
@@ -365,7 +368,7 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 		}
 		target := f[len(f)-1]
 		if sliceLabels[target] && (j < i || j >= i+54) {
-			return nil, false
+			return nil, 0, "", false
 		}
 	}
 
@@ -391,10 +394,7 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 	sp := func(off string) string { return "[sp, #" + off + "]" }
 	appendLines := func() []string {
 		return []string{
-			"\tcmp " + tail + ", #0",
-			"\tite eq",
-			"\tstreq " + E + ", " + sp(listOff),
-			"\tstrne " + E + ", [" + tail + "]",
+			"\tstr " + E + ", [" + tail + "]",
 			"\tmov " + tail + ", " + E,
 		}
 	}
@@ -452,5 +452,18 @@ func armRewriteMergeAt(body []string, i int) ([]string, bool) {
 		"\tbne "+lDrainP,
 		"\tb "+lExit,
 	)
-	return rep, true
+	tailInitIdx := -1
+	initWant := "\tmovw " + tail + ", #0"
+	for j, line := range body {
+		if line == initWant {
+			if tailInitIdx >= 0 || j >= i {
+				return nil, 0, "", false
+			}
+			tailInitIdx = j
+		}
+	}
+	if tailInitIdx < 0 {
+		return nil, 0, "", false
+	}
+	return rep, tailInitIdx, "\tadd " + tail + ", sp, #" + listOff, true
 }
