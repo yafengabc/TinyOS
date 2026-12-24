@@ -6908,17 +6908,38 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 117. toscc/ARM：状态机循环后变址字节加载（第 92 轮，`9493acc`）
+
+`arm_statepostinc.go`（`armOptimizeStatePostInc`，开关
+`TOSCC_NO_ARMSTATEPOSTINC`）：状态循环头部
+`ldrb r6,[r8]; cbz ...` 改为 `ldrb r6,[r8],#1; cbz ...`，并删除
+`core_state_transition` 内所有 `adds r8,r8,#1`（正常转移、comma、无效退出、
+各 case handler）。仅 NUL 路径不应消费终止符，故近距 trampoline 改成
+`subs r8,r8,#1; b exit`；comma/无效路径原本就需要指向已消费字节之后，
+语义一致。3 例单测。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`c63046c 5913/5915/5915` → **`9493acc 5759/5761/5759`**（均 −154.7 ticks，
+−2.62%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.422×→**1.382×**；
+镜像 12877→12859 B（−18 B）。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§116，第 83–91 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§117，第 83–92 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
 > 指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后 6013 ticks；
-> §116 状态机头部/bench_state 后 5916 ticks（1.423× clang），并记 Thumb
-> cbz/cbnz 仅前向；另修 `add rd,sp,#imm` 高寄存器编码。
+> §116 状态机头部/bench_state 后 5916 ticks；§117 状态机后变址后 5760 ticks
+> （1.382× clang），并记 Thumb cbz/cbnz 仅前向及高寄存器 SP-add 编码修复。
 
 按"没做什么"如实记，不写成 PASS。
 
