@@ -357,6 +357,12 @@ func TestThumb2Encodings(t *testing.T) {
 		{"stmia r8!, {r0, r1, r2, r3}", "a8e80f00"},
 		{"ldmia r8, {r0, r1}", "98e80300"},
 		{"stmia r9!, {r0, r1, r8}", "a9e80301"},
+		// Bitfield extract (bytes from clang for cortex-m33).
+		{"ubfx r0, r0, #2, #4", "c0f38300"},
+		{"ubfx r0, r0, #5, #7", "c0f34610"},
+		{"ubfx r0, r0, #11, #2", "c0f3c120"},
+		{"sbfx r0, r0, #0, #4", "40f30300"},
+		{"ubfx r4, r10, #2, #4", "caf38304"},
 	}
 	for _, c := range cases {
 		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))

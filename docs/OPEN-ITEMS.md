@@ -6489,3 +6489,31 @@ B 指针——可以把这类载入提到回边区域之前，条件是目标寄
 `mov r1, r0` + `ldrsh r12, [r3, r1, lsl #1]`（寻址索引）、
 `mov r1, r0` + `mla r0, r4, r1, r12`（三操作数重叠）。再往后是 `mul r2, r7, r6`
 折进 `mla`，以及归纳变量强度削减。
+
+## 104. toscc/ARM：`mov` 拷贝前送与生产者改名（第 79 轮，`ARM_MOVPROP`）
+
+发射器习惯"算到固定 scratch 再搬到分配器指定的家"，于是 `mov` 泛滥。
+`armPropagateMoves` 认两种形体：`mov rD,rS` 的唯一消费者把 rD 用作寻址索引
+或 `mla` 的乘数/累加槽、且 rD 之后已死 → 消费者直接读 rS；`mul/mla/mls rS,...`
+紧跟 `mov dst,rS` 且 rS 之后已死 → 生产者目的改成 dst。死性判定
+`armDeadAfter`：块内见到对该寄存器的写即死，走到标签/分支时只有易失寄存器
+（r0-r3/r12）算死，callee-saved 必须显式写（循环回边可能跨迭代读）。
+真板 8145 → 8028 → 7986（−117、−42），热循环 18→15 条/副本。
+
+**下轮落点**：热循环剩下的冗余是 `(x>>k)&m` 这种位域提取
+（`asrs` + `ands`），已由第 80 轮拿下；之后 `mul r2,r7,r6` 在 unroll 的每个
+副本里重算（回边扩成 pair 后不再是"区域内唯一写"），以及归纳变量强度削减。
+
+## 105. toscc/ARM：`shift`+`and` → `ubfx`（第 80 轮，`ARM_BITFIELD`）
+
+`asrs/lsrs rT,rS,#k` + `ands rD,rT,#m`（m = 2^w−1、k+w≤32）是位域提取。
+`armShrinkBitfields` 折成 `ubfx rD,rS,#k,#w`，守卫：rT 已死或就是 rD；
+`ands` 之后到下一个置标志指令之前没有标志消费者（`UBFX` 不置标志）。
+汇编器补上 `ubfx/sbfx`（Thumb-2），编码全部取自 clang 并进了 as 单测。
+真板 7986 → 7948（−38），热循环一对 4 条变 2 条 × 双副本。
+
+**下轮落点**：`matrix_mul_matrix` 内层我们 13 条/迭代 vs clang 9 条，根因是
+r0-r3 从不参与跨块分配（`loadValTo` 硬编码 scratch 契约）；要压下去得做一次
+"不跨调用短活区间允许 r0-r3 驻留"的发射器契约审计，改动面大，需先拍板。
+`core_state_transition` 的 7 路线性 `cmp/beq` 链要换成 `tbb` 跳转表（未实现，
+汇编器已有 `.word 符号` reloc）。

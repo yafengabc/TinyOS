@@ -709,8 +709,42 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		return a.thumbAddSub(mn, ops, off)
 	case "lsls", "lsrs", "asrs", "lsl", "lsr", "asr":
 		return a.thumbShift(mn, ops)
-	case "sxtb", "sxth", "uxtb", "uxth":
-		rd, err := reg(0)
+	case "ubfx", "sbfx":
+		if len(ops) != 4 {
+			return nil, false, a.errf("%s takes Rd, Rn, #lsb, #width", mn)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		rd, err := thReg(ops[0])
+		if err != nil {
+			return nil, false, err
+		}
+		rn, err := thReg(ops[1])
+		if err != nil {
+			return nil, false, err
+		}
+		lsb, err := thImm(ops[2])
+		if err != nil {
+			return nil, false, err
+		}
+		width, err := thImm(ops[3])
+		if err != nil {
+			return nil, false, err
+		}
+		if lsb < 0 || lsb > 31 || width < 1 || width > 32 || lsb+width > 32 {
+			return nil, false, a.errf("%s: #%d/#%d out of range", mn, lsb, width)
+		}
+		/* Verified against clang: ubfx r0,r0,#2,#4 = f3c0 0083,
+		   sbfx r0,r0,#0,#4 = f340 0003. */
+		hw1 := uint16(0xF3C0)
+		if mn == "sbfx" {
+			hw1 = 0xF340
+		}
+		u := uint16(lsb)
+		hw2 := (u>>2)<<12 | uint16(rd&15)<<8 | (u&3)<<6 | uint16(width-1)
+		return t32(hw1|uint16(rn&15), hw2), false, nil
+	case "sxtb", "sxth", "uxtb", "uxth":		rd, err := reg(0)
 		if err != nil {
 			return nil, false, err
 		}
