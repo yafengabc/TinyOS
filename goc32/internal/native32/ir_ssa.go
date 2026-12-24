@@ -460,4 +460,3 @@ func sameType(a, b *Type) bool {
 	}
 	return a.Size() == b.Size() && a.String() == b.String()
 }
-

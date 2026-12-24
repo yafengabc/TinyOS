@@ -13,9 +13,13 @@ import (
 //	beqz s5, .L36        # out list still empty
 //	sw   s4, 0(s5)
 //	j    .L35            # jump over the rare arm
+//
 // .L36:
+//
 //	mv   s9, s4
+//
 // .L35:
+//
 //	<join>
 //
 // The rare arm sits between the store and the join, so every merged element pays
@@ -24,10 +28,14 @@ import (
 //
 //	beqz s5, .Lcold
 //	sw   s4, 0(s5)
+//
 // .L35:
+//
 //	<join>
 //	...
+//
 // .Lcold:
+//
 //	mv   s9, s4
 //	j    .L35
 //
@@ -215,7 +223,6 @@ func rv32SinkColdArms(lines []string) []string {
 	}
 	return out
 }
-
 
 // isLastBodyLine reports whether k is the last real instruction before tat.
 func isLastBodyLine(lines []string, k, tat int) bool {

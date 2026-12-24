@@ -38,7 +38,7 @@ func main() {
 	add := func(w uint32) { code = append(code, w) }
 
 	// ---- _start ----
-	add(lui(sp, 0x3FCa0))        // sp = 0x3FCa0000（SRAM 顶）
+	add(lui(sp, 0x3FCa0))          // sp = 0x3FCa0000（SRAM 顶）
 	add(iType(opIMM, a7, 0, 0, 0)) // a7 = 0
 	// 调用 main 前先打印：直接在 main 里做
 
@@ -49,7 +49,7 @@ func main() {
 	// 打印 "C3-OK " （逐字符 sb）
 	for _, c := range "C3-OK " {
 		add(iType(opIMM, a7, 0, uint32(uint8(c)), 0)) // addi a7, x0, 'c'
-		add(sType(opST, a1, a7, 0, 0))                 // sb a7, 0(a1)
+		add(sType(opST, a1, a7, 0, 0))                // sb a7, 0(a1)
 	}
 
 	// 乘除：t0=123, t1=45, t2=t0*t1=5535（立即数 < 2048，可装 addi）
@@ -89,9 +89,9 @@ func main() {
 	buf = append(buf, ident...)
 	w16 := func(v uint16) { var b [2]byte; binary.LittleEndian.PutUint16(b[:], v); buf = append(buf, b[:]...) }
 	w32 := func(v uint32) { var b [4]byte; binary.LittleEndian.PutUint32(b[:], v); buf = append(buf, b[:]...) }
-	w16(2)    // e_type EXEC
-	w16(243)  // e_machine EM_RISCV
-	w32(1)    // e_version
+	w16(2)   // e_type EXEC
+	w16(243) // e_machine EM_RISCV
+	w32(1)   // e_version
 	w32(entry)
 	w32(uint32(phoff))
 	w32(0) // e_shoff
@@ -106,14 +106,14 @@ func main() {
 	// Phdr
 	phoffNow := uint32(phoff)
 	_ = phoffNow
-	w32(1)           // PT_LOAD
+	w32(1)                  // PT_LOAD
 	w32(uint32(phoff + 32)) // p_offset
-	w32(entry)       // p_vaddr
-	w32(entry)       // p_paddr
+	w32(entry)              // p_vaddr
+	w32(entry)              // p_paddr
 	w32(uint32(filesz))
 	w32(uint32(filesz)) // memsz
-	w32(7)           // RWX
-	w32(4)           // align
+	w32(7)              // RWX
+	w32(4)              // align
 
 	buf = append(buf, text...)
 

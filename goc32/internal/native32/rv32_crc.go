@@ -253,7 +253,6 @@ func rv32CrcBitLoop(data, crc uint32) uint32 {
 	return crc & 0xFFFF
 }
 
-
 // Multi-step wrappers
 //
 // coremark's crcu16 is two byte steps in a row

@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	partTableBase  uint32 = 0x8000
-	partTableMax   uint32 = 0x1000
-	partEntrySize  uint32 = 32
-	partTypeApp    uint8  = 0
-	partSubFactory uint8  = 0
+	partTableBase   uint32 = 0x8000
+	partTableMax    uint32 = 0x1000
+	partEntrySize   uint32 = 32
+	partTypeApp     uint8  = 0
+	partSubFactory  uint8  = 0
 	imageHeaderSize uint32 = 24
 )
 

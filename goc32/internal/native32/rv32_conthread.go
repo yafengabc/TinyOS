@@ -17,7 +17,9 @@ const (
 //
 //	blt zero, s1, .L14      # taken means s1 > 0
 //	...
+//
 // .L14:
+//
 //	bnez s1, .L24           # already decided by the branch that got us here
 //
 // so the first branch can name .L24 directly.  The other shape is a `j` reached
@@ -25,7 +27,9 @@ const (
 //
 //	bge zero, s1, .L16      # falling through means s1 > 0
 //	j .L14
+//
 // .L14:
+//
 //	bnez s1, .L24
 //
 // Only the first instruction of the target block matters: the edge carries the

@@ -164,7 +164,6 @@ func TestCrcUnrollWrappers(t *testing.T) {
 	}
 }
 
-
 // TestCrcUnrolledBodyMatchesSteps runs the emitted body through a small
 // register machine and compares it with chained table steps: two steps are
 // crcu16, four are crcu32.
@@ -234,4 +233,3 @@ func imm(t *testing.T, s string) uint32 {
 	}
 	return uint32(n)
 }
-

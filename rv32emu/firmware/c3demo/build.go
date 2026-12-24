@@ -2,7 +2,7 @@
 
 // build.go - build the esp32c3 demo firmware (replaces build.ps1).
 //
-//   go run firmware/c3demo/build.go
+//	go run firmware/c3demo/build.go
 //
 // Needs a clang that can target riscv32 (MSYS2 UCRT64 or an LLVM install) and
 // ld.lld.  CC and LD override the lookup; TOS_BIN-style extra paths can be

@@ -115,8 +115,6 @@ func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 	return rv32RenameScratch(peepholeRV32Opt(e.b.String(), opt)), nil
 }
 
-
-
 func (e *rv32) line(f string, a ...interface{}) {
 	fmt.Fprintf(&e.b, "\t"+f+"\n", a...)
 }

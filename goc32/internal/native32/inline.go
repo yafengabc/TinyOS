@@ -179,7 +179,8 @@ func dumpFunc(f *Func) {
 	fmt.Fprintln(os.Stderr, "}")
 }
 
-func (in *irInliner) step() bool {	counts := in.counts
+func (in *irInliner) step() bool {
+	counts := in.counts
 	recursive := in.recursive
 	for _, caller := range in.m.Funcs {
 		hot := in.loopBlocks(caller)

@@ -106,4 +106,3 @@ func TestExtKeepsZextForRewrittenMask(t *testing.T) {
 		t.Fatalf("extension pair dropped on an unknown mask: %q", out)
 	}
 }
-

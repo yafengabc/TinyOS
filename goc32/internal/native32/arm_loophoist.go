@@ -281,6 +281,3 @@ func armHoistRegion(body []string, start, end int) ([]string, bool) {
 	}
 	return nil, false
 }
-
-
-

@@ -399,6 +399,7 @@ func rv32InvertBranch(body, target string) (string, bool) {
 	ops := strings.TrimSuffix(strings.Join(f[1:len(f)-1], " "), ",")
 	return inv + " " + ops + ", " + target, true
 }
+
 // rv32LeavesBlock reports whether body is a control transfer whose target is
 // outside the block [start, j], and whether body transfers control at all.
 func rv32LeavesBlock(body string, labelAt map[string]int, start, j int) (leaves bool, ok bool) {

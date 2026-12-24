@@ -21,11 +21,11 @@ func buildLoopCPU(limit uint32) *cpu.CPU {
 	// 0x4000000C: blt t0, t1, -8             ; if cnt<limit goto loop (pc-relative)
 	// 0x40000010: ebreak
 	w := []uint32{
-		0x00000293,                       // addi x5,x0,0
-		0x00000313 | (limit << 20),       // addi x6,x0,limit
-		0x00128293,                       // addi x5,x5,1
-		0xFE62CCE3,                       // blt x5,x6, -8 (回跳 loop)
-		0x00100073,                       // ebreak
+		0x00000293,                 // addi x5,x0,0
+		0x00000313 | (limit << 20), // addi x6,x0,limit
+		0x00128293,                 // addi x5,x5,1
+		0xFE62CCE3,                 // blt x5,x6, -8 (回跳 loop)
+		0x00100073,                 // ebreak
 	}
 	off := uint32(0)
 	for _, x := range w {

@@ -278,4 +278,3 @@ func rv32DropMaskBeforeHalfStore(lines []string) []string {
 
 // keep strings import used when the shape helpers grow; removed otherwise.
 var _ = strings.TrimSpace
-

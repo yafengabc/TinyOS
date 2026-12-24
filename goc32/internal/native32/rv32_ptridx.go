@@ -56,20 +56,20 @@ func rv32TryPointerizeInduced(lines []string) []string {
 
 // rv32IndChain is one rewritten address expression inside a loop body.
 type rv32IndChain struct {
-	mem    []int // body indices of the memory accesses that used the address
-	xi     int   // body index of the induction term (-1 when it must be kept)
-	yi     int   // body index of `slli y, x, k`
-	zi     int   // body index of `add addr, c, y`
-	k      int
-	ptr    string
-	step   string // register holding the per-iteration step, "" for 1<<k
-	iv     string // the induction variable
-	w      string // multiplier of the induction term, "" for the plain add form
-	mi     int    // body index of the `mul` producing the term, -1 if none
-	mdst   string // destination of that mul
-	q      string // invariant added to the term, "" if none
-	c      string // invariant added by the address add
-	last   int    // body index of the last memory access
+	mem  []int // body indices of the memory accesses that used the address
+	xi   int   // body index of the induction term (-1 when it must be kept)
+	yi   int   // body index of `slli y, x, k`
+	zi   int   // body index of `add addr, c, y`
+	k    int
+	ptr  string
+	step string // register holding the per-iteration step, "" for 1<<k
+	iv   string // the induction variable
+	w    string // multiplier of the induction term, "" for the plain add form
+	mi   int    // body index of the `mul` producing the term, -1 if none
+	mdst string // destination of that mul
+	q    string // invariant added to the term, "" if none
+	c    string // invariant added by the address add
+	last int    // body index of the last memory access
 }
 
 func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
@@ -359,7 +359,7 @@ func rv32PointerizeInducedOnce(lines []string) ([]string, bool) {
 			}
 			// Rewrite.
 			del := map[int]bool{}
-			memOf := map[int]int{}   // body index -> chain
+			memOf := map[int]int{}     // body index -> chain
 			bumpAfter := map[int]int{} // body index -> chain
 			for ci := range chains {
 				c := &chains[ci]
@@ -614,4 +614,3 @@ func rv32SplitAddDst(body string) string {
 	}
 	return d
 }
-

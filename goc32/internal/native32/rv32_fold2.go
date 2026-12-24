@@ -728,7 +728,8 @@ func rv32BitLen(v int) int {
 	return n
 }
 
-func rv32ParseAndi(line string) (dst, src string, imm int64, ok bool) {	body, _, ok := rv32Body(line)
+func rv32ParseAndi(line string) (dst, src string, imm int64, ok bool) {
+	body, _, ok := rv32Body(line)
 	if !ok {
 		return "", "", 0, false
 	}
@@ -746,4 +747,3 @@ func rv32ParseAndi(line string) (dst, src string, imm int64, ok bool) {	body, _,
 	}
 	return strings.TrimSpace(ops[0]), strings.TrimSpace(ops[1]), v, true
 }
-

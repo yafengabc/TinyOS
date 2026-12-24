@@ -9,9 +9,10 @@ import "rv32emu/internal/mem"
 const FlashBase uint32 = 0x3F000000
 
 // ROM 入口点（来自 esp-idf esp32c3.rom.ld）：
-//   esp_rom_spiflash_write  = 0x4000012c
-//   esp_rom_spiflash_read   = 0x40000130
-//   esp_rom_spiflash_config_param = 0x40000134
+//
+//	esp_rom_spiflash_write  = 0x4000012c
+//	esp_rom_spiflash_read   = 0x40000130
+//	esp_rom_spiflash_config_param = 0x40000134
 const (
 	entryWrite uint32 = 0x12c
 	entryRead  uint32 = 0x130
@@ -70,10 +71,10 @@ func encJalr(rd, rs1, imm uint32) uint32 {
 
 // 寄存器编号。
 const (
-	xA0, xA1, xA2 uint32 = 10, 11, 12
-	xT0, xT1, xT2, xT3   uint32 = 5, 6, 7, 28
-	xRA                   uint32 = 1
-	xZERO                 uint32 = 0
+	xA0, xA1, xA2      uint32 = 10, 11, 12
+	xT0, xT1, xT2, xT3 uint32 = 5, 6, 7, 28
+	xRA                uint32 = 1
+	xZERO              uint32 = 0
 )
 
 func putW(rom []byte, off uint32, w uint32) {
@@ -97,37 +98,63 @@ func BuildROM() []byte {
 	// read 桩：src = FlashBase + a0, dst = a1, len = a2
 	hi := FlashBase >> 12
 	off := implRead
-	putW(rom, off, encLui(xT0, hi)); off += 4            // t0 = FlashBase
-	putW(rom, off, encAdd(xT0, xT0, xA0)); off += 4      // t0 += a0
-	putW(rom, off, encAddi(xT1, xA1, 0)); off += 4       // t1 = a1 (dst)
-	putW(rom, off, encAddi(xT2, xA2, 0)); off += 4       // t2 = a2 (len)
+	putW(rom, off, encLui(xT0, hi))
+	off += 4 // t0 = FlashBase
+	putW(rom, off, encAdd(xT0, xT0, xA0))
+	off += 4 // t0 += a0
+	putW(rom, off, encAddi(xT1, xA1, 0))
+	off += 4 // t1 = a1 (dst)
+	putW(rom, off, encAddi(xT2, xA2, 0))
+	off += 4 // t2 = a2 (len)
 	loopR := off
-	putW(rom, off, encBeq(xT2, xZERO, int32(implRead+0x2C-loopR))); off += 4 // beqz t2, done
-	putW(rom, off, encLb(xT3, xT0, 0)); off += 4         // lb t3,0(t0)
-	putW(rom, off, encSb(xT3, xT1, 0)); off += 4         // sb t3,0(t1)
-	putW(rom, off, encAddi(xT0, xT0, 1)); off += 4
-	putW(rom, off, encAddi(xT1, xT1, 1)); off += 4
-	putW(rom, off, encAddi(xT2, xT2, 0xFFFFFFFF)); off += 4
-	putW(rom, off, encJal(xZERO, int32(loopR-off))); off += 4 // jal zero, loopR
-	putW(rom, off, encAddi(xA0, xZERO, 0)); off += 4     // done: li a0,0
-	putW(rom, off, encJalr(xZERO, xRA, 0)); off += 4     // ret
+	putW(rom, off, encBeq(xT2, xZERO, int32(implRead+0x2C-loopR)))
+	off += 4 // beqz t2, done
+	putW(rom, off, encLb(xT3, xT0, 0))
+	off += 4 // lb t3,0(t0)
+	putW(rom, off, encSb(xT3, xT1, 0))
+	off += 4 // sb t3,0(t1)
+	putW(rom, off, encAddi(xT0, xT0, 1))
+	off += 4
+	putW(rom, off, encAddi(xT1, xT1, 1))
+	off += 4
+	putW(rom, off, encAddi(xT2, xT2, 0xFFFFFFFF))
+	off += 4
+	putW(rom, off, encJal(xZERO, int32(loopR-off)))
+	off += 4 // jal zero, loopR
+	putW(rom, off, encAddi(xA0, xZERO, 0))
+	off += 4 // done: li a0,0
+	putW(rom, off, encJalr(xZERO, xRA, 0))
+	off += 4 // ret
 
 	// write 桩：dst = FlashBase + a0, src = a1, len = a2
 	off = implWrite
-	putW(rom, off, encLui(xT0, hi)); off += 4            // t0 = FlashBase
-	putW(rom, off, encAdd(xT0, xT0, xA0)); off += 4      // t0 += a0
-	putW(rom, off, encAddi(xT1, xA1, 0)); off += 4       // t1 = a1 (src)
-	putW(rom, off, encAddi(xT2, xA2, 0)); off += 4       // t2 = a2 (len)
+	putW(rom, off, encLui(xT0, hi))
+	off += 4 // t0 = FlashBase
+	putW(rom, off, encAdd(xT0, xT0, xA0))
+	off += 4 // t0 += a0
+	putW(rom, off, encAddi(xT1, xA1, 0))
+	off += 4 // t1 = a1 (src)
+	putW(rom, off, encAddi(xT2, xA2, 0))
+	off += 4 // t2 = a2 (len)
 	loopW := off
-	putW(rom, off, encBeq(xT2, xZERO, int32(implWrite+0x2C-loopW))); off += 4
-	putW(rom, off, encLb(xT3, xT1, 0)); off += 4         // lb t3,0(t1)  src
-	putW(rom, off, encSb(xT3, xT0, 0)); off += 4         // sb t3,0(t0)  dst
-	putW(rom, off, encAddi(xT0, xT0, 1)); off += 4
-	putW(rom, off, encAddi(xT1, xT1, 1)); off += 4
-	putW(rom, off, encAddi(xT2, xT2, 0xFFFFFFFF)); off += 4
-	putW(rom, off, encJal(xZERO, int32(loopW-off))); off += 4
-	putW(rom, off, encAddi(xA0, xZERO, 0)); off += 4
-	putW(rom, off, encJalr(xZERO, xRA, 0)); off += 4
+	putW(rom, off, encBeq(xT2, xZERO, int32(implWrite+0x2C-loopW)))
+	off += 4
+	putW(rom, off, encLb(xT3, xT1, 0))
+	off += 4 // lb t3,0(t1)  src
+	putW(rom, off, encSb(xT3, xT0, 0))
+	off += 4 // sb t3,0(t0)  dst
+	putW(rom, off, encAddi(xT0, xT0, 1))
+	off += 4
+	putW(rom, off, encAddi(xT1, xT1, 1))
+	off += 4
+	putW(rom, off, encAddi(xT2, xT2, 0xFFFFFFFF))
+	off += 4
+	putW(rom, off, encJal(xZERO, int32(loopW-off)))
+	off += 4
+	putW(rom, off, encAddi(xA0, xZERO, 0))
+	off += 4
+	putW(rom, off, encJalr(xZERO, xRA, 0))
+	off += 4
 
 	return rom
 }

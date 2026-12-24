@@ -364,6 +364,6 @@ func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []s
 	if !used["r12"] {
 		evict = append(evict, hoistSel{reg: "r12"})
 	}
-		sel, evicted := hoistInto(f, free, evict, extra)
+	sel, evicted := hoistInto(f, free, evict, extra)
 	return sel, evicted
 }

@@ -757,7 +757,8 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		u := uint16(lsb)
 		hw2 := (u>>2)<<12 | uint16(rd&15)<<8 | (u&3)<<6 | uint16(width-1)
 		return t32(hw1|uint16(rn&15), hw2), false, nil
-	case "sxtb", "sxth", "uxtb", "uxth":		rd, err := reg(0)
+	case "sxtb", "sxth", "uxtb", "uxth":
+		rd, err := reg(0)
 		if err != nil {
 			return nil, false, err
 		}

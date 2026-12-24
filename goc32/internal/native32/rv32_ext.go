@@ -466,5 +466,3 @@ func extForMask(m int) extState {
 	}
 	return extState{kind: extZero, width: bits}
 }
-
-

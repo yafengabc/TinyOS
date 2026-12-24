@@ -184,8 +184,8 @@ func (s *SoC) FlashSnapshot() []byte {
 // C3 的 ROM 数据区是 0x3FF00000~0x3FF1FFFF，真机上只读；模拟器把它当
 // 一段 RAM 挂到总线上，供 loadROMData 填入下面这张表。
 const (
-	romDataBase     uint32 = 0x3FF00000
-	romDataSize     uint32 = 128 * 1024
+	romDataBase      uint32 = 0x3FF00000
+	romDataSize      uint32 = 128 * 1024
 	romLayoutPtrAddr uint32 = 0x3FF1FFFC
 	romLayoutAddr    uint32 = 0x3FF1BE3C
 )

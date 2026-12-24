@@ -142,4 +142,3 @@ func rv32PromoteRangeOnce(lines []string) ([]string, bool) {
 	}
 	return nil, false
 }
-

@@ -559,4 +559,3 @@ func rv32SetJumpTarget(line, old, dst string) (string, bool) {
 	}
 	return "\t" + nb, true
 }
-

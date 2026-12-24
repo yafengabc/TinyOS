@@ -269,4 +269,3 @@ func TestRegWidthsKeepsPlainLoad(t *testing.T) {
 		t.Fatalf("s0 width = %d, want unknown (%v)", w["s0"], w)
 	}
 }
-

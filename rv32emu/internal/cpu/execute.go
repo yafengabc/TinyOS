@@ -4,14 +4,14 @@ import "math/bits"
 
 // 译码字段。
 func opcode(i uint32) uint32 { return i & 0x7f }
-func rd(i uint32) int         { return int((i >> 7) & 0x1f) }
+func rd(i uint32) int        { return int((i >> 7) & 0x1f) }
 func funct3(i uint32) uint32 { return (i >> 12) & 0x7 }
-func rs1(i uint32) int        { return int((i >> 15) & 0x1f) }
-func rs2(i uint32) int         { return int((i >> 20) & 0x1f) }
+func rs1(i uint32) int       { return int((i >> 15) & 0x1f) }
+func rs2(i uint32) int       { return int((i >> 20) & 0x1f) }
 func funct7(i uint32) uint32 { return i >> 25 }
 
 // 立即量符号扩展。
-func immI(i uint32) uint32 { return signExtend(i >> 20, 12) }
+func immI(i uint32) uint32 { return signExtend(i>>20, 12) }
 func immS(i uint32) uint32 {
 	return signExtend((i>>25)<<5|(i>>7)&0x1f, 12)
 }

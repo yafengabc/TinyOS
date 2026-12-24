@@ -2,26 +2,26 @@ package cpu
 
 // CSR 地址（machine 级，RV32）。
 const (
-	csrMstatus   uint32 = 0x300
-	csrMisa      uint32 = 0x301
-	csrMedeleg   uint32 = 0x302
-	csrMideleg   uint32 = 0x303
-	csrMie       uint32 = 0x304
-	csrMtvec     uint32 = 0x305
-	csrMscratch  uint32 = 0x340
-	csrMepc      uint32 = 0x341
-	csrMcause    uint32 = 0x342
-	csrMtval     uint32 = 0x343
-	csrMip       uint32 = 0x344
-	csrMcycle    uint32 = 0xB00
-	csrMinstret  uint32 = 0xB02
-	csrMhartid   uint32 = 0xF14
+	csrMstatus  uint32 = 0x300
+	csrMisa     uint32 = 0x301
+	csrMedeleg  uint32 = 0x302
+	csrMideleg  uint32 = 0x303
+	csrMie      uint32 = 0x304
+	csrMtvec    uint32 = 0x305
+	csrMscratch uint32 = 0x340
+	csrMepc     uint32 = 0x341
+	csrMcause   uint32 = 0x342
+	csrMtval    uint32 = 0x343
+	csrMip      uint32 = 0x344
+	csrMcycle   uint32 = 0xB00
+	csrMinstret uint32 = 0xB02
+	csrMhartid  uint32 = 0xF14
 	// PMP（RV32EMU 不强制 PMP，但内核会写；必须全部接受以免非法指令 trap）
-	csrPmpcfg0  uint32 = 0x3A0
-	csrPmpcfg1  uint32 = 0x3A1
-	csrPmpcfg2  uint32 = 0x3A2
-	csrPmpcfg3  uint32 = 0x3A3
-	csrPmpaddr0 uint32 = 0x3B0
+	csrPmpcfg0   uint32 = 0x3A0
+	csrPmpcfg1   uint32 = 0x3A1
+	csrPmpcfg2   uint32 = 0x3A2
+	csrPmpcfg3   uint32 = 0x3A3
+	csrPmpaddr0  uint32 = 0x3B0
 	csrPmpaddr15 uint32 = 0x3BF
 )
 

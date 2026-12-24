@@ -119,7 +119,6 @@ func rv32Writes(line string) string {
 	return reg
 }
 
-
 func peepholeRV32Func(lines []string) []string {
 	return peepholeRV32FuncOpt(lines, EmitOptions{})
 }
@@ -2087,4 +2086,3 @@ func rv32HasReg(body, reg string) bool {
 	}
 	return false
 }
-

@@ -16,15 +16,15 @@ func main() {
 	var code []uint32
 	add := func(w uint32) { code = append(code, w) }
 
-	add(iOp(5, 0, 0, 0))                  // cnt=0
-	add(0x09890537)                        // lui x6,0x989 -> 0x989000
-	add(iOp(6, 6, 0x680, 0))               // addi x6,x6,0x680 -> 10,000,000
-	add(0x00128293)                        // loop: addi cnt,cnt,1
-	add(0xFE62CCE3)                        // blt cnt,limit,loop(-8)
+	add(iOp(5, 0, 0, 0))     // cnt=0
+	add(0x09890537)          // lui x6,0x989 -> 0x989000
+	add(iOp(6, 6, 0x680, 0)) // addi x6,x6,0x680 -> 10,000,000
+	add(0x00128293)          // loop: addi cnt,cnt,1
+	add(0xFE62CCE3)          // blt cnt,limit,loop(-8)
 	// poweroff: lui a7,0x10 ; sw zero,0(a7)
-	add(0x00100537)                        // lui a7,0x10  -> 0x100000
-	add(0x00052023)                        // sw zero,0(a7)
-	add(0x00100073)                        // ebreak
+	add(0x00100537) // lui a7,0x10  -> 0x100000
+	add(0x00052023) // sw zero,0(a7)
+	add(0x00100073) // ebreak
 
 	text := make([]byte, 0, len(code)*4)
 	for _, w := range code {

@@ -10,10 +10,15 @@ import (
 //
 //	bge zero, s1, .L16
 //	j   .L24           # hot path, one taken jump
+//
 // .L24:
+//
 //	beqz s3, .L28
+//
 // .L25:
+//
 //	bnez s0, .L30
+//
 // .L28:
 //
 // Copying the two-instruction test into the jump site lets the hot path reach

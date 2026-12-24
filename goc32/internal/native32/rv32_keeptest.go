@@ -193,6 +193,3 @@ func rv32InstrWritesReg(body, reg string) bool {
 	}
 	return sameReg(ops[0], reg)
 }
-
-
-

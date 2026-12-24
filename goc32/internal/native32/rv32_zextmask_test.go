@@ -88,5 +88,4 @@ func lines(l ...string) []string {
 	return l
 }
 
-
 func text(ls []string) string { return strings.Join(ls, "\n") }
