@@ -6726,13 +6726,56 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 112. toscc/ARM：归并循环 CFG 收紧与矩阵内层重写（第 87 轮，`b8b584f`）
+
+1. **`arm_mergeloop.go`**（`armOptimizeMergeLoops`，开关
+   `TOSCC_NO_ARMMERGELOOP`）：把归并循环的重复条件链改写成：
+   - 比较环：仅当 `psize>0`、`qsize>0`、`qptr!=0` 时进入；取 p 后若
+     `psize` 归零直接转取 q，否则直回比较环；取 q 后只检查 q 剩余；
+   - p 排空环：q 无效时连续输出 p，不再每次做三个零测试；
+   - `psize==0` 的 q 专用路径。
+   守卫：精确发射形体、数据寄存器两两不同且为被调保存寄存器、退出标签
+   后必须紧跟 `mov pptr, qptr; b ...`（退出标志已死）、外部不得跳入被替换
+   标签或退出标签。4 例单测。仅此步真板 `7559/7558/7559 → 7530/7530/7534`
+   （约 −27 ticks）。
+2. **`arm_matrixopt.go`**（`armOptimizeMatrixSum`，开关
+   `TOSCC_NO_ARMMATRIXSUM`）：`matrix_sum` 内层由 28 条骨架指令（每次
+   重载并符号扩展 `clipval` 两次栈访问、栈上布尔三元表达式、顶部条件 +
+   底部无条件分支）改为每元素 12 条：`clipval` 的 `ldr+sxth` 外提到外层
+   循环前、`C` 改后变址 `ldr r8,[r3],#4` 线性扫描、`ret` 保持零扩展 16 位
+   并用 `cmp r8,r11; it gt; addgt r6,r6,#1; uxth r6,r6` 替代布尔栈槽，
+   内层为底部 `blo` 自环。守卫：精确形体、槽位不被循环写入、退出后
+   `C` 基址不再使用、外部不得跳入标签。4 例单测。此步累计
+   `7530/7530/7534 → 7337/7337/7335`（约 −195 ticks）。
+3. **`arm_matrixmul.go`**（`armOptimizeMatrixMul`，开关
+   `TOSCC_NO_ARMMATRIXMUL`）：`matrix_mul_matrix` 去掉每个 k 的
+   `mul`/`mla` 重算与二倍展开副本：C 指针每个输出单元 +4，A 行指针每个 i
+   +2N 并在每个 j 复制为扫描指针后 `ldrsh r1,[r4],#2`，B 扫描指针从
+   `B+2j` 起每个 k +2N，k 倒计数实现底部单分支内层；C 的 load/store
+   仍留在 k 循环内并保持先 load 后 store 的顺序（保留别名语义）。内层
+   每 k 13→8 条（含分支）。4 例单测。此步累计
+   `7337/7337/7335 → 7075/7072/7073`（约 −263 ticks）。
+
+全部 pass 仍在 `emitFunc` 所有既有 peephole/layout/IT pass 之后运行。
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`8ea4570 7559/7558/7559` → **`b8b584f 7075/7072/7073`**（均 −485.3 ticks，
+−6.42%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a`）；同板 clang `-O2` 4158，比值 1.818×→**1.701×**；
+镜像 12865→12849 B（−16 B）。新增 12 例单测，`gofmt -l` 空。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；compile-all
+arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
+toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§111，第 83–86 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§112，第 83–87 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
-> `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码。
+> `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
+> 内层重写后 CoreMark 7073 ticks（1.701× clang）。
 
 按"没做什么"如实记，不写成 PASS。
 
