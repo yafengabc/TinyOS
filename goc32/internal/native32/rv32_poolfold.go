@@ -137,7 +137,8 @@ func rv32DestReg(body string) string {
 	}
 	switch op {
 	case "sw", "sh", "sb", "beq", "bne", "beqz", "bnez", "bge", "blt", "bgeu",
-		"bltu", "j", "ret", "call", "jalr", "jal", "nop":
+		"bltu", "bgt", "ble", "bgtu", "bleu", "bgtz", "blez", "bgez", "bltz",
+		"j", "jr", "ret", "call", "jalr", "jal", "tail", "nop":
 		return ""
 	}
 	return ops[0]

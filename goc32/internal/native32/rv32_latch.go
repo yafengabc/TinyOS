@@ -26,6 +26,7 @@ import "strings"
 // one instruction per element and lets rv32InvertBranchesLoose trade the jump
 // for a fall-through.
 func rv32FoldLatchCopies(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if i > 0 && i+1 < len(lines) {
@@ -38,7 +39,7 @@ func rv32FoldLatchCopies(lines []string) []string {
 					sameReg(rv32Writes(lines[i-1]), t) &&
 					rv32ReadsReg(pb, iv) && !rv32ReadsReg(pb, t) &&
 					rv32ReadsReg(nb, t) && !rv32ReadsReg(nb, iv) &&
-					!rv32ReadBeforeWrite(lines[i+2:], t) {
+					rv32RegDeadAt(live, i+1, t) {
 					np, ok1 := rv32Retarget(lines[i-1], t, iv)
 					nn, ok2 := rv32SubRegRead(lines[i+1], t, iv)
 					if ok1 && ok2 && len(out) > 0 {
@@ -67,8 +68,21 @@ func rv32FoldLatchCopies(lines []string) []string {
 // three also collapses, and when the new mask is the narrower one the result
 // keeps the intersection.
 func rv32FoldSubsumedMasks(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	mask := map[string]int64{}   // register -> mask its last definition applied
 	consts := map[string]int64{} // register -> value of its last `li`
+	clearVolatile := func() {
+		for r := range mask {
+			if rv32VolatileReg(canonReg(r)) || canonReg(r) == "ra" {
+				delete(mask, r)
+			}
+		}
+		for r := range consts {
+			if rv32VolatileReg(canonReg(r)) || canonReg(r) == "ra" {
+				delete(consts, r)
+			}
+		}
+	}
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
@@ -79,6 +93,12 @@ func rv32FoldSubsumedMasks(lines []string) []string {
 				mask = map[string]int64{}
 				consts = map[string]int64{}
 			}
+			out = append(out, line)
+			continue
+		}
+		if op, _ := rv32Operands(body); op == "call" || op == "tail" || op == "jal" ||
+			op == "jalr" || op == "ecall" {
+			clearVolatile()
 			out = append(out, line)
 			continue
 		}
@@ -95,9 +115,9 @@ func rv32FoldSubsumedMasks(lines []string) []string {
 					if u1&^u2 == 0 {
 						// s is already masked at least as narrowly: d == s.
 						// A store that consumes d right away can take s
-						// directly; anything else goes through a move that the
-						// copy folding removes.
-						if i+1 < len(lines) {
+						// directly when nothing later reads d; anything else
+						// goes through a move that copy folding can remove.
+						if i+1 < len(lines) && rv32RegDeadAt(live, i+1, d) {
 							if nb, okn := rv32StoreReads(lines[i+1], d, s); okn {
 								out = append(out, nb)
 								i++
@@ -188,14 +208,15 @@ func rv32LoadImmDeadAfter(lines []string, reg string) bool {
 		if len(fields) == 0 {
 			continue
 		}
-		switch fields[0] {
-		case "call", "tail", "jal", "jalr":
-			// A call may read an argument register; any other register is dead.
-			return !argReg
-		case "j", "jr", "ret":
+		if rv32ReadsReg(body, reg) {
 			return false
 		}
-		if rv32ReadsReg(body, reg) {
+		switch fields[0] {
+		case "call", "tail", "jal", "jalr":
+			// Calls read argument registers and preserve callee-saved ones; only
+			// another volatile register is certainly dead at the call.
+			return !argReg && rv32VolatileReg(cr)
+		case "j", "jr", "ret":
 			return false
 		}
 		if sameReg(rv32Writes(line), reg) {

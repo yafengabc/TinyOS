@@ -309,9 +309,8 @@ func rv32ConstantRegs(lines []string) map[string]int {
 		}
 	}
 	out := map[string]int{}
-	for _, line := range lines {
-		name, ok := armIsLabelName(line)
-		if ok {
+	for i, line := range lines {
+		if name, ok := armIsLabelName(line); ok {
 			if targets[name] {
 				break
 			}
@@ -330,7 +329,36 @@ func rv32ConstantRegs(lines []string) map[string]int {
 			continue
 		}
 		cr := canonReg(f[1])
-		if writes[cr] == 1 {
+		if writes[cr] != 1 {
+			continue
+		}
+		// The constant has to be established unconditionally before any use:
+		// a branch or call before it can skip it, and a read before it sees
+		// the incoming register value instead.
+		ok = true
+		for j := 0; j < i; j++ {
+			bj, _, okb := rv32Body(lines[j])
+			if !okb {
+				continue
+			}
+			fj := strings.Fields(strings.ReplaceAll(bj, ",", " "))
+			if len(fj) == 0 {
+				continue
+			}
+			switch fj[0] {
+			case "beq", "bne", "blt", "bge", "bltu", "bgeu", "bgt", "ble", "bgtu", "bleu",
+				"beqz", "bnez", "bgtz", "blez", "j", "jr", "call", "tail", "jal", "jalr", "ret":
+				ok = false
+			}
+			if !ok {
+				break
+			}
+			if use, _ := rv32LineUseDef(lines[j]); use&rv32RegBit(cr) != 0 {
+				ok = false
+				break
+			}
+		}
+		if ok {
 			out[cr] = v
 		}
 	}

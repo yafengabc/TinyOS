@@ -54,8 +54,9 @@ func rv32PromoteOnePoolValue(lines []string) ([]string, bool) {
 	if len(spare) == 0 {
 		return lines, false
 	}
+	live := rv32LiveAfter(lines)
 	for _, reg := range rv32StraightRegions(lines, 0, len(lines)) {
-		if out, ok := rv32PromoteInRegion(lines, reg[0], reg[1], spare); ok {
+		if out, ok := rv32PromoteInRegion(lines, reg[0], reg[1], spare, live); ok {
 			return out, true
 		}
 	}
@@ -146,7 +147,7 @@ func rv32SparePoolRegs(lines []string) []string {
 
 // rv32PromoteInRegion promotes the first pool pair it can prove inside the
 // straight-line region [a, b) that starts at a block label.
-func rv32PromoteInRegion(lines []string, a, b int, spare []string) ([]string, bool) {
+func rv32PromoteInRegion(lines []string, a, b int, spare []string, live []uint32) ([]string, bool) {
 	for i := a; i < b; i++ {
 		bi, cmt, ok := rv32Body(lines[i])
 		if !ok || !strings.Contains(cmt, "goc32pool") {
@@ -245,17 +246,66 @@ func rv32PromoteInRegion(lines []string, a, b int, spare []string) ([]string, bo
 		if !deadSlot {
 			continue
 		}
-		// Rename every mention of x from its definition to the end of the
-		// region (the slot's later stores of x move with it), and every read of
-		// the reloaded value up to its kill.  The spare register holds nothing
-		// else in this function, so a value parked in it cannot be clobbered.
+		// The stored value must stay in the spare register only until x is
+		// redefined.  A fresh definition (one that does not read x) starts an
+		// unrelated value in x: the rename stops before it, so the two values
+		// do not collide in the spare.  A read-modify-write of x after the
+		// store needs both the old snapshot and the new value, which one spare
+		// cannot hold.  If x is not redefined, it has to be dead at the end of
+		// the region or a path leaving the region would read the stale x.
+		xEnd := b
+		bad := false
+		for q := i + 1; q < b; q++ {
+			bq, _, okq := rv32Body(lines[q])
+			if !okq {
+				continue
+			}
+			if !sameReg(rv32Writes(lines[q]), x) {
+				continue
+			}
+			if rv32ReadsReg(bq, x) {
+				bad = true
+				break
+			}
+			xEnd = q
+			break
+		}
+		if bad || (xEnd == b && !rv32RegDeadAt(live, b-1, x)) {
+			continue
+		}
+		// A read-modify-write of the reloaded register changes its value.  If
+		// the source register is still the same snapshot at that point, a
+		// later read of it would see the updated copy instead.
+		for q := j + 1; q < kill && !bad; q++ {
+			bq, _, okq := rv32Body(lines[q])
+			if !okq {
+				continue
+			}
+			if !sameReg(rv32Writes(lines[q]), y) || !rv32ReadsReg(bq, y) {
+				continue
+			}
+			for q2 := q + 1; q2 < xEnd; q2++ {
+				b2, _, ok2 := rv32Body(lines[q2])
+				if ok2 && rv32ReadsReg(b2, x) {
+					bad = true
+					break
+				}
+			}
+		}
+		if bad {
+			continue
+		}
+		// Rename every mention of x from its definition up to its first fresh
+		// redefinition, and every read of the reloaded value up to its kill.
+		// The spare register holds nothing else in this function, so a value
+		// parked in it cannot be clobbered.
 		r := spare[0]
 		out := make([]string, 0, len(lines))
 		for q, line := range lines {
 			if q == i || q == j {
 				continue
 			}
-			if q >= p && q < b {
+			if q >= p && q < xEnd {
 				line = rv32ReplaceRegInLine(line, x, r)
 			}
 			if q > j && q < kill {

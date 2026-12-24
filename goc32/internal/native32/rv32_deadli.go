@@ -93,16 +93,54 @@ func rv32DeadAluOp(op string) bool {
 func rv32LiIsDead(lines []string, i int, reg string) bool {
 	seen := map[int]bool{}
 	at := i + 1
+	expectLabel := ""
 	for steps := 0; steps < 64; steps++ {
 		if at >= len(lines) || seen[at] {
 			return false
 		}
 		seen[at] = true
+		if name, ok := rv32LabelName(lines[at]); ok {
+			// Only the label an unconditional jump above named may be crossed;
+			// any other label can be entered from somewhere else, possibly with
+			// a path that reads the register.
+			if expectLabel == "" || name != expectLabel {
+				return false
+			}
+			expectLabel = ""
+			at++
+			continue
+		}
 		body, _, ok := rv32Body(lines[at])
 		if !ok {
 			return false
 		}
 		op, ops := rv32Operands(body)
+		switch {
+		case rv32CondBranchOp(op):
+			// The taken path is not the fall-through path; the register can be
+			// read at the branch target.
+			return false
+		case op == "ret":
+			// The return value and the return address are read by the caller, and
+			// `ret` reads ra itself.
+			return !rv32ReturnReg(reg) && !sameReg(reg, "ra")
+		case op == "j":
+			if len(ops) != 1 {
+				return false
+			}
+			target := strings.TrimSpace(ops[0])
+			next, ok := rv32LabelAt(lines, target)
+			if !ok || next <= at {
+				return false
+			}
+			expectLabel = target
+			at = next
+			continue
+		case op == "call", op == "tail", op == "jal", op == "jalr", op == "jr",
+			op == "ecall", op == "ebreak", op == "fence":
+			// Implicit register reads and writes are not visible in the text.
+			return false
+		}
 		// Anything whose register use this pass does not model exactly is a
 		// barrier: `ecall`, an unknown mnemonic and a call all read registers the
 		// text does not name.
@@ -114,19 +152,6 @@ func rv32LiIsDead(lines []string, i int, reg string) bool {
 		}
 		if sameReg(rv32DestReg(body), reg) {
 			return true
-		}
-		switch op {
-		case "ret":
-			// The return value and the return address are read by the caller, and
-			// `ret` reads ra itself.
-			return !rv32ReturnReg(reg) && !sameReg(reg, "ra")
-		case "j":
-			next, ok := rv32LabelAt(lines, ops[0])
-			if !ok {
-				return false
-			}
-			at = next + 1
-			continue
 		}
 		at++
 	}
@@ -146,7 +171,8 @@ func rv32KnownPlainOp(op string) bool {
 	case "lw", "lh", "lhu", "lb", "lbu", "sw", "sh", "sb":
 		return true
 	case "beq", "bne", "beqz", "bnez", "blt", "bge", "bltu", "bgeu",
-		"bgt", "ble", "bgtu", "bleu", "j", "ret", "nop":
+		"bgt", "ble", "bgtu", "bleu", "bgtz", "blez", "bgez", "bltz",
+		"j", "ret", "nop":
 		return true
 	}
 	return false

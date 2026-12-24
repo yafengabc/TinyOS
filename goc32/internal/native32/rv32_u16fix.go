@@ -53,11 +53,12 @@ func rv32FoldSextLoadPair(lines []string) []string {
 	if os.Getenv("TOSCC_NO_SEXTSTORE") != "" {
 		return lines
 	}
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if i+3 < len(lines) {
-			if _, load, store, ok := rv32SextLoadShape(lines[i : i+4]); ok {
-				if y := rv32LoadDst(lines[i]); y != "" && rv32DeadUntilRedef(lines, i+4, y) {
+			if y, load, store, ok := rv32SextLoadShape(lines[i : i+4]); ok {
+				if y != "" && rv32RegDeadAt(live, i+3, y) {
 					out = append(out, "\t"+load, "\t"+store)
 					i += 3
 					continue
@@ -84,6 +85,11 @@ func rv32SextLoadShape(w []string) (y, load, store string, ok bool) {
 	}
 	sd, src, k, okSh := rv32ShiftOperands(w[2], "slli")
 	if !okSh || k != "16" || len(src) != 1 || src[0] != y {
+		return "", "", "", false
+	}
+	// The rewritten store writes sd and the load before it defines sd.  If the
+	// store address mentioned y or sd it would see a different value.
+	if rv32HasReg(sops[1], y) || rv32HasReg(sops[1], sd) {
 		return "", "", "", false
 	}
 	body, _, okB := rv32Body(w[3])
@@ -129,31 +135,15 @@ func rv32LoadOperands2(line string) (string, []string) {
 	return op, ops
 }
 
-// rv32DeadUntilRedef reports whether reg is neither read nor written between
-// index from and the next definition of reg (or the end of the function).
-func rv32DeadUntilRedef(lines []string, from int, reg string) bool {
-	for i := from; i < len(lines); i++ {
-		body, _, ok := rv32Body(lines[i])
-		if !ok {
-			continue
-		}
-		if !rv32HasReg(body, reg) {
-			continue
-		}
-		if rv32Writes(lines[i]) == reg {
-			return true
-		}
-		return false
-	}
-	return true
-}
-
 func rv32CollapseBitTests(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if i+2 < len(lines) {
 			if z, y, k, ok := rv32BitTestShape(lines[i], lines[i+1], lines[i+2]); ok {
-				if rv32DeadUntilRedef(lines, i+3, z) {
+				// The replacement changes z's value on both branch arms; it may
+				// only go if z is dead after the branch.
+				if rv32RegDeadAt(live, i+2, z) {
 					out = append(out, "\tandi "+z+", "+y+", "+strconv.Itoa(k))
 					out = append(out, lines[i+2])
 					i += 2
@@ -215,6 +205,7 @@ func rv32MaskOperands(line string) (d string, src []string, m string, ok bool) {
 }
 
 func rv32DropMaskBeforeHalfStore(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	drop := map[int]bool{}
 	for i := 0; i+2 < len(lines); i++ {
 		body, _, ok := rv32Body(lines[i])
@@ -231,15 +222,23 @@ func rv32DropMaskBeforeHalfStore(lines []string) []string {
 			continue
 		}
 		op2, ops2 := rv32Operands(body2)
-		if op2 != "and" || len(ops2) != 3 || ops2[2] != m {
+		if op2 != "and" || len(ops2) != 3 || !sameReg(ops2[2], m) {
 			continue
 		}
-		d := ops2[0]
-		// The next few lines must not touch d until the halfword store, and the
-		// constant register must be redefined before it is read again.
-		if !rv32DeadUntilRedef(lines, i+2, m) {
+		d, s := ops2[0], ops2[1]
+		// Dropping the mask leaves d unchanged, so the store is only the same
+		// when the mask was applied to d in place.  Otherwise the store would
+		// write the old d instead of s's low half.
+		if !sameReg(d, s) {
 			continue
 		}
+		// The constant register may not be read on any path after the mask.
+		if !rv32RegDeadAt(live, i+1, m) {
+			continue
+		}
+		// The store has to be in the straight-line fall-through, with nothing
+		// reading or writing d (and no control flow) in between.
+		found := false
 		j := i + 2
 		for ; j < len(lines) && j <= i+4; j++ {
 			body3, _, ok3 := rv32Body(lines[j])
@@ -247,18 +246,28 @@ func rv32DropMaskBeforeHalfStore(lines []string) []string {
 				break
 			}
 			op3, ops3 := rv32Operands(body3)
-			if op3 == "sh" && len(ops3) > 0 && ops3[0] == d {
+			if op3 == "sh" && len(ops3) >= 2 && sameReg(ops3[0], d) {
+				if rv32HasReg(ops3[1], d) {
+					break
+				}
+				found = true
+				break
+			}
+			if rv32CondBranchOp(op3) || op3 == "j" || op3 == "jr" || op3 == "ret" ||
+				op3 == "call" || op3 == "tail" || op3 == "jal" || op3 == "jalr" ||
+				!rv32KnownPlainOp(op3) {
 				break
 			}
 			if rv32HasReg(body3, d) {
-				j = -1
 				break
 			}
 		}
-		if j < 0 || j > i+4 || j >= len(lines) {
+		if !found || j > i+4 || j >= len(lines) {
 			continue
 		}
-		if !rv32DeadUntilRedef(lines, j+1, d) {
+		// After the store d is the unmasked value; it has to be dead on every
+		// path out of the store.
+		if !rv32RegDeadAt(live, j, d) {
 			continue
 		}
 		drop[i] = true

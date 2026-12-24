@@ -109,37 +109,97 @@ func rv32ForwardLiveSpills(lines []string) []string {
 }
 
 // rv32SpillStillHolds reports whether src still holds the value the store at
-// lines[store] wrote by the time lines[load] runs.
+// lines[store] wrote at every point the load at lines[load] can be reached.
+//
+// The check is a small forward dataflow over the function's control flow: a
+// point is "equal" when every path to it went through the store and src has
+// not been overwritten since.  Loops are handled naturally - a back edge that
+// reloads the stored value is fine, while one that modified src clears the
+// state at the next iteration's merge.
 func rv32SpillStillHolds(lines []string, jumps map[string][]int, store, load int, src string) bool {
-	for i := store + 1; i < load; i++ {
-		if name, ok := rv32LabelName(lines[i]); ok {
-			// Nothing may enter this window from before the store: such a path
-			// would read the slot without having written it.
-			for _, from := range jumps[name] {
-				if from < store {
-					return false
-				}
-			}
-			continue
-		}
-		op, ops, ok := rv32Instr(lines, i)
-		if !ok || len(ops) == 0 {
-			continue
-		}
-		if rv32WritesTo(op, ops, src) {
-			return false
-		}
-		if tgt, isJump := rv32JumpLabel(op, ops); isJump {
-			// A back edge to before the store may run code that rewrites src.
-			if idx, ok := rv32LabelAt(lines, tgt); ok && idx <= store {
-				return false
-			}
-		}
-		if rv32VolatileReg(src) && (op == "call" || op == "jalr" || op == "ecall") {
-			return false
+	_ = jumps
+	n := len(lines)
+	if store < 0 || store >= n || load < 0 || load >= n {
+		return false
+	}
+	labelAt := map[string]int{}
+	for i, line := range lines {
+		if name, ok := armIsLabelName(line); ok {
+			labelAt[name] = i
 		}
 	}
-	return true
+	successors := func(i int) []int {
+		body, _, ok := rv32Body(lines[i])
+		if !ok {
+			if i+1 < n {
+				return []int{i + 1}
+			}
+			return nil
+		}
+		op, ops := rv32Operands(body)
+		nextLine := func() []int {
+			if i+1 < n {
+				return []int{i + 1}
+			}
+			return nil
+		}
+		if rv32CondBranchOp(op) {
+			var out []int
+			if t, ok := rv32CondBranchTarget(body); ok {
+				if idx, ok := labelAt[t]; ok {
+					out = append(out, idx)
+				}
+			}
+			out = append(out, nextLine()...)
+			return out
+		}
+		switch op {
+		case "j", "b":
+			if len(ops) > 0 {
+				if idx, ok := labelAt[strings.TrimSpace(ops[len(ops)-1])]; ok {
+					return []int{idx}
+				}
+			}
+			return nil
+		case "ret", "tail", "jr":
+			return nil
+		}
+		return nextLine()
+	}
+	before := make([]bool, n)
+	seen := make([]bool, n)
+	seen[0] = true
+	changed := true
+	for changed {
+		changed = false
+		for i := 0; i < n; i++ {
+			if !seen[i] {
+				continue
+			}
+			out := before[i]
+			if i == store {
+				out = true
+			} else {
+				_, d := rv32LineUseDef(lines[i])
+				if d&rv32RegBit(src) != 0 {
+					out = false
+				}
+			}
+			for _, s := range successors(i) {
+				if !seen[s] {
+					seen[s] = true
+					before[s] = out
+					changed = true
+					continue
+				}
+				if before[s] && !out {
+					before[s] = false
+					changed = true
+				}
+			}
+		}
+	}
+	return seen[load] && before[load]
 }
 
 // rv32BuildJumpIndex maps every label to the instructions that jump to it.

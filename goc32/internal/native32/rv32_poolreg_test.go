@@ -109,6 +109,74 @@ func TestPromotePoolValueKeepsSlotWithSecondReader(t *testing.T) {
 	}
 }
 
+// A fresh definition of the spilled register starts an unrelated value: it must
+// not be renamed into the same spare as the reloaded snapshot.
+func TestPromotePoolValueStopsAtFreshRedefinition(t *testing.T) {
+	in := []string{
+		".Lf:",
+		"\tlw a5, 12(sp)",
+		"\tsw a5, 0(sp) # goc32pool",
+		"\tsrli s3, a5, 16",
+		"\tlw a4, 0(sp)",
+		"\tli a5, 65535",
+		"\tand a4, a4, a5",
+		"\tsw a4, 4(sp) # goc32pool",
+		"\tla a4, G_x",
+		"\tret",
+	}
+	got := rv32PromotePoolValues(in)
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "li a5, 65535") || !strings.Contains(joined, "and ") {
+		t.Fatalf("fresh redefinition was conflated with the pool value:\n%s", joined)
+	}
+	for _, line := range got {
+		f := strings.Fields(strings.ReplaceAll(line, ",", " "))
+		if len(f) == 4 && f[0] == "and" && sameReg(f[1], f[2]) && sameReg(f[1], f[3]) {
+			t.Fatalf("two distinct values share one spare register:\n%s", joined)
+		}
+	}
+}
+
+// A read-modify-write of the spilled register after the store needs both the
+// snapshot and the updated value, which one spare register cannot hold.
+func TestPromotePoolValueRejectsUpdateAfterStore(t *testing.T) {
+	in := []string{
+		".Lf:",
+		"\tlw a5, 0(s6)",
+		"\tsw a5, 0(sp) # goc32pool",
+		"\taddi a5, a5, 1",
+		"\tlw a4, 0(sp)",
+		"\tsw a4, 0(s6)",
+		"\tmv a4, zero",
+		"\tret",
+	}
+	got := rv32PromotePoolValues(in)
+	if poolStoreCount(got) != 1 {
+		t.Fatalf("promoted across an update of the spilled value:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+// If the spilled register is not redefined, its value has to be dead at the
+// region boundary or the next block would read the stale register.
+func TestPromotePoolValueNeedsDeadSourceAtRegionEnd(t *testing.T) {
+	in := []string{
+		".Lf:",
+		"\tlw a5, 0(s6)",
+		"\tsw a5, 0(sp) # goc32pool",
+		"\tlw a4, 0(sp)",
+		"\tadd a0, a4, a4",
+		"\tmv a4, zero",
+		"\tbeq a0, zero, .Lg",
+		".Lg:",
+		"\tadd a1, a5, a5",
+		"\tret",
+	}
+	got := rv32PromotePoolValues(in)
+	if poolStoreCount(got) != 1 {
+		t.Fatalf("promoted with the source live across the region boundary:\n%s", strings.Join(got, "\n"))
+	}
+}
+
 // With no register left untouched by the function there is nowhere to park the
 // value, and the frame pool has to stay.
 func TestPromotePoolValueWithoutSpareRegister(t *testing.T) {

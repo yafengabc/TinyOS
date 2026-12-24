@@ -41,8 +41,7 @@ func rv32BlockEndsFlow(mn string) bool {
 		mn == "call" || mn == "tail" {
 		return true
 	}
-	_, cond := rv32BranchInv[mn]
-	return cond
+	return rv32CondBranchOp(mn)
 }
 
 // rv32BranchTargets counts direct branch/jump references to label.

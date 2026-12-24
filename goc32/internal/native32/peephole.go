@@ -34,6 +34,8 @@ var rv32NoDest = map[string]bool{
 	"sw": true, "sb": true, "sh": true,
 	"beq": true, "bne": true, "blt": true, "bge": true,
 	"bltu": true, "bgeu": true, "beqz": true, "bnez": true,
+	"bgt": true, "ble": true, "bgtu": true, "bleu": true,
+	"bgtz": true, "blez": true, "bgez": true, "bltz": true,
 	"j": true, "jr": true, "ret": true, "call": true, "tail": true,
 	"fence": true, "ecall": true, "ebreak": true, "nop": true,
 	"mret": true, "wfi": true, "unimp": true,
@@ -438,9 +440,6 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A constant nothing reads any more is what one of the folds above left
 	// behind, so this runs after all of them.
 	out = rv32DropDeadLi(out)
-	// A leaf function has no callee that could observe its callee-saved
-	// registers, so they can move to volatile ones and the saves disappear.
-	out = rv32PromoteLeafSaved(out)
 	// The mask and extension passes above move masks and shifts around, so a
 	// pair that only now became redundant has to be looked at again on this
 	// final form.
@@ -487,6 +486,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// A leaf function's `j .Lret_fn` costs a taken branch to reach a bare `ret`;
 	// give the return site its own `ret` and drop the shared epilogue.
 	out = rv32InlineLeafRet(out)
+	// Leaf-register promotion moves callee-saved values into caller-saved
+	// registers.  It runs last: every pass above uses the convention that a
+	// caller-saved register is dead at a label, call or branch, while these
+	// promoted values stay live across the function.
+	out = rv32PromoteLeafSaved(out)
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)
@@ -908,11 +912,10 @@ func rv32BranchOrCall(body string) bool {
 		return false
 	}
 	switch f[0] {
-	case "j", "jr", "ret", "tail", "call", "jal", "jalr", "unreachable",
-		"beqz", "bnez", "beq", "bne", "blt", "bge", "bltu", "bgeu", "ble", "bgt":
+	case "j", "jr", "ret", "tail", "call", "jal", "jalr", "unreachable":
 		return true
 	}
-	return false
+	return rv32CondBranchOp(f[0])
 }
 
 // rv32FoldAllocaAddrs turns a materialised sp+off pointer and every access
@@ -932,6 +935,7 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 	}
 	replace := map[int]string{}
 	drop := map[int]bool{}
+	live := rv32LiveAfter(lines)
 	for i := 0; i < len(lines); i++ {
 		body, _, ok := rv32Body(lines[i])
 		if !ok {
@@ -945,7 +949,9 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 		var chain []int
 		cur := off
 		abort := false
+		killed := false
 		clobber := -1
+		endAt := i
 		for j := i + 1; j < len(lines); j++ {
 			nb, _, ok := rv32Body(lines[j])
 			if !ok || strings.HasPrefix(nb, ".") || rv32BranchOrCall(nb) {
@@ -954,6 +960,7 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 			if n, ok := rv32ParseAddiSelf(nb, p); ok {
 				cur += n
 				chain = append(chain, j)
+				endAt = j
 				continue
 			}
 			if nl, ok := rv32FoldAddrAccess(nb, p, base, cur); ok {
@@ -961,30 +968,44 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 				w := rv32Writes(lines[j])
 				if w == p {
 					// The pointer itself is overwritten: its lifetime ends.
+					killed = true
+					endAt = j
 					break
 				}
 				if w == base {
-					// The folded instruction writes the base register (for
-					// example "lw a4, 0(a0)" folded to "lw a4, 4(a4)").
-					// The folds committed so far are still correct — they all
-					// precede this write — but later uses through the pointer
-					// cannot be folded, and the pointer must not stay live.
+					// The folded instruction writes the base register; later
+					// uses through the pointer cannot be folded and the pointer
+					// must not stay live.
 					clobber = j
+					endAt = j
 					break
 				}
+				endAt = j
 				continue
 			}
 			if w := rv32Writes(lines[j]); w == p {
+				if rv32ReadsReg(nb, p) {
+					abort = true
+				} else {
+					killed = true
+					endAt = j
+				}
 				break
 			}
 			if w := rv32Writes(lines[j]); w == base {
-				clobber = j
+				if rv32ReadsReg(nb, p) {
+					abort = true
+				} else {
+					clobber = j
+					endAt = j
+				}
 				break
 			}
 			if rv32ReadsReg(nb, p) {
 				abort = true
 				break
 			}
+			endAt = j
 		}
 		if clobber >= 0 {
 			// Dropping the addi leaves the pointer holding a stale value until
@@ -996,15 +1017,27 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 					break
 				}
 				if w := rv32Writes(lines[j]); w == p {
+					if rv32ReadsReg(nb, p) {
+						abort = true
+					} else {
+						killed = true
+						endAt = j
+					}
 					break
 				}
 				if rv32ReadsReg(nb, p) {
 					abort = true
 					break
 				}
+				endAt = j
 			}
 		}
 		if abort || len(folds) == 0 {
+			continue
+		}
+		// The old pointer value must be dead at the end of the scanned
+		// region; a branch or label may still read it on another path.
+		if !killed && !rv32RegDeadAt(live, endAt, p) {
 			continue
 		}
 		for _, f := range folds {
@@ -1424,6 +1457,7 @@ func rv32DropJumps(lines []string) []string {
 // the source: the ABI argument registers may be live across the following
 // call, while a temporary copied into one cannot be.
 func rv32FoldCopies(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if d, s, ok := rv32Move(lines[i]); ok && d == s {
@@ -1431,7 +1465,7 @@ func rv32FoldCopies(lines []string) []string {
 		}
 		if i+1 < len(lines) {
 			if d, s, ok := rv32Move(lines[i+1]); ok && rv32TmpReg(s) {
-				if nd, ok := rv32Retarget(lines[i], s, d); ok && !rv32ReadBeforeWrite(lines[i+2:], s) {
+				if nd, ok := rv32Retarget(lines[i], s, d); ok && rv32RegDeadAt(live, i+1, s) {
 					out = append(out, nd)
 					i++ // drop the move
 					continue
@@ -1551,6 +1585,7 @@ func rv32SubReg(body, old, nu string) string {
 // write of s, at any call/jump/return, and at the second read of d, and it
 // insists that d is rewritten (or never read again) before the function ends.
 func rv32FoldSingleUseCopies(lines []string) []string {
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		d, s, ok := rv32Move(lines[i])
@@ -1619,6 +1654,10 @@ func rv32FoldSingleUseCopies(lines []string) []string {
 			out = append(out, lines[i])
 			continue
 		}
+		if !sameReg(rv32Writes(lines[useIdx]), d) && !rv32RegDeadAt(live, useIdx, d) {
+			out = append(out, lines[i])
+			continue
+		}
 		nb, ok := rv32SubRegRead(lines[useIdx], d, s)
 		if !ok {
 			out = append(out, lines[i])
@@ -1650,6 +1689,7 @@ func rv32FoldSingleUseCopies(lines []string) []string {
 // A register the ABI treats as block-local (t0-t6, a0-a7, q0/q1) is dead at a
 // block boundary, which is what makes dropping the copy safe there.
 func rv32FoldMultiUseCopies(lines []string) []string {
+	var live []uint32
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		d, s, ok := rv32Move(lines[i])
@@ -1666,12 +1706,18 @@ func rv32FoldMultiUseCopies(lines []string) []string {
 			out = append(out, lines[i])
 			continue
 		}
+		if live == nil {
+			live = rv32LiveAfter(lines)
+		}
 		var uses []int
 		dead := false
+	scan:
 		for j := i + 1; j < len(lines) && !dead; j++ {
 			if _, ok := armIsLabelName(lines[j]); ok {
-				dead = rv32VolatileReg(d)
-				break
+				// The label can be entered from elsewhere; only drop the
+				// copy when liveness says the destination is dead here.
+				dead = rv32RegDeadAt(live, j-1, d)
+				break scan
 			}
 			b, _, ok := rv32Body(lines[j])
 			if !ok {
@@ -1682,10 +1728,11 @@ func rv32FoldMultiUseCopies(lines []string) []string {
 			case "call", "tail", "jal", "jalr", "ret", "j",
 				"beq", "bne", "blt", "bge", "bltu", "bgeu",
 				"beqz", "bnez", "bgt", "ble", "bgtz", "blez", "bgtu", "bleu":
-				dead = rv32VolatileReg(d)
-			}
-			if dead {
-				break
+				// Control flow ends the straight-line scan.  The branch,
+				// call or return may read d itself (or a successor block may),
+				// so use real liveness after the previous instruction.
+				dead = rv32RegDeadAt(live, j-1, d)
+				break scan
 			}
 			w := rv32Writes(lines[j])
 			if sameReg(w, s) {
@@ -1726,6 +1773,7 @@ func rv32FoldMultiUseCopies(lines []string) []string {
 		for j, nb := range next {
 			lines[j] = nb
 		}
+		live = nil
 		// Nothing to emit for the move itself; its readers were rewritten in
 		// place and are emitted when the scan reaches them.
 	}

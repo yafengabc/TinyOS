@@ -59,9 +59,11 @@ var (
 	// arguments is not in the text.
 	rv32CallClobber = rv32RegsBit("ra", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
 		"t0", "t1", "t2", "t3", "t4", "t5", "t6")
-	// `ret` reads its return address and the return value; the 32-bit ABI
-	// returns in a0, and a1 is kept for the wide case.
-	rv32RetReads = rv32RegsBit("ra", "a0", "a1")
+	// `ret` reads its return address and return value; the ABI also requires
+	// the callee-saved registers and the stack pointer to be preserved for the
+	// caller, so a value in one of them is live at the return.
+	rv32RetReads = rv32RegsBit("ra", "sp", "a0", "a1",
+		"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11")
 )
 
 // rv32LineUseDef splits one instruction into the registers it reads and the
@@ -75,12 +77,20 @@ func rv32LineUseDef(line string) (use, def uint32) {
 	op, ops := rv32Operands(body)
 	if !rv32KnownPlainOp(op) {
 		switch op {
-		case "call", "jal", "jalr", "tail":
-			u := rv32CallClobber
+		case "call", "jal", "jalr":
+			// A call reads the argument registers and any register named in
+			// its operand list; only the volatile scratch registers are
+			// clobbered without being read.
+			u := rv32RegsBit("a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7")
 			for _, o := range ops {
 				u |= rv32OperandBits(o)
 			}
 			return u, rv32CallClobber
+		case "tail":
+			// A tail call inherits the caller's frame and returns to its caller,
+			// so every register is live out of it as far as this function is
+			// concerned.
+			return rv32AllRegs, rv32CallClobber
 		case "ecall", "ebreak":
 			return rv32AllRegs, rv32CallClobber
 		}
@@ -100,8 +110,73 @@ func rv32LineUseDef(line string) (use, def uint32) {
 	return use, def
 }
 
+// rv32CondBranchOp reports whether op is a conditional branch mnemonic, including
+// the pseudo-branches the emitter and peepholes can produce.
+func rv32CondBranchOp(op string) bool {
+	switch op {
+	case "beq", "bne", "blt", "bge", "bltu", "bgeu", "bgt", "ble",
+		"bgtu", "bleu", "beqz", "bnez", "bgtz", "blez", "bgez", "bltz":
+		return true
+	}
+	return false
+}
+
+// rv32BranchTarget returns the label operand of a conditional branch or jump.
+func rv32CondBranchTarget(body string) (string, bool) {
+	op, ops := rv32Operands(body)
+	if !rv32CondBranchOp(op) || len(ops) == 0 {
+		return "", false
+	}
+	t := strings.TrimSpace(ops[len(ops)-1])
+	if t == "" || strings.ContainsAny(t, " \t") {
+		return "", false
+	}
+	return t, true
+}
+
+// rv32FlowSuccessors returns the line indices that can follow line i.
+func rv32FlowSuccessors(lines []string, labelAt map[string]int, i int) []int {
+	next := func() []int {
+		if i+1 < len(lines) {
+			return []int{i + 1}
+		}
+		return nil
+	}
+	body, _, ok := rv32Body(lines[i])
+	if !ok {
+		return next()
+	}
+	op, ops := rv32Operands(body)
+	if rv32CondBranchOp(op) {
+		var out []int
+		if t, ok := rv32CondBranchTarget(body); ok {
+			if idx, ok := labelAt[t]; ok {
+				out = append(out, idx)
+			}
+		}
+		out = append(out, next()...)
+		return out
+	}
+	switch op {
+	case "j", "b":
+		if len(ops) > 0 {
+			if idx, ok := labelAt[strings.TrimSpace(ops[len(ops)-1])]; ok {
+				return []int{idx}
+			}
+		}
+		return nil
+	case "ret", "tail", "jr":
+		return nil
+	}
+	return next()
+}
+
 // rv32LiveAfter returns, for every line, the set of registers live after it.
 // Labels and directives carry the set of the instruction before them.
+// A basic block ends at every label and after every control transfer, so a
+// conditional branch in the middle of a label-delimited region still has both
+// successors.  A branch to a label outside the function is treated as reading
+// every register, so callers never remove a value a tail jump might use.
 func rv32LiveAfter(lines []string) []uint32 {
 	n := len(lines)
 	live := make([]uint32, n)
@@ -109,9 +184,25 @@ func rv32LiveAfter(lines []string) []uint32 {
 		return live
 	}
 	blockStart := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		if _, ok := armIsLabelName(lines[i]); ok || len(blockStart) == 0 {
+	addStart := func(i int) {
+		if len(blockStart) == 0 || blockStart[len(blockStart)-1] != i {
 			blockStart = append(blockStart, i)
+		}
+	}
+	afterFlow := true
+	for i := 0; i < n; i++ {
+		if afterFlow {
+			addStart(i)
+		}
+		if _, ok := armIsLabelName(lines[i]); ok {
+			addStart(i)
+		}
+		afterFlow = false
+		if body, _, ok := rv32Body(lines[i]); ok {
+			op, _ := rv32Operands(body)
+			if rv32CondBranchOp(op) || op == "j" || op == "ret" || op == "jr" || op == "tail" {
+				afterFlow = true
+			}
 		}
 	}
 	nb := len(blockStart)
@@ -124,6 +215,7 @@ func rv32LiveAfter(lines []string) []uint32 {
 	useB := make([]uint32, nb)
 	defB := make([]uint32, nb)
 	succ := make([][]int, nb)
+	unknownSucc := make([]bool, nb)
 	for bi := 0; bi < nb; bi++ {
 		end := n
 		if bi+1 < nb {
@@ -144,21 +236,28 @@ func rv32LiveAfter(lines []string) []uint32 {
 		}
 		lastOp, lastOps := rv32Operands(lastBody)
 		switch {
-		case lastOp == "ret":
+		case lastOp == "ret" || lastOp == "jr" || lastOp == "tail":
+			// no successor in this function
 		case lastOp == "j":
 			if len(lastOps) > 0 {
 				if j, ok := labelBlock[strings.TrimSpace(lastOps[0])]; ok {
 					succ[bi] = append(succ[bi], j)
+				} else {
+					unknownSucc[bi] = true
 				}
 			} else if nx >= 0 {
 				succ[bi] = append(succ[bi], nx)
 			}
-		default:
-			if _, _, tgt, okc := rv32SplitCondBranch(lastBody); okc {
-				if j, ok := labelBlock[tgt]; ok {
+		case rv32CondBranchOp(lastOp):
+			if tgt, okt := rv32CondBranchTarget(lastBody); okt {
+				if j, ok := labelBlock[tgt]; ok && j != bi {
 					succ[bi] = append(succ[bi], j)
 				}
 			}
+			if nx >= 0 {
+				succ[bi] = append(succ[bi], nx)
+			}
+		default:
 			if nx >= 0 {
 				succ[bi] = append(succ[bi], nx)
 			}
@@ -171,6 +270,9 @@ func rv32LiveAfter(lines []string) []uint32 {
 			var o uint32
 			for _, s := range succ[bi] {
 				o |= useB[s] | (out[s] &^ defB[s])
+			}
+			if unknownSucc[bi] {
+				o |= rv32AllRegs
 			}
 			if o != out[bi] {
 				out[bi] = o
