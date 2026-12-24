@@ -7197,6 +7197,43 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - T1/T2 内核镜像、T4 soak、RP2040/ATK/Pico 2/ESP32-C6/RP2350-RV32 真板
   `NOT RUN`（仅编译器改动，未上板）。
 
+## 127. toscc/IR：间接调用 callee 局部值被优化 pass 删除（2026-12-25，`cd4049b`）
+
+`tests/toscc_diff/funcs.c` 长期在 `main` 报 `unknown local %t80`（§108、待办 15）。
+根因在 IR 优化而非前端：函数指针局部 `void *p = &make_small; p()` 经过
+`ssaPromoteFunc` / `mem2regFunc` 提升时，`%t80 = load ptr, ptr %t2` 被替换成
+`@make_small` 并删除，但 `call` 的 `Callee` 仍只保存字符串 `"t80"`（不是 Ops
+操作数），于是留下悬空局部名；`simplifyFunc` 对 no-op cast 也有同类路径（常量
+转指针后作间接 callee）。修复如下：
+
+- 新增 `calleeuse.go`：`indirectCalleeNames` 收集间接 callee 局部名，
+  `protectIndirectCallees` 保护会被替换成非局部值的 cast 链末端定义。
+- `ssaPromoteFunc` / `mem2regFunc`：被提升 cell 的 load 结果若直接用作间接
+  callee，则不提升该 cell，保留 alloca/store/load，callee 始终有定义。
+- `simplifyFunc`：删除 no-op cast 前调用保护逻辑，并只在解析结果仍为 `VLocal`
+  时改写 `Callee`。
+- 新增 `calleeuse_test.go`，覆盖 cast 链与函数指针局部端到端 IR。
+
+**验收（代码 `cd4049b`，2026-12-25）**：
+- T0：root `go build ./...` / `go vet ./...` / `go test ./... -count=1` PASS
+  （5 个既有 skip：`TestLittlefsImageRoundTrip`、`TestELFToMini`、
+  `TestMiniHeaderFields`、`TestMiniSizesAll`、`TestCorruptDetected`）；
+  `goc32`、`goc32/internal/as`、`goc32/internal/native32` 的 build/vet/test PASS；
+  `gofmt -l` 空；`go run ./cmd/tos build -target rv32` PASS；toscc sample
+  compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32 53/53 + 11/11，
+  arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-user.py --arch rv32 --keep-log`：11 files / 11 pairs PASS。
+- `python scripts/toscc-diff.py --arch rv32 --keep-log`：**33 samples / 165
+  artifacts / 99 pairs PASS（含 `funcs.c`，不再排除）**。
+- `python scripts/toscc-diff.py --arch arm --keep-log`：**33 samples / 132
+  artifacts / 66 pairs PASS（含 `funcs.c`，不再排除）**。
+- `python scripts/toscc-behavior.py --arch rv32 --keep-log`：**ALL TESTS PASS**
+  （csc/rvm/rcc chains、coremark/floattest/mbench/smp、csa/pvm chains）。
+- T1/T2 内核镜像、T3/T4、RP2040/ATK/Pico 2/ESP32-C6/RP2350-RV32 真板
+  `NOT RUN`（仅编译器改动，未上板）。
+
 
 ---
 
@@ -7247,9 +7284,9 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 14. 临时调试辅助 `goc32/internal/native32/zz_dbg_test.go` 已删除（零残留）；
     `scripts/tmp-cap.py`、`scripts/tmp-p4soak.py`、`user/tzd_abi_c2.c` 是历史未跟踪
     文件，按 AGENTS.md 不提交。
-15. `tests/toscc_diff/funcs.c` 在基线 `ee6aac5` 上编译报
-    `main: unknown local %t80`（前端缺陷，见 §108）；`toscc-diff --arch arm`
-    全量因此 FAIL，其余 32 样例 PASS。
+15. **已关闭（§127，`cd4049b`）**：`tests/toscc_diff/funcs.c` 在基线 `ee6aac5` 上编译报
+    `main: unknown local %t80`（IR 优化删除间接 callee 局部定义，见 §108/§127）；
+    `toscc-diff --arch rv32` 与 `--arch arm` 全量 33 样例现均 PASS（含 `funcs.c`）。
 16. `armFoldMovesRet` 的 MLA 折叠依赖易失寄存器在标签处已死，与旧的
     `armHoistLoopInvariants`（`armPeepholeRet` 内）在不同 pass 顺序下存在潜在
     误删风险（§108）；本轮新 pass 已放到所有折叠之后，旧 pass 的顺序问题待修。
