@@ -202,8 +202,8 @@ func usage() {
                  instruction crosses a 4 KiB page (esp32c6/rp2350rv do this
                  by default)
   -O2            default speed-oriented RV32 pipeline
-  -Os            cap RV32 loop unrolling at 4x for smaller code
-  -Oz            disable RV32 loop unrolling for smallest code
+  -Os            cap loop unrolling at 4x for smaller code
+  -Oz            disable loop unrolling and size-increasing wrappers
   -S             emit assembly only
   -ir            emit the gocl IR only
   -E             preprocess only
@@ -887,10 +887,11 @@ func defaultHeapNoteAsm(bytes int) string {
 }
 
 func emitModule(m *native32.Module, t target, o options) (string, error) {
+	opt := native32.EmitOptions{SizeLevel: o.sizeLevel}
 	if t.Arch == "arm" {
-		return native32.EmitARM(m, t.CPU)
+		return native32.EmitARMOpt(m, t.CPU, opt)
 	}
-	return native32.EmitRV32Opt(m, native32.EmitOptions{SizeLevel: o.sizeLevel})
+	return native32.EmitRV32Opt(m, opt)
 }
 
 func extractShim(dir string) (string, error) {

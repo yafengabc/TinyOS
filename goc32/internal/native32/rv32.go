@@ -93,6 +93,7 @@ func EmitRV32(m *Module) (string, error) {
 }
 
 func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
+	foldNoopGEPs(m, true)
 	if err := lowerOps(m); err != nil {
 		return "", err
 	}
@@ -449,7 +450,18 @@ func (e *rv32) emitFunc(f *Func) error {
 	for name := range e.alloc {
 		skip[name] = "reg"
 	}
-	L := layoutSlots(f, e.outBytes, 0, skip, false)
+	saveSlots := len(e.sRegs)
+	if sretType(f.Ret) {
+		saveSlots++
+	}
+	if !leaf {
+		saveSlots++
+	}
+	// Keep the callee-saved and return-address slots in the low reserved
+	// window right above the outgoing argument area.  Appending them after
+	// the layout put them past multi-KiB local arrays, where every prologue
+	// store and epilogue load needed a 32-bit offset calculation.
+	L := layoutSlots(f, e.outBytes, saveSlots*4, skip, false)
 	e.slots = L.slots
 	e.allocas = L.allocas
 	e.phiTmp = L.phiTmp
@@ -458,7 +470,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	e.slotTy = L.slotTy
 	e.cross = L.cross
 	e.paramTgt, e.skipInst = findParamStores(f, e.direct, e.regVar)
-	cur := L.end
+	cur := e.outBytes
 	e.sRegOff = map[string]int{}
 	for _, r := range e.sRegs {
 		cur = align(cur, 4)
@@ -486,12 +498,12 @@ func (e *rv32) emitFunc(f *Func) error {
 		// The save area must end exactly at the top of the frame so the
 		// cursor walks from a7 straight into the caller's first stack
 		// argument.  Pad below the save area, not above it.
-		e.frame = align(cur+8*4, 16)
+		e.frame = align(L.end+8*4, 16)
 		e.saveOff = e.frame - 8*4
-	} else if cur == 0 {
+	} else if L.end == 0 {
 		e.frame = 0
 	} else {
-		e.frame = align(cur, 16)
+		e.frame = align(L.end, 16)
 	}
 	noteFrame(f.Name, e.frame)
 	// ra lives below the vararg save area, so keep the save area at the top

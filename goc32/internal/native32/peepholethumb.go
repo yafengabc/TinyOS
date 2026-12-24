@@ -63,6 +63,10 @@ func armExpandCondSet(src string) string {
 // r0/r1.  Fold rules must then keep a setting of those registers alive across
 // labels/branches, because the shared epilogue returns whatever is in r0.
 func armPeepholeRet(src string, wide bool, keepRet bool) string {
+	return armPeepholeRetSize(src, wide, keepRet, 0)
+}
+
+func armPeepholeRetSize(src string, wide bool, keepRet bool, sizeLevel int) string {
 	thr := armThreadBlocks(armShrinkTrampolines(src, wide), wide)
 	// Fold stack-address temporaries before the slot passes so they can see the
 	// access.  Both directions run: armSlotForward now treats a slot whose
@@ -82,12 +86,16 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 	peep = armRotateLoops(peep, wide)
 	if wide {
 		peep = armPointerizeLoops(peep, wide)
-		peep = armUnrollLoops(peep, wide)
+		if sizeLevel == 0 {
+			peep = armUnrollLoops(peep, wide)
+		}
 		peep = armDeferColdArms(peep, wide)
 		// Moving a cold arm out of line can expose a rotated latch whose exit
 		// target is now the immediately following label (the loop's early-exit
 		// subtract block used to sit between them).  Retry after deferral.
-		peep = armUnrollLoops(peep, wide)
+		if sizeLevel == 0 {
+			peep = armUnrollLoops(peep, wide)
+		}
 		peep = armJumpPeephole(peep)
 		peep = armShrinkWrapEarlyReturn(peep)
 	}
@@ -105,7 +113,9 @@ func armPeepholeRet(src string, wide bool, keepRet bool) string {
 	peep = armDropRedundantExtend(peep)
 	if wide {
 		peep = armPointerizeLoops(peep, wide)
-		peep = armUnrollLoops(peep, wide)
+		if sizeLevel == 0 {
+			peep = armUnrollLoops(peep, wide)
+		}
 	}
 	peep = armHoistLoopInvariants(peep)
 	peep = armHoistLoopSlotLoads(peep)

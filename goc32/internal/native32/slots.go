@@ -25,6 +25,14 @@ func isAggregateAlloca(t *Type) bool {
 	return t.Size() > 8
 }
 
+// isLargeAlloca marks an object too big to keep near the bottom of the frame.
+// Its accesses go through a rematerialised address rather than a short
+// sp-relative load/store, so moving it above the permanent slots keeps the
+// hot scalar values in range on frames with several KiB of local arrays.
+func isLargeAlloca(t *Type) bool {
+	return t != nil && t.Size() > 128
+}
+
 func blockLastUses(blk *Block) map[string]int {
 	m := map[string]int{}
 	for i, in := range blk.Insts {
@@ -510,10 +518,10 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	}
 
 	// Thumb needs short sp-relative offsets for hot scalar locals, so there
-	// the scalar allocas sit at the bottom, the pool right above them, and
-	// large aggregate allocas are pushed to the top of the frame (they are
-	// reached through a rematerialised pointer anyway).  RV32 has a 12-bit
-	// load/store offset, so it keeps the compact pool-first order.
+	// the scalar allocas sit at the bottom and the pool right above them.
+	// RV32 keeps the pool first, then its scalar allocas.  Small aggregates
+	// follow the permanent slots; only truly large objects go to the top,
+	// where a rematerialised address is cheap because they are rare.
 	if thumb {
 		for _, blk := range f.Blocks {
 			for _, in := range blk.Insts {
@@ -534,7 +542,7 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 	if !thumb {
 		for _, blk := range f.Blocks {
 			for _, in := range blk.Insts {
-				if in.Op == "alloca" && in.Dst != "" {
+				if in.Op == "alloca" && in.Dst != "" && !isAggregateAlloca(in.Ty) {
 					putAlloca(in)
 				}
 			}
@@ -609,12 +617,14 @@ func layoutSlots(f *Func, base, reserve int, skipSet map[string]string, thumb bo
 		}
 	}
 
-	// Large Thumb allocas go last: every scalar access above stays within a
-	// short sp-relative offset.
-	if thumb {
+	// Small aggregates (a local struct or small array) still live near the
+	// scalar slots; only objects larger than the short-offset window go to
+	// the top of the frame, after the permanent slots and phi temporaries.
+	for _, large := range []bool{false, true} {
 		for _, blk := range f.Blocks {
 			for _, in := range blk.Insts {
-				if in.Op == "alloca" && in.Dst != "" && isAggregateAlloca(in.Ty) {
+				if in.Op == "alloca" && in.Dst != "" && isAggregateAlloca(in.Ty) &&
+					isLargeAlloca(in.Ty) == large {
 					putAlloca(in)
 				}
 			}

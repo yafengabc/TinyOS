@@ -63,9 +63,10 @@ type arm struct {
 	pushRegs []string
 	// crcTable records that this assembly file already grew the CRC-16 table;
 	// the label is local, but emitting it twice in one file would collide.
-	crcTable bool
-	brCond   map[string]armBranch
-	skipCmp  map[*Inst]bool
+	crcTable  bool
+	brCond    map[string]armBranch
+	skipCmp   map[*Inst]bool
+	sizeLevel int
 }
 
 type armBranch struct {
@@ -74,10 +75,18 @@ type armBranch struct {
 }
 
 func EmitARM(m *Module, cpu string) (string, error) {
+	return EmitARMOpt(m, cpu, EmitOptions{})
+}
+
+// EmitARMOpt is EmitARM with the shared size-level option.  -Oz and -Os keep
+// the code-size-increasing loop unrolling and wrapper expansion off; the
+// default speed pipeline is unchanged.
+func EmitARMOpt(m *Module, cpu string, opt EmitOptions) (string, error) {
+	foldNoopGEPs(m, false)
 	if err := lowerOps(m); err != nil {
 		return "", err
 	}
-	e := &arm{m: m, b: &strings.Builder{}}
+	e := &arm{m: m, b: &strings.Builder{}, sizeLevel: opt.SizeLevel}
 	// ARMv6-M has no MOVW/MOVT and only a 1 KiB PC-relative literal-load
 	// range, so a huge basic block can put the next pool out of reach. Take
 	// the inline-literal path there; ARMv7-M/ARMv8-M keep the compact pools.
@@ -109,7 +118,7 @@ func EmitARM(m *Module, cpu string) (string, error) {
 	// CRC wrappers are only recognizable once the table leaf and any
 	// forwarders have been emitted, so expand them on the finished module.
 	out := e.b.String()
-	if e.wide {
+	if e.wide && e.sizeLevel == 0 {
 		if lines, changed := armCrcUnrollWrappers(strings.Split(out, "\n")); changed {
 			out = strings.Join(lines, "\n")
 		}
@@ -303,13 +312,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 				// dead. The block-local pool DSE then collects them, and a final fold
 				// pass can fuse the ALU/move pairs that a removed store separated.
 				retLive := f.Ret != nil && f.Ret.Kind != KVoid
-				txt = armPeepholeRet(txt, e.wide, retLive)
+				txt = armPeepholeRetSize(txt, e.wide, retLive, e.sizeLevel)
 				if e.poolHi > e.poolLo {
 					txt = armPoolDSE(txt, e.poolLo, e.poolHi)
 					txt = armFoldToFixpointRet(txt, e.wide, retLive)
 					if e.wide {
 						txt = armPointerizeLoops(txt, e.wide)
-						txt = armUnrollLoops(txt, e.wide)
+						if e.sizeLevel == 0 {
+							txt = armUnrollLoops(txt, e.wide)
+						}
 						txt = armJumpPeephole(txt)
 						txt = armCbzBranches(txt)
 					}
@@ -1154,6 +1165,15 @@ func (e *arm) addrOf(off int, reg string) {
 	// For larger frames start with that and add the rest in 8-bit chunks;
 	// the old mov+adds loop spent five instructions on a 1 KiB offset.
 	if off >= 0 && off%4 == 0 {
+		// Thumb-2 MOVW + ADD is six bytes and two instructions for any
+		// 16-bit frame offset, much smaller than an inline literal word with
+		// a branch around it.  (Thumb-1 has no MOVW and keeps the immediate
+		// chain / literal fallback below.)
+		if e.wide && off > 1020 && off <= 0xffff {
+			e.line("movw %s, #%d", reg, off)
+			e.line("add %s, sp", reg)
+			return
+		}
 		// Past a few KiB, a literal word plus `add reg, sp` is shorter (and
 		// always in range) than a chain of 255-byte adds.
 		if off > 2500 {
