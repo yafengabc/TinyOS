@@ -6810,15 +6810,53 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 114. toscc/ARM：剩余矩阵循环指针化与 list_find/反向清理（第 89 轮，`7686226`）
+
+1. **`arm_matrixwalks.go`**（`armOptimizeMatrixWalks`，开关
+   `TOSCC_NO_ARMMATRIXWALK`）：
+   - `matrix_mul_const`：A 每次后增 2、C 后增 4，`sxth` 提到外层前；
+     4 倍展开+每次 `mla`/`sxth` 改成单分支倒计数内层。
+   - `matrix_add_const`：`sxth r9,r9` 提到循环前，
+     `ldrsh r3,[A]; adds; strh r0,[A],#2`，单分支倒计数内层。
+   - `matrix_mul_vect`：C 行指针每行 +4，A 每项 +2，B 每行从基址重置并用
+     后增指针，内层单分支倒计数。
+   保持每元素 C/A/B 读写顺序；4 例单测。单步真板
+   `6286/6284/6285 → 6226/6224/6228`（约 −59 ticks）。
+2. **`arm_listfind.go`**（`armOptimizeListFind`，开关
+   `TOSCC_NO_ARMLISTFIND`）：两条查找路径各把目标值 `ldrsh` 外提到循环前
+   （`r12`），节点值直接载入 `r2`（省一次 load），空指针检查移到底部；
+   每节点 9→7 条、1 次 taken 分支。3 例单测。
+3. **`arm_movcmp.go`**（`armFoldMovCmpBranches`，开关
+   `TOSCC_NO_ARMMOVCMP`）：`mov rD,rS; cmp rD,#0; beq/bne L` →
+   `movs rD,rS; beq/bne L`，要求两条后继路径在消费标志前遇到写标志/调用/
+   分支/返回（MOVS 的 N/Z 相同，C/V 差异已守卫）。命中
+   `core_list_reverse` 与 `core_bench_list` 空指针判断。3 例单测。
+   此两步合计 `6226/6224/6228 → 6186/6186/6185`（约 −40 ticks）。
+4. **否决并删除**：把向后 `cmp rLow,#0; bne` 循环折成 `cbnz` 的 pass。
+   Thumb `cbz/cbnz` 偏移只能向前，初版在 `user/lib.c:690` 触发
+   `cbnz target out of range (-10)`，整段删除零残留。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`d144c1a 6286/6284/6285` → **`7686226 6186/6186/6185`**（均 −99.3 ticks，
+−1.58%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.511×→**1.488×**；
+镜像 12857→12773 B（−84 B）。新增 10 例单测，`gofmt -l` 空。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；compile-all
+arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
+toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§113，第 83–88 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§114，第 83–89 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
-> 内层重写后 CoreMark 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks
-> （1.511× clang）。
+> 内层重写后 CoreMark 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；
+> §114 矩阵指针化/list_find 后 6186 ticks（1.488× clang），并记 Thumb
+> cbz/cbnz 仅前向、向后折叠不可行。
 
 按"没做什么"如实记，不写成 PASS。
 
