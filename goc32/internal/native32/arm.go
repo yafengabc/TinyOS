@@ -331,6 +331,8 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armHoistLoopAddrSeq(txt)
 			txt = armEliminateSlotRoundtrip(txt)
 			txt = armEliminateRedundantLoad(txt)
+			txt = armPostIncArrayLoads(txt, e.wide)
+			txt = armCountdownLoops(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {

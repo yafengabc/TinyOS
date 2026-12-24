@@ -1202,6 +1202,40 @@ func (a *asm) thumbLoadStore(mn string, ops []string, off int, sizeOnly bool) ([
 		return nil, false, err
 	}
 	operand := strings.TrimSpace(ops[1])
+	if len(ops) == 3 && strings.HasPrefix(operand, "[") && strings.HasSuffix(operand, "]") {
+		inner := strings.TrimSpace(operand[1 : len(operand)-1])
+		if !strings.Contains(inner, ",") {
+			// Post-indexed immediate: ldrsh r4, [r11], #2.  Thumb-2 only;
+			// see the clang-verified encodings in TestThumb2PostIndexEncodings.
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("%s post-index needs Thumb-2", mn)
+			}
+			base, err := thReg(inner)
+			if err != nil {
+				return nil, false, err
+			}
+			imm, err := thImm(ops[2])
+			if err != nil {
+				return nil, false, err
+			}
+			u := uint16(0x200)
+			if imm < 0 {
+				u = 0
+				imm = -imm
+			}
+			if imm > 255 {
+				return nil, false, a.errf("%s post-index offset %d out of range", mn, imm)
+			}
+			w := map[string]uint16{
+				"ldr": 0xF850, "str": 0xF840,
+				"ldrb": 0xF810, "strb": 0xF800,
+				"ldrh": 0xF830, "strh": 0xF820,
+				"ldrsb": 0xF910, "ldrsh": 0xF930,
+			}[mn]
+			hw2 := uint16(rt&15)<<12 | 0x900 | u | uint16(imm)
+			return t32(w|uint16(base&15), hw2), false, nil
+		}
+	}
 	if mn == "ldr" && strings.HasPrefix(operand, "=") {
 		return a.thumbLitEq(rt, strings.TrimPrefix(operand, "="), off, sizeOnly)
 	}

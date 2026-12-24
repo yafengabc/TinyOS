@@ -458,6 +458,29 @@ func TestThumb2HardwareDivideEncodings(t *testing.T) {
 	}
 }
 
+func TestThumb2PostIndexEncodings(t *testing.T) {
+	cases := []struct{ insn, want string }{
+		{"ldrsh r4, [r11], #2", "3bf9024b"},
+		{"ldrsh r4, [r11], #-2", "3bf90249"},
+		{"ldrsh r12, [r11], #2", "3bf902cb"},
+		{"ldrh r4, [r11], #2", "3bf8024b"},
+		{"ldr r4, [r11], #4", "5bf8044b"},
+		{"str r4, [r11], #4", "4bf8044b"},
+		{"ldrb r4, [r11], #1", "1bf8014b"},
+		{"strb r4, [r11], #1", "0bf8014b"},
+	}
+	for _, c := range cases {
+		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))
+		if got != c.want {
+			t.Errorf("%s: got %s, want %s", c.insn, got, c.want)
+		}
+	}
+	src := ".syntax unified\n.thumb\n\t.text\n\tldrsh r4, [r11], #2\n"
+	if _, err := Assemble([]byte(src), Opt{Arch: Thumb1, File: "test.s"}); err == nil {
+		t.Fatal("Thumb-1 must reject post-index immediate")
+	}
+}
+
 func TestThumb1RejectsHardwareDivide(t *testing.T) {
 	for _, insn := range []string{"udiv r0, r0, r1", "sdiv r0, r0, r1", "mul r2, r4, r5"} {
 		src := ".syntax unified\n.thumb\n\t.text\n\t" + insn + "\n"
