@@ -329,6 +329,8 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			retWide := f.Ret != nil && f.Ret.Size() > 4
 			txt = armHoistLoopMulScratchRet(txt, retWide)
 			txt = armHoistLoopAddrSeq(txt)
+			txt = armEliminateSlotRoundtrip(txt)
+			txt = armEliminateRedundantLoad(txt)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
