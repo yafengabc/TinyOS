@@ -6684,13 +6684,55 @@ peephole/fold pass 之后，因为它故意让易失寄存器跨循环标签存�
   ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
   T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 111. toscc/ARM：归并 append 改 IT 无分支存储 + IT 掩码编码修正（第 86 轮，`8ea4570`）
+
+`core_list_mergesort` 每个输出元素都走：
+
+```
+cmp  r10, #0
+beq  .L36
+.L34: str r9, [r10]
+      b   .L35
+.L36: str r9, [sp, #4]
+.L35:
+```
+
+`arm_itstore.go`（`armIfThenStores`，开关 `TOSCC_NO_ARMITSEL`）在热/冷标签
+引用数满足（hot 0、cold 1）、两次 store 同值且热 store 基址就是被比较寄存器、
+join 紧随其后时改成：
+
+```
+cmp  r10, #0
+ite  eq
+streq r9, [sp, #4]
+strne r9, [r10]
+.L35:
+```
+
+去掉每个元素的 taken 分支。汇编器 `as/thumb.go` 支持 IT 谓词后缀
+（`streq`/`strne` 等编码同无条件形式，由 ITSTATE 控制），并修正 IT 掩码位：
+此前把 T 固定编码为 1，实际每个后续条件的低比特为
+`firstcond<0> XOR letter(E)`；用 clang 对拍 `it/itt/ite` 的 eq/ne/混合块，
+新增 `TestThumb2ITBlockPredication`（`baf1000f 0cbf cdf80490 caf80090 7047`）。
+新增 `arm_itstore_test.go` 3 例。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`de601ee 7569/7566/7565` → **`8ea4570 7560/7558/7557`**（均 −8.3 ticks，
+CRC 均 `0x4983`）；同板 clang `-O2` 4158，比值 1.821×→**1.818×**；
+镜像 12872→12865 B。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108/§109/§110，第 83–85 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§111，第 83–86 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
-> `ee_isdigit` 内联后尾声差异。
+> `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码。
 
 按"没做什么"如实记，不写成 PASS。
 
