@@ -337,6 +337,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armOptimizeMergeLoops(txt, e.wide)
 			txt = armOptimizeMatrixSum(txt, e.wide)
 			txt = armOptimizeMatrixMul(txt, e.wide)
+			txt = armFoldBranchPairs(txt, e.wide)
+			txt = armOptimizeStateDispatch(txt, e.wide)
+			txt = armOptimizeStateCases(txt, e.wide)
+			txt = armOptimizeStateHeader(txt, e.wide)
+			txt = armOptimizeStateFrame(txt, e.wide)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {
