@@ -6877,16 +6877,48 @@ arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
 toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 116. toscc/ARM：状态机头部/分派与 bench_state 循环清理（第 91 轮，`c63046c`）
+
+- `arm_stateheader.go`：状态机头部 `cmp char,#0; beq exit` 改成
+  `cbz char, .Lnear_exit`，trampoline `b exit` 放在 comma 处理块之后
+  （在 cbz 前向范围内）；每个状态机字符省 1 条。既有 4 例单测更新。
+  单步真板 `6012.3 → 5965.7`（约 −47 ticks）。
+- `arm_statedispatch.go`：dispatch 链顺序由 `4,5,7,2,3,6` 改为
+  `5,4,2,3,7,6`；依据 2K 状态缓冲的字符状态分布（FLOAT 207、INT 203、
+  START 128、S1 54、S2 24、SCI 23、EXP 21）。单步约 −20 ticks。
+- `arm_benchstate.go`（`armOptimizeBenchState`，开关
+  `TOSCC_NO_ARMBENCHSTATE`）：把 final_counts(sp+48)/track_counts(sp+84)
+  基址常驻被调保存 `r10`/`r11`，删掉入口 3 条死地址计算，并把每个 token
+  的 `mov rX,r0; add r0,sp,#48; adds r4,r0,rX,lsl #2` 改为
+  `adds r4,r10,r0,lsl #2`，每 token 省 2 条。3 例新单测。单步约 −29 ticks。
+- 汇编器修复：`add rd,sp,#imm` 在 rd 为高寄存器时误选了 16 位 T1 编码
+  （Rd 只有 3 位），加上 `low(rd)` 守卫后落到 Thumb-2 T3；新增 clang 核对例
+  `add r10,sp,#48`=`0df1300a`、`add r11,sp,#84`=`0df1540b`（低寄存器
+  `add r0,sp,#48`=`0ca8` 保留）。首个 bench_state 构建（r110）因这个 bug
+  写坏基址、CRC `0x9ec6`，修复后 CRC 恢复 `0x4983`。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`66ef026 6011/6013/6013` → **`c63046c 5915/5918/5916`**（均 −96.0 ticks，
+−1.60%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.446×→**1.423×**；
+镜像 12885→12877 B（−8 B）。新增 3 例单测 + 汇编器 2 条编码用例。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§115，第 83–90 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§116，第 83–91 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
-> 内层重写后 CoreMark 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；
-> §114 矩阵指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后
-> 6013 ticks（1.445× clang），并记 Thumb cbz/cbnz 仅前向。
+> 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
+> 指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后 6013 ticks；
+> §116 状态机头部/bench_state 后 5916 ticks（1.423× clang），并记 Thumb
+> cbz/cbnz 仅前向；另修 `add rd,sp,#imm` 高寄存器编码。
 
 按"没做什么"如实记，不写成 PASS。
 
