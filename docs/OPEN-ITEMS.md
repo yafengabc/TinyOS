@@ -6534,3 +6534,69 @@ crcu16 → crcu8` 这条链每个状态字节走一遍，每条包装函数为�
 pop {pc}`，帧大小为 0 时 `sub sp,#4`/`add sp,#4` 这对可以整对删掉（对齐用的
 假保留）；同理任何"帧 0 字节"的函数。再往后是尾调用 `b` 化（`crc16` 的全部
 工作就是转手调用）与矩阵内层的归纳变量强度削减。
+
+## 107. toscc/ARM：纯转发函数变尾分支（第 82 轮，`ARM_TAILCALL`）
+
+整函数只做一件事——把参数原样交给一个被调者、再把它的返回值返回——的函数，
+原来要付 `push {lr}` + `sub sp,#N` + `bl` + `add sp,#N` + `pop {pc}`。
+`armForwardTailCalls` 在结构完全匹配（唯一一个 `bl`、其余只有序言/尾声、帧未被
+访问、无其它标签或分支、入口与返回标签无别处引用）时把它折成一条 `b.w 目标`；
+因为它不搬运也不重排任何寄存器，被调者收到的参数就是本函数收到的参数。
+该 pass 放在 `armDropDeadArgSpills` 之后——正是那一轮把参数槽清掉，才让帧变空、
+形体才匹配。全程序命中 28 处（`crc16`、aeabi/libgcc 转发垫片、`memcpy` 别名、
+printf 浮点转发）。真板 7908 → 7864（−44）。
+
+汇编器/链接器补的东西：`b` 到本段解析不了的符号会被拒，所以新增伪指令
+`goc32jmp <sym>`（编码 `f000 9000` + 重定位）、`obj.ARMB` 重定位类型，链接器按
+BL 的立即数拆分打补丁，只把第二半字基址从 `11 J1 1 J2` 换成 `10 J1 1 J2`
+（`b &^= 0x4000`）。
+
+**验证债务（重要）**：本轮的 ARM 行为闸门**没跑完**——脚本自己的 `go build`
+600 s 超时（`subprocess.TimeoutExpired`，日志 `%TEMP%\beh_arm_a33.log`），不是用例
+失败。T0（两包 vet/单测）与 T3（真板 a33 7864/7866，crcfinal 0x4983）都过。
+**下一轮第一件事就是重跑 `scripts/toscc-behavior.py --arch arm`**，因为
+`obj.ARMB` 是新的重定位通路，整个镜像的转发垫片现在都走它，只有这个闸门能覆盖。
+
+**下轮落点**：矩阵内层（`matrix_mul_matrix_bitextract` 15 条/副本，clang 同量级
+9 条）的地址计算还是 `mul` + `adds` 展开，需要归纳变量强度削减；
+`core_state_transition` 每字节一次 7 路线性 `cmp/beq` 链要换成 `tbb` 跳转表
+（汇编器已有 `.word 符号` reloc，缺 `tbb` 编码与表 colocate）。
+
+---
+
+## 待办与未完成事项汇总（2026-12-24）
+
+按"没做什么"如实记，不写成 PASS。
+
+### 立刻要补的验证
+
+1. **第 82 轮的 ARM 行为闸门未跑完**（见 §107）：`scripts/toscc-behavior.py --arch arm`
+   必须重跑。动过 `goc32/internal/obj/obj.go` + `goc32/internal/ld/link.go` +
+   `goc32/internal/as/thumb.go` 的 `obj.ARMB` 通路，未过闸门不能算可信。
+2. **第 79/80 轮共用了一次闸门**（`%TEMP%\beh_arm_a31.log`，两轮改动同时在树里）。
+   acceptance 卡片已注明是合并闸门；若要严格逐提交，需要退回 `d6f2b17` 单独跑。
+3. **T4 soak：NOT RUN**。第 80–82 轮都改了指令数、帧布局与尾分支（`crc16` 等不再
+   有帧），按 AGENTS.md 应在 `atk-dnr2350am-smp` 或 `rpi-pico2-smp` 上补 10 分钟。
+4. **RP2040 `scripts/rp2040/accept.py`：NOT RUN**。第 82 轮属于 arch/共享通路，
+   按 AGENTS.md 的 T3 矩阵要补 RP2040 与 Pico 2 两个镜像。
+5. **Pico 2（`rpi-pico2-smp` / `-rv32-smp`）真板：NOT RUN**。目前所有 ARM 数字都来自
+   ATK-DNRP2350AM；Pico 2 已按策略成为 closing gate，但本轮没在它上面跑。
+6. **ESP32-C3：不适用**（改动不触及该路径）。
+
+### 长期开口项（与本轮无关，仍未修）
+
+7. §94 `TOSCC_EXTINLINE_ONLY='*'` 的 `0xEF` 崩溃。
+8. §87 `rv32SinkColdArms` / `rv32DupJumpTail` 互斥缺陷。
+9. `core_bench_state` 入口 3 条死 `add r0, sp, #k`（非近期引入，`ARM_ARGSPILL`
+   只处理 store/load 对，不动纯地址计算）。
+10. `armSpAddrFold` 与 `armFoldAddrBases`（`peepholethumb.go:145` 附近）职责相邻，
+    边界未合并。
+11. **r0-r3 不参与跨块分配**——这是矩阵内层寄存器耗尽的根因（`loadValTo` 硬编码
+    scratch 契约）。要做需要一次发射器契约审计，改动面大，**用户尚未拍板**。
+12. **用代码体积换展开度/驻留寄存器是否接受**（CRC 查表已 +419 B）——用户未表态。
+13. 帧对齐用的 `sub sp, #4` / `add sp, #4`（帧实为 0 字节）不能简单删：AAPCS 要求
+    调用边界 8 字节对齐，`push {lr}` 之后的 4 字节是补对齐的，删了会破坏 `ldrd`/
+    `strd` 一类对齐要求。要省只能在分配器层面把帧大小整体算对。
+14. 临时调试辅助 `goc32/internal/native32/zz_dbg_test.go` 已删除（零残留）；
+    `scripts/tmp-cap.py`、`scripts/tmp-p4soak.py`、`user/tzd_abi_c2.c` 是历史未跟踪
+    文件，按 AGENTS.md 不提交。
