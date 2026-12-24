@@ -6649,12 +6649,48 @@ peephole/fold pass 之后，因为它故意让易失寄存器跨循环标签存�
   64 对 PASS。T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32
   真板 `NOT RUN`。
 
+## 110. toscc/ARM：矩阵内层后变址 load 与 B 索引导数（第 85 轮，`de601ee`）
+
+第 83 轮把矩阵不变量外提到循环头后，`matrix_mul_matrix_bitextract` 内层每元素
+仍是 13 条（含尾分支）：
+
+- `arm_postidx.go`（`armPostIncArrayLoads`，开关 `TOSCC_NO_ARMPOSTIDX`）：
+  把 `adds r12,r1,r8; ldrsh r4,[r11,r12,lsl #1]` 折成
+  `ldrsh r4,[r11],#2`；在回边出口标签后插 `subs r11,r11,r6,lsl #1` 恢复当前行
+  起点，在外层继续标签后插 `adds r11,r11,r6,lsl #1` 走下一行。守卫：k 计数器
+  有 `movw/movs #0`、header `cmp k,N; b<cond> Lexit`（Lexit 紧随回边）、setup
+  直线且不写 k、每副本恰好一组 `adds k,#1; cmp k,N; b<cc>`、被删索引临时在
+  下一次提及前已死、base 在序言/`push`/`pop` 之外无其它使用、外层标签后首条
+  指令置标志。汇编器 `as/thumb.go` 新增 Thumb-2 后变址立即数寻址
+  （`ldrsh r4,[r11],#2` 等 8 种编码用 clang 核对并单测，Thumb-1 拒绝）。
+- `arm_countdown.go`（`armCountdownLoops`，开关 `TOSCC_NO_ARMCOUNTDOWN`）：
+  用循环内未提及的易失寄存器（本轮命中 `r1`）持有 B 索引，入口 `mov r1,r5`
+  （`j`）、每元素 `ldrsh r12,[r3,r1,lsl #1]; adds r1,r1,r6` 替代
+  `mla r0,r8,r6,r5; ldrsh ...`；计数器改为倒计数（`mov r8,r6`、guard
+  `cmp r8,#0; beq exit`、尾 `subs r8,r8,#1; beq/bne`）。守卫只接受完整嵌套
+  循环形体、`bhs`/`blo` 尾条件、旧 mla 目的寄存器为易失且在下一次写前无读、
+  无额外 k 使用。
+- 内层 13→11 条/元素（含分支），2 条/副本消失；镜像 12869→12872 B。
+  单测：`arm_postidx_test.go` 5 例 + `as_test.go` 后变址编码 1 例。
+- 真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+  `4d0b236 7678/7677/7677` → **`de601ee 7567/7567/7568`**（均 −110 ticks，
+  −1.43%，CRC 均 `0x4983`）；同板 clang `-O2` 4158，比值 1.843×→**1.820×**。
+  中间态 r89（仅后变址）为 7637/7638/7637（对 4d0b236 −40）。
+- 被否并整段删除：`arm_callcache.go` 把 mergesort 比较器函数指针在 merge 标签
+  处缓存到 `r4`，每次比较少一次栈 load；CRC 正确、镜像更小，但真板
+  7574/7574 vs r90 7568/7571（**慢 4~6 ticks**），整段回退零残留。
+- 门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+  compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+  ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+  T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108/§109，第 83–84 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；§109
-> 另记两个 ARM 负结果（tbh 跳转表、冷块下沉）与 `ee_isdigit` 内联后尾声差异。
+> 更新（§108/§109/§110，第 83–85 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
+> `ee_isdigit` 内联后尾声差异。
 
 按"没做什么"如实记，不写成 PASS。
 
