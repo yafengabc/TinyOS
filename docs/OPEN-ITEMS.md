@@ -6562,9 +6562,61 @@ BL 的立即数拆分打补丁，只把第二半字基址从 `11 J1 1 J2` 换成
 `core_state_transition` 每字节一次 7 路线性 `cmp/beq` 链要换成 `tbb` 跳转表
 （汇编器已有 `.word 符号` reloc，缺 `tbb` 编码与表 colocate）。
 
+## 108. toscc/ARM：循环不变量 `mul` / 地址链外提（第 83 轮，`f04e660`）
+
+`matrix_mul_matrix_bitextract` 内层循环（unroll×2）的 12 个可用寄存器被占满，
+`mul r2,r7,r6`（`i*N`）与 `adds r12,r2,r5` / `adds r2,r9,r12,lsl #2`
+（`&C[i*N+j]`）每个元素都重算；旧的 `armHoistLoopInvariants` 由于目标寄存器在
+循环内还有其他写，拒绝外提。
+
+新增 `goc32/internal/native32/arm_loopinv.go`（放在 `emitFunc` 最末，所有既有
+peephole/fold pass 之后，因为它故意让易失寄存器跨循环标签存活）：
+
+- `armHoistLoopMulScratchRet`：把重复的 `mul rD,rA,rB` 提到循环头之前，写进
+  循环内未出现且函数首个 `.L` 标签之外也不再引用的易失暂存寄存器；`rD` 在
+  下一次写之前的所有读改写为暂存寄存器，删除循环内的 mul。64 位返回值函数
+  不使用 `r1` 作暂存。
+- `armHoistLoopAddrSeq`：把相邻的 `adds rT,rA,rB` / `adds rD,rC,rT,lsl #S`
+  提到循环头之前；`rD` 改为跨循环携带值。守卫：源寄存器不被改写、`rD` 只有
+  该对的写、`rT` 在循环内先写后读且之前无分支、`rD/rT` 非 r0/r1 返回寄存器、
+  循环外入口拒绝、无调用/多寄存器访问、入口与删除对后的标志都先被覆盖。
+- 顺带补上旧 `armHoistLoopInvariants` 的 `adds` 标志消费者守卫（此前可能把
+  后随分支还要读标志的 `adds` 提前删掉）。开关：`TOSCC_NO_ARMLOOPMUL` /
+  `TOSCC_NO_ARMLOOPADDR`。
+
+效果：`matrix_mul_matrix_bitextract` 每元素 15 → 12 条指令，镜像 12876 → 12880 B
+（+4 B 外提序言），其它 CoreMark 函数 `-S` 对比不变。Pico 2 ARM SMP（COM10，
+16 KiB 堆镜像）交替 A/B CoreMark 2000：base `8020/8021/8022` → **`7854/7855/7854`**
+（−167 ticks，−2.08%），CRC 均 `0x4983`；同板 clang `-O2` 4158，比值
+1.929× → **1.889×**。
+
+**本轮补齐的验证/审查结论**：
+
+- 父提交 `7f62c419` 的 `gofmt -l` 有 40 个已跟踪 `.go` 不符合（缺尾行、尾空行、
+  `as/thumb.go` 一行合并），已单独用 `ee6aac5` 规范化；未改语义。
+- 第 82 轮欠的 `scripts/toscc-behavior.py --arch arm` 已重跑：ALL TESTS PASS。
+- `scripts/toscc-diff.py --arch arm` **全量仍因既有 `tests/toscc_diff/funcs.c`
+  (`main: unknown local %t80`) 失败**；在 `ee6aac5` 基线（本轮改动 stash）复现
+  同样失败。排除 `funcs` 后其余 32 样例 / 128 产物 / 64 对 PASS。这是独立于
+  本轮的前端缺陷，下一步另修，不计本轮 PASS。
+- **潜在 pass 顺序缺陷（未修，已定位）**：`armFoldMovesRet` 的 `mul+adds -> mla`
+  折叠依赖 `armReadBeforeWrite` 把标签处的易失寄存器当作已死；若在跨标签外提
+  之后运行，会把仍被循环后部读取的 `mul` 删掉（本轮初版曾在 `armPeepholeRet`
+  后立即挂新 pass 时命中，已改为放到 `emitFunc` 最末，产物/板测均修复）。
+  旧 `armHoistLoopInvariants` 仍位于 `armPeepholeRet` 内，若函数带 literal pool
+  触发 `armFoldToFixpointRet` 二次折叠仍可能踩到；后续需要把该折叠加跨标签
+  活跃性守卫或把全部外提统一移到折叠后。
+- 更多门禁：`toscc-compile-all.py --arch arm` 53/53 顶层 + 11/11 目录；
+  `toscc-regress.py`（rv32 8 + arm 3）；`toscc-user.py --arch arm`；native32
+  全包 + 12 例新单测 PASS。
+- 未跑：T1 镜像矩阵、T2 内核 smoke/soak、T4 soak、RP2040 / ATK / ESP32-C6 /
+  RP2350-RV32 真板。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
+
+> 更新（§108，第 83 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；其余项仍有效。
 
 按"没做什么"如实记，不写成 PASS。
 
@@ -6600,3 +6652,9 @@ BL 的立即数拆分打补丁，只把第二半字基址从 `11 J1 1 J2` 换成
 14. 临时调试辅助 `goc32/internal/native32/zz_dbg_test.go` 已删除（零残留）；
     `scripts/tmp-cap.py`、`scripts/tmp-p4soak.py`、`user/tzd_abi_c2.c` 是历史未跟踪
     文件，按 AGENTS.md 不提交。
+15. `tests/toscc_diff/funcs.c` 在基线 `ee6aac5` 上编译报
+    `main: unknown local %t80`（前端缺陷，见 §108）；`toscc-diff --arch arm`
+    全量因此 FAIL，其余 32 样例 PASS。
+16. `armFoldMovesRet` 的 MLA 折叠依赖易失寄存器在标签处已死，与旧的
+    `armHoistLoopInvariants`（`armPeepholeRet` 内）在不同 pass 顺序下存在潜在
+    误删风险（§108）；本轮新 pass 已放到所有折叠之后，旧 pass 的顺序问题待修。
