@@ -7079,11 +7079,37 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+
+## 124. toscc/ARM：循环内存累加器提升（第 99 轮，`ccbe6e1`）
+
+`arm_loopacc.go`（`armPromoteLoopAccumulators`，kill switch
+`TOSCC_NO_ARMLOOPACC`）：识别直线底测循环中固定基址/偏移的单一内存累加器
+（`ldr tmp,[base,#off]` ... `mla acc,...tmp` ... `str acc,[base,#off]`），把
+加载移到循环头之前、回写移到循环出口之后，并把循环内对 tmp 的读改名为
+`acc`，从而每元素省 1 次 load 和 1 次 store；`matrix_mul_matrix` 与
+`matrix_mul_vect` 内层循环均命中。若 preheader 直线区已有同寄存器、同地址的
+store 且中间不改 `acc`/base/内存，则同时省去初始 store 与头前 load。校验：
+单一标签仅由 fallthrough 与自身回边进入、无 call/内部分支、唯一 store 与匹配
+word load、tmp 为易失寄存器且循环后死亡、`acc` 只被 update 写且只被 store
+读、update 不读旧 `acc`；5 例新单测（含多类拒绝形状、preheader 回退和 kill
+switch）。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`ae83aac 5286/5287/5287` → **`ccbe6e1 5167/5166/5166`**（均 −120.3 ticks，
+−2.28%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.272×→**1.243×**；镜像
+12824→12812 B（−12 B）。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§123，第 83–98 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§124，第 83–99 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
