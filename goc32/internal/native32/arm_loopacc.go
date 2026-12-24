@@ -213,6 +213,11 @@ func armPromoteOneLoopAccumulator(lines []string) ([]string, bool) {
 			if out, ok := armPromoteLoopBody(lines, h, b, name); ok {
 				return out, true
 			}
+			if exit, ok := armLoopNextLabel(lines, b); ok {
+				if out, ok := armPromoteUnrolledLoopBody(lines, h, b, name, exit); ok {
+					return out, true
+				}
+			}
 			break
 		}
 	}
@@ -462,4 +467,15 @@ func armPromoteLoopBody(lines []string, h, b int, label string) ([]string, bool)
 		}
 	}
 	return out, true
+}
+
+// armLoopNextLabel returns the first label after line b, ignoring blanks.
+func armLoopNextLabel(lines []string, b int) (string, bool) {
+	for j := b + 1; j < len(lines); j++ {
+		if strings.TrimSpace(lines[j]) == "" {
+			continue
+		}
+		return armIsLabelName(lines[j])
+	}
+	return "", false
 }
