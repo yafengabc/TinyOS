@@ -106,7 +106,15 @@ func EmitARM(m *Module, cpu string) (string, error) {
 	e.b.WriteString("\t.section .note.GNU-stack,\"\",%progbits\n")
 	// Each function was already peepholed (and pool-DSE'd) in emitFunc, using
 	// its own frame layout; the header/global data need no instruction passes.
-	return e.b.String(), nil
+	// CRC wrappers are only recognizable once the table leaf and any
+	// forwarders have been emitted, so expand them on the finished module.
+	out := e.b.String()
+	if e.wide {
+		if lines, changed := armCrcUnrollWrappers(strings.Split(out, "\n")); changed {
+			out = strings.Join(lines, "\n")
+		}
+	}
+	return out, nil
 }
 
 func (e *arm) symAddr(reg, name string) {
