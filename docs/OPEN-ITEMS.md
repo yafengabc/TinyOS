@@ -7234,6 +7234,45 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - T1/T2 内核镜像、T3/T4、RP2040/ATK/Pico 2/ESP32-C6/RP2350-RV32 真板
   `NOT RUN`（仅编译器改动，未上板）。
 
+## 128. toscc：体积优化（帧布局、ARM 大偏移、no-op GEP、真实 -Oz）（2026-12-25，`3fa36e9`）
+
+针对 `sh`/`rvm` 窗口明显大于 clang 的问题做了一轮低风险体积优化：
+
+- **帧布局**（`slots.go` / `rv32.go`）：大局部数组（>128 B）放到帧顶，标量/小结构体
+  和永久 SSA 槽保持在短偏移区；RV32 的 `s` 寄存器保存槽与 `ra` 也放进帧底低偏移
+  预留区，避免大帧里 prologue/epilogue 每次都用 `li t5; add` 计算偏移。
+- **ARM 大偏移寻址**（`arm.go`）：Thumb-2 `addrOf` 对 1021..65535 的偏移改用
+  `movw reg, #off; add reg, sp`（6 B），替代内联字面量 + 分支（8–12 B）。
+- **no-op GEP 折叠**（`gep.go`）：内联后删除单次使用且所有下标为常零的
+  `getelementptr`。RV32 允许跨块折叠；ARM 只折叠同块 GEP，避免把 LICM 提到循环外的
+  全局地址重新物化回循环内（否则 `csc/rcc/csa` 等会变大）。
+- **真实 size level**（`arm.go` / `peepholethumb.go` / `main.go`）：`-Os`/`-Oz` 现在
+  也控制 ARM 循环展开和 CRC wrapper 展开；`-Oz` 关闭这些增体积变换。
+- 新增 `size_test.go` 覆盖帧布局、RV32 保存槽、ARM MOVW、ARM -Oz、GEP 折叠边界。
+
+**体积结果（64 个用户程序，`.tos`/raw 合计，对比 clang `-O2`）**：
+- RV32 `-O2`：`.tos` 306,025 B（**+1.56%**，此前 +7.62%），raw 440,336 B
+  （**+7.22%**，此前 +12.87%）。
+- RV32 `-Oz`：`.tos` 304,873 B（+1.18%），raw 436,000 B（+6.17%）。
+- ARM `-O2`：`.tos` 335,201 B（**−6.20%**），raw 521,948 B（**+10.92%**，此前
+  +12.58%）；`-Oz`：`.tos` 334,409 B（−6.42%），raw 518,620 B（+10.21%）。
+- `sh`/`rvm` 窗口（4 KiB 粒度真板口径）：
+  - RV32 `sh` **28 → 24 KiB**，`rvm` **48 → 40 KiB**；
+  - ARM `sh` 仍 32 KiB，`rvm` 仍 44 KiB（raw 分别 26,476→25,852、27,456→24,896）。
+
+**验收（代码 `3fa36e9`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`go run ./cmd/tos build -target rv32` PASS；
+  toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 PASS（含 `funcs.c`）。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**
+  （rv32/arm csc/rvm/rcc、coremark/floattest/mbench/smp、csa/pvm）。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（编译器改动，未上板）。
+
 
 ---
 
