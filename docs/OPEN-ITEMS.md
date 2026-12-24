@@ -6337,8 +6337,36 @@ ldrh r2, [r3, r2, lsl #1] / lsrs r1, r1, #8 / uxtb r1, r1 / eors r0, r2, r1 / bx
 
 效果（ARM coremark）：`crcu8` 57 → 8 条，整镜像 11938 → 11889 条，镜像 12685 → 13104 B
 （多出的 419 B 是 512 字节表被 LZ4 压过之后）。单测 5 条（重写、非叶子跳过、存了 lr 跳过、
-无位循环跳过、`TOSCC_NO_CRCTABLE` 关）。**真板性能仍 `NOT RUN`**；QEMU(mps2) 侧 CRC 与
-clang 版逐位相同，`toscc-behavior.py --arch arm` 全绿。
+无位循环跳过、`TOSCC_NO_CRCTABLE` 关）。QEMU(mps2) 侧 CRC 与 clang 版逐位相同，
+`toscc-behavior.py --arch arm` 全绿。真板数字见 §97：**10812 → 8229 ticks（−23.9%）**。
+
+## §97 toscc ARM 真板基线（2026-12-24 首次可信数字）
+
+板子 ATK-DNRP2350AM，Cortex-M33×2，ARM SMP 镜像
+`build/tinyos-atk-dnr2350am-smp.uf2`（用户程序 clang `-O2`，`/bin/coremark` 即基线），
+串口 COM26。CoreMark 2000 迭代，tick 1 kHz，同会话交替各 3 轮，波动 ≤2 ticks：
+
+| 版本 | ticks | vs clang -O2 |
+|---|---|---|
+| clang -O2 | 4086 | 1.000× |
+| `a1` 第 72 轮宽 PUSH/POP 之前 | 10846 | 2.654× |
+| `a2` 宽 PUSH/POP | 10812 | 2.646× |
+| `a3` + CRC 查表（§96） | 8229 | **2.014×** |
+
+三点结论：
+
+1. **ARM 的差距远大于 RV32**：RV32 在同一晚是 5573 vs 4495 = 1.240×，ARM 现在是 2.014×。
+   说明 ARM 后端缺的不只是零星 peephole，而是 RV32 已经积累的那一批循环级变换
+   （指针化/展开/帧收缩）在 ARM 侧要么没开、要么没命中。
+2. **序言/尾声基本不值钱**：宽 PUSH/POP 把 14 条 `str`/`ldr` 压成一条，静态看起来很大，
+   真板只有 −0.31%。ARM 上"少一条指令"和"少一次内存往返"必须分开算。
+3. **一个热函数的算法级替换能吃掉 24%**：`crcu8` 位循环→查表。ARM 上每比特三条分支的
+   代价比 RV32 更贵（Thumb-2 分支 + 流水线），所以同一个变换在 ARM 的收益比 RV32 大
+   （RV32 侧当时是 −111/5579 ≈ 2%…… 这提示 ARM 还有别的"算法级"机会）。
+
+刷机与取数流程（含"不要 kill 持 COM26 的进程"这条坑）见
+`docs/acceptance/2026-12-24-toscc-arm-wide-push.md` 末节。
+
 
 
 

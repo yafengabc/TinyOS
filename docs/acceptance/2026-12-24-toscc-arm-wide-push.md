@@ -3,7 +3,7 @@
 - 日期：2026-12-24
 - 提交：`3158051`
 - 目标：`arm`（Cortex-M33 / Thumb-2，`thumbv8m.main-none-eabi`）
-- 板子：ATK-DNRP2350AM（Cortex-M33×2）—— **本轮真板 `NOT RUN`**，见文末
+- 板子：ATK-DNRP2350AM（Cortex-M33×2，ARM SMP 镜像），COM26 USB CDC —— 真板已测，见文末
 
 ## 改了什么
 
@@ -41,7 +41,7 @@ pop  {r4,r5,r6,r7,pc}                f0 bd
 | T0 test | `go test -count=1 ./...`（仓库根） | 仅既有 `TestPinnedToolchainSources` 失败（与 baseline 相同） |
 | goc32 单测 | `go test -count=1 ./...`（`goc32/`） | `goc32/internal/as` PASS（含新增 7 条 PUSH/POP 编码例）、`goc32/internal/native32` PASS |
 | 大程序冒烟 | `toscc -target arm -tos . -o out.tos user\sh`、`user\py` | PASS（16595 B / 38455 B；py 是最大用户程序，宽 PUSH 大量命中） |
-| T1/T2/T3 真板 | ATK-DNRP2350AM ARM 镜像 | **NOT RUN** |
+| T3 真板 | ATK-DNRP2350AM ARM 镜像，`/tests/a1 2000` vs `/tests/a2 2000`，同一会话交替 3 轮 | PASS，见下表（`usbpump` 全程 slot 0 / used 240 未变） |
 | ARM 功能对照（QEMU mps2，非性能） | `tos build -target arm` + `tostest smoke -target arm -commands "aimark 100"` | PASS：CRC 与同镜像 clang 版逐位相同（`0xe9f5/0xe714/0x1fd7/0x8e3a/0x988c`） |
 | ARM 行为套件（QEMU mps2，非性能） | `python scripts\toscc-behavior.py --arch arm` | PASS：csc/rvm/rcc、coremark、floattest、mbench、smp、csa/pvm 全绿 |
 
@@ -57,10 +57,29 @@ pop  {r4,r5,r6,r7,pc}                f0 bd
 
 镜像 `build/opt/a1.tos` 13283 B → `a2.tos` 12685 B。
 
-## 为什么真板 NOT RUN
+## 真板数字（2026-12-24，CoreMark 2000 迭代，tick 1 kHz）
 
-ARM 数字只能在 ARM 镜像上取，而板子当前跑 RV32 镜像。RP2350 换镜像必须
-BOOTSEL（固件没有 1200-baud touch、没有 bootsel 命令，板上也没有 SWD 探针）。
-本轮这一侧没有可用的引导路径，等待人工把
-`build/tinyos-atk-dnr2350am-smp.uf2`（用户程序 clang `-O2`，`/bin/coremark` 即基线）
-拖进 RP2350 盘后，用 `tosput` 推 `build/opt/a2.tos` 到 `/tests/a2`，同一会话交替 A/B。
+ARM SMP 镜像 `build/tinyos-atk-dnr2350am-smp.uf2`（用户程序 clang `-O2`），
+`/bin/coremark` 是 clang 基线，`/tests/a1`（本改动之前）、`/tests/a2`（本改动之后）
+同会话交替各 3 轮：
+
+| 版本 | 3 轮 ticks | 取用 | vs clang |
+|---|---|---|---|
+| clang -O2 `/bin/coremark` | 4086 / 4085 / 4086 | 4086 | 1.000× |
+| `a1` 宽 PUSH 之前 | 10842 / 10847 / 10846 | 10846 | 2.654× |
+| `a2` 宽 PUSH 之后 | 10811 / 10812 / 10812 | 10812 | 2.646× |
+
+**结论：−34 ticks（−0.31%），基本是零收益。** 序言/尾声只占 CoreMark 的极小部分，
+这又一次印证"静态指令数不是判据"（`calc_func` 110→94、`core_bench_list` 187→169
+只换来 0.3%）。改动本身保留，因为它在别处成立（大程序 `user/py` 38 KB 的帧更宽）。
+
+三轮 CRC 全部 `e9f5,e714,1fd7,8e3a,4983`，与 clang 逐位相同；`cat /proc/ktask`
+每轮前后都是 `0 4096 240 240 usbpump`，USB 泵未被这批镜像干扰。
+
+## 怎么上的板
+
+板上 RV32 镜像里串口发 `0x04`（`%TEMP%\bootsel.py`）→ 出现 `F:` 卷 `RP2350`
+（134 MB）→ 拷 `build\tinyos-atk-dnr2350am-smp.uf2`（3,146,240 B）→ 盘符消失即刷完
+→ `serping.py` 见 `tos>` 确认启动。之后 `tosput` 推镜像、`runline.py` 跑。
+注意：**不要 kill 正在持 COM26 的进程**（`runline.py` / `tosput.exe`），
+Windows 的 CDC 句柄会卡成 `Access denied`，非管理员只能请人拔插 USB。

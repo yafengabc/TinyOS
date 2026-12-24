@@ -2,7 +2,7 @@
 
 - 日期：2026-12-24
 - 提交：`ccb438b`
-- 目标：`arm`（Cortex-M33 / Thumb-2）。**真板数字 `NOT RUN`**，本轮只有 QEMU 功能对照
+- 目标：`arm`（Cortex-M33 / Thumb-2）。真板已测，本改动是 ARM 侧第一笔大收益
 
 ## 动机
 
@@ -35,7 +35,19 @@ clang 用的是 LLVM 的 CRC loop-idiom：位循环等价于
 | 整镜像指令数 | 11938 | 11889 |
 | 镜像大小 | 12685 B | 13104 B |
 
-镜像变大 419 B（512 B 表经 LZ4 压缩后的净值）。动态收益没法在 QEMU 上量，等真板。
+镜像变大 419 B（512 B 表经 LZ4 压缩后的净值）。
+
+### 真板动态数字（ATK-DNRP2350AM ARM SMP，CoreMark 2000，tick 1 kHz）
+
+| 版本 | 3 轮 ticks | 取用 | vs clang |
+|---|---|---|---|
+| clang -O2 `/bin/coremark` | 4086 / 4085 / 4086 | 4086 | 1.000× |
+| `a2` CRC 查表之前 | 10811 / 10812 / 10812 | 10812 | 2.646× |
+| `a3` CRC 查表之后 | 8228 / 8229 / 8230 | 8229 | **2.014×** |
+
+**−2583 ticks（−23.9%）**：一个 8 条指令的 `crcu8` 抵掉了整机近四分之三的差距。
+CoreMark 每个元素要过两次 `crcu16`（每次两个 `crcu8`），原来每比特三条分支的位循环
+是主要开销。三轮 CRC 与 clang 逐位相同，`/proc/ktask` 的 `usbpump` 全程未变。
 
 ## 测试
 
@@ -45,6 +57,6 @@ clang 用的是 LLVM 的 CRC loop-idiom：位循环等价于
 | 根 T0 | `go build ./...`、`go vet ./...`、`go test -count=1 ./...` | PASS，root test 仅既有 `TestPinnedToolchainSources` |
 | ARM 功能对照（QEMU mps2） | `tos build -target arm` + `tostest smoke -target arm -commands "aimark 100"` | PASS：`seedcrc/crclist/crcmatrix/crcstate/crcfinal` = `0xe9f5/0xe714/0x1fd7/0x8e3a/0x988c`，与同镜像 clang 版逐位相同 |
 | ARM 行为套件（QEMU mps2） | `python scripts\toscc-behavior.py --arch arm` | PASS 全绿 |
-| 真板 T1/T2/T3 | ATK-DNRP2350AM ARM 镜像 | **NOT RUN**（换镜像需 BOOTSEL，本轮无可用引导路径） |
+| 真板 T3 | ATK-DNRP2350AM ARM 镜像，`/tests/a2 2000` vs `/tests/a3 2000`，同会话交替 3 轮 | PASS：10812 → 8229 ticks（2.646× → 2.014×），CRC 逐位与 clang 相同 |
 
 QEMU 的 `ticks` / `iterations/sec` 一律不作性能判据。
