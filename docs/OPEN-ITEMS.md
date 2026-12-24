@@ -6986,19 +6986,44 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 120. toscc/ARM：状态机首字符拆分与紧循环前向 cbz 出口（第 95 轮，`4c1eb8e`）
+
+- `arm_statefirst.go`（`armOptimizeStateFirstChar`，开关
+  `TOSCC_NO_ARMSTATEFIRST`）：`core_state_transition` 每个 token 调用一次、
+  state 初值恒为 START，因此仅首字符可能是状态 0。把首字符拆成入口块
+  `ldrb; cbz NUL; cmp comma; b Lstart` 置于主循环前，主循环头删除
+  `cbz r5,Lstart`，每个非首字符省 1 条。3 例新单测。
+  单步真板 `5558.3 → 5522.0`（约 −36 ticks）。
+- `arm_statefastloop.go`（更新）：同状态数字紧循环把
+  `cmp r6,#0; beq near` 改为 `cbz r6,Lfast_near`，并在每个紧循环尾部加
+  局部 trampoline `Lfast_near: subs r8,#1; b exit`（cbz 仅前向，不能跳回
+  共享 near）；每个紧循环数字省 1 条。更新 fastloop 单测。
+  单步约 −17 ticks。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`1b3ea81 5557/5561/5557` → **`4c1eb8e 5506/5504/5504`**（均 −53.7 ticks，
+−0.97%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.337×→**1.324×**；
+镜像 12879→12880 B（+1 B）。新增 3 例单测并更新 fastloop 单测。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；`gofmt -l` 空；
+compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
+ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§119，第 83–94 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§120，第 83–95 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；§114 矩阵
 > 指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后 6013 ticks；
 > §116 状态机头部/bench_state 后 5916 ticks；§117 状态机后变址后 5760 ticks；
 > §118 matrix_sum/merge 哑尾后 5710 ticks；§119 状态机同状态数字紧循环后
-> 5559 ticks（1.348× clang），并记 Thumb cbz/cbnz 仅前向及高寄存器 SP-add
-> 编码修复。
+> 5559 ticks；§120 首字符拆分/紧循环 cbz 后 5505 ticks（1.324× clang），
+> 并记 Thumb cbz/cbnz 仅前向及高寄存器 SP-add 编码修复。
 
 按"没做什么"如实记，不写成 PASS。
 
