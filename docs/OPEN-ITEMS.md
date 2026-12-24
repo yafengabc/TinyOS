@@ -6847,16 +6847,46 @@ arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
 toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 115. toscc/ARM：calc_func / cmp_complex / cmp_idx 缓存叶快速路径（第 90 轮，`66ef026`）
+
+1. **`arm_calcfunc.go`**（`armOptimizeCalcFunc`，开关
+   `TOSCC_NO_ARMCALCFUNC`）：在 `calc_func` 原序言前加叶快速路径
+   `ldrh r2,[r0]; ands r3,r2,#128; bne fast`；命中时
+   `ands r0,r2,#127; bx lr`，避免 8 寄存器 push、48 B 栈帧、重载 pdata
+   与重复 bit7 测试。慢路径只被 r2/r3 触碰，r0/r1/r2 原样进入原函数体。
+   3 例单测。单步真板 `6186/6186/6186 → 6109/6112/6112`（约 −75 ticks）。
+2. **`arm_cmpcomplex.go`**（`armOptimizeCmpComplex`，开关
+   `TOSCC_NO_ARMCOMPLEXCACHE`）：用
+   `ldrh/ands #128/ands #128/ands/beq slow` 判定两侧缓存位；都缓存时直接
+   返回 `(a->data16 & 0x7f) - (b->data16 & 0x7f)`，避免两次 `calc_func`
+   调用和帧；慢路径保持原参数与原函数体。3 例单测。单步约 −56 ticks。
+3. **`arm_cmpidx.go`**（`armOptimizeCmpIdx`，开关
+   `TOSCC_NO_ARMIDXFAST`）：CoreMark 第二趟归并总以 `res==NULL` 调用
+   `cmp_idx`。快速路径在 `r2==0` 时无栈叶执行
+   `(hi<<8)|hi` 重建两侧 `data16`（去掉重复的 16 位 load）并返回 idx 差；
+   原 `res!=NULL` 函数体保留。3 例单测。单步约 −41 ticks。
+
+真板（Pico 2 SMP COM10，16 KiB 堆镜像，仅上传 `.tos`）CoreMark 2000 交替：
+`7686226 6186/6186/6186` → **`66ef026 6015/6013/6011`**（均 −173.0 ticks，
+−2.80%，CRC 均 `0x4983`；逐算法 CRC list `0xe714`、matrix `0x1fd7`、
+state `0x8e3a` 不变）；同板 clang `-O2` 4158，比值 1.488×→**1.445×**；
+镜像 12773→12885 B（+112 B）。新增 9 例单测，`gofmt -l` 空。
+
+门禁：root/goc32/native32 `go build/vet/test -count=1` PASS；compile-all
+arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm ALL PASS；
+toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
+T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
 
-> 更新（§108–§114，第 83–89 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
+> 更新（§108–§115，第 83–90 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
 > §109/§110 另记 ARM 负结果（tbh 跳转表、冷块下沉、call-target 缓存）与
 > `ee_isdigit` 内联后尾声差异；§111 修正 IT 掩码低比特编码；§112 归并/矩阵
 > 内层重写后 CoreMark 7073 ticks；§113 分支折叠与状态机重写后 6284 ticks；
-> §114 矩阵指针化/list_find 后 6186 ticks（1.488× clang），并记 Thumb
-> cbz/cbnz 仅前向、向后折叠不可行。
+> §114 矩阵指针化/list_find 后 6186 ticks；§115 比较器缓存快速路径后
+> 6013 ticks（1.445× clang），并记 Thumb cbz/cbnz 仅前向。
 
 按"没做什么"如实记，不写成 PASS。
 
