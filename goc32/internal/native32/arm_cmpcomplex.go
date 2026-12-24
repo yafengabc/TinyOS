@@ -13,12 +13,10 @@ import (
 //
 //	ldrh r3, [r0]
 //	ldrh r12, [r1]
-//	ands r3, r3, #128
-//	ands r12, r12, #128
 //	ands r3, r3, r12
+//	ands r3, r3, #128
 //	beq  .Lslow
 //	ldrh r0, [r0]
-//	ldrh r12, [r1]
 //	ands r0, r0, #127
 //	ands r12, r12, #127
 //	subs r0, r0, r12
@@ -86,12 +84,10 @@ func armOptimizeCmpComplexFunc(body []string) []string {
 	out = append(out,
 		"\tldrh r3, [r0]",
 		"\tldrh r12, [r1]",
-		"\tands r3, r3, #128",
-		"\tands r12, r12, #128",
 		"\tands r3, r3, r12",
+		"\tands r3, r3, #128",
 		"\tbeq "+slow,
 		"\tldrh r0, [r0]",
-		"\tldrh r12, [r1]",
 		"\tands r0, r0, #127",
 		"\tands r12, r12, #127",
 		"\tsubs r0, r0, r12",
