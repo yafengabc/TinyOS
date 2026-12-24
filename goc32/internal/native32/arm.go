@@ -318,6 +318,10 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			// peephole and pool passes so they are never folded as normal
 			// unconditional instructions.
 			txt = armExpandCondSet(txt)
+			// A function that never calls anything does not need its callee-saved
+			// registers or a frame; promote them to caller-saved registers the body
+			// never mentions, exactly as the RV32 back end does.
+			txt = armPromoteLeafRegs(txt)
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {

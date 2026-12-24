@@ -78,10 +78,8 @@ func (e *arm) findFusedGEPs(f *Func) map[*Inst]armGEPAddr {
 			switch base.Kind {
 			case VGlobal:
 			case VLocal:
-				// A stack alloca needs addrOf, keep the normal path there.
-				if _, isAlloca := e.allocas[base.Name]; isAlloca {
-					continue
-				}
+				// A stack alloca is fine: the base is `add rT, sp, #off`, which
+				// still beats materialising base+index with a second add.
 			default:
 				continue
 			}
@@ -169,7 +167,9 @@ func (e *arm) findFusedGEPs(f *Func) map[*Inst]armGEPAddr {
 }
 
 // gepBaseReg materialises the GEP base into a register.  A hoisted global
-// symbol residence register is used directly, with no instruction at all.
+// symbol residence register is used directly, with no instruction at all; a
+// stack alloca comes out of loadValTo as `add rT, sp, #off`, which the indexed
+// load/store then consumes as its base.
 func (e *arm) gepBaseReg(g armGEPAddr, scratch string) (string, error) {
 	if g.base.Kind == VGlobal {
 		if hr, ok := e.hoistSym[g.base.Name]; ok {
