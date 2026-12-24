@@ -79,6 +79,7 @@ func ssaPromoteFunc(f *Func) {
 		return
 	}
 	bad := map[string]bool{}
+	calleeUse := indirectCalleeNames(f)
 	// Element type comes from the loads and stores; a cell read through two
 	// different types is not promoted.
 	for bi, b := range f.Blocks {
@@ -91,6 +92,11 @@ func ssaPromoteFunc(f *Func) {
 				c := cells[in.Ops[0].Name]
 				if c == nil {
 					continue
+				}
+				// Promoting this load could replace its local with a constant
+				// or global, which cannot be spelled as an indirect-call callee.
+				if calleeUse[in.Dst] {
+					bad[c.name] = true
 				}
 				if in.Ty == nil || (c.ty != nil && !sameType(c.ty, in.Ty)) {
 					bad[c.name] = true

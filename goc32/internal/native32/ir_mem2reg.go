@@ -41,6 +41,7 @@ func mem2regFunc(f *Func) {
 	if len(direct) == 0 {
 		return
 	}
+	calleeUse := indirectCalleeNames(f)
 	// CFG successor indices and acyclicity of each block.
 	blockIdx := map[string]int{}
 	for i, b := range f.Blocks {
@@ -86,6 +87,12 @@ func mem2regFunc(f *Func) {
 				inf := infos[name]
 				if inf == nil {
 					continue
+				}
+				// A promoted load result can be replaced by a constant or
+				// global, which cannot be named as an indirect-call callee.
+				// Leave the cell in memory when such a load feeds a call.
+				if in.Op == "load" && calleeUse[in.Dst] {
+					bad[name] = true
 				}
 				if in.Ty == nil || in.Ty.Size() != 4 {
 					bad[name] = true

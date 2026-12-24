@@ -19,6 +19,7 @@ func simplifyModule(m *Module) {
 func simplifyFunc(f *Func) {
 	subst := map[string]Value{}
 	drop := map[*Inst]bool{}
+	def := map[string]*Inst{}
 	for _, blk := range f.Blocks {
 		for _, in := range blk.Insts {
 			if in.Dst == "" || len(in.Ops) == 0 || !noopCast(in) {
@@ -26,8 +27,10 @@ func simplifyFunc(f *Func) {
 			}
 			subst[in.Dst] = in.Ops[0]
 			drop[in] = true
+			def[in.Dst] = in
 		}
 	}
+	protectIndirectCallees(f, subst, drop, def)
 	if len(subst) == 0 {
 		return
 	}
@@ -54,7 +57,9 @@ func simplifyFunc(f *Func) {
 				in.Cases[i].Val = resolve(in.Cases[i].Val)
 			}
 			if in.Indirect && in.Callee != "" {
-				in.Callee = resolve(Value{Kind: VLocal, Name: in.Callee}).Name
+				if v := resolve(Value{Kind: VLocal, Name: in.Callee}); v.Kind == VLocal {
+					in.Callee = v.Name
+				}
 			}
 			kept = append(kept, in)
 		}
