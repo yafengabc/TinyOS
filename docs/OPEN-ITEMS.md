@@ -7138,6 +7138,66 @@ compile-all arm 53/53+11/11；regress rv32 8+arm 3；user arm；behavior arm
 ALL PASS；toscc-diff 排除既有 `funcs.c` 后 32 样例/128 产物/64 对 PASS。
 T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 
+## 126. toscc/RV32：优化 pass 的寄存器生命周期与掩码误编译（2026-12-25）
+
+`toscc-behavior.py --arch rv32`（§75）此前在 `rir` / `scripting` 报
+`access fault`，`toscc-diff --arch rv32` 还存在 `control` / `init_edge` 差分。
+逐 pass 消融并用 QEMU 复现后确认不是 PMP 跨页问题（QEMU rv32 走 TOR 精确
+区间；PMP 跨页只影响 Hazard3/RP2350 真板取指），而是 RV32 peephole 对寄存器
+活跃期、掩码宽度和地址折叠边界的假设不成立。修复如下：
+
+1. **Leaf register promotion**（`rv32_leafreg.go` / `peephole.go`）现在放在
+   流水线末尾。它把 callee-saved 临时值搬进 caller-saved 寄存器，若提前运行，
+   后续 copy/spill 折叠按“caller-saved 在标签/分支/调用处即死”处理会误删
+   复制（`memset` 的 `mv t3, t1`、`amx_Register` 的 `mv s3, s6`、
+   `loop_nest` 的 `mv a7, a3` 都曾触发）。
+2. **CFG liveness**（`rv32_liveness.go`）补齐分支别名、`ret` 隐含读取的
+   callee-saved/sp、调用参数读取；`rv32FoldCopies`、`rv32FoldSingleUseCopies`、
+   `rv32FoldMultiUseCopies`、`rv32FoldLatchCopies`、`rv32FoldAndiChains`、
+   `rv32FoldBranchCopies` 和 `rv32SpillStillHolds` 改用真实控制流活跃性，
+   不再线性假设“volatile 到标签就死”。`rv32SpillStillHolds` 同时改为
+   must-equality 前向数据流，正确拒绝循环回边在 load 后改写源寄存器的情形
+   （`ls` 的循环头 reload）。
+3. **`rv32FoldSatisfiedAndis` / `rv32RegWidths`**（`rv32_fold2.go`）用
+   CFG 前向宽度/常量 dataflow 取代全局摘要和线性标签清状态；`slli/srai`
+   不再被误当 `zext16`，`and`/`andi` 只有低 `w` 位全为 1 才删除
+   (`rv32MaskCovers`)，并处理调用对 volatile 宽度/常量的 clobber。
+4. **`rv32FoldSubsumedMasks`**（`rv32_latch.go`）：只在被折叠 store 之后
+   目标寄存器确实死亡时才直接改写 store，否则保留 `mv`；调用后清除 volatile
+   的常量/掩码缓存；补测试覆盖 live destination 和跨调用常量失效。
+5. **边界检查**：`rv32DropDeadLi` 不再跨条件分支；`rv32DropDeadLoadImms`
+   在调用处只把 volatile 且非参数的常量视为死；`rv32FixU16Shapes` 要求
+   mask/store 同寄存器、直线路径、liveness 和无冲突的 sext-load store 地址；
+   `rv32FoldAllocaAddrs` 检查区域出口活跃性以及 base clobber 指令自身对
+   pointer 的读取。
+6. 新增 `rv32_regress_test.go` 等单测；`TestFoldMultiUseCopiesRenamesEveryRead`
+   改为非返回值目的寄存器，并新增“返回值复制必须保留”的用例（旧期望会丢掉
+   `ret` 返回的 `a0`）。
+
+**验收（代码 `05d1ac1`，2026-12-25）**：
+- T0：root `go build ./...` / `go vet ./...` / `go test ./... -count=1` PASS
+  （5 个既有 skip：`TestLittlefsImageRoundTrip`、`TestELFToMini`、
+  `TestMiniHeaderFields`、`TestMiniSizesAll`、`TestCorruptDetected`）；
+  `goc32`、`goc32/internal/as`、`goc32/internal/native32` 的 build/vet/test PASS；
+  `gofmt -l` 空；`go run ./cmd/tos build -target rv32` PASS；toscc sample
+  compile PASS。
+- `python scripts/toscc-behavior.py --arch rv32 --keep-log`：**ALL TESTS PASS**
+  （csc/rvm/rcc chains cover/state/ready/small/args、coremark/floattest/mbench/smp、
+  csa/pvm chains）。
+- `python scripts/toscc-user.py --arch rv32 --keep-log`：ALL TESTS PASS
+  （11 files / 11 pairs）。
+- `python scripts/toscc-compile-all.py --arch all`：rv32 53/53 + 11/11，
+  arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch rv32 --keep-log`：排除既有
+  `tests/toscc_diff/funcs.c`（`main: unknown local %t80`）后 32 samples /
+  160 artifacts / 96 pairs PASS；`funcs.c` 单独运行仍为既有的同一编译错误。
+- `python scripts/toscc-diff.py --arch arm --keep-log`：排除 `funcs.c` 后
+  32 samples / 128 artifacts / 64 pairs PASS。
+- T1/T2 内核镜像、T4 soak、RP2040/ATK/Pico 2/ESP32-C6/RP2350-RV32 真板
+  `NOT RUN`（仅编译器改动，未上板）。
+
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
