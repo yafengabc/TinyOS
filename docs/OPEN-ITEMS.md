@@ -7273,6 +7273,45 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
   （rv32/arm csc/rvm/rcc、coremark/floattest/mbench/smp、csa/pvm）。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（编译器改动，未上板）。
 
+## 129. toscc：继续压缩 `-Oz`（GEP 常量偏移折叠 + zero 源 + ARM 融合偏移）（2026-12-25，`ea10972`）
+
+在 §128 基础上继续针对 `-Oz` 做体积优化（`-O2` 代码路径不变）：
+
+- **常量偏移 GEP 折叠进 load/store**（`gep_off.go` / `rv32.go` / `arm.go`）：
+  `-Os`/`-Oz` 下把单次使用、同基本块的常量偏移 `getelementptr` 直接并入
+  load/store 的 `Off`（RV32 允许 `-2048..2047`，ARM wide 允许 `0..4095`）；
+  同块常量 GEP 链合并偏移；ARM 动态 GEP 融合路径（`arm_gep.go`）也应用该
+  偏移（`mov r3, base; add r3,#off`），避免漏加偏移。
+- **`li r, 0` 源折叠**（`rv32_poolforward.go`）：仅在 `-Os`/`-Oz` 下，把下一条
+  指令中已死的零值源寄存器替换为 `zero` 并删除 `li`（保留返回值 `a0` 等
+  活跃场景；默认 `-O2` 行为不变）。
+- `ir.go` 增加 `Inst.Off`，`inline.go` 克隆时保留；`size_test.go` 增加
+  GEP offset、范围、ARM 动态 GEP 偏移和 zero 源测试。
+
+**`-Oz` 体积结果（64 个用户程序合计，对比 clang `-O2`）**：
+- RV32 `.tos` 301,881 B（**+0.19%**，上一轮 304,873 / +1.18%）；raw
+  428,172 B（**+4.26%**，上一轮 436,000 / +6.17%）。
+- ARM `.tos` 330,519 B（**−7.51%**，上一轮 334,409 / −6.42%）；raw
+  509,292 B（**+8.23%**，上一轮 518,620 / +10.21%）。
+- `sh`/`rvm` 窗口（`-Oz`，4 KiB 粒度真板口径）：
+  - RV32 `sh` 24 KiB，`rvm` 40 KiB；
+  - ARM `sh` 32 KiB，`rvm` **44 → 40 KiB**。
+- 默认 `-O2` 维持 §128 数值（RV32 `.tos` +1.56% / raw +7.22%，ARM
+  `.tos` −6.20% / raw +10.92%）。
+
+**验收（代码 `ea10972`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`go run ./cmd/tos build -target rv32`
+  与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8（含 `rv32_os`/`rv32_oz`/
+  `rv32_oz_norvc`/`esp32c6_oz`）+ arm 3（含 `arm_os`/`arm_oz`）PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 PASS（含 `-Oz` vs clang `-Oz` 对）。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 
 ---
 
