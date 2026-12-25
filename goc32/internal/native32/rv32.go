@@ -359,7 +359,14 @@ func (e *rv32) emitFunc(f *Func) error {
 	saved := 0
 	paramLocal := paramReceivingLocals(f)
 	wordLocal := wordAllocas(f)
-	for _, c := range allocaCandidates(f, rv32RegVarMinUse) {
+	regMinUse := rv32RegVarMinUse
+	if e.sizeLevel > 0 && e.leaf && !f.Variadic {
+		// A leaf has caller-saved registers available without a save/restore
+		// pair, so a local below the default four-use threshold is still
+		// cheaper in a register than in a frame slot (store + reload).
+		regMinUse = 1
+	}
+	for _, c := range allocaCandidates(f, regMinUse) {
 		var r string
 		switch {
 		case paramLocal[c.name] || !wordLocal[c.name] || len(leafLeft) == 0:
@@ -1519,9 +1526,14 @@ func (e *rv32) emitBin64(in *Inst) error {
 		e.line("beqz q1, %s", zeroL)
 		e.line("li t5, 32")
 		e.line("bge q1, t5, %s", highL)
-		// 1 <= count <= 31.  t6 = 32 - count; result low in t3, high in t4.
-		e.line("li t6, 32")
-		e.line("sub t6, t6, q1")
+		// 1 <= count <= 31; result low in t3, high in t4.
+		if e.sizeLevel > 0 {
+			// RV32 masks shifts to 5 bits, so -count is 32-count.
+			e.line("sub t6, zero, q1")
+		} else {
+			e.line("li t6, 32")
+			e.line("sub t6, t6, q1")
+		}
 		switch in.Op {
 		case "shl":
 			e.line("sll t3, q0, q1")
@@ -1542,7 +1554,9 @@ func (e *rv32) emitBin64(in *Inst) error {
 		e.line("j %s", doneL)
 		e.label(highL)
 		// 32 <= count <= 63.  Shift the high word by count-32.
-		e.line("addi q1, q1, -32")
+		if e.sizeLevel <= 0 {
+			e.line("addi q1, q1, -32")
+		}
 		switch in.Op {
 		case "shl":
 			e.line("sll t4, q0, q1")
