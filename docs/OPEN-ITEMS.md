@@ -7345,6 +7345,54 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 131. toscc：继续压缩 `-Oz`（RV32 去对齐/NUL 源/立即数、ARM r12/立即数/栈地址折叠）（2026-12-25，`cb25eb3`）
+
+在 §130 基础上继续压缩 `-Oz`（所有改动仅在 `SizeLevel > 0` 启用，默认 `-O2` 代码路径不变）：
+
+- **RV32 去分支目标 4 字节对齐**：size 模式省略 peephole 在分支目标/无条件转移后标签前插入的
+  `.balign 4`；RVC 分支目标只需 2 字节对齐，去掉对齐 NOP 后 64 程序 raw 减少约 11 KiB。
+- **RV32 最终折叠**：在 `rv32RenameScratch` 之后对每个函数重跑 `rv32UseZeroRegSize` 和
+  基于 CFG liveness 的 `rv32FoldImmediatesSize`（允许把常量折进 a/s/t 任意寄存器；默认仍只折
+  t/临时寄存器并保留 `xor 1` 语义检查）。
+- **ARM 调用函数不再使用 r12 驻留常量**：`selectHoistAlloc` 在 size 模式下对含 `call`/64 位
+  `mul` 的函数跳过 caller-saved r12；此前 `run_pipeline` 每调用一次就重载一次 -1，24 次重载中
+  仅少数路径真正使用。
+- **ARM 32 位常量单指令化**：汇编器新增 `mvn` 立即数/寄存器与 Thumb-2 `mov #imm` 的 modified
+  immediate 编码；size 模式下 `MOVW+MOVT` 可改成一条 `MVN`（-1 即 `mvn rX,#0`）或 `MOV.W`
+  （如 `0x80000000`），每条省 4 字节。
+- **ARM 条件置位重排**：size 模式下把 `cmp; movw reg,#0; it; movs reg,#1` 的安全情形改成
+  `movs reg,#0; cmp; it; movs reg,#1`，省 2 字节。
+- **ARM 栈地址内偏移折叠（仅 load）**：size 模式下把 `add rX,sp,#K; ldr ...,[rX,#off]` 折成
+  直接 `ldr ...,[sp,#K+off]`。**未折 store**：试验中把非零内偏移的 `str` 改成 `[sp,#off]` 会被
+  后续 pool DSE 当作无读取的局部槽写删掉（差分 `switch_edges` 的栈数组初值和 `tail` 的
+  `tail_pair` 暴露了该问题），因此最终只对 `ldr` 启用该折叠。
+- 测试：`as_test.go` 补 `mvn`/`mov.w` 编码；`size_test.go`、
+  `arm_hoist_test.go`、`arm_spaddr_test.go` 补去对齐、r12 选择、条件置位重排、内偏移 load 折叠。
+
+**`-Oz` 体积结果（64 个用户程序合计，对比 clang `-O2`）**：
+- RV32 `.tos` **286,837 B（−4.81%，已小于 clang）**，raw **402,336 B（−2.03%）**；
+  上一轮 295,015 / 414,300，本轮 −8,178 B（−2.77%）/ −11,964 B（−2.89%）。
+- ARM `.tos` **306,158 B（−14.33%）**，raw **428,800 B（−8.87%）**；
+  上一轮 323,345 / 482,440，本轮 −17,187 B（−5.32%）/ −53,640 B（−11.12%）。
+- `sh`/`rvm` 窗口（`-Oz`，4 KiB 粒度真板口径）：
+  - RV32 `sh` 24 KiB，`rvm` 40 KiB；
+  - ARM `sh` **32 → 28 KiB**，`rvm` **40 → 36 KiB**；
+    raw 分别 18,160 / 20,772 / 21,032 / 18,288 B。
+- 默认 `-O2` 复核：RV32 raw 440,336 B、ARM raw 521,948 B，与 §130 一致；`.tos` 合计
+  306,026 / 335,201 B（RV32 有 1 B 压缩/代码顺序噪声）。
+
+**验收（代码 `cb25eb3`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；`go run ./cmd/tos build -target rv32`
+  与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS（修复 ARM store 折叠后重跑）。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 
 ---
 
