@@ -111,6 +111,7 @@ func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
 			fn := rv32UseZeroRegSize(lines[i:j], sizeLevel)
 			fn = rv32FoldImmediatesSize(fn, sizeLevel)
 			fn = rv32FoldBoolCompareSize(fn)
+			fn = rv32FoldPostInc(fn)
 			fn = rv32DropDeadPureLive(fn)
 			out = append(out, fn...)
 			i = j

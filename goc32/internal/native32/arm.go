@@ -2243,6 +2243,64 @@ func armNeeds64ShiftScratch(f *Func) bool {
 func (e *arm) emitBin64(in *Inst) error {
 	offd := e.slots[in.Dst]
 	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
+		if c, ok := irConstLow32(e.fn, in.Ops[1]); ok && e.sizeLevel > 0 {
+			if err := e.loadAggWord(in.Ops[0], 0, "r0"); err != nil {
+				return err
+			}
+			if err := e.loadAggWord(in.Ops[0], 1, "r1"); err != nil {
+				return err
+			}
+			k := int(c & 63)
+			switch {
+			case k == 0:
+			case k < 32:
+				switch in.Op {
+				case "shl":
+					e.line("lsrs r2, r0, #%d", 32-k)
+					e.line("lsls r0, r0, #%d", k)
+					e.line("lsls r1, r1, #%d", k)
+					e.line("orrs r1, r2")
+				case "lshr":
+					e.line("lsls r2, r1, #%d", 32-k)
+					e.line("lsrs r0, r0, #%d", k)
+					e.line("orrs r0, r2")
+					e.line("lsrs r1, r1, #%d", k)
+				case "ashr":
+					e.line("lsls r2, r1, #%d", 32-k)
+					e.line("lsrs r0, r0, #%d", k)
+					e.line("orrs r0, r2")
+					e.line("asrs r1, r1, #%d", k)
+				}
+			case k == 32:
+				switch in.Op {
+				case "shl":
+					e.line("movs r1, r0")
+					e.line("movs r0, #0")
+				case "lshr":
+					e.line("movs r0, r1")
+					e.line("movs r1, #0")
+				case "ashr":
+					e.line("movs r0, r1")
+					e.line("asrs r1, r1, #31")
+				}
+			default:
+				k2 := k - 32
+				switch in.Op {
+				case "shl":
+					e.line("lsls r1, r0, #%d", k2)
+					e.line("movs r0, #0")
+				case "lshr":
+					e.line("lsrs r0, r1, #%d", k2)
+					e.line("movs r1, #0")
+				case "ashr":
+					e.line("asrs r0, r1, #%d", k2)
+					e.line("asrs r1, r1, #31")
+				}
+			}
+			e.storeSlotReg(offd, "r0")
+			e.storeSlotReg(offd+4, "r1")
+			return nil
+		}
 		if err := e.loadAggWord(in.Ops[0], 0, "r0"); err != nil {
 			return err
 		}

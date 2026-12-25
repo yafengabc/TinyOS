@@ -1447,6 +1447,64 @@ func (e *rv32) emitBin(in *Inst) error {
 func (e *rv32) emitBin64(in *Inst) error {
 	offd := e.slots[in.Dst]
 	if in.Op == "shl" || in.Op == "lshr" || in.Op == "ashr" {
+		if c, ok := irConstLow32(e.fn, in.Ops[1]); ok && e.sizeLevel > 0 {
+			if err := e.loadAggWord(in.Ops[0], 0, "q0"); err != nil {
+				return err
+			}
+			if err := e.loadAggWord(in.Ops[0], 1, "t2"); err != nil {
+				return err
+			}
+			k := int(c & 63)
+			switch {
+			case k == 0:
+			case k < 32:
+				switch in.Op {
+				case "shl":
+					e.line("srli t3, q0, %d", 32-k)
+					e.line("slli q0, q0, %d", k)
+					e.line("slli t2, t2, %d", k)
+					e.line("or t2, t2, t3")
+				case "lshr":
+					e.line("slli t3, t2, %d", 32-k)
+					e.line("srli q0, q0, %d", k)
+					e.line("or q0, q0, t3")
+					e.line("srli t2, t2, %d", k)
+				case "ashr":
+					e.line("slli t3, t2, %d", 32-k)
+					e.line("srli q0, q0, %d", k)
+					e.line("or q0, q0, t3")
+					e.line("srai t2, t2, %d", k)
+				}
+			case k == 32:
+				switch in.Op {
+				case "shl":
+					e.line("mv t2, q0")
+					e.line("li q0, 0")
+				case "lshr":
+					e.line("mv q0, t2")
+					e.line("li t2, 0")
+				case "ashr":
+					e.line("mv q0, t2")
+					e.line("srai t2, t2, 31")
+				}
+			default:
+				k2 := k - 32
+				switch in.Op {
+				case "shl":
+					e.line("slli t2, q0, %d", k2)
+					e.line("li q0, 0")
+				case "lshr":
+					e.line("srli q0, t2, %d", k2)
+					e.line("li t2, 0")
+				case "ashr":
+					e.line("srai q0, t2, %d", k2)
+					e.line("srai t2, t2, 31")
+				}
+			}
+			e.storeSlot(offd, "q0")
+			e.storeSlot(offd+4, "t2")
+			return nil
+		}
 		if err := e.loadAggWord(in.Ops[0], 0, "q0"); err != nil {
 			return err
 		}

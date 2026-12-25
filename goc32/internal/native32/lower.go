@@ -177,3 +177,40 @@ func floatBitcastConst(in *Inst) (uint32, bool) {
 func float32FromDoubleHex(u uint64) uint32 {
 	return math.Float32bits(float32(math.Float64frombits(u)))
 }
+
+// irConstLow32 resolves a local back through no-op-like casts (zext/sext/
+// trunc/bitcast) to a constant and returns its low 32 bits.  The emitters use
+// it to recognise constant shift counts that the 32-bit folder left wrapped
+// in an i64 cast.
+func irConstLow32(f *Func, v Value) (uint32, bool) {
+	for depth := 0; depth < 16; depth++ {
+		if u, ok := irConstU32(v); ok {
+			return u, true
+		}
+		if v.Kind != VLocal {
+			return 0, false
+		}
+		var def *Inst
+		for _, b := range f.Blocks {
+			for _, in := range b.Insts {
+				if in.Dst == v.Name {
+					def = in
+					break
+				}
+			}
+			if def != nil {
+				break
+			}
+		}
+		if def == nil || len(def.Ops) != 1 {
+			return 0, false
+		}
+		switch def.Op {
+		case "zext", "sext", "trunc", "bitcast", "ptrtoint", "inttoptr":
+			v = def.Ops[0]
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
