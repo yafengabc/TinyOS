@@ -7865,6 +7865,62 @@ RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44�
 
 ---
 
+## 141. toscc：ARM 紧凑 `.rel.dyn` 与全局数据对齐打包降低内存窗口（2026-12-26，`e9652f7`）
+
+本轮以**任务内存窗口**为主指标（`.tos` 大小次要）：
+
+- ARM ELF 重定位改用紧凑 8 字节 `.rel.dyn`（`Elf32_Rel` + `R_ARM_RELATIVE`，
+  链接期地址留在目标字作隐式 addend），动态表改为 `DT_REL`/`DT_RELSZ`/
+  `DT_NULL`（24 B，原 `.rela.dyn` 每项 12 B + 32 B 动态表）。TinyOS 内核
+  `apply_relocations_view` 已支持 `DT_REL` + `R_ARM_RELATIVE`，无需改内核。
+  每项省 4 B：例如 `sh` 151 项 `.rela.dyn` 1,812 → `.rel.dyn` 1,208 B（−604），
+  `csc` −1,996 B，`rcc` −1,328 B，`rvm` −1,252 B。
+- 链接器在 `.rodata`、`.bss` 以及 `.data.rel.ro`/`.data`/`.got` 各 rank 内按
+  对齐从大到小稳定排序，消除不同对齐全局之间的填充；`rvm` 再省 16 B，正好跨过
+  窗口边界。
+- 恢复 size 模式 ARM `armFoldAddrRegions`（此前仅因部分程序 `.tos` 增大被放弃；
+  现在窗口/raw 优先保留，且关键程序 `.tos` 实际仍下降）。新增
+  `TestARMUsesCompactRel` 与 `TestArmFoldAddrRegions*` 单测。
+
+**内存窗口结果**（关键程序按生产 opt：`csc/rcc/sh=-Oz`、`rvm=-O2`）：
+
+| 目标 | 程序 | ELF used（前→后） | 窗口（前→后） |
+|---|---|---:|---:|
+| ARM | `csc` | 124,488 → **122,432** | 124 → **120 KiB**（−4） |
+| ARM | `rvm` | 42,224 → **40,960** | 44 → **40 KiB**（−4） |
+| ARM | `rcc` | 135,376 → **134,056** | 136 → **132 KiB**（−4） |
+| ARM | `sh` | 21,332 → **20,704** | 24 → 24 KiB |
+| RV32 | `csc` | 121,464 → 121,440 | 120 → 120 KiB |
+| RV32 | `rvm` | 40,240 → 40,224 | 40 → 40 KiB |
+| RV32 | `rcc` | 134,924 → 134,926 | 132 → 132 KiB |
+| RV32 | `sh` | 19,284 → 19,280 | 20 → 20 KiB |
+
+64 程序按各自生产 opt 全量扫描：
+- **ARM** 6 个程序各降一个 4 KiB 粒度，窗口合计省 **24 KiB**：
+  `coremark` 24→20、`csc` 124→120、`py` 52→48、`rcc` 136→132、
+  `rvm` 44→40、`smpbench` 8→4 KiB；ELF span 合计 884,736 → **860,160 B**
+  （−24,576 B）。
+- **RV32** 无窗口边界跨越，span 合计 851,968 B 不变。
+- 关键 ARM 程序 `.tos` 也同步下降：`csc` 37,195→35,786、`rcc`
+  29,346→28,451、`rvm -O2` 14,448→13,977、`sh` 12,162→11,717 B。
+
+**验收（代码 `e9652f7`，2026-12-26）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32` /
+  `goc32/internal/ld` build/vet/test PASS；`gofmt -l` 空；`git diff --check`
+  干净；`go run ./cmd/tos build -target rv32` 与 toscc sample compile
+  （rv32/arm）PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch rv32 --keep-log` 与
+  `--arch arm --keep-log`：均 **ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（toscc 链接器/后端改动，已过
+  QEMU，未上板）。
+
+---
+
 ## 待办与未完成事项汇总（2026-12-24）
 
 > 更新（§108–§125，第 83–100 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；

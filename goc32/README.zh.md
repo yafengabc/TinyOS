@@ -242,7 +242,7 @@ internal/ir/            gocl 的纯 Go IR 转换器（去掉了 LLVM DLL 加载�
 internal/goa/           汇编器查询的两个占位实现（stub）；TinyOS 不经过那条路径
 internal/native32/      IR 解析器 + RV32IM 与 Thumb 发射器
 internal/as/            两遍 RV32/Thumb 汇编器
-internal/ld/            PIE 链接器：--gc-sections、user.ld 布局、.rela.dyn
+internal/ld/            PIE 链接器：--gc-sections、user.ld 布局、.rel/.rela.dyn
 internal/obj/           内存对象：段、符号、重定位
 internal/lz4tos/        LZ4 压解压、ELF 窗口提示、信封
 cmd/asprobe/            开发用：把一个文件的汇编结果打成十六进制

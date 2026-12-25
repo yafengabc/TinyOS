@@ -327,7 +327,7 @@ internal/goa/           two-function stub for the assembler queries the IR
                         translator makes (TinyOS never takes that path)
 internal/native32/      IR parser + RV32IM and Thumb emitters
 internal/as/            two-pass RV32/Thumb assembler
-internal/ld/            PIE linker: --gc-sections, user.ld layout, .rela.dyn
+internal/ld/            PIE linker: --gc-sections, user.ld layout, .rel/.rela.dyn
 internal/obj/           in-memory object: sections, symbols, relocations
 internal/lz4tos/        LZ4 block compressor, ELF window hint, envelope
 cmd/asprobe/            dev-only: dump one file's assembled bytes
@@ -348,5 +348,6 @@ speed.
 `rp2040` emits the ARMv6-M subset; `arm` (Cortex-M3) and `rp2350` (Cortex-M33)
 use the wider Thumb-2 offset forms, so binaries are built per board. Absolute
 words in `.text` (Thumb-1 jump targets and `ldr rX, =expr` literals) are emitted
-as `R_ARM_RELATIVE` entries in `.rela.dyn`, and TinyOS's loader applies them
-together with the load bias, so no `-z notext` is involved.
+as `R_ARM_RELATIVE` entries in `.rel.dyn` (the compact 8-byte implicit-addend
+form; RISC-V uses `.rela.dyn`), and TinyOS's loader applies them together with
+the load bias, so no `-z notext` is involved.
