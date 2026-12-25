@@ -332,7 +332,10 @@ entry:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(asm, "adds r3, #4") && !strings.Contains(asm, "add r3, r3, #4") {
+	// The offset may be applied to the loaded index or, when entry-label slot
+	// forwarding exposes the base register, fused into a three-operand add.
+	if !strings.Contains(asm, "adds r3, #4") && !strings.Contains(asm, "add r3, r3, #4") &&
+		!strings.Contains(asm, "adds r3, r0, #4") {
 		t.Fatalf("folded offset not applied to fused indexed load:\n%s", asm)
 	}
 }
