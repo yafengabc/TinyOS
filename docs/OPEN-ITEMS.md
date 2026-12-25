@@ -7484,6 +7484,78 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
 
+## 134. toscc：`-Oz` 大帧/64 位移位流水线、单调用点内联、ARM 池 DSE 与死 ALU（2026-12-25，`ff76b18`）
+
+在 §133 基础上继续压缩 `-Oz`（所有新优化仅在 `SizeLevel > 0` 启用，默认 `-O2` 保持不变）：
+
+- **RV32 大帧/64 位移位函数进入完整 size 流水线**：`peepholeRV32FuncOpt` 的
+  `largeFrame` 提前返回只在 `-O2` 保留；`-Os`/`-Oz` 对含 `li t5/t6` 的函数继续跑后续
+  peephole。验证发现并修复 3 个潜伏缺陷：
+  - `rv32CacheOneLoopSlot` 把回跳到函数符号的尾调用当成循环回边，把 preheader load
+    插到函数入口标签之前（入口跳过 load，`tail u64` 出错）；现在拒绝非 `.L` 符号作为
+    循环头。
+  - `rv32DropPoolStores` 在分支目标标签清空活跃集，导致 64 位移位 join 后的 reload
+    仍在而 `goc32pool` store 被删（`tail u64` 出错）；现在跨标签保守保持活跃。
+  - `rv32HoistLoopConstants` 删除 `q0/q1` 常量物化时，分支目标慢路径仍先读后写该寄存器
+    （64 位移位慢路径），`extended_ops` 的 `div64` 出错；现在检测块首读取，不安全时
+    不 hoist。
+- **RV32 `-Oz` 单调用点小辅助函数内联**：`InlineSmallSize` 仅内联调用点恰好为 1、
+  私有且不超过 16 条 IR 指令的函数（多调用点实验会放大代码，已移除）；随后执行
+  `ReoptimizeAfterInline`。
+- **ARM size 模式 `armPoolDSE` 大帧跟踪**：跟踪已知 `r4` 及 `movw rX,#N; add rX,sp`
+  / `add rX,sp,#N` 物化的帧地址；偏移在池范围外时不再整函数放弃，进入池内或
+  `r4` 未知则保守返回原文。
+- **ARM size 模式大帧 push/pop**：大帧也允许 `push/pop` 携带 `r4`（不再因
+  `L.end > 4096` 退回逐寄存器保存）；`-O2` 阈值与保存清单不变。
+- **ARM size 模式 `armDropDeadAlu`**：删除直线块内目标在读取前被覆盖的非标志 ALU；
+  在分支/调用/标签/IT 处停止，保留 `push` 列表读取与 `movt` 对目标低半的读取。
+- **ARM size 模式入口标签槽转发**：`armSlotForward` 只对确实被分支/表引用的标签清空
+  槽缓存（未引用的 `.L<fn>_entry` 保持转发）；`-O2` 仍在所有标签清空，被引用标签
+  在 size 模式也清空。
+- 新增 `TestArmPoolDSESizeLargeFrameScratch`、`TestArmPoolDSELargeFrameImmediateAdd`、
+  `TestArmPoolDSEBailsOnUnknownR4`、`TestArmPoolDSEBailsOnR4IntoPool`、
+  `TestArmDropDeadAlu*`、`TestArmSlotForwardUnreferencedLabel`/`...ReferencedLabelClears`、
+  `TestPoolStoreKeptAcrossShiftJoin`、`TestCacheLoopSlotsSkipsFunctionSymbol`、
+  `TestRV32HoistLoopConstantsKeepsBranchLiveQ0`；`TestArmFusedGEPAppliesFoldedOffset`
+  接受入口转发暴露的等价 `adds r3, r0, #4` 融合形式（单独测试提交 `c49beba`）。
+
+**`-Oz` 体积结果（64 个用户程序合计）**：
+- RV32 `.tos` **267,682 B**，raw **369,172 B**；相对 `7ee619f` 的
+  270,770 / 377,492 减少 **3,088 B（−1.14%）/ 8,320 B（−2.20%）**。
+- ARM `.tos` **280,777 B**，raw **386,468 B**；相对 `7ee619f` 的
+  289,465 / 401,828 减少 **8,688 B（−3.00%）/ 15,360 B（−3.82%）**。
+- 与真实同 opt clang `-Oz` 基线（`build/tmp-size/clang_oz_fresh.json`，重编全部 64
+  程序；旧 `clang_sizes.json` 的 `normal` 是混合构建，不作为同 opt 基线）相比：
+  RV32 仍大 +42,462 B（+18.85%）/ +85,796 B（+30.28%），ARM 仍大
+  +71,521 B（+34.18%）/ +132,312 B（+52.06%）。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,816/10,968 → **14,736/10,932**
+  （−80/−36），`rvm` 20,292/12,389 → **17,236/11,592**（−3,056/−797）；
+  ARM `sh` 17,012/12,449 → **16,756/12,251**（−256/−198），`rvm`
+  17,628/12,262 → **15,932/11,462**（−1,696/−800）。
+- 默认 `-O2` 复核：63/64 程序与 `7ee619f` 逐字节一致；`tools/` 目录在 `HEAD` 上
+  就有编译顺序非确定性（raw 17,656/17,672 B 交替），因此 64 程序和为 raw
+  440,336–440,352 B / `.tos` 306,026–306,037 B（ARM 精确 521,948 / 335,201 B）。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）：
+- RV32：`csc` 120 KiB，`rcc` 136 KiB，`sh` 20 KiB，`rvm` 40 KiB（均不变）。
+- ARM：`csc` **128 → 124 KiB**，`rcc` 136 KiB，`sh` 24 KiB，`rvm` 44 KiB。
+- 对比同 opt clang 仍有差距：RV32 `csc` 120/100、`rcc` 136/124、`sh` 20/16、
+  `rvm` 40/28；ARM `csc` 124/96、`rcc` 136/120、`sh` 24/16、`rvm` 44/32
+  （toscc/clang）。
+
+**验收（代码 `ff76b18`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；root `go test -v`
+  无 FAIL（5 个既有 SKIP）；`go run ./cmd/tos build -target rv32` 与 toscc sample
+  compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS（过程中抓出并修复 `tail u64` 与 `extended_ops div64`）。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
