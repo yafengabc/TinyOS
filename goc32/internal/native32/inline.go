@@ -61,12 +61,44 @@ func InlineSmall(m *Module, limit int) {
 	dceModule(m)
 }
 
+// InlineSmallSize inlines a small single-call-site helper at -Oz.  Moving the
+// only call site into its caller removes the call, the callee's frame and its
+// return, which is a net size win up to roughly this many IR instructions.
+// Helpers with more than one call site are left alone: duplicating their body
+// grows the object, and measurements on sh/rvm confirmed the regression.
+func InlineSmallSize(m *Module) {
+	const limit = 16
+	in := &irInliner{
+		m:        m,
+		fmap:     map[string]*Func{},
+		inlined:  map[string]bool{},
+		limit:    limit,
+		sizeOnly: true,
+	}
+	for _, f := range m.Funcs {
+		in.fmap[f.Name] = f
+	}
+	in.recursive = in.recursiveSet()
+	in.counts = in.callCounts()
+	in.hot = map[*Func][]bool{}
+	for pass := 0; pass < 512; pass++ {
+		if !in.step() {
+			break
+		}
+	}
+	in.removeInlinedAway()
+	threadBoolPhis(m)
+	dseModule(m)
+	dceModule(m)
+}
+
 type irInliner struct {
 	m         *Module
 	fmap      map[string]*Func
 	seq       int
 	inlined   map[string]bool
 	limit     int
+	sizeOnly  bool
 	counts    map[string]int
 	recursive map[string]bool
 	hot       map[*Func][]bool
@@ -218,6 +250,16 @@ func (in *irInliner) step() bool {
 					continue
 				}
 				size := funcInsts(callee)
+				if in.sizeOnly {
+					if !callee.Private || n != 1 || size > in.limit {
+						continue
+					}
+					if in.inlineOne(caller, bi, ii, callee) {
+						in.noteInline(caller, callee)
+						return true
+					}
+					continue
+				}
 				// A call inside a loop pays its frame, its callee-saved
 				// spills, its pool copy and its return address once per
 				// iteration, so a callee that is far too big to duplicate at

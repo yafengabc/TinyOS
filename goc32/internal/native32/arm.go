@@ -369,8 +369,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 				// pass can fuse the ALU/move pairs that a removed store separated.
 				retLive := f.Ret != nil && f.Ret.Kind != KVoid
 				txt = armPeepholeRetSize(txt, e.wide, retLive, e.sizeLevel)
+				if e.sizeLevel > 0 {
+					txt = armDropDeadAlu(txt)
+				}
 				if e.poolHi > e.poolLo {
-					txt = armPoolDSE(txt, e.poolLo, e.poolHi)
+					if e.sizeLevel > 0 {
+						txt = armPoolDSESize(txt, e.poolLo, e.poolHi)
+					} else {
+						txt = armPoolDSE(txt, e.poolLo, e.poolHi)
+					}
 					txt = armFoldToFixpointRet(txt, e.wide, retLive)
 					if e.wide {
 						txt = armPointerizeLoops(txt, e.wide)
@@ -653,7 +660,13 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	var pushList []string
 	lrOff := 0
 	hasSret := sretType(f.Ret)
-	pushOK := e.wide && !f.Variadic && L.end <= 4096 && !hasSret
+	needR4 := !e.wide || L.end > 4095 || scratchNeed
+	pushOK := e.wide && !f.Variadic && !hasSret
+	r4InPush := needR4
+	if e.sizeLevel == 0 {
+		pushOK = e.wide && !f.Variadic && L.end <= 4096 && !hasSret
+		r4InPush = scratchNeed
+	}
 	if pushOK {
 		seen := map[string]bool{}
 		for _, r := range e.sRegs {
@@ -670,7 +683,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			}
 			seen[h.reg] = true
 		}
-		if scratchNeed {
+		if r4InPush {
 			seen["r4"] = true
 		}
 		if pushOK {
@@ -741,7 +754,11 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		// range, on ARMv6-M (which uses it to load high registers), or when it
 		// holds a hoisted value.  A small leaf/recursive function such as fib
 		// otherwise paid two memory accesses per call for nothing.
-		e.needR4 = !e.wide || e.frame > 4095 || scratchNeed
+		if e.sizeLevel > 0 {
+			e.needR4 = needR4
+		} else {
+			e.needR4 = !e.wide || e.frame > 4095 || scratchNeed
+		}
 		for _, h := range e.hoist {
 			if h.reg == "r4" {
 				e.needR4 = true

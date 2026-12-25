@@ -109,7 +109,7 @@ func armPeepholeRetSize(src string, wide bool, keepRet bool, sizeLevel int) stri
 	// address was taken into a register as read, so a folded store is no longer
 	// deleted as dead when the reader is a callee.
 	thr = armSpAddrFoldModeSize(thr, true, sizeLevel)
-	slotted := armSlotForward(thr)
+	slotted := armSlotForwardMode(thr, sizeLevel > 0)
 	slotted = armFoldReload(slotted)
 	// A fold can expose a fresh copy for a later sweep: materializing a small
 	// constant into an immediate ALU consumes the original ALU line, so the
@@ -139,7 +139,7 @@ func armPeepholeRetSize(src string, wide bool, keepRet bool, sizeLevel int) stri
 	// fresh store/reload pairs.  Finish with one cleanup pass so the hot loop
 	// bodies benefit from the same folding; if that cleanup exposes a
 	// pointerizable indexed loop, give it a second chance before cbz lowering.
-	peep = armSlotForward(peep)
+	peep = armSlotForwardMode(peep, sizeLevel > 0)
 	peep = armFoldReload(peep)
 	peep = armFoldToFixpointRet(peep, wide, keepRet)
 	peep = armPropagateMoves(peep)
@@ -1554,8 +1554,24 @@ func armCoalesceHomeCopy(aluLine, movLine string, after []string, wide, keepRet 
 // Once a function has been processed, word stores to slots that no surviving
 // load reads are deleted.  Stores marked with @ goc32keep (outgoing stack
 // arguments and the vararg register save area) are never removed.
+var armLabelRefRe = regexp.MustCompile(`\.L[A-Za-z0-9_.$]+`)
+
 func armSlotForward(src string) string {
+	return armSlotForwardMode(src, false)
+}
+
+func armSlotForwardMode(src string, size bool) string {
 	lines := strings.Split(src, "\n")
+	targets := map[string]bool{}
+	for _, l := range lines {
+		s := armStripComment(strings.TrimSpace(l))
+		if s == "" || strings.HasSuffix(s, ":") {
+			continue
+		}
+		for _, m := range armLabelRefRe.FindAllString(s, -1) {
+			targets[m] = true
+		}
+	}
 	out := make([]string, 0, len(lines))
 	slotReg := map[int]string{}
 	used := map[int]bool{}
@@ -1591,6 +1607,12 @@ func armSlotForward(src string) string {
 	for _, line := range lines {
 		if !strings.HasPrefix(line, "\t") {
 			flush()
+			if size {
+				if name, ok := armBlockName(strings.TrimSpace(line)); ok && !targets[name] {
+					out = append(out, line)
+					continue
+				}
+			}
 			clear()
 			out = append(out, line)
 			continue

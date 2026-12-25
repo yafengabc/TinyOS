@@ -775,6 +775,10 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 		native32.InlineSmall(m, inlineLimit)
 		native32.ReoptimizeAfterInline(m, t.Arch, true)
 	}
+	if o.sizeLevel >= 2 {
+		native32.InlineSmallSize(m)
+		native32.ReoptimizeAfterInline(m, t.Arch, true)
+	}
 	if o.sizeLevel > 0 {
 		native32.ThreadBoolChainLoads(m)
 	}

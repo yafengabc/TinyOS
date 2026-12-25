@@ -78,6 +78,12 @@ func rv32CacheOneLoopSlot(lines []string) ([]string, bool) {
 		if !ok || start >= j || rv32BranchTargets(lines, tgt) != 1 {
 			continue
 		}
+		// A tail call back to the function symbol is not a loop: the entry
+		// point is reached from outside, so a preheader load placed before
+		// the label would be skipped on entry.
+		if !strings.HasPrefix(tgt, ".L") {
+			continue
+		}
 		if out, ok := rv32CacheSlotInBlock(lines, start, j, cond, labelAt, spare[0]); ok {
 			return out, true
 		}

@@ -37,6 +37,50 @@ func TestArmSlotForward(t *testing.T) {
 	}
 }
 
+func TestArmSlotForwardUnreferencedLabel(t *testing.T) {
+	in := []string{
+		"f:",
+		".Lf_entry:",
+		"\tstr r1, [sp, #8]",
+		"\tldr r0, [sp, #8]",
+		"\tldrb r2, [sp, #8]",
+		"\tret",
+	}
+	want := []string{
+		"f:",
+		".Lf_entry:",
+		"\tstr r1, [sp, #8]",
+		"\tmov r0, r1",
+		"\tldrb r2, [sp, #8]",
+		"\tret",
+	}
+	if got := strings.Split(armSlotForwardMode(strings.Join(in, "\n"), true), "\n"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unreferenced label must not clear forwarding:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestArmSlotForwardReferencedLabelClears(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tstr r1, [sp, #8]",
+		"\tb .L1",
+		".L1:",
+		"\tldr r0, [sp, #8]",
+		"\tret",
+	}
+	want := []string{
+		"f:",
+		"\tstr r1, [sp, #8]",
+		"\tb .L1",
+		".L1:",
+		"\tldr r0, [sp, #8]",
+		"\tret",
+	}
+	if got := strings.Split(armSlotForwardMode(strings.Join(in, "\n"), true), "\n"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("referenced label must clear forwarding:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestArmDeadStoreDelete(t *testing.T) {
 	in := []string{
 		"\t.section .text.f,\"ax\",%progbits",

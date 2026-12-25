@@ -46,6 +46,28 @@ func TestPoolStoreSurvivesCallInSameBlock(t *testing.T) {
 	}
 }
 
+// A lowered 64-bit shift branches around synthetic labels and joins at
+// .Ltmp3, where the reload of the saved call result sits.  The store before the
+// branches feeds that reload and must not be dropped at the join.
+func TestPoolStoreKeptAcrossShiftJoin(t *testing.T) {
+	out := rv32DropPoolStores([]string{
+		"\tsw a0, 8(sp) # goc32pool",
+		"\tbeqz a5, .Ltmp1",
+		"\tbge a5, t5, .Ltmp2",
+		"\tj .Ltmp3",
+		".Ltmp2:",
+		"\tj .Ltmp3",
+		".Ltmp1:",
+		"\tmv t3, a4",
+		".Ltmp3:",
+		"\tlw a0, 8(sp)",
+		"\tret",
+	})
+	if !strings.Contains(strings.Join(out, "\n"), "sw a0, 8(sp)") {
+		t.Fatalf("store feeding reload after shift join removed:\n%s", strings.Join(out, "\n"))
+	}
+}
+
 func TestFoldSelfUpdateKeepsSourceInPlace(t *testing.T) {
 	out := rv32FoldSelfUpdate([]string{
 		"\tmv s3, s4",

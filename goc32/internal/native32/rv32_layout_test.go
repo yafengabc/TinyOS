@@ -296,6 +296,38 @@ func TestRV32HoistInvariantInPlaceWhenTRegBusy(t *testing.T) {
 	}
 }
 
+// A lowered 64-bit shift branches to internal labels that read q0, so the
+// block-local constant materialisation must not be removed and rewritten only
+// up to the next label.
+func TestRV32HoistLoopConstantsKeepsBranchLiveQ0(t *testing.T) {
+	in := []string{
+		"f:",
+		".Lhead:",
+		"\tli q0, 1",
+		"\tandi a5, a2, 63",
+		"\tbeqz a5, .Lzero",
+		"\tbge a5, t5, .Lhigh",
+		"\tsll t3, q0, a5",
+		"\tj .Ljoin",
+		".Lhigh:",
+		"\tsll t4, q0, a5",
+		"\tj .Ljoin",
+		".Lzero:",
+		"\tmv t3, q0",
+		".Ljoin:",
+		"\taddi a2, a2, -1",
+		"\tbne a2, zero, .Lhead",
+		"\tret",
+	}
+	got := strings.Join(rv32HoistLoopConstants(in), "\n")
+	if !strings.Contains(got, "\tli q0, 1\n") {
+		t.Fatalf("branch-live q0 constant removed:\n%s", got)
+	}
+	if strings.Contains(got, "\tli t0, 1") {
+		t.Fatalf("unsafe q0 constant hoisted:\n%s", got)
+	}
+}
+
 func TestRV32HoistLoopConstants(t *testing.T) {
 	in := []string{
 		"f:",

@@ -314,9 +314,11 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = append(out, line)
 	}
 
-	if largeFrame {
+	if largeFrame && opt.SizeLevel == 0 {
 		// Slots over 2 KiB are addressed through t5/t6, not lw/sw(off), so
-		// this pass cannot see their reads.  Keep every store.
+		// this pass cannot see their reads.  Keep every store.  In size modes
+		// the rest of the pipeline still applies; the loop-slot pass refuses
+		// to treat a function-entry symbol as a loop head.
 		return out
 	}
 	res := out[:0]
@@ -606,30 +608,16 @@ func rv32DropPoolStores(lines []string) []string {
 	if len(lines) == 0 {
 		return lines
 	}
-	// Only a branch target starts a block that can be entered from another
-	// path; a synthetic label the emitter inserts mid-block still falls
-	// through, so a store before it stays visible to loads after it.
-	targets := map[string]bool{}
-	for _, line := range lines {
-		if body, _, ok := rv32Body(line); ok {
-			if _, target, ok := rv32BranchTarget(body); ok {
-				targets[target] = true
-			}
-			continue
-		}
-		if f := strings.Fields(line); len(f) == 2 && f[0] == ".word" {
-			targets[f[1]] = true
-		}
-	}
+	// Liveness stays conservative across labels: a synthetic label inside a
+	// lowered 64-bit shift (or any branch target) can still be reached by a
+	// path from an earlier store, so resetting the live set there would delete
+	// a store whose reload sits after the join.
 	drop := make([]bool, len(lines))
 	dropped := 0
 	live := map[int]bool{}
 	for i := len(lines) - 1; i >= 0; i-- {
 		body, comment, ok := rv32Body(lines[i])
 		if !ok {
-			if name, ok := rv32BlockName(lines[i]); ok && targets[name] {
-				live = map[int]bool{}
-			}
 			continue
 		}
 		if m := rv32LwSp.FindStringSubmatch(body); m != nil {

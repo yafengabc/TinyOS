@@ -194,6 +194,13 @@ func rv32SplitAddiSp(body string) (reg, off string, ok bool) {
 	return reg, f[3], true
 }
 
+func canonQ(r string) string {
+	if sameReg(r, "q0") {
+		return "q0"
+	}
+	return "q1"
+}
+
 func rv32ScratchReg(r string) bool {
 	switch r {
 	case "q0", "q1", "a4", "a5":
@@ -248,6 +255,39 @@ func rv32HoistTSafe(lines []string, hPos, backIdx int) map[string]bool {
 		}
 	}
 	return safe
+}
+
+// rv32HoistQRegSafe checks that the block-local q scratch register is never
+// read across a label before it is written.  The generic emitter keeps q0/q1
+// block-local, but the lowered 64-bit shift branches to internal labels that
+// still read q0/q1 from the predecessor block.  Removing a `li qX, imm` there
+// and rewriting only uses up to the next label would leave those blocks reading
+// a stale register.
+func rv32HoistQRegSafe(lines []string, hPos, backIdx int, reg string) bool {
+	first := true
+	for j := hPos; j <= backIdx && j < len(lines); j++ {
+		if _, ok := armIsLabelName(lines[j]); ok {
+			first = true
+			continue
+		}
+		ib, _, ok := rv32Body(lines[j])
+		if !ok || !rv32HasReg(ib, reg) {
+			continue
+		}
+		if !first {
+			continue
+		}
+		first = false
+		if r, _, isAtom := rv32SplitHoistAtom(ib); isAtom && sameReg(r, reg) {
+			continue
+		}
+		w := rv32Writes(lines[j])
+		if sameReg(w, reg) && !rv32ReadsReg(ib, reg) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func rv32SplitLi(body string) (reg, imm string, ok bool) {
@@ -419,6 +459,10 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 		counts := map[string]int{}
 		hasCall := false
 		tsafe := rv32HoistTSafe(lines, hPos, backIdx)
+		qsafe := map[string]bool{
+			"q0": rv32HoistQRegSafe(lines, hPos, backIdx, "q0"),
+			"q1": rv32HoistQRegSafe(lines, hPos, backIdx, "q1"),
+		}
 		for j := hPos; j <= backIdx; j++ {
 			ib, _, ok := rv32Body(lines[j])
 			if !ok {
@@ -431,6 +475,9 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 			}
 			if reg, key, ok := rv32SplitHoistAtom(ib); ok {
 				if rv32TReg(reg) && !tsafe[reg] {
+					continue
+				}
+				if (sameReg(reg, "q0") || sameReg(reg, "q1")) && !qsafe[canonQ(reg)] {
 					continue
 				}
 				counts[key]++
@@ -486,6 +533,11 @@ func rv32HoistOnce(lines []string, live []uint8) ([]string, bool) {
 				// A t-register materialisation that the loop was not proved
 				// safe for stays put; reading it later is then still correct.
 				if rv32TReg(reg) && !tsafe[reg] {
+					delete(active, reg)
+					newLoop = append(newLoop, lines[j])
+					continue
+				}
+				if (sameReg(reg, "q0") || sameReg(reg, "q1")) && !qsafe[canonQ(reg)] {
 					delete(active, reg)
 					newLoop = append(newLoop, lines[j])
 					continue

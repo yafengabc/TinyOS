@@ -27,6 +27,15 @@ import (
 // annotation (for example @ goc32keep) are never removed. Offsets outside the
 // pool (allocas, outgoing arguments, saved registers) are never modified.
 func armPoolDSE(src string, lo, hi int) string {
+	return armPoolDSEMode(src, lo, hi, false)
+}
+
+// armPoolDSESize is the -Os/-Oz variant with large-frame address tracking.
+func armPoolDSESize(src string, lo, hi int) string {
+	return armPoolDSEMode(src, lo, hi, true)
+}
+
+func armPoolDSEMode(src string, lo, hi int, size bool) string {
 	if hi <= lo {
 		return src
 	}
@@ -61,6 +70,13 @@ func armPoolDSE(src string, lo, hi int) string {
 		return base >= lo && base < hi
 	}
 
+	// Track the emitter's large-frame address scratch r4:
+	//   movw r4, #N ; add r4, sp    -> r4 = sp + N
+	//   add r4, sp, #N              -> r4 = sp + N
+	// Accesses through a known r4 offset outside the pool are safe to
+	// ignore; if the offset can reach the pool, bail out conservatively.
+	r4Known := false
+	r4Off := 0
 	for i, line := range lines {
 		raw := strings.TrimSpace(line)
 		body := armStripComment(raw)
@@ -72,6 +88,7 @@ func armPoolDSE(src string, lo, hi int) string {
 				cur = newBlock()
 				labelBlock[name] = cur
 				ended = false
+				r4Known = false
 			}
 			continue
 		}
@@ -81,6 +98,7 @@ func armPoolDSE(src string, lo, hi int) string {
 		if ended {
 			cur = newBlock()
 			ended = false
+			r4Known = false
 		}
 		f := strings.Fields(body)
 		if len(f) == 0 {
@@ -88,16 +106,120 @@ func armPoolDSE(src string, lo, hi int) string {
 		}
 		op := strings.TrimSuffix(f[0], ".w")
 
-		// r4 can rematerialise a large sp offset; do not try to alias it.
-		if armAddR4.MatchString(body) || strings.Contains(body, "r4, sp") ||
-			strings.Contains(body, "r4,sp") {
-			return src
+		if !size {
+			// r4 can rematerialise a large sp offset; do not try to alias it.
+			if armAddR4.MatchString(body) || strings.Contains(body, "r4, sp") ||
+				strings.Contains(body, "r4,sp") {
+				return src
+			}
+			// Materialising a stack address other than the plain sp adjust can
+			// alias pool slots through pointer arithmetic the pass cannot see.
+			if strings.Contains(body, "sp") && !strings.Contains(body, "[sp") {
+				ok := (op == "add" || op == "adds" || op == "sub" || op == "subs") &&
+					len(f) >= 2 && strings.TrimSuffix(f[1], ",") == "sp"
+				if !ok {
+					return src
+				}
+			}
+		}
+		// Any access through r4 at a known frame offset outside the pool is
+		// harmless to the pool liveness pass.  If r4 can point into the pool
+		// or its offset is unknown, fall back to the fully conservative path.
+		if size && strings.Contains(body, "[r4") {
+			if !r4Known {
+				return src
+			}
+			inner := body[strings.Index(body, "[r4")+3:]
+			k := strings.IndexByte(inner, ']')
+			if k < 0 {
+				return src
+			}
+			rest := strings.TrimSpace(inner[:k])
+			if rest != "" && !strings.HasPrefix(rest, ",") {
+				return src
+			}
+			off := 0
+			if rest != "" {
+				part := strings.TrimSpace(strings.TrimPrefix(rest, ","))
+				if !strings.HasPrefix(part, "#") {
+					return src
+				}
+				n, err := strconv.Atoi(strings.TrimPrefix(part, "#"))
+				if err != nil {
+					return src
+				}
+				off = n
+			}
+			if inPool(r4Off + off) {
+				return src
+			}
+		}
+		dest := armWrites(body)
+		if size {
+			switch {
+			case op == "movw" && dest == "r4" && len(f) >= 3 && strings.HasPrefix(f[2], "#"):
+				n, err := strconv.Atoi(strings.TrimPrefix(f[2], "#"))
+				if err != nil {
+					r4Known = false
+				} else {
+					r4Known, r4Off = true, n
+				}
+			case (op == "add" || op == "adds") && dest == "r4":
+				switch {
+				case len(f) == 3 && strings.TrimSuffix(f[2], ",") == "sp":
+					if !r4Known || inPool(r4Off) {
+						return src
+					}
+				case len(f) >= 4 && strings.TrimSuffix(f[2], ",") == "sp" && strings.HasPrefix(f[3], "#"):
+					n, err := strconv.Atoi(strings.TrimPrefix(f[3], "#"))
+					if err != nil || inPool(n) {
+						return src
+					}
+					r4Known, r4Off = true, n
+				default:
+					r4Known = false
+				}
+			case dest == "r4":
+				r4Known = false
+			}
 		}
 		// Materialising a stack address other than the plain sp adjust can
 		// alias pool slots through pointer arithmetic the pass cannot see.
-		if strings.Contains(body, "sp") && !strings.Contains(body, "[sp") {
+		// `add rX, sp, #imm` is the emitter's alloca/large-array address
+		// pattern: allow it only when the immediate itself stays outside the
+		// pool range.
+		if size && strings.Contains(body, "sp") && !strings.Contains(body, "[sp") {
 			ok := (op == "add" || op == "adds" || op == "sub" || op == "subs") &&
 				len(f) >= 2 && strings.TrimSuffix(f[1], ",") == "sp"
+			if !ok && (op == "add" || op == "adds") && len(f) == 3 &&
+				strings.TrimSuffix(f[2], ",") == "sp" && dest == "r4" && r4Known && !inPool(r4Off) {
+				ok = true
+			}
+			// `movw rX, #N ; add rX, sp` materialises a large-frame address in
+			// any register for the emitter's large arrays.  It is safe when
+			// the constant itself lies outside the pool.
+			if !ok && (op == "add" || op == "adds") && len(f) == 3 &&
+				strings.TrimSuffix(f[2], ",") == "sp" && dest != "" {
+				j := i - 1
+				for j >= 0 && strings.TrimSpace(armStripComment(strings.TrimSpace(lines[j]))) == "" {
+					j--
+				}
+				if j >= 0 {
+					pf := strings.Fields(armStripComment(strings.TrimSpace(lines[j])))
+					if len(pf) >= 3 && pf[0] == "movw" && strings.TrimSuffix(pf[1], ",") == dest && strings.HasPrefix(pf[2], "#") {
+						if n, err := strconv.Atoi(strings.TrimPrefix(pf[2], "#")); err == nil && !inPool(n) {
+							ok = true
+						}
+					}
+				}
+			}
+			if !ok && (op == "add" || op == "adds") && len(f) >= 4 &&
+				strings.TrimSuffix(f[2], ",") == "sp" && strings.HasPrefix(f[3], "#") {
+				n, err := strconv.Atoi(strings.TrimPrefix(f[3], "#"))
+				if err == nil && !inPool(n) {
+					ok = true
+				}
+			}
 			if !ok {
 				return src
 			}
