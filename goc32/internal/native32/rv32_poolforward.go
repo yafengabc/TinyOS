@@ -211,9 +211,14 @@ func rv32LoadDest(line string) string {
 }
 
 func rv32UseZeroReg(lines []string) []string {
+	return rv32UseZeroRegSize(lines, 0)
+}
+
+func rv32UseZeroRegSize(lines []string, sizeLevel int) []string {
 	if os.Getenv("TOSCC_NO_ZEROREG") != "" {
 		return lines
 	}
+	live := rv32LiveAfter(lines)
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if op, ops, ok := rv32Instr(lines, i); ok && op == "li" && len(ops) == 2 && ops[1] == "0" && i+1 < len(lines) {
@@ -222,10 +227,83 @@ func rv32UseZeroReg(lines []string) []string {
 				i++
 				continue
 			}
+			if sizeLevel > 0 {
+				if next, ok := rv32ZeroSource(lines[i+1], ops[0]); ok &&
+					rv32RegDeadAt(live, i+1, ops[0]) {
+					out = append(out, next)
+					i++
+					continue
+				}
+			}
 		}
 		out = append(out, lines[i])
 	}
 	return out
+}
+
+// rv32ZeroSource rewrites a source operand of line from reg to the x0
+// register.  The caller has checked that reg is dead after the line, so the
+// preceding `li reg, 0` can disappear instead of materialising a zero word.
+func rv32ZeroSource(line, reg string) (string, bool) {
+	body, comment, ok := rv32Body(line)
+	if !ok {
+		return "", false
+	}
+	op, _ := rv32Operands(body)
+	switch op {
+	case "call", "tail", "jal", "jalr", "ret", "jr", "ecall", "ebreak",
+		"fence", "fence.i", "nop", "li", "la", "lui":
+		return "", false
+	}
+	if rv32IsBranch(op) || op == "j" {
+		return "", false
+	}
+	parts := strings.Split(body, ",")
+	if len(parts) == 0 {
+		return "", false
+	}
+	head := strings.Fields(parts[0])
+	if len(head) == 0 {
+		return "", false
+	}
+	changed := false
+	rewrite := func(s string) string {
+		if !rv32HasReg(s, reg) {
+			return s
+		}
+		changed = true
+		return rv32SubstReg(s, reg, "zero")
+	}
+	if !rv32NoDest[op] && len(head) >= 2 {
+		// Keep the destination register as-is; only source operands may
+		// become x0.
+		rest := strings.TrimSpace(strings.TrimPrefix(parts[0], head[0]))
+		rest = strings.TrimSpace(rest[len(head[1]):])
+		parts[0] = head[0] + " " + head[1]
+		if rest != "" {
+			parts[0] += " " + rest
+		}
+		for j := 1; j < len(parts); j++ {
+			parts[j] = rewrite(parts[j])
+		}
+	} else {
+		parts[0] = head[0]
+		if len(head) >= 2 {
+			parts[0] += " " + strings.Join(head[1:], " ")
+		}
+		parts[0] = rewrite(parts[0])
+		for j := 1; j < len(parts); j++ {
+			parts[j] = rewrite(parts[j])
+		}
+	}
+	if !changed {
+		return "", false
+	}
+	nb := "\t" + strings.Join(parts, ",")
+	if comment != "" {
+		nb += " " + comment
+	}
+	return nb, true
 }
 
 // rv32ZeroBranch rewrites a branch that compares the freshly zeroed register,

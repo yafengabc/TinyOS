@@ -246,6 +246,9 @@ type Inst struct {
 	Indirect bool
 	Tail     bool // direct call immediately returned: restore frame and j callee
 	Align    int
+	// Off is a constant byte offset folded from a single-use GEP into a load
+	// or store.  Zero for ordinary instructions.
+	Off int
 }
 
 type Module struct {

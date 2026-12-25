@@ -185,6 +185,13 @@ func (e *arm) emitGEPLoad(in *Inst, g armGEPAddr, dst string) error {
 	if err != nil {
 		return err
 	}
+	if in.Off != 0 {
+		if baseReg != "r3" {
+			e.line("mov r3, %s", baseReg)
+			baseReg = "r3"
+		}
+		e.addImm(baseReg, in.Off)
+	}
 	idxReg, err := e.loadValTo(g.idx, "r1")
 	if err != nil {
 		return err
@@ -228,6 +235,13 @@ func (e *arm) emitGEPStore(in *Inst, g armGEPAddr) error {
 	baseReg, err := e.gepBaseReg(g, "r3")
 	if err != nil {
 		return err
+	}
+	if in.Off != 0 {
+		if baseReg != "r3" {
+			e.line("mov r3, %s", baseReg)
+			baseReg = "r3"
+		}
+		e.addImm(baseReg, in.Off)
 	}
 	idxReg, err := e.loadValTo(g.idx, "r1")
 	if err != nil {

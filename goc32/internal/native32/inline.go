@@ -467,6 +467,7 @@ func (c *inlineCtx) inst(in *Inst) (*Inst, bool) {
 		Indirect: in.Indirect,
 		Callee:   in.Callee,
 		Align:    in.Align,
+		Off:      in.Off,
 	}
 	if in.Dst != "" {
 		out.Dst = c.valMap[in.Dst]

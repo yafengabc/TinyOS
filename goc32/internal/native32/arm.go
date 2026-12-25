@@ -103,6 +103,9 @@ func EmitARMOpt(m *Module, cpu string, opt EmitOptions) (string, error) {
 	if e.wide {
 		foldSextLoadsRV32(m)
 	}
+	if opt.SizeLevel > 0 && e.wide {
+		foldGEPOffsets(m, 0, 4095)
+	}
 	e.b.WriteString("\t.syntax unified\n\t.thumb\n\t.text\n")
 	for _, g := range m.Globals {
 		e.emitGlobal(g)
@@ -1415,8 +1418,8 @@ func (e *arm) emitInst(in *Inst) error {
 			dst = allocReg
 		}
 		if v := in.Ops[0]; v.Kind == VLocal && e.direct[v.Name] {
-			off := e.allocas[v.Name]
-			if reg := e.regVar[v.Name]; reg != "" {
+			off := e.allocas[v.Name] + in.Off
+			if reg := e.regVar[v.Name]; reg != "" && in.Off == 0 {
 				if dst != "r1" {
 					if dst != reg {
 						e.line("mov %s, %s", dst, reg)
@@ -1464,21 +1467,30 @@ func (e *arm) emitInst(in *Inst) error {
 		}
 		if sz == 1 || sz == 2 || sz == 4 {
 			op := map[int]string{1: "ldrb", 2: "ldrh", 4: "ldr"}[sz]
-			e.line("%s %s, [%s]", op, dst, base)
+			if in.Off == 0 {
+				e.line("%s %s, [%s]", op, dst, base)
+			} else {
+				e.line("%s %s, [%s, #%d]", op, dst, base, in.Off)
+			}
 			return e.storeDst(in.Dst, dst)
 		}
 		switch sz {
 		case 8:
 			off := e.slots[in.Dst]
-			e.line("ldr r1, [%s]", base)
-			e.line("ldr r2, [%s, #4]", base)
+			if in.Off == 0 {
+				e.line("ldr r1, [%s]", base)
+				e.line("ldr r2, [%s, #4]", base)
+			} else {
+				e.line("ldr r1, [%s, #%d]", base, in.Off)
+				e.line("ldr r2, [%s, #%d]", base, in.Off+4)
+			}
 			e.storeSlotReg(off, "r1")
 			e.storeSlotReg(off+4, "r2")
 			return nil
 		default:
 			off := e.slots[in.Dst]
 			for i := 0; i < sz; i += 4 {
-				e.line("ldr r1, [%s, #%d]", base, i)
+				e.line("ldr r1, [%s, #%d]", base, in.Off+i)
 				e.storeSlotReg(off+i, "r1")
 			}
 			return nil
@@ -1517,7 +1529,11 @@ func (e *arm) emitInst(in *Inst) error {
 		if sz == 2 {
 			op = "ldrsh"
 		}
-		e.line("%s %s, [%s]", op, dst, base)
+		if in.Off == 0 {
+			e.line("%s %s, [%s]", op, dst, base)
+		} else {
+			e.line("%s %s, [%s, #%d]", op, dst, base, in.Off)
+		}
 		return e.storeDst(in.Dst, dst)
 	case "store":
 		if e.skipInst[in] {
@@ -1525,7 +1541,7 @@ func (e *arm) emitInst(in *Inst) error {
 		}
 		if v := in.Ops[1]; v.Kind == VLocal && e.direct[v.Name] {
 			sz := in.Ty.Size()
-			if reg := e.regVar[v.Name]; reg != "" {
+			if reg := e.regVar[v.Name]; reg != "" && in.Off == 0 {
 				for name, av := range e.aliasVar {
 					if av != v.Name {
 						continue
@@ -1563,7 +1579,7 @@ func (e *arm) emitInst(in *Inst) error {
 				if err := e.loadPair(in.Ops[0], "r0", "r1"); err != nil {
 					return err
 				}
-				off := e.allocas[v.Name]
+				off := e.allocas[v.Name] + in.Off
 				e.storeSlotReg(off, "r0")
 				e.storeSlotReg(off+4, "r1")
 				return nil
@@ -1571,7 +1587,7 @@ func (e *arm) emitInst(in *Inst) error {
 			if err := e.loadVal(in.Ops[0], "r0"); err != nil {
 				return err
 			}
-			e.storeSized(e.allocas[v.Name], sz, "r0")
+			e.storeSized(e.allocas[v.Name]+in.Off, sz, "r0")
 			return nil
 		}
 		if v := in.Ops[1]; v.Kind == VLocal {
@@ -1591,7 +1607,11 @@ func (e *arm) emitInst(in *Inst) error {
 				return err
 			}
 			op := map[int]string{1: "strb", 2: "strh", 4: "str"}[sz]
-			e.line("%s %s, [%s]", op, val, ptr)
+			if in.Off == 0 {
+				e.line("%s %s, [%s]", op, val, ptr)
+			} else {
+				e.line("%s %s, [%s, #%d]", op, val, ptr, in.Off)
+			}
 			return nil
 		}
 		if sz == 8 {
@@ -1605,8 +1625,13 @@ func (e *arm) emitInst(in *Inst) error {
 			if err != nil {
 				return err
 			}
-			e.line("str r0, [%s]", ptr)
-			e.line("str r2, [%s, #4]", ptr)
+			if in.Off == 0 {
+				e.line("str r0, [%s]", ptr)
+				e.line("str r2, [%s, #4]", ptr)
+			} else {
+				e.line("str r0, [%s, #%d]", ptr, in.Off)
+				e.line("str r2, [%s, #%d]", ptr, in.Off+4)
+			}
 			return nil
 		}
 		if err := e.loadVal(in.Ops[0], "r0"); err != nil {
@@ -1621,7 +1646,7 @@ func (e *arm) emitInst(in *Inst) error {
 		}
 		for i := 0; i < sz; i += 4 {
 			e.loadSlot(off+i, "r2")
-			e.line("str r2, [r1, #%d]", i)
+			e.line("str r2, [r1, #%d]", in.Off+i)
 		}
 		return nil
 	case "getelementptr":

@@ -102,6 +102,9 @@ func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 	// loads away.
 	forwardDirectLoads(m, rv32RegVarCount, rv32RegVarMinUse)
 	foldSextLoadsRV32(m)
+	if opt.SizeLevel > 0 {
+		foldGEPOffsets(m, -2048, 2047)
+	}
 	e := &rv32{m: m, divQ: rv32PairConstDivRem(m)}
 	e.b.WriteString("\t.text\n")
 	for _, g := range m.Globals {
@@ -1026,7 +1029,7 @@ func (e *rv32) emitInst(in *Inst) error {
 		if sz == 1 {
 			op = "lb"
 		}
-		e.line("%s %s, 0(%s)", op, dst, base)
+		e.line("%s %s, %d(%s)", op, dst, in.Off, base)
 		return e.storeDst(in.Dst, dst)
 	case "load":
 		dst := "q1"
@@ -1034,8 +1037,8 @@ func (e *rv32) emitInst(in *Inst) error {
 			dst = r
 		}
 		if v := in.Ops[0]; v.Kind == VLocal && e.direct[v.Name] {
-			off := e.allocas[v.Name]
-			if reg := e.regVar[v.Name]; reg != "" {
+			off := e.allocas[v.Name] + in.Off
+			if reg := e.regVar[v.Name]; reg != "" && in.Off == 0 {
 				if dst != "q1" {
 					if dst != reg {
 						e.line("mv %s, %s", dst, reg)
@@ -1067,14 +1070,14 @@ func (e *rv32) emitInst(in *Inst) error {
 		sz := in.Ty.Size()
 		switch sz {
 		case 1:
-			e.line("lbu %s, 0(%s)", dst, base)
+			e.line("lbu %s, %d(%s)", dst, in.Off, base)
 		case 2:
-			e.line("lhu %s, 0(%s)", dst, base)
+			e.line("lhu %s, %d(%s)", dst, in.Off, base)
 		case 4:
-			e.line("lw %s, 0(%s)", dst, base)
+			e.line("lw %s, %d(%s)", dst, in.Off, base)
 		case 8:
-			e.line("lw q1, 0(%s)", base)
-			e.line("lw t2, 4(%s)", base)
+			e.line("lw q1, %d(%s)", in.Off, base)
+			e.line("lw t2, %d(%s)", in.Off+4, base)
 			off := e.slots[in.Dst]
 			e.storeSlot(off, "q1")
 			e.storeSlot(off+4, "t2")
@@ -1083,7 +1086,7 @@ func (e *rv32) emitInst(in *Inst) error {
 			// Aggregate load: copy bytes into the destination slot.
 			off := e.slots[in.Dst]
 			for i := 0; i < sz; i += 4 {
-				e.line("lw q1, %d(%s)", i, base)
+				e.line("lw q1, %d(%s)", in.Off+i, base)
 				e.storeSlot(off+i, "q1")
 			}
 			return nil
@@ -1095,7 +1098,7 @@ func (e *rv32) emitInst(in *Inst) error {
 		}
 		if v := in.Ops[1]; v.Kind == VLocal && e.direct[v.Name] {
 			sz := in.Ty.Size()
-			if reg := e.regVar[v.Name]; reg != "" {
+			if reg := e.regVar[v.Name]; reg != "" && in.Off == 0 {
 				// A pending load of this variable is a snapshot of the old
 				// value.  If the snapshot is still used after this store,
 				// write it back to its slot before overwriting the register.
@@ -1136,7 +1139,7 @@ func (e *rv32) emitInst(in *Inst) error {
 				if err := e.loadPair(in.Ops[0], "q0", "q1"); err != nil {
 					return err
 				}
-				off := e.allocas[v.Name]
+				off := e.allocas[v.Name] + in.Off
 				e.storeSlot(off, "q0")
 				e.storeSlot(off+4, "q1")
 				return nil
@@ -1145,7 +1148,7 @@ func (e *rv32) emitInst(in *Inst) error {
 			if err != nil {
 				return err
 			}
-			e.storeSized(e.allocas[v.Name], sz, src)
+			e.storeSized(e.allocas[v.Name]+in.Off, sz, src)
 			return nil
 		}
 		sz := in.Ty.Size()
@@ -1159,7 +1162,7 @@ func (e *rv32) emitInst(in *Inst) error {
 				return err
 			}
 			op := map[int]string{1: "sb", 2: "sh", 4: "sw"}[sz]
-			e.line("%s %s, 0(%s)", op, val, ptr)
+			e.line("%s %s, %d(%s)", op, val, in.Off, ptr)
 			return nil
 		}
 		if err := e.loadVal(in.Ops[0], "q0"); err != nil {
@@ -1176,8 +1179,8 @@ func (e *rv32) emitInst(in *Inst) error {
 			if err := e.loadAggWord(in.Ops[0], 1, "t2"); err != nil {
 				return err
 			}
-			e.line("sw q0, 0(q1)")
-			e.line("sw t2, 4(q1)")
+			e.line("sw q0, %d(q1)", in.Off)
+			e.line("sw t2, %d(q1)", in.Off+4)
 		default:
 			off := 0
 			if in.Ops[0].Kind == VLocal {
@@ -1185,7 +1188,7 @@ func (e *rv32) emitInst(in *Inst) error {
 			}
 			for i := 0; i < sz; i += 4 {
 				e.loadSlot(off+i, "t2")
-				e.line("sw t2, %d(q1)", i)
+				e.line("sw t2, %d(q1)", in.Off+i)
 			}
 		}
 		return nil

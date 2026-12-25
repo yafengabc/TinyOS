@@ -146,6 +146,105 @@ next:
 	}
 }
 
+func TestUseZeroRegDropsDeadLiSource(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tli a5, 0",
+		"\tslt a4, a5, a2",
+		"\tret",
+	}
+	out := rv32UseZeroRegSize(in, 2)
+	joined := strings.Join(out, "\n")
+	if strings.Contains(joined, "li a5, 0") || !strings.Contains(joined, "slt a4, zero, a2") {
+		t.Fatalf("zero source not folded:\n%s", joined)
+	}
+	keep := []string{"f:", "\tli a0, 0", "\tret"}
+	if out := rv32UseZeroRegSize(keep, 2); len(out) != len(keep) {
+		t.Fatalf("dropped return-value zero:\n%s", strings.Join(out, "\n"))
+	}
+}
+
+func TestFoldGEPOffsetsIntoLoad(t *testing.T) {
+	m, err := parseModuleRaw(`define i32 @f(ptr %p) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 4
+  %v = load i32, ptr %a, align 4
+  ret i32 %v
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foldGEPOffsets(m, -2048, 2047)
+	var load *Inst
+	for _, in := range m.Funcs[0].Blocks[0].Insts {
+		if in.Op == "getelementptr" {
+			t.Fatalf("GEP not folded: %+v", in)
+		}
+		if in.Op == "load" {
+			load = in
+		}
+	}
+	if load == nil || load.Off != 4 || load.Ops[0].Kind != VLocal || load.Ops[0].Name != "p" {
+		t.Fatalf("load after fold = %+v", load)
+	}
+}
+
+func TestArmFusedGEPAppliesFoldedOffset(t *testing.T) {
+	m, err := parseModuleRaw(`define i32 @f(ptr %p, i32 %i) {
+entry:
+  %a = getelementptr i32, ptr %p, i32 %i
+  %b = getelementptr i8, ptr %a, i64 4
+  %v = load i32, ptr %b, align 4
+  ret i32 %v
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foldGEPOffsets(m, 0, 4095)
+	asm, err := EmitARMOpt(m, "cortex-m33", EmitOptions{SizeLevel: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(asm, "adds r3, #4") && !strings.Contains(asm, "add r3, r3, #4") {
+		t.Fatalf("folded offset not applied to fused indexed load:\n%s", asm)
+	}
+}
+
+func TestFoldGEPOffsetsHonoursRange(t *testing.T) {
+	m, err := parseModuleRaw(`define i32 @f(ptr %p) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 3000
+  %v = load i32, ptr %a, align 4
+  ret i32 %v
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foldGEPOffsets(m, -2048, 2047)
+	n := 0
+	for _, in := range m.Funcs[0].Blocks[0].Insts {
+		if in.Op == "getelementptr" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("out-of-range GEP was folded")
+	}
+	foldGEPOffsets(m, 0, 4095)
+	n = 0
+	for _, in := range m.Funcs[0].Blocks[0].Insts {
+		if in.Op == "getelementptr" {
+			n++
+		}
+	}
+	if n != 0 {
+		t.Fatalf("in-range ARM GEP was not folded")
+	}
+}
+
 func TestFoldNoopGEPsKeepsMultiUseAndNonzero(t *testing.T) {
 	m, err := parseModuleRaw(`define i32 @f() {
 entry:

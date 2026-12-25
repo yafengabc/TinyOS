@@ -431,7 +431,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// register, and the call need not go through a copy either.
 	out = rv32FoldCallArgs(out)
 	// `li r, 0` in front of a compare is a branch against `zero`.
-	out = rv32UseZeroReg(out)
+	out = rv32UseZeroRegSize(out, opt.SizeLevel)
 	// the branch reads the masked value.
 	out = rv32ShrinkFrameSpace(out)
 	// Last, so it sees every fold: a register the folds made dead is exactly a
