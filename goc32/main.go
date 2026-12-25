@@ -387,7 +387,7 @@ func run(o options) error {
 		// the inliner (they are `internal` in the IR), so this is safe even when
 		// several input files are linked together: a sibling module cannot name a
 		// static function from another translation unit.
-		programInline := inlineLimit(t)
+		programInline := inlineLimit(t, o.sizeLevel)
 		for _, src := range inputs {
 			if err := build(src, programInline, true); err != nil {
 				return nil, err
@@ -624,7 +624,7 @@ func evalAsmTerm(term string, known map[string]bool) bool {
 // merged into the caller, and on ARMv6-M the extra slots cost more than the
 // removed call.  The pass is also limited to a single input file, where a
 // function cannot be referenced from a sibling translation unit.
-func inlineLimit(t target) int {
+func inlineLimit(t target, sizeLevel int) int {
 	// TOSCC_INLINE_LIMIT overrides the budget for experiments: raising it is the
 	// only way to learn whether a single-call-site helper (CoreMark's calc_func,
 	// ~69 IR instructions) is worth moving into its caller now that the values
@@ -633,6 +633,12 @@ func inlineLimit(t target) int {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	// -Oz is the minimum-size mode: call overhead is cheaper than duplicating a
+	// helper, and the hot-loop inliner can otherwise copy helpers of up to 240
+	// instructions at every call site inside a loop.
+	if sizeLevel >= 2 {
+		return 0
 	}
 	if t.Arch == "rv32" {
 		return 40

@@ -124,7 +124,8 @@ func rv32TailCallFunc(f *Func) {
 		ret := blk.Insts[len(blk.Insts)-1]
 		call := blk.Insts[len(blk.Insts)-2]
 		if ret.Op != "ret" || call.Op != "call" || call.Indirect || call.Callee == "" ||
-			strings.HasPrefix(call.Callee, "llvm.") || callStackWords(call) != 0 {
+			strings.HasPrefix(call.Callee, "llvm.") || callStackWords(call) != 0 ||
+			sretType(call.Ty) {
 			continue
 		}
 		callNonVoid := call.Ty != nil && call.Ty.Kind != KVoid

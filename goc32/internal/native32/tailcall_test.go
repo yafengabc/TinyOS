@@ -52,6 +52,27 @@ entry:
 	}
 }
 
+func TestRV32TailCallRejectsSretCall(t *testing.T) {
+	m, err := ParseModule(`%S = type { i32, i32, i32 }
+define %S @f() {
+entry:
+  %r = call %S @g()
+  ret %S %r
+}
+declare %S @g()
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitRV32(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(asm, "\tcall g\n") || strings.Contains(asm, "\tj g\n") {
+		t.Fatalf("sret call must not be tail-called:\n%s", asm)
+	}
+}
+
 func TestRV32TailCallRejectsStackPointerArg(t *testing.T) {
 	m, err := ParseModule(`define i32 @f(i32 %x) {
 entry:
