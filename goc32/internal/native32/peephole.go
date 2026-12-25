@@ -359,7 +359,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		out = rv32DropRedundantExtensions(out)
 	}
 	out = rv32DropRedundantAlu(out)
-	out = rv32FoldAllocaAddrs(out)
+	out = rv32FoldAllocaAddrs(out, opt.SizeLevel > 0)
 	out = rv32DropJumps(rv32InvertBranches(rv32ZeroStores(out)))
 	out = rv32RotateLoops(out)
 	out = rv32DropJumps(rv32InvertBranches(out))
@@ -932,12 +932,13 @@ func rv32ParseAddiSelf(body, reg string) (int, bool) {
 
 // rv32FoldAddrAccess rewrites a load/store through a just-materialised
 // sp+off pointer into a direct sp-relative access.
-func rv32FoldAddrAccess(body, ptr, base string, off int) (string, bool) {
-	f := strings.Fields(strings.ReplaceAll(body, ",", " "))
-	if len(f) != 3 || f[2] != "0("+ptr+")" {
+func rv32FoldAddrAccess(body, ptr, base string, off int, allowDisp bool) (string, bool) {
+	op, val, memBase, disp, ok := rv32SplitMem(body)
+	if !ok || !sameReg(memBase, ptr) || (disp != 0 && !allowDisp) {
 		return "", false
 	}
-	switch f[0] {
+	off += disp
+	switch op {
 	case "lw", "sw":
 		if off%4 != 0 {
 			return "", false
@@ -946,19 +947,16 @@ func rv32FoldAddrAccess(body, ptr, base string, off int) (string, bool) {
 		if off%2 != 0 {
 			return "", false
 		}
-	case "lb", "lbu", "sb":
-	default:
-		return "", false
 	}
 	if off < -2048 || off > 2047 {
 		return "", false
 	}
-	if f[0] == "sw" || f[0] == "sh" || f[0] == "sb" {
-		if f[1] == ptr {
+	if op == "sw" || op == "sh" || op == "sb" {
+		if sameReg(val, ptr) {
 			return "", false // the stored value is the pointer itself
 		}
 	}
-	return "\t" + f[0] + " " + f[1] + ", " + strconv.Itoa(off) + "(" + base + ")", true
+	return "\t" + op + " " + val + ", " + strconv.Itoa(off) + "(" + base + ")", true
 }
 
 func rv32BranchOrCall(body string) bool {
@@ -983,7 +981,8 @@ func rv32BranchOrCall(body string) bool {
 //
 // The run is abandoned if the pointer is read in any other way.  A load into
 // the pointer or any other write ends the run; the pointer is then dead.
-func rv32FoldAllocaAddrs(lines []string) []string {
+func rv32FoldAllocaAddrs(lines []string, allowDisp ...bool) []string {
+	allowNonZero := len(allowDisp) > 0 && allowDisp[0]
 	type fold struct {
 		idx  int
 		line string
@@ -1018,7 +1017,7 @@ func rv32FoldAllocaAddrs(lines []string) []string {
 				endAt = j
 				continue
 			}
-			if nl, ok := rv32FoldAddrAccess(nb, p, base, cur); ok {
+			if nl, ok := rv32FoldAddrAccess(nb, p, base, cur, allowNonZero); ok {
 				folds = append(folds, fold{j, nl})
 				w := rv32Writes(lines[j])
 				if w == p {
