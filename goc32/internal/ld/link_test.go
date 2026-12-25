@@ -382,3 +382,70 @@ func TestRV32PagePadding(t *testing.T) {
 		t.Fatalf("output pad bytes = %x", got)
 	}
 }
+
+func TestARMUsesCompactRel(t *testing.T) {
+	o := obj.New("test")
+	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	text.Add(make([]byte, 8))
+	o.Define("_start", text, 0, true, true)
+	data := o.Sec(".data.d", obj.SHF_ALLOC|obj.SHF_WRITE, obj.SHT_PROGBITS, 4)
+	data.Add(make([]byte, 8))
+	o.Define("d", data, 0, true, false)
+	text.Relocs = append(text.Relocs, obj.Reloc{Off: 0, Kind: obj.Abs32, Sym: "d"})
+
+	image, err := Link([]*obj.Object{o}, Options{Machine: EM_ARM, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := f.Section(".rel.dyn")
+	if rel == nil {
+		t.Fatal("ARM ELF has no .rel.dyn section")
+	}
+	if rel.Type != elf.SHT_REL || rel.Size != 8 || rel.Entsize != 8 {
+		t.Fatalf(".rel.dyn type=%v size=%d entsize=%d, want SHT_REL/8/8", rel.Type, rel.Size, rel.Entsize)
+	}
+	if f.Section(".rela.dyn") != nil {
+		t.Fatal("ARM ELF unexpectedly has .rela.dyn")
+	}
+	rb, err := rel.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off := binary.LittleEndian.Uint32(rb[0:]); off != 0 {
+		t.Fatalf("relocation offset = %#x, want text address 0", off)
+	}
+	if info := binary.LittleEndian.Uint32(rb[4:]); info != R_ARM_RELATIVE {
+		t.Fatalf("relocation info = %#x, want R_ARM_RELATIVE (%d)", info, R_ARM_RELATIVE)
+	}
+	textData, err := f.Section(".text").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint32(textData[:4]); got != data.OutAddr {
+		t.Fatalf("target word = %#x, want link address %#x", got, data.OutAddr)
+	}
+	dynamic, err := f.Section(".dynamic").Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := map[uint32]uint32{}
+	for len(dynamic) >= 8 {
+		tag := binary.LittleEndian.Uint32(dynamic[:4])
+		val := binary.LittleEndian.Uint32(dynamic[4:8])
+		dynamic = dynamic[8:]
+		if tag == 0 {
+			break
+		}
+		tags[tag] = val
+	}
+	if tags[17] == 0 || tags[18] != 8 {
+		t.Fatalf("dynamic tags = %v, want DT_REL and DT_RELSZ=8", tags)
+	}
+	if _, ok := tags[7]; ok {
+		t.Fatalf("ARM dynamic table still carries DT_RELA: %v", tags)
+	}
+}

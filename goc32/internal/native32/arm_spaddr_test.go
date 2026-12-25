@@ -1,6 +1,9 @@
 package native32
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The emitter materialises &slot in a scratch register and then accesses it,
 // which is the shape core_bench_state's byte loop is built out of.
@@ -112,5 +115,36 @@ func TestArmSpAddrFoldStopsAtLabel(t *testing.T) {
 	}
 	if got != "\tldr r2, [sp, #4]\n"+"h:\n\tldr r3, [r0]\n" {
 		t.Fatalf("unexpected result %q", got)
+	}
+}
+
+func TestArmFoldAddrRegionsMultipleStores(t *testing.T) {
+	src := "\tadd r1, sp, #76\n\tstr r0, [r1, #4]\n\tstr r0, [r1, #8]\n\tmovs r0, #0\n\tbx lr\n"
+	want := "\tstr r0, [sp, #80]\n\tstr r0, [sp, #84]\n\tmovs r0, #0\n\tbx lr\n"
+	if got := armFoldAddrRegions(src); got != want {
+		t.Fatalf("multi-store fold:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestArmFoldAddrRegionsLoadOverwritesReg(t *testing.T) {
+	src := "\tadd r1, sp, #76\n\tldr r1, [r1, #4]\n\tmovs r0, #0\n"
+	want := "\tldr r1, [sp, #80]\n\tmovs r0, #0\n"
+	if got := armFoldAddrRegions(src); got != want {
+		t.Fatalf("load overwrite fold:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestArmFoldAddrRegionsKeepsLivePointer(t *testing.T) {
+	src := "\tadd r1, sp, #76\n\tstr r0, [r1, #4]\n\tmov r2, r1\n\tbl g\n"
+	if got := armFoldAddrRegions(src); got != src {
+		t.Fatalf("live pointer folded:\n got %q\nwant %q", got, src)
+	}
+}
+
+func TestArmFoldAddrRegionsStopsAtSPChange(t *testing.T) {
+	src := "\tadd r1, sp, #76\n\tstr r0, [r1, #4]\n\tadd sp, #8\n\tstr r0, [sp, #4]\n"
+	got := armFoldAddrRegions(src)
+	if !strings.Contains(got, "\tstr r0, [sp, #80]\n") || strings.Contains(got, "\tadd r1, sp, #76\n") {
+		t.Fatalf("pre-sp-change access not folded:\n%s", got)
 	}
 }

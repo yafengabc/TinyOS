@@ -436,6 +436,9 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			txt = armOptimizeStateFirstChar(txt, e.wide)
 			txt = armOptimizeBenchList(txt, e.wide)
 			txt = armPromoteLoopAccumulators(txt, e.wide)
+			if e.sizeLevel > 0 {
+				txt = armFoldAddrRegions(txt)
+			}
 		}
 		parentB.WriteString(txt)
 		if e.crcTable && !strings.Contains(parentB.String(), rv32CrcTableLabel+":") {

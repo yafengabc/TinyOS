@@ -146,3 +146,121 @@ func armSpOffOK(op string, off int) bool {
 	}
 	return false
 }
+
+// armFoldAddrRegions folds a late straight-line region that materialises
+// `add rX, sp, #off` once and then accesses it several times, including stores
+// with an inner displacement:
+//
+//	add r1, sp, #76
+//	str r0, [r1, #4]
+//	str r0, [r1, #8]
+//
+// becomes
+//
+//	str r0, [sp, #80]
+//	str r0, [sp, #84]
+//
+// It runs at the end of the size-mode ARM pipeline, after slot forwarding and
+// pool DSE, so the rewritten sp-relative stores cannot be mistaken for local
+// slot writes by those passes.
+func armFoldAddrRegions(src string) string {
+	lines := strings.Split(src, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); {
+		if !strings.HasPrefix(lines[i], "\t") {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		body := armStripComment(strings.TrimSpace(lines[i]))
+		reg, off, ok := armSpAddrTemp(body)
+		if !ok {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		replace := map[int]string{}
+		lastFold := -1
+		scanEnd := i
+		killed := false
+		abort := false
+		for j := i + 1; j < len(lines); j++ {
+			line := lines[j]
+			if !strings.HasPrefix(line, "\t") {
+				break
+			}
+			nb := armStripComment(strings.TrimSpace(line))
+			if nb == "" {
+				scanEnd = j
+				continue
+			}
+			if strings.HasPrefix(nb, ".") {
+				break
+			}
+			f := strings.Fields(nb)
+			if len(f) == 0 {
+				scanEnd = j
+				continue
+			}
+			op := f[0]
+			if op == "push" || op == "pop" || op == "b" || op == "bl" || op == "blx" ||
+				op == "bx" || op == "ret" || op == "cbz" || op == "cbnz" || op == "it" ||
+				strings.HasPrefix(op, "it") || armCondMnemonics[op] {
+				break
+			}
+			if armWrites(nb) == "sp" {
+				break
+			}
+			scanEnd = j
+			if !armHasReg(nb, reg) {
+				continue
+			}
+			if mop, dst, inner, ok2 := armLoadStoreThrough(nb, reg); ok2 {
+				if !strings.HasPrefix(mop, "ld") && dst == reg {
+					abort = true
+					break
+				}
+				total := off + inner
+				if !armSpOffOK(mop, total) {
+					abort = true
+					break
+				}
+				replace[j] = "\t" + mop + " " + dst + ", [sp, #" + strconv.Itoa(total) + "]"
+				lastFold = j
+				if strings.HasPrefix(mop, "ld") && dst == reg {
+					killed = true
+					break
+				}
+				continue
+			}
+			if armWrites(nb) == reg && !armReadsReg(nb, reg) {
+				killed = true
+				break
+			}
+			abort = true
+			break
+		}
+		if abort || len(replace) == 0 {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		if !killed {
+			after := lines[lastFold+1:]
+			if armReadBeforeWrite(after, reg) || armReturnValueLive(after, reg) {
+				out = append(out, lines[i])
+				i++
+				continue
+			}
+		}
+		for j := i + 1; j <= scanEnd; j++ {
+			if nl, ok := replace[j]; ok {
+				out = append(out, nl)
+			} else {
+				out = append(out, lines[j])
+			}
+		}
+		i = scanEnd + 1
+	}
+	return strings.Join(out, "\n")
+}

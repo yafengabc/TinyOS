@@ -1,13 +1,14 @@
 // Package ld links goc32 objects into the position-independent ELF TinyOS
 // loads.  It implements the part of user/user.ld that the build depends on
-// (.text, .rodata, .note.tos, .data, .dynamic, .rela.dyn, .bss), drops
+// (.text, .rodata, .note.tos, .data, .dynamic, .rel/.rela.dyn, .bss), drops
 // unreachable sections the way --gc-sections does, and writes an ET_DYN image
 // linked at 0.
 //
 // The kernel relocates the image by adding the load bias to every entry in
-// .rela.dyn, so absolute addresses (ARM literal words, pointer initialisers)
-// are emitted as R_ARM_RELATIVE / R_RISCV_RELATIVE with the addend already
-// pointing at the link-time address.
+// .rel/.rela.dyn, so absolute addresses (ARM literal words, pointer
+// initialisers) are emitted as R_ARM_RELATIVE / R_RISCV_RELATIVE.  ARM uses
+// the compact 8-byte .rel.dyn form with the addend stored in the target word;
+// RISC-V keeps .rela.dyn.
 package ld
 
 import (
@@ -172,7 +173,11 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	sort.SliceStable(text, func(i, j int) bool {
 		return text[i].sec.Name == ".text.entry" && text[j].sec.Name != ".text.entry"
 	})
-	// *(.data.rel.ro*) before *(.data*) before *(.got*).
+	// *(.data.rel.ro*) before *(.data*) before *(.got*).  Within each
+	// group (and in read-only data and .bss) place the most-aligned objects
+	// first so padding between differently aligned globals is only incurred
+	// once at the end of the group.  This reduces the load span and therefore
+	// the task window without changing any symbol's semantics.
 	rank := func(name string) int {
 		if strings.HasPrefix(name, ".data.rel.ro") {
 			return 0
@@ -182,7 +187,19 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		}
 		return 1
 	}
-	sort.SliceStable(data, func(i, j int) bool { return rank(data[i].sec.Name) < rank(data[j].sec.Name) })
+	sort.SliceStable(data, func(i, j int) bool {
+		ri, rj := rank(data[i].sec.Name), rank(data[j].sec.Name)
+		if ri != rj {
+			return ri < rj
+		}
+		return max1(data[i].sec.Align) > max1(data[j].sec.Align)
+	})
+	sort.SliceStable(ro, func(i, j int) bool {
+		return max1(ro[i].sec.Align) > max1(ro[j].sec.Align)
+	})
+	sort.SliceStable(bss, func(i, j int) bool {
+		return max1(bss[i].sec.Align) > max1(bss[j].sec.Align)
+	})
 
 	align := func(v, a uint32) uint32 {
 		if a <= 1 {
@@ -258,7 +275,7 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	dataEnd := addr
 
 	// Count the absolute words first: their number decides the size of
-	// .rela.dyn, and .bss starts after it.
+	// .rel/.rela.dyn, and .bss starts after it.
 	ndyn := 0
 	for _, p := range pieces {
 		if !live[p.sec] {
@@ -270,11 +287,21 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 			}
 		}
 	}
+	useRel := opt.Machine == EM_ARM
+	relEntSize := uint32(12)
+	if useRel {
+		relEntSize = 8
+	}
 	dynSize := uint32(0)
 	relaSize := uint32(0)
 	if ndyn > 0 {
-		dynSize = 4 * 8
-		relaSize = uint32(ndyn) * 12
+		if useRel {
+			// DT_REL, DT_RELSZ, DT_NULL.  The kernel defaults RELENT to 8.
+			dynSize = 3 * 8
+		} else {
+			dynSize = 4 * 8
+		}
+		relaSize = uint32(ndyn) * relEntSize
 	}
 	addr = align(addr, 4)
 	dynAddr := addr
@@ -450,17 +477,25 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		}
 	}
 
-	// ---- .dynamic and .rela.dyn ------------------------------------------
+	// ---- .dynamic and .rel/.rela.dyn ------------------------------------
 	var dynBytes, relaBytes []byte
 	if ndyn > 0 {
-		for _, e := range []struct {
-			tag, val uint32
-		}{
-			{7, relaAddr}, // DT_RELA
-			{8, relaSize}, // DT_RELASZ
-			{9, 12},       // DT_RELAENT
-			{0, 0},        // DT_NULL
-		} {
+		var dyntab []struct{ tag, val uint32 }
+		if useRel {
+			dyntab = []struct{ tag, val uint32 }{
+				{17, relaAddr}, // DT_REL
+				{18, relaSize}, // DT_RELSZ
+				{0, 0},         // DT_NULL
+			}
+		} else {
+			dyntab = []struct{ tag, val uint32 }{
+				{7, relaAddr}, // DT_RELA
+				{8, relaSize}, // DT_RELASZ
+				{9, 12},       // DT_RELAENT
+				{0, 0},        // DT_NULL
+			}
+		}
+		for _, e := range dyntab {
 			dynBytes = append(dynBytes, u32(e.tag)...)
 			dynBytes = append(dynBytes, u32(e.val)...)
 		}
@@ -470,7 +505,9 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		for _, e := range dyn {
 			relaBytes = append(relaBytes, u32(e.off)...)
 			relaBytes = append(relaBytes, u32(e.typ)...)
-			relaBytes = append(relaBytes, u32(e.addend)...)
+			if !useRel {
+				relaBytes = append(relaBytes, u32(e.addend)...)
+			}
 		}
 	}
 
@@ -581,15 +618,21 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	if dataEnd > dataStart {
 		add(shdr{name: ".data", typ: 1, flags: 3, addr: dataStart, off: offData, size: dataEnd - dataStart})
 	}
+	relSecName := ".rela.dyn"
+	relSecType := uint32(4)
+	if useRel {
+		relSecName = ".rel.dyn"
+		relSecType = 9
+	}
 	if hasDyn {
 		add(shdr{name: ".dynamic", typ: 6, flags: 3, addr: dynAddr, off: offData + (dynAddr - dataStart), size: dynSize, entsize: 8})
-		add(shdr{name: ".rela.dyn", typ: 4, flags: 2, addr: relaAddr, off: offData + (relaAddr - dataStart), size: relaSize, entsize: 12})
+		add(shdr{name: relSecName, typ: relSecType, flags: 2, addr: relaAddr, off: offData + (relaAddr - dataStart), size: relaSize, entsize: relEntSize})
 	}
 	if bssSize > 0 {
 		add(shdr{name: ".bss", typ: 8, flags: 3, addr: bssAddr, size: bssSize})
 	}
 
-	shnames := []string{"", ".text", ".rodata", ".note.tos", ".data", ".dynamic", ".rela.dyn", ".bss", ".shstrtab"}
+	shnames := []string{"", ".text", ".rodata", ".note.tos", ".data", ".dynamic", relSecName, ".bss", ".shstrtab"}
 	var shstr []byte
 	shoff := make([]uint32, len(shnames))
 	for i, n := range shnames {
