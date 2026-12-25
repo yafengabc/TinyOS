@@ -7612,6 +7612,60 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 136. toscc：`-Oz` RV32 后自增折叠与常量 64 位移位直降（2026-12-25，`81361fc`）
+
+在 §135 基础上继续压缩 `-Oz`（所有新优化仅在 `SizeLevel > 0` 启用，默认 `-O2` 保持不变）：
+
+- **RV32 后自增折叠**：新增 `rv32FoldPostInc`，把
+  `addi tmp, src, imm; mv old, src; mv src, tmp` 在 `tmp` 于 CFG 活跃性上已死时
+  改写为 `mv old, src; addi src, src, imm`。该形状来自 `a[i++]` 等表达式，
+  在 `sh` 与 `lib.c` 运行时中大量出现；新增 `TestRV32FoldPostInc*`。
+- **常量 64 位移位直降**：RV32/ARM 的 `emitBin64` 对常量移位计数
+  （`0`、`1..31`、`32`、`33..63`）直接生成直线移位序列，不再走带分支的变量
+  移位代码；新增 `irConstLow32` 以穿透前端为 C 移位量生成的
+  `sext/zext/trunc/bitcast` 常量转换。`aeabi.c` 的 `tos_aeabi_*`/64 位除法
+  辅助代码因此显著缩小。新增 `TestConstShift64LoweringSizeOnly`。
+- 试验过 ARM 后自增 peephole，虽减少 raw 字节但使压缩 `.tos` 合计变大，
+  已在提交前移除；未引入变量 64 位移位调用辅助函数方案（会使 coremark/mbench
+  新链接 `__lshrdi3` 等反增体积）。
+
+**`-Oz` 体积结果（64 个用户程序合计）**：
+- RV32 `.tos` **263,688 B**，raw **360,164 B**；相对 `f935f15` 的
+  264,968 / 364,700 减少 **1,280 B（−0.48%）/ 4,536 B（−1.24%）**。
+- ARM `.tos` **279,753 B**，raw **382,008 B**；相对 `f935f15` 的
+  280,123 / 383,736 减少 **370 B（−0.13%）/ 1,728 B（−0.45%）**。
+- 与真实同 opt clang `-Oz` 基线相比：RV32 仍大 +38,468 B（+17.08%）/
+  +76,788 B（+27.10%），ARM 仍大 +70,497 B（+33.69%）/ +127,852 B（+50.30%）。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,704/10,925 → **14,512/10,872**
+  （−192/−53），`rvm` 16,772/11,236 → **16,724/11,200**（−48/−36）；
+  ARM `sh` 16,692/12,234 → **16,516/12,162**（−176/−72），`rvm`
+  15,932/11,462 → **15,772/11,398**（−160/−64）。
+- 其他主要收益：RV32 `pvm` −1,424/−129、`coremark` −288/−54、`mbench`
+  −144/−51、`xfer` −144/−46、`csc` −144/−30；ARM `pvm` −656/−71、`mbench`
+  −208/−23、`coremark` −192/−14、`sleep` −176/−67、`csc` −160/−59。
+- 默认 `-O2` 复核：RV32 raw 440,352 B / `.tos` 306,038 B（1 B 为既有 `tools/`
+  目录非确定性；其余 63 程序逐字节一致），ARM 335,201 B / 521,948 B，与 §135
+  一致。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）：
+- RV32：`csc` 120 KiB，`rcc` 132 KiB，`sh` 20 KiB，`rvm` 40 KiB（均不变）。
+- ARM：`csc` 124 KiB，`rcc` 136 KiB，`sh` 24 KiB，`rvm` 44 KiB（均不变）。
+- 对比同 opt clang 仍有差距：RV32 `csc` 120/100、`rcc` 132/124、`sh` 20/16、
+  `rvm` 40/28；ARM `csc` 124/96、`rcc` 136/120、`sh` 24/16、`rvm` 44/32
+  （toscc/clang）。
+
+**验收（代码 `81361fc`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；
+  `go run ./cmd/tos build -target rv32` 与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
