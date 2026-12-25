@@ -220,6 +220,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		if f := strings.Fields(line); len(f) == 2 && f[0] == ".word" {
 			jumpTargets[f[1]] = true
 		}
+		if lab, _, ok := rv32TblTarget(line); ok {
+			jumpTargets[lab] = true
+		}
 	}
 
 	clear := func() {
@@ -410,7 +413,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// Whatever the pool passes could not lift out of a multi-block loop is a
 	// store whose only reader is the reload right after it.
 	if os.Getenv("TOSCC_NO_SPILLSLOT") == "" {
-		out = rv32ForwardSpillSlots(out)
+		out = rv32ForwardSpillSlots(out, opt.SizeLevel > 0)
 	}
 	if os.Getenv("TOSCC_NO_ZBITS") == "" {
 		out = rv32DropRedundantByteMasks(out)

@@ -416,6 +416,22 @@ func TestThumb2TbhwordDirective(t *testing.T) {
 	}
 }
 
+func TestRV32RvtblwordDirective(t *testing.T) {
+	src := "\t.text\nf:\n\t.rvtblword target+2\ntarget:\n\tret\n"
+	o, err := Assemble([]byte(src), Opt{Arch: RV32, File: "t.s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := o.Secs[0]
+	if len(sec.Relocs) != 1 {
+		t.Fatalf("relocs = %+v, want one", sec.Relocs)
+	}
+	r := sec.Relocs[0]
+	if r.Kind != obj.RVTblOff || r.Off != 0 || r.Sym != "target" || r.Addend != 2 {
+		t.Fatalf("reloc = %+v, want RVTblOff off 0 target+2", r)
+	}
+}
+
 func TestThumb2RelaxedBranchStaysWide(t *testing.T) {
 	// A branch marked for widening by an earlier relaxation round must still
 	// emit four bytes after the settled layout would fit the 16-bit form.

@@ -40,6 +40,7 @@ const (
 	ARMBl                   // bl S+A (Thumb BL, PC relative)
 	ARMB                    // b.w S+A (Thumb-2 B.W, PC relative; tail branch)
 	ARMTBH                  // tbh table entry: (S+Addend-P)/2 as u16
+	RVTblOff                // rv32 jump table entry: S+Addend-P as s16
 )
 
 // Reloc is one unresolved reference.

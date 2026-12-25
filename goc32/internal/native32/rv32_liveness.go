@@ -77,7 +77,11 @@ func rv32LineUseDef(line string) (use, def uint32) {
 	op, ops := rv32Operands(body)
 	if !rv32KnownPlainOp(op) {
 		switch op {
-		case "call", "jal", "jalr":
+		case "jalr":
+			// A jump-table dispatch uses `jalr zero, t3, 0`; its successor set
+			// is unknown to this text CFG, so keep every register live.
+			return rv32AllRegs, rv32AllRegs
+		case "call", "jal":
 			// A call reads the argument registers and any register named in
 			// its operand list; only the volatile scratch registers are
 			// clobbered without being read.  In size mode the emitter records
@@ -177,7 +181,7 @@ func rv32FlowSuccessors(lines []string, labelAt map[string]int, i int) []int {
 			}
 		}
 		return nil
-	case "ret", "tail", "jr":
+	case "ret", "tail", "jr", "jalr":
 		return nil
 	}
 	return next()

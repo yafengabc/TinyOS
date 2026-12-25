@@ -86,6 +86,13 @@ func rv32ThreadBlocksFunc(lines []string) []string {
 			if !strings.HasPrefix(line, "\t") {
 				continue
 			}
+			if lab, suffix, ok := rv32TblTarget(line); ok {
+				if d, ok := dest[lab]; ok {
+					lines[i] = "\t.rvtblword " + d + suffix
+					changed = true
+				}
+				continue
+			}
 			_, target, ok := rv32BranchTarget(strings.TrimSpace(line))
 			if !ok {
 				continue
@@ -109,6 +116,9 @@ func rv32ThreadBlocksFunc(lines []string) []string {
 			}
 			if f := strings.Fields(b); len(f) == 2 && f[0] == ".word" {
 				worded[f[1]] = true
+			}
+			if lab, _, ok := rv32TblTarget(line); ok {
+				referenced[lab] = true
 			}
 		}
 		dead := map[int]bool{}
@@ -149,6 +159,29 @@ func rv32ThreadBlocksFunc(lines []string) []string {
 		lines = out
 	}
 	return lines
+}
+
+// rv32TblTarget parses a `.rvtblword label+addend` jump-table entry.
+func rv32TblTarget(line string) (label, suffix string, ok bool) {
+	if !strings.HasPrefix(line, "\t") {
+		return "", "", false
+	}
+	f := strings.Fields(strings.TrimSpace(line))
+	if len(f) != 2 || f[0] != ".rvtblword" {
+		return "", "", false
+	}
+	expr := f[1]
+	cut := -1
+	for i := 1; i < len(expr); i++ {
+		if expr[i] == '+' || expr[i] == '-' {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		return expr, "", true
+	}
+	return expr[:cut], expr[cut:], true
 }
 
 func rv32BlockName(line string) (string, bool) {

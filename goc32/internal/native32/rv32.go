@@ -1802,6 +1802,9 @@ func (e *rv32) emitSwitch(in *Inst) error {
 		if err != nil {
 			return err
 		}
+		if e.sizeLevel > 0 && !sameReg(cond, "q1") && e.emitRV32SwitchTable(in, cond) {
+			return nil
+		}
 		for _, c := range in.Cases {
 			e.line("li q1, %d", int64(int32(uint32(c.Val.U))))
 			e.line("beq %s, q1, %s", cond, blockLabel(e.fn, c.Dest))
@@ -1812,6 +1815,92 @@ func (e *rv32) emitSwitch(in *Inst) error {
 	}
 	e.line("j %s", blockLabel(e.fn, in.Labels[0]))
 	return nil
+}
+
+// emitRV32SwitchTable replaces a dense i32 switch compare chain with an inline
+// 16-bit relative jump table.  All case destinations must be forward blocks in
+// the same function; the table is emitted immediately after the indirect jump.
+func (e *rv32) emitRV32SwitchTable(in *Inst, cond string) bool {
+	if len(in.Cases) < 3 || len(in.Cases) > 256 {
+		return false
+	}
+	curIdx := -1
+	for i, b := range e.fn.Blocks {
+		if b.Label == e.cur {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		return false
+	}
+	blockIdx := map[string]int{}
+	for i, b := range e.fn.Blocks {
+		blockIdx[b.Label] = i
+	}
+	dests := map[int64]string{}
+	var lo, hi int64
+	for i, c := range in.Cases {
+		v := int64(int32(uint32(c.Val.U)))
+		if v < 0 {
+			return false
+		}
+		if _, dup := dests[v]; dup {
+			return false
+		}
+		if bi, ok := blockIdx[c.Dest]; !ok || bi <= curIdx {
+			return false
+		}
+		dests[v] = blockLabel(e.fn, c.Dest)
+		if i == 0 || v < lo {
+			lo = v
+		}
+		if i == 0 || v > hi {
+			hi = v
+		}
+	}
+	if lo > 0x7fffffff {
+		return false
+	}
+	span := hi - lo + 1
+	if span <= 0 || span > 256 {
+		return false
+	}
+	// Linear compare chain: roughly 6 bytes per case.  Table dispatch is about
+	// 36 bytes of code plus two bytes per slot.
+	if 2*int(span)+36 >= 6*len(in.Cases) {
+		return false
+	}
+	def := e.newLabel()
+	tbl := e.newLabel()
+	if lo != 0 {
+		e.line("li q1, %d", lo)
+		e.line("sub q1, %s, q1", cond)
+	} else {
+		e.line("mv q1, %s", cond)
+	}
+	e.line("li t2, %d", span)
+	e.line("bgeu q1, t2, %s", def)
+	e.line("la t3, %s", tbl)
+	e.line("slli q1, q1, 1")
+	e.line("add t3, t3, q1")
+	e.line("lh t4, 0(t3)")
+	e.line("add t3, t3, t4")
+	e.line("jalr zero, t3, 0")
+	e.label(tbl)
+	for i := int64(0); i < span; i++ {
+		dest := def
+		if d, ok := dests[lo+i]; ok {
+			dest = d
+		}
+		e.line(".rvtblword %s", dest)
+	}
+	e.label(def)
+	if err := e.emitPhiCopies(in.Labels[0], e.curBlockName()); err != nil {
+		return false
+	}
+	e.line("j %s", blockLabel(e.fn, in.Labels[0]))
+	return true
 }
 
 func (e *rv32) curBlockName() string {

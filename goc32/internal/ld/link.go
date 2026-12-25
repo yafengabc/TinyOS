@@ -413,6 +413,14 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				if err := put16(p.sec, r.Off, encCB(off, rs1, f3)); err != nil {
 					return nil, err
 				}
+			case obj.RVTblOff:
+				off := S + r.Addend - P
+				if off < -32768 || off > 32767 || off%2 != 0 {
+					return nil, fmt.Errorf("%s: rv32 jump table target %s out of range", p.o.Path, r.Sym)
+				}
+				if err := put16(p.sec, r.Off, uint16(int16(off))); err != nil {
+					return nil, err
+				}
 			case obj.ARMTBH:
 				off := S + r.Addend - P
 				if off < 0 || off > 0x1fffe || off%2 != 0 {

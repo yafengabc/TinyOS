@@ -781,6 +781,7 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	}
 	if o.sizeLevel > 0 {
 		native32.ThreadBoolChainLoads(m)
+		native32.FoldConstantBranches(m)
 	}
 	if scanHeap {
 		scanProgramHeap(m)

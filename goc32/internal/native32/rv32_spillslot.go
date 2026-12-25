@@ -32,8 +32,8 @@ type rv32Slot struct {
 	off, size int
 }
 
-func rv32ForwardSpillSlots(lines []string) []string {
-	escaped := rv32EscapedFrame(lines)
+func rv32ForwardSpillSlots(lines []string, size bool) []string {
+	escaped := rv32EscapedFrame(lines, size)
 	reads := map[rv32Slot]int{}
 	narrow := map[int]bool{}
 	var stores []int
@@ -172,7 +172,7 @@ func rv32MemSize(op string) int {
 
 // rv32EscapedFrame reports whether a frame byte range may be reached through a
 // pointer that left the function.
-func rv32EscapedFrame(lines []string) func(off, size int) bool {
+func rv32EscapedFrame(lines []string, size bool) func(off, size int) bool {
 	type span struct{ lo, hi int }
 	var spans []span
 	for _, line := range lines {
@@ -181,7 +181,7 @@ func rv32EscapedFrame(lines []string) func(off, size int) bool {
 			continue
 		}
 		op, ops := rv32Operands(body)
-		if op != "addi" || len(ops) != 3 || !sameReg(ops[1], "sp") {
+		if op != "addi" || len(ops) != 3 || !sameReg(ops[1], "sp") || (size && sameReg(ops[0], "sp")) {
 			continue
 		}
 		k, err := strconv.ParseInt(ops[2], 0, 64)
