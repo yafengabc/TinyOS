@@ -7312,6 +7312,39 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 130. toscc：`-Oz` 全局符号地址缓存（2026-12-25，`f013843`）
+
+在 §129 基础上继续压缩 `-Oz`（`-O2` 路径不变）：
+
+- 新增 `rv32HotSymbols` / `armHotSymbols`：按函数统计 `VGlobal` 出现次数，
+  对出现 ≥3 次的前 16 个全局符号在低帧偏移区各保留一个 4 字节地址槽。
+- RV32 / ARM 的 prologue 在参数 spill 后一次性初始化这些槽；后续 `VGlobal`
+  物化改为短 `lw`/`ldr [sp,#off]`，替代每次 8 字节 `la`（RV32）或
+  8–12 字节 `ldr rX, =sym` 内联字面量（ARM）。
+- `size_test.go` 新增 `TestHotSymbolAddressesCachedInSizeModes`。
+
+**`-Oz` 体积结果（64 个用户程序合计，对比 clang `-O2`）**：
+- RV32 `.tos` **295,015 B（−2.09%，已小于 clang）**，raw 414,300 B
+  （**+0.88%**）；上一轮 301,881 / +0.19%，raw 428,172 / +4.26%。
+- ARM `.tos` **323,345 B（−9.52%）**，raw 482,440 B（**+2.52%**）；
+  上一轮 330,519 / −7.51%，raw 509,292 / +8.23%。
+- `sh`/`rvm` 窗口（`-Oz`，4 KiB 粒度真板口径）保持 RV32 `sh` 24 KiB /
+  `rvm` 40 KiB，ARM `sh` 32 KiB / `rvm` 40 KiB；raw 分别
+  18,832 / 21,316 / 24,532 / 22,060 B。
+
+**验收（代码 `f013843`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`go run ./cmd/tos build -target rv32`
+  与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8（含 `-Os`/`-Oz`/`-Oz -no-rvc`/
+  `esp32c6_oz`）+ arm 3（含 `-Os`/`-Oz`）PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 PASS（含 `-Oz` vs clang `-Oz` 对）。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 
 ---
 
