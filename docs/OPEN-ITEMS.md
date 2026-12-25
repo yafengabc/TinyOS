@@ -7432,6 +7432,58 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
 
+## 133. toscc：`-Oz` 活跃性/布尔链压缩与 ARM `tbh` 跳转表（2026-12-25，`7ee619f`）
+
+在 §132 基础上继续压缩 `-Oz`（默认 `-O2` 路径保持不变）：
+
+- **RV32 精确调用实参标注**：size 模式直接调用发射 `# goc32args=...` 注释，
+  `rv32LineUseDef` 据此只把实际寄存器实参标为活跃，避免未用的 a4-a7 阻止死代码消除；
+  `rv32CallThroughSource`/`rv32FoldBoolCompareMode` 在 size 模式识别完整 ALU 覆盖。
+- **RV32 CFG 活跃性死纯指令删除**：`rv32ZeroRegsAfterRename` 之后新增
+  `rv32DropDeadPureLive`，利用最终重命名文本的 CFG 活跃性删除跨分支仍死的
+  `li`/`la`/纯 ALU 指令；`la` 仅在 size 流程视为 plain。修复 `rv32LiveAfter`
+  丢弃条件分支自环后继的缺陷（`rec_sum` 自环指针递增被误删、RV32 `pointers -Oz`
+  挂死），新增 `TestLiveAfterSelfLoopCarry` 等测试。
+- **短路线布尔链**：`ThreadBoolChainLoads` 仅在 size 模式（解析时经
+  `ParseModuleForTargetSize`，内联后再补跑）在 join 支配下把存入后续布尔槽的
+  use 替换为已知 VBool，删掉链式 `&&`/`||` join；默认 `threadBoolLoads` 保留原
+  单 use 规则。
+- **热点符号缓存阈值**：size 模式 RV32 `rv32HotSymbols` 3→2（上限 16），ARM
+  `armHotSymbols` 3→2（上限 16→32）。
+- **ARM dense switch 跳转表**：size 模式密集 i32 switch 支持 `tbh` 内联表；汇编器
+  新增 `tbh`/`tbb` 编码与 `.tbhword`、链接器新增 `ARMTBH` 重定位；
+  `armThreadBlocks` 只对前向目标重定向并保留 `.tbhword` 引用（反向/循环回边保留
+  forward trampoline），`armBranchTargets`/`armLoopLabelRefs` 计入表引用。
+  ARM `-O2` 仍走原比较链（§109 的真板负结果只针对热路径，本轮仅在 size 模式启用）。
+- 实验性常量槽缓存（prologue `li` 初始化）评测为中性偏负，已删除零残留。
+
+**`-Oz` 体积结果（64 个用户程序合计，对比 clang `-O2`）**：
+- RV32 `.tos` **270,770 B（−10.14%）**，raw **377,492 B（−8.08%）**；
+  上一轮 275,124 / 385,520，本轮 −4,354 B（−1.58%）/ −8,028 B（−2.08%）。
+- ARM `.tos` **289,465 B（−19.00%）**，raw **401,828 B（−14.61%）**；
+  上一轮 293,132 / 409,212，本轮 −3,667 B（−1.25%）/ −7,384 B（−1.80%）。
+- 默认 `-O2` 复核：RV32 raw 440,352 B / `.tos` 306,037 B、ARM raw 521,948 B /
+  `.tos` 335,201 B，与 §132 一致。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）：
+- RV32：`csc` **124 → 120 KiB**，`rcc` 136 KiB，`sh` 20 KiB，`rvm` 40 KiB。
+- ARM：`csc` 128 KiB，`rcc` 136 KiB，`sh` 24 KiB，`rvm` 44 KiB。
+- 对比同 opt clang 仍有差距：RV32 `csc` 120/100、`rcc` 136/124、`sh` 20/16、`rvm` 40/28；
+  ARM `csc` 128/96、`rcc` 136/120、`sh` 24/16、`rvm` 44/32（toscc/clang）。
+
+**验收（代码 `7ee619f`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；`go run ./cmd/tos build -target rv32`
+  与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
