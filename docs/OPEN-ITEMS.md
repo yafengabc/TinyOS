@@ -7556,6 +7556,62 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 135. toscc：`-Oz` 常量分支 CFG 折叠、RV32 稀疏/密集 switch 跳转表与帧逃逸清理（2026-12-25，`f935f15`）
+
+在 §134 基础上继续压缩 `-Oz`（所有新优化仅在 `SizeLevel > 0` 启用，默认 `-O2` 保持不变）：
+
+- **常量条件分支 CFG 折叠**：新增 `FoldConstantBranches`，把 IR 中常量条件的
+  `br i1` 改成无条件分支并清理失效的 phi 入边与不可达块。此前 `do { ... }
+  while (0)` 等宏展开会留下 `li r, #0; bnez r, L` 死分支，现从 lib.c 等运行时
+  与用户代码中删除。新增 `TestFoldConstantBranchPrunesDeadEdge`。
+- **RV32 帧逃逸清理**：size 模式下 `rv32EscapedFrame` 不再把函数序/尾声的
+  `addi sp, sp, #imm` 当成逃逸的内部指针，因此被 store-load 转发后的死参数
+  栈存储和不再需要的帧可被删除；`-O2` 保留原逃逸判断。新增
+  `TestRV32EscapedFrameIgnoresSPAdjustInSizeMode`。
+- **RV32 dense switch 跳转表（size 模式）**：`emitRV32SwitchTable` 把前向、非负
+  密集 i32 switch 降为内联 s16 相对偏移表（`li/sub` 索引、`bgeu` 范围检查、
+  `la` 表基址、`slli/add/lh/add/jalr zero, t3, 0`）。汇编器新增 `.rvtblword`，
+  对象新增 `obj.RVTblOff`，链接器编码 `S+Addend-P` 为 s16；`rv32ThreadBlocksFunc`
+  重定向并保护 `.rvtblword` 引用；RV32 文本 CFG 把间接 `jalr` 视为未知后继并保持
+  全部寄存器活跃。新增 `TestRV32RvtblwordDirective` 与
+  `TestRV32SwitchTableSizeOnly`。
+
+**`-Oz` 体积结果（64 个用户程序合计）**：
+- RV32 `.tos` **264,968 B**，raw **364,700 B**；相对 `ff76b18` 的
+  267,682 / 369,172 减少 **2,714 B（−1.01%）/ 4,472 B（−1.21%）**。
+- ARM `.tos` **280,123 B**，raw **383,736 B**；相对 `ff76b18` 的
+  280,777 / 386,468 减少 **654 B（−0.23%）/ 2,732 B（−0.71%）**。
+- 与真实同 opt clang `-Oz` 基线相比：RV32 仍大 +39,748 B（+17.65%）/
+  +81,324 B（+28.70%），ARM 仍大 +70,867 B（+33.87%）/ +129,580 B（+50.98%）。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,736/10,932 → **14,704/10,925**
+  （−32/−7），`rvm` 17,236/11,592 → **16,772/11,236**（−464/−356）；
+  ARM `sh` 16,756/12,251 → **16,692/12,234**（−64/−17），`rvm` 保持
+  15,932/11,462（本轮主要收益在 RV32 switch 表与运行时分支折叠）。
+- 其他主要收益：RV32 `rcc` −944/−686、`pvm` −736/−634、`csc` −576/−439、
+  `coremark` −552/−259；ARM `coremark` −684/−314、`csa` −128/−58。
+- 默认 `-O2` 复核：RV32 306,037 B `.tos` / 440,352 B raw、ARM 335,201 B /
+  521,948 B，与 §134 一致（`tools/` 目录既有编译顺序非确定性仍在，其余 63 个
+  程序逐字节一致）。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）：
+- RV32：`csc` 120 KiB，`rcc` **136 → 132 KiB**，`sh` 20 KiB，`rvm` 40 KiB。
+- ARM：`csc` 124 KiB，`rcc` 136 KiB，`sh` 24 KiB，`rvm` 44 KiB（均不变）。
+- 对比同 opt clang 仍有差距：RV32 `csc` 120/100、`rcc` 132/124、`sh` 20/16、
+  `rvm` 40/28；ARM `csc` 124/96、`rcc` 136/120、`sh` 24/16、`rvm` 44/32
+  （toscc/clang）。
+
+**验收（代码 `f935f15`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；
+  `go run ./cmd/tos build -target rv32` 与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
