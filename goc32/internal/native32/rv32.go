@@ -403,7 +403,7 @@ func (e *rv32) emitFunc(f *Func) error {
 		regSkip[name] = "reg"
 	}
 	first := layoutSlots(f, e.outBytes, 0, regSkip, false)
-	ssaReg := planSSARegs(f, first.cross, e.regVar, e.paramReg, freeS)
+	ssaReg := planSSARegs(f, first.cross, e.regVar, e.paramReg, freeS, e.sizeLevel > 0)
 	if len(ssaReg) > 0 {
 		usedSSA := map[string]bool{}
 		for _, r := range ssaReg {
@@ -2039,6 +2039,10 @@ func (e *rv32) emitPhiCopies(dest, pred string) error {
 	for _, in := range phis {
 		nw := wordsOf(in)
 		if nw <= 1 {
+			if r := e.alloc[in.Dst]; r != "" {
+				e.loadSlot(e.phiTmp[in.Dst], r)
+				continue
+			}
 			e.loadSlot(e.phiTmp[in.Dst], "q0")
 			e.storeSlot(e.slots[in.Dst], "q0")
 			continue

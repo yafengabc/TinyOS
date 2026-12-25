@@ -154,12 +154,14 @@ func remainingRegs(all, used []string) []string {
 }
 
 // planSSARegs keeps the hottest cross-block scalar SSA values in unused
-// callee-saved registers for the whole function.  LICM hoists loop-invariant
-// arithmetic and addresses into a preheader, which produces exactly such
-// values: without a register they live in a frame slot and are reloaded on
-// every inner-loop iteration.
-func planSSARegs(f *Func, cross map[string]bool, regVar, paramReg map[string]string, free []string) map[string]string {
-	if len(free) == 0 || len(cross) == 0 {
+// registers for the whole function.  LICM hoists loop-invariant arithmetic
+// and addresses into a preheader, which produces exactly such values: without
+// a register they live in a frame slot and are reloaded on every inner-loop
+// iteration.  In size mode phi destinations are eligible too (allowPhi): the
+// edge copy can load the incoming value straight into the register instead of
+// storing it to a slot.
+func planSSARegs(f *Func, cross map[string]bool, regVar, paramReg map[string]string, free []string, allowPhi bool) map[string]string {
+	if len(free) == 0 {
 		return nil
 	}
 	weights := blockLoopWeights(f)
@@ -190,7 +192,14 @@ func planSSARegs(f *Func, cross map[string]bool, regVar, paramReg map[string]str
 	for _, blk := range f.Blocks {
 		for _, in := range blk.Insts {
 			name := in.Dst
-			if name == "" || !cross[name] || regVar[name] != "" || paramReg[name] != "" {
+			if name == "" || regVar[name] != "" || paramReg[name] != "" {
+				continue
+			}
+			isPhi := in.Op == "phi"
+			if isPhi && !allowPhi {
+				continue
+			}
+			if !cross[name] && !isPhi {
 				continue
 			}
 			if score[name] < 4 {
@@ -201,7 +210,7 @@ func planSSARegs(f *Func, cross map[string]bool, regVar, paramReg map[string]str
 				continue
 			}
 			switch in.Op {
-			case "alloca", "phi", "call":
+			case "alloca", "call":
 				continue
 			}
 			cs = append(cs, cand{name, score[name]})
