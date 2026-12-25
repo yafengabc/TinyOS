@@ -7666,6 +7666,46 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 137. toscc：`-Oz` RV32 非零位移 alloca 地址折叠（2026-12-25，`a943efd`）
+
+在 §136 基础上继续压缩（仅 `SizeLevel > 0`；默认 `-O2` 保持不变）：
+
+- `rv32FoldAddrAccess` 原先只识别 `addi p, base, OFF` 后的 `0(p)` 访问；现在经
+  `rv32SplitMem` 解析访问位移，在总偏移仍对齐且落在 signed 12-bit 范围内时把
+  `addi p, base, OFF; OP x, DISP(p)` 折成 `OP x, OFF+DISP(base)`。释放了 `aeabi.c`
+  （`__ashldi3`/`__ashrdi3` 等）与 `sh`/lib 运行时中大量 `addi a4, sp, N;
+  lbu/lw a4, 4(a4)` 形状；默认 `-O2` 仍只折零位移（`rv32FoldAllocaAddrs` 增加
+  内部模式开关，旧调用/测试兼容）。新增
+  `TestFoldAllocaAddrsNonZeroDisplacementSizeOnly`。
+
+**体积结果**：
+- RV32 `.tos` **263,681 B**，raw **358,292 B**；相对 `81361fc` 的
+  263,688 / 360,164 减少 **7 B（−0.003%）/ 1,872 B（−0.52%）**。raw 收益广泛
+  （`py` −1,312、`csa` −224、`rcc` −80、`coremark` −64、`sh` −32），压缩后
+  `.tos` 有升有降（如 `csa` raw −224 但 `.tos` +153），合计仍小幅下降。
+- ARM 无路径变化：`.tos` 279,753 B / raw 382,008 B 不变。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,512/10,872 → **14,480/10,865**
+  （−32/−7），`rvm` 16,724/11,200 → **16,756/11,167**（+32 raw / −33 tos）；
+  ARM `sh` 16,516/12,162、`rvm` 15,772/11,398 不变。
+- 默认 `-O2` 复核：RV32 306,037 B `.tos` / 440,352 B raw、ARM 335,201 B /
+  521,948 B，与 §136 一致。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）与 §136 相同：
+RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44、
+`rcc` 136、`sh` 24 KiB。
+
+**验收（代码 `a943efd`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；
+  `go run ./cmd/tos build -target rv32` 与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 ---
 
 ## 待办与未完成事项汇总（2026-12-24）
