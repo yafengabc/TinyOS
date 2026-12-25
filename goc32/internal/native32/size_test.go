@@ -102,6 +102,68 @@ func TestArmPeepholeSizeLevelSkipsUnroll(t *testing.T) {
 	}
 }
 
+func TestRV32SizeModesOmitBranchAlignment(t *testing.T) {
+	src := `define i32 @f(i32 %x) {
+entry:
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %a, label %b
+a:
+  ret i32 1
+b:
+  ret i32 2
+}
+`
+	for _, tc := range []struct {
+		level int
+		want  bool
+	}{{0, true}, {1, false}, {2, false}} {
+		m, err := parseModuleRaw(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asm, err := EmitRV32Opt(m, EmitOptions{SizeLevel: tc.level})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(asm, ".balign 4"); got != tc.want {
+			t.Errorf("SizeLevel %d: has .balign 4 = %v, want %v:\n%s", tc.level, got, tc.want, asm)
+		}
+	}
+}
+
+func TestArmWideConstUsesModifiedImmediateInSizeModes(t *testing.T) {
+	e := &arm{wide: true, sizeLevel: 2, b: &strings.Builder{}}
+	e.wideConst("r0", 0xffffffff)
+	e.wideConst("r8", 0x80000000)
+	e.wideConst("r1", 0x38524952)
+	got := e.b.String()
+	for _, want := range []string{"\tmvn r0, #0\n", "\tmov r8, #2147483648\n", "\tmovw r1, #18770\n\tmovt r1, #14418\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	speed := &arm{wide: true, b: &strings.Builder{}}
+	speed.wideConst("r0", 0xffffffff)
+	if strings.Contains(speed.b.String(), "mvn") {
+		t.Fatalf("default pipeline changed constant materialisation:\n%s", speed.b.String())
+	}
+}
+
+func TestArmCondSetSizeReordersLowFalseInit(t *testing.T) {
+	got := armExpandCondSetSize("\tgoc32itset r0 r1 r2 lt\n", 2)
+	want := "\tmovs r0, #0\n\tcmp r1, r2\n\tit lt\n\tmovs r0, #1"
+	if strings.TrimRight(got, "\n") != want {
+		t.Fatalf("size cond-set:\n got %q\nwant %q", got, want)
+	}
+	// If the destination is also a compare operand, the zero initialisation
+	// must stay after the compare.
+	got = armExpandCondSetSize("\tgoc32itset r0 r0 r2 lt\n", 2)
+	want = "\tcmp r0, r2\n\tmovw r0, #0\n\tit lt\n\tmovs r0, #1"
+	if strings.TrimRight(got, "\n") != want {
+		t.Fatalf("aliasing cond-set:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestFoldNoopGEPsSameBlockAndCrossBlock(t *testing.T) {
 	src := `define i32 @f(i32 %x) {
 entry:
@@ -161,6 +223,32 @@ func TestUseZeroRegDropsDeadLiSource(t *testing.T) {
 	keep := []string{"f:", "\tli a0, 0", "\tret"}
 	if out := rv32UseZeroRegSize(keep, 2); len(out) != len(keep) {
 		t.Fatalf("dropped return-value zero:\n%s", strings.Join(out, "\n"))
+	}
+}
+
+func TestFoldImmediatesSizeFoldsArgumentRegister(t *testing.T) {
+	in := []string{
+		"f:",
+		"\tli a5, 45",
+		"\txor a4, a4, a5",
+		"\tsnez a4, a4",
+		"\tret",
+	}
+	out := rv32FoldImmediatesSize(in, 2)
+	joined := strings.Join(out, "\n")
+	if strings.Contains(joined, "li a5, 45") || !strings.Contains(joined, "xori a4, a4, 45") {
+		t.Fatalf("argument-register immediate not folded:\n%s", joined)
+	}
+	saved := []string{"f:", "\tli s1, 45", "\tadd s1, s1, s0", "\tret"}
+	if got := rv32FoldImmediatesSize(saved, 2); strings.Contains(strings.Join(got, "\n"), "li s1") || !strings.Contains(strings.Join(got, "\n"), "addi s1, s0, 45") {
+		t.Fatalf("size mode did not fold callee-saved constant:\n%s", strings.Join(got, "\n"))
+	}
+	if def := rv32FoldImmediatesSize(saved, 0); len(def) != len(saved) {
+		t.Fatalf("default pipeline folded callee-saved constant:\n%s", strings.Join(def, "\n"))
+	}
+	keep := []string{"f:", "\tli a5, 45", "\tadd a4, a4, a5", "\tmv a0, a5", "\tret"}
+	if out := rv32FoldImmediatesSize(keep, 2); len(out) != len(keep) {
+		t.Fatalf("folded a live constant register:\n%s", strings.Join(out, "\n"))
 	}
 }
 

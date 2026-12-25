@@ -33,6 +33,10 @@ func armPeephole(src string, wide bool) string {
 // conditionally executed instruction or fold a following move into it.
 // Format: goc32itset <out> <lhs> <rhs> <cond>
 func armExpandCondSet(src string) string {
+	return armExpandCondSetSize(src, 0)
+}
+
+func armExpandCondSetSize(src string, sizeLevel int) string {
 	if !strings.Contains(src, "goc32itset") {
 		return src
 	}
@@ -45,6 +49,18 @@ func armExpandCondSet(src string) string {
 			continue
 		}
 		reg, lhs, rhs, cond := f[1], f[2], f[3], f[4]
+		if sizeLevel > 0 && armLow(reg) && !armOperandUsesReg(lhs, reg) && !armOperandUsesReg(rhs, reg) {
+			// The 16-bit MOVS immediate needs flags clear of a live compare,
+			// so set the false result before CMP instead: MOVS #0; CMP;
+			// IT; MOVS #1 is two bytes shorter than CMP; MOVW #0; IT; MOVS #1.
+			out = append(out,
+				"\tmovs "+reg+", #0",
+				"\tcmp "+lhs+", "+rhs,
+				"\tit "+cond,
+				"\tmovs "+reg+", #1",
+			)
+			continue
+		}
 		out = append(out,
 			"\tcmp "+lhs+", "+rhs,
 			"\tmovw "+reg+", #0",
@@ -57,6 +73,26 @@ func armExpandCondSet(src string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// armOperandUsesReg reports whether an AT&T-ish Thumb operand string names
+// reg as a whole register token (so r1 does not match r10).
+func armOperandUsesReg(s, reg string) bool {
+	for i := 0; i+len(reg) <= len(s); i++ {
+		if s[i:i+len(reg)] != reg {
+			continue
+		}
+		okBefore := i == 0 || !armIdentChar(s[i-1])
+		okAfter := i+len(reg) == len(s) || !armIdentChar(s[i+len(reg)])
+		if okBefore && okAfter {
+			return true
+		}
+	}
+	return false
+}
+
+func armIdentChar(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // armPeepholeRet is armPeephole for a function whose return value lives in
@@ -72,7 +108,7 @@ func armPeepholeRetSize(src string, wide bool, keepRet bool, sizeLevel int) stri
 	// access.  Both directions run: armSlotForward now treats a slot whose
 	// address was taken into a register as read, so a folded store is no longer
 	// deleted as dead when the reader is a callee.
-	thr = armSpAddrFoldMode(thr, true)
+	thr = armSpAddrFoldModeSize(thr, true, sizeLevel)
 	slotted := armSlotForward(thr)
 	slotted = armFoldReload(slotted)
 	// A fold can expose a fresh copy for a later sweep: materializing a small

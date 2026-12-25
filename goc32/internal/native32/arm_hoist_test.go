@@ -78,6 +78,37 @@ func TestSelectHoistReservesUsedRegsAndArch(t *testing.T) {
 	}
 }
 
+func TestSelectHoistSkipsR12WhenFunctionHasCall(t *testing.T) {
+	f := hoistTestFunc(1000000000, 2000000000, 3000000000)
+	sel, _ := selectHoistAlloc(f, true, nil, nil, nil, false, nil, 2)
+	hasR12 := false
+	for _, h := range sel {
+		if h.reg == "r12" {
+			hasR12 = true
+		}
+	}
+	if !hasR12 {
+		t.Fatalf("call-free function did not use caller-saved r12: %+v", sel)
+	}
+	f.Blocks[2].Insts = append([]*Inst{{Op: "call"}}, f.Blocks[2].Insts...)
+	sel, _ = selectHoistAlloc(f, true, nil, nil, nil, false, nil, 2)
+	for _, h := range sel {
+		if h.reg == "r12" {
+			t.Fatalf("size-mode function with a call still hoisted into r12: %+v", sel)
+		}
+	}
+	sel, _ = selectHoistAlloc(f, true, nil, nil, nil, false, nil, 0)
+	hasR12 = false
+	for _, h := range sel {
+		if h.reg == "r12" {
+			hasR12 = true
+		}
+	}
+	if !hasR12 {
+		t.Fatalf("default pipeline changed r12 hoisting: %+v", sel)
+	}
+}
+
 func TestHoistableConstRange(t *testing.T) {
 	cases := []struct {
 		u    uint64

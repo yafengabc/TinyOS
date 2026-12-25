@@ -120,7 +120,9 @@ func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 		}
 	}
 	e.b.WriteString("\t.section .note.GNU-stack,\"\",@progbits\n")
-	return rv32RenameScratch(peepholeRV32Opt(e.b.String(), opt)), nil
+	out := rv32RenameScratch(peepholeRV32Opt(e.b.String(), opt))
+	out = rv32ZeroRegsAfterRename(out, opt.SizeLevel)
+	return out, nil
 }
 
 func (e *rv32) line(f string, a ...interface{}) {

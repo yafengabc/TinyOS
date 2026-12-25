@@ -392,7 +392,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			// Expand conditional-set pseudo instructions only after all
 			// peephole and pool passes so they are never folded as normal
 			// unconditional instructions.
-			txt = armExpandCondSet(txt)
+			txt = armExpandCondSetSize(txt, e.sizeLevel)
 			// A function that never calls anything does not need its callee-saved
 			// registers or a frame; promote them to caller-saved registers the body
 			// never mentions, exactly as the RV32 back end does.
@@ -524,7 +524,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		}
 	}
 	var evictedVars []string
-	e.hoist, evictedVars = selectHoistAlloc(f, e.wide, e.regVar, regs, usedHigh, allowR4, modPlan.extra)
+	e.hoist, evictedVars = selectHoistAlloc(f, e.wide, e.regVar, regs, usedHigh, allowR4, modPlan.extra, e.sizeLevel)
 	if len(evictedVars) > 0 {
 		evSet := map[string]bool{}
 		for _, v := range evictedVars {
@@ -884,10 +884,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 			e.litLoad(h.reg, h.sym)
 			continue
 		}
-		e.line("movw %s, #%d", h.reg, h.val&0xffff)
-		if h.val > 0xffff {
-			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
-		}
+		e.wideConst(h.reg, h.val)
 	}
 	// Populate the cached symbol-address slots once, after the argument
 	// registers and r4 have been spilled.
@@ -1379,12 +1376,7 @@ func (e *arm) li(reg string, v uint64) {
 			e.line("mov %s, %s", reg, hr)
 			return
 		}
-		if v <= 0xffff {
-			e.line("movw %s, #%d", reg, v)
-			return
-		}
-		e.line("movw %s, #%d", reg, v&0xffff)
-		e.line("movt %s, #%d", reg, (v>>16)&0xffff)
+		e.wideConst(reg, v)
 		return
 	}
 	// Thumb-1 has neither MOVW nor MOVT.  A byte shifted into place costs two
@@ -1396,6 +1388,31 @@ func (e *arm) li(reg string, v uint64) {
 		return
 	}
 	e.litLoad(reg, fmt.Sprintf("%d", v))
+}
+
+// wideConst materialises a constant on a Thumb-2 core.  In size modes a
+// value needing MOVW+MOVT can often be built with one 32-bit instruction:
+// MVN #imm for the bitwise inverse of a modified immediate (-1 is MVN #0),
+// or MOV.W #imm for a rotated-byte pattern.
+func (e *arm) wideConst(reg string, v uint64) {
+	u := uint32(v)
+	if e.sizeLevel > 0 && u > 0xffff {
+		inv := ^u
+		if armModifiedImm(inv) {
+			e.line("mvn %s, #%d", reg, uint64(inv))
+			return
+		}
+		if armModifiedImm(u) {
+			e.line("mov %s, #%d", reg, uint64(u))
+			return
+		}
+	}
+	if u <= 0xffff {
+		e.line("movw %s, #%d", reg, u)
+		return
+	}
+	e.line("movw %s, #%d", reg, u&0xffff)
+	e.line("movt %s, #%d", reg, u>>16)
 }
 
 // armShiftedByte reports a shift that turns v into an 8-bit immediate.
@@ -2824,10 +2841,7 @@ func (e *arm) reloadCallHoist() {
 			e.litLoad(h.reg, h.sym)
 			continue
 		}
-		e.line("movw %s, #%d", h.reg, h.val&0xffff)
-		if h.val > 0xffff {
-			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
-		}
+		e.wideConst(h.reg, h.val)
 	}
 }
 

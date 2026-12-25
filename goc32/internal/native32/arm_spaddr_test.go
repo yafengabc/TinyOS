@@ -44,6 +44,26 @@ func TestArmSpAddrFoldKeepsLiveTemp(t *testing.T) {
 	}
 }
 
+// In size modes a nonzero inner offset folds for loads as well: the emitter
+// forms `add r0, sp, #304; ldr r2, [r0, #16]` for a stack array, and the
+// combined sp offset still fits the narrow form.  Stores with a nonzero inner
+// offset are deliberately left alone: once rewritten to `str rX, [sp, #N]`
+// the later slot DSE passes see a plain stack-slot store with no constant
+// reader and delete it, losing writes to an array that is read through a
+// computed index.
+func TestArmSpAddrFoldSizeInnerOffset(t *testing.T) {
+	src := "\tadd r0, sp, #304\n\tldr r2, [r0, #16]\n\tadd r0, sp, #304\n\tstr r2, [r0, #4]\n\tadd r0, sp, #304\n\tldr r1, [r0]\n"
+	got := armSpAddrFoldModeSize(src, true, 2)
+	want := "\tldr r2, [sp, #320]\n\tadd r0, sp, #304\n\tstr r2, [r0, #4]\n\tldr r1, [sp, #304]\n"
+	if got != want {
+		t.Fatalf("size inner-offset fold:\ngot  %q\nwant %q", got, want)
+	}
+	wantDefault := "\tadd r0, sp, #304\n\tldr r2, [r0, #16]\n\tadd r0, sp, #304\n\tstr r2, [r0, #4]\n\tldr r1, [sp, #304]\n"
+	if defaultFold := armSpAddrFoldMode(src, true); defaultFold != wantDefault {
+		t.Fatalf("default pipeline folded inner offsets:\n got %q\nwant %q", defaultFold, wantDefault)
+	}
+}
+
 // A byte access cannot take an offset beyond 31 in the narrow form.
 func TestArmSpAddrFoldSkipsWideByteOffset(t *testing.T) {
 	src := "\tadd r0, sp, #64\n\tldrb r2, [r0]\n\tcmp r2, #0\n"

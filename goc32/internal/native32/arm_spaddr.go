@@ -24,10 +24,17 @@ import (
 // else is left alone.
 func armSpAddrFold(src string) string { return armSpAddrFoldMode(src, true) }
 
-// armSpAddrFoldMode folds stack-address temporaries.  stores=false restricts it
-// to loads, which is the safe subset while the store-side interaction with the
+// armSpAddrFoldModeSize folds stack-address temporaries.  In size modes a
+// nonzero inner offset also folds for loads; stores keep their inner offset
+// because a rewritten `str rX, [sp, #N]` is mistaken for a dead local-slot
+// write by the later pool DSE passes.  stores=false restricts the pass to
+// loads, which is the safe subset while the store-side interaction with the
 // slot forwarding passes is still being audited.
 func armSpAddrFoldMode(src string, stores bool) string {
+	return armSpAddrFoldModeSize(src, stores, 0)
+}
+
+func armSpAddrFoldModeSize(src string, stores bool, sizeLevel int) string {
 	lines := strings.Split(src, "\n")
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
@@ -40,10 +47,13 @@ func armSpAddrFoldMode(src string, stores bool) string {
 				}
 				if j < len(lines) && strings.HasPrefix(lines[j], "\t") {
 					body := armStripComment(strings.TrimSpace(lines[j]))
-					if op, dst, ok2 := armLoadStoreThrough(body, reg); ok2 && armSpOffOK(op, off) &&
+					if op, dst, inner, ok2 := armLoadStoreThrough(body, reg); ok2 &&
+						(inner == 0 || (sizeLevel > 0 && strings.HasPrefix(op, "ldr"))) &&
+						armSpOffOK(op, off+inner) &&
 						(stores || strings.HasPrefix(op, "ldr")) {
 						if !armReadBeforeWrite(lines[j+1:], reg) {
-							out = append(out, "\t"+op+" "+dst+", [sp, #"+strconv.Itoa(off)+"]")
+							total := off + inner
+							out = append(out, "\t"+op+" "+dst+", [sp, #"+strconv.Itoa(total)+"]")
 							i = j
 							continue
 						}
@@ -86,28 +96,41 @@ func armSpAddrTemp(body string) (string, int, bool) {
 }
 
 // armLoadStoreThrough matches `ldr rY, [rX]` (and the byte/half/signed forms,
-// with or without a #0 offset) and returns the opcode and destination text.
-func armLoadStoreThrough(body, reg string) (string, string, bool) {
+// with or without a #offset) and returns the opcode, destination text and
+// inner offset.
+func armLoadStoreThrough(body, reg string) (string, string, int, bool) {
 	f := strings.Fields(body)
 	if len(f) < 3 {
-		return "", "", false
+		return "", "", 0, false
 	}
 	op := f[0]
 	switch op {
 	case "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsh", "ldrsb":
 	default:
-		return "", "", false
+		return "", "", 0, false
 	}
 	dst := strings.TrimSuffix(f[1], ",")
 	if !armRegRe.MatchString(dst) {
-		return "", "", false
+		return "", "", 0, false
 	}
 	rest := strings.Join(f[2:], " ")
 	rest = strings.ReplaceAll(rest, " ", "")
-	if rest != "["+reg+"]" && rest != "["+reg+",#0]" {
-		return "", "", false
+	if !strings.HasPrefix(rest, "["+reg+"]") &&
+		!(strings.HasPrefix(rest, "["+reg+",#") && strings.HasSuffix(rest, "]")) {
+		return "", "", 0, false
 	}
-	return op, dst, true
+	inner := rest[len("["+reg) : len(rest)-1]
+	if inner == "" {
+		return op, dst, 0, true
+	}
+	if !strings.HasPrefix(inner, ",#") {
+		return "", "", 0, false
+	}
+	off, err := strconv.Atoi(strings.TrimPrefix(inner, ",#"))
+	if err != nil || off < 0 {
+		return "", "", 0, false
+	}
+	return op, dst, off, true
 }
 
 // armSpOffOK reports whether off is encodable as a narrow Thumb sp-relative

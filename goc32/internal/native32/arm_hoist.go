@@ -312,7 +312,20 @@ func armVarUseCounts(f *Func) (map[string]int, map[string]int) {
 // living in r7 costs one loop-invariant constant its residence slot, while
 // spilling the timestamp costs only a handful of loads in straight-line code.
 // It returns the chosen residences and the names of demoted regVars.
-func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []string, used map[string]bool, allowR4 bool, extra map[uint64]int) ([]hoistSel, []string) {
+// armFuncHasCall reports whether emitting the function can call another
+// function (including the soft helpers for 64-bit multiply).
+func armFuncHasCall(f *Func) bool {
+	for _, b := range f.Blocks {
+		for _, in := range b.Insts {
+			if in.Op == "call" || (in.Op == "mul" && in.Ty != nil && in.Ty.Size() > 4) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []string, used map[string]bool, allowR4 bool, extra map[uint64]int, sizeLevel int) ([]hoistSel, []string) {
 	if !wide {
 		return nil, nil
 	}
@@ -360,8 +373,11 @@ func selectHoistAlloc(f *Func, wide bool, regVar map[string]string, regOrder []s
 	// after the normal callee-saved choices and their regVar eviction.  Calls
 	// reload a resident r12 value.  This lets a cold candidate (such as the
 	// divisor for a fused remainder) use it without perturbing the baseline
-	// allocation of the hot candidates.
-	if !used["r12"] {
+	// allocation of the hot candidates.  In a function that contains calls,
+	// however, a resident r12 has to be reloaded after every call even when
+	// that edge never reads it (run_pipeline materialised -1 after 24 calls
+	// but only consumed it on four paths), so leave r12 out there.
+	if !used["r12"] && !(sizeLevel > 0 && armFuncHasCall(f)) {
 		evict = append(evict, hoistSel{reg: "r12"})
 	}
 	sel, evicted := hoistInto(f, free, evict, extra)

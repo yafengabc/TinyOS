@@ -83,6 +83,40 @@ func peepholeRV32Opt(src string, opt EmitOptions) string {
 	return res
 }
 
+// rv32ZeroRegsAfterRename runs the size-mode zero-source and immediate folds
+// on the final text after rv32RenameScratch has renamed scratch registers.
+// The rename makes some previously live names dead and exposes single-reader
+// `li r, 0` pairs and constant-into-ALU pairs that the passes inside
+// peepholeRV32Opt could not see yet.  Only size modes fold a zero into an
+// arbitrary source; default mode still limits this to branches and to the
+// original temporary-register immediate pass.
+func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
+	if sizeLevel <= 0 {
+		return src
+	}
+	lines := strings.Split(src, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); {
+		if isFunctionStart(lines[i]) {
+			j := i + 1
+			for j < len(lines) && !strings.HasPrefix(lines[j], "\t.size ") {
+				j++
+			}
+			if j < len(lines) {
+				j++
+			}
+			fn := rv32UseZeroRegSize(lines[i:j], sizeLevel)
+			fn = rv32FoldImmediatesSize(fn, sizeLevel)
+			out = append(out, fn...)
+			i = j
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	return strings.Join(out, "\n")
+}
+
 func isFunctionStart(line string) bool {
 	return strings.HasPrefix(line, "\t.type ") && strings.HasSuffix(strings.TrimSpace(line), ",@function")
 }
@@ -509,8 +543,9 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 		if name, ok := armIsLabelName(line); ok {
 			// Align branch/jump targets and labels after unconditional
 			// transfers; un-targeted fallthrough labels would only execute
-			// padding NOPs.
-			if targets[name] || strings.HasPrefix(lastInsn, "j ") || lastInsn == "ret" || strings.HasPrefix(lastInsn, "jr ") {
+			// padding NOPs.  Size modes skip the padding: RVC branch targets
+			// only need 2-byte alignment and the NOPs cost code bytes.
+			if opt.SizeLevel == 0 && (targets[name] || strings.HasPrefix(lastInsn, "j ") || lastInsn == "ret" || strings.HasPrefix(lastInsn, "jr ")) {
 				aligned = append(aligned, "\t.balign 4")
 			}
 			aligned = append(aligned, line)
@@ -1181,6 +1216,35 @@ func rv32FoldImmediates(lines []string) []string {
 					out = append(out, next)
 					i++ // drop the li
 					continue
+				}
+			}
+		}
+		out = append(out, lines[i])
+	}
+	return out
+}
+
+// rv32FoldImmediatesSize is the size-mode version: it uses CFG liveness so a
+// constant can be sunk into an arbitrary register (a-, s- or t-register), not
+// only the t scratch registers the default pass limits itself to.  The default
+// pipeline is unchanged.
+func rv32FoldImmediatesSize(lines []string, sizeLevel int) []string {
+	if sizeLevel <= 0 {
+		return rv32FoldImmediates(lines)
+	}
+	live := rv32LiveAfter(lines)
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if i+1 < len(lines) {
+			if reg, val, ok := rv32ParseLi(lines[i]); ok && reg != "zero" && reg != "sp" && reg != "ra" {
+				if next, ok := rv32FoldImmInto(lines[i+1], reg, val); ok {
+					op, ops := rv32Operands(rv32AsmBodyOf(lines[i+1]))
+					sameDest := len(ops) > 0 && !rv32NoDest[op] && sameReg(ops[0], reg)
+					if sameDest || rv32RegDeadAt(live, i+1, reg) {
+						out = append(out, next)
+						i++
+						continue
+					}
 				}
 			}
 		}

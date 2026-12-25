@@ -304,6 +304,12 @@ func TestThumb2Encodings(t *testing.T) {
 		{"adds r2, r1, r0, lsl #4", "11eb0012"},
 		{"movw r1, #4660", "41f23421"},
 		{"movt r1, #43981", "caf6cd31"},
+		{"mvn r0, #0", "6ff00000"},
+		{"mvn r8, #0", "6ff00008"},
+		{"mvn r0, #1", "6ff00100"},
+		{"mvn r3, #0xf0", "6ff0f003"},
+		{"mov r8, #0x80000000", "4ff00048"},
+		{"mov r0, #0x80000000", "4ff00040"},
 		// Long multiply / multiply-accumulate / shift forms (clang enc4.s).
 		{"umull r1, r2, r0, r1", "a0fb0112"},
 		{"smull r1, r2, r0, r1", "80fb0112"},

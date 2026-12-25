@@ -433,16 +433,48 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			if err != nil {
 				return nil, false, err
 			}
-			if !low(rd) || v < 0 || v > 255 {
-				return nil, false, a.errf("mov #imm needs a low register and 0..255")
+			if low(rd) && v >= 0 && v <= 255 {
+				return one(0x2000 | uint16(rd)<<8 | uint16(v))
 			}
-			return one(0x2000 | uint16(rd)<<8 | uint16(v))
+			if a.arch == Thumb2 && v >= 0 && v <= 0xffffffff {
+				if _, ok := thumbModImmInverse(uint32(v)); ok {
+					return a.thumbImm12(0xF040, 0, 15, v, rd, 0)
+				}
+			}
+			return nil, false, a.errf("mov #imm needs a low register and 0..255, or a Thumb-2 modified immediate")
 		}
 		rm, err := reg(1)
 		if err != nil {
 			return nil, false, err
 		}
 		return one(0x4600 | uint16((rd&8)<<4) | uint16(rm&15)<<3 | uint16(rd&7))
+	case "mvn", "mvns":
+		rd, err := reg(0)
+		if err != nil {
+			return nil, false, err
+		}
+		s := uint16(0)
+		if mn == "mvns" {
+			s = 0x10
+		}
+		if len(ops) > 1 && strings.HasPrefix(strings.TrimSpace(ops[1]), "#") {
+			if a.arch != Thumb2 {
+				return nil, false, a.errf("mvn immediate needs Thumb-2")
+			}
+			v, err := imm(1)
+			if err != nil {
+				return nil, false, err
+			}
+			return a.thumbImm12(0xF060, s, 15, v, rd, 0)
+		}
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("mvn needs Thumb-2")
+		}
+		rm, err := reg(1)
+		if err != nil {
+			return nil, false, err
+		}
+		return two(0xEA60|s|15, uint16(rd)<<8|uint16(rm))
 	case "movs":
 		rd, err := reg(0)
 		if err != nil {
