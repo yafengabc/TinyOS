@@ -7814,6 +7814,57 @@ RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44�
 
 ---
 
+## 140. toscc：`-Oz` RV32 phi 目标寄存器分配（2026-12-25，`08b0e07`）
+
+在 §139 基础上继续结构性的寄存器分配改进（仅 `SizeLevel > 0`；默认 `-O2`
+保持不变）：
+
+- RV32 `planSSARegs` 原先无条件排除 `phi` 目标，循环/汇合 phi 总是留在栈槽。
+  size 模式新增 `allowPhi`，允许单字 phi 目标参与全局 SSA 寄存器分配；默认
+  `-O2` 仍排除 phi。`rv32.emitPhiCopies` 在单字路径检查 `e.alloc[in.Dst]`，
+  把并行复制临时槽直接载入目标寄存器，省掉栈槽 store；所有入边值仍先写入
+  phi 临时槽以保证并行复制语义与自环读取正确。
+- 新增 `TestRV32EmitPhiCopiesToRegister` 与
+  `TestPlanRV32SSARegsIncludesPhi`（含 `allowPhi=false` 拒绝跨块 phi 的检查）。
+- 未保留实验：size 模式叶函数把 `planSSARegs` 分数阈值从 4 降到 1，相对本轮
+  raw 少 288 B，但 64 程序 `.tos` 合计反增 23 B，已回退。
+
+**体积结果**：
+- RV32 `.tos` **262,501 B**，raw **357,900 B**；相对 `32f5fc4` 的
+  263,400 / 357,820 压缩后减少 **899 B（−0.34%）**，raw 增加 80 B（+0.02%）。
+  36 个变化程序的 `.tos` **全部下降**（降幅较大：`tools` −44、`sh` −36、
+  `rawsink` −34、`edit` −33、`mbench` −33、`gpio` −32、`wheap` −32、
+  `adc` −31、`coremark` −31、`lcdconsole` −31、`fb` −30）；少数 raw 略增
+  （`py` +32，`piperace`/`screen`/`xfer`/`fsbench`/`hello_printf`/`pwm` 各 +16）
+  但压缩后仍更小。
+- ARM 无路径变化：`.tos` 279,735 B / raw 381,920 B 不变。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,448/10,864 →
+  14,448/**10,828**（raw 不变 / −36 tos），`rvm` 16,740/11,155 →
+  **16,724/11,126**（−16/−29）；ARM `sh` 16,516/12,162、`rvm` 15,724/11,390
+  不变。
+- 同 opt clang `-Oz` 差距：RV32 +37,281 B `.tos`（+16.55%）/ +74,524 B raw
+  （+26.30%）；ARM +70,479 B（+33.68%）/ +127,764 B（+50.27%）。
+- 默认 `-O2` 复核：RV32 306,038 B `.tos` / 440,352 B raw、ARM 335,201 B /
+  521,948 B，与 §139 一致（仅 `tools/` 既有 ±1 B 目录顺序波动）。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）与 §139 相同：
+RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44、
+`rcc` 136、`sh` 24 KiB。
+
+**验收（代码 `08b0e07`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；
+  `go run ./cmd/tos build -target rv32` 与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
+---
+
 ## 待办与未完成事项汇总（2026-12-24）
 
 > 更新（§108–§125，第 83–100 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
