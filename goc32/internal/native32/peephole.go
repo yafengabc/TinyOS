@@ -112,6 +112,7 @@ func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
 			fn = rv32FoldImmediatesSize(fn, sizeLevel)
 			fn = rv32FoldBoolCompareSize(fn)
 			fn = rv32FoldPostInc(fn)
+			fn = rv32FoldNeg(fn)
 			fn = rv32DropDeadPureLive(fn)
 			out = append(out, fn...)
 			i = j
@@ -559,6 +560,16 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	// caller-saved register is dead at a label, call or branch, while these
 	// promoted values stay live across the function.
 	out = rv32PromoteLeafSaved(out)
+	if opt.SizeLevel > 0 {
+		// Renaming a callee-saved register to a volatile one can make the
+		// prologue copy that defined it single-use (or even dead), which the
+		// earlier copy folds could not see yet.
+		out = rv32FoldCopies(out)
+		out = rv32FoldSingleUseCopies(out)
+		if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
+			out = rv32FoldMultiUseCopies(out)
+		}
+	}
 	targets := map[string]bool{}
 	for _, line := range out {
 		ib, _, ok := rv32Body(line)

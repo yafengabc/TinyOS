@@ -1312,6 +1312,9 @@ func armPushReg(r string) bool {
 
 // adjustSP moves sp by n bytes. Thumb-1's ADD/SUB SP immediate is only seven
 // bits scaled by four (max 508 bytes), so large frames are adjusted in chunks.
+// For Thumb-2 size builds a huge frame is instead materialised once in r12:
+// r12 is caller-saved scratch and safe on both the prologue and epilogue
+// paths, and movw + sub/add replaces a long chain of 508-byte adjustments.
 func (e *arm) adjustSP(n int) {
 	if n == 0 {
 		return
@@ -1320,6 +1323,15 @@ func (e *arm) adjustSP(n int) {
 	if n < 0 {
 		op = "sub"
 		n = -n
+	}
+	if e.sizeLevel > 0 && e.wide && n > 1524 && n <= 0xffff {
+		e.line("movw r12, #%d", n)
+		if op == "sub" {
+			e.line("sub sp, sp, r12")
+		} else {
+			e.line("add sp, r12")
+		}
+		return
 	}
 	for n > 0 {
 		c := n
