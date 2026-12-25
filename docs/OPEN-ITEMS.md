@@ -7760,6 +7760,60 @@ RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44�
 
 ---
 
+## 139. toscc：`-Oz` ARM 大帧栈调整与 RV32 叶函数复制/取负折叠（2026-12-25，`32f5fc4`）
+
+在 §138 基础上继续压缩（仅 `SizeLevel > 0`；默认 `-O2` 保持不变）：
+
+- ARM Thumb-2 size 模式大帧：`adjustSP` 原先以 16 位 `sub sp, #508` /
+  `add sp, #508` 分块（`rvm` 7,060 B 的 main 帧每侧 14 条）。现在在
+  Thumb-2 目标上对 `1524 < n <= 65535` 的帧用 caller-saved `r12` 一次装载
+  （`movw r12, #n`）并执行 `sub sp, sp, r12` / `add sp, r12`；默认 `-O2`
+  与 ARMv6-M 仍走分块序列。新增 `TestArmAdjustSPLargeFrameSizeOnly`。
+- RV32 size 模式叶函数提升后的复制清理：`rv32PromoteLeafSaved` 把
+  callee-saved 寄存器改名为 caller-saved 后会露出先前复制折叠看不到的单用/
+  死复制（如 `rvm` 64 位乘法路径），因此 size 模式在提升后再跑一次
+  `FoldCopies`/`FoldSingleUseCopies`/`FoldMultiUseCopies`；`-O2` 不变。
+- RV32 size 模式取负折叠：`rv32FoldNeg` 把 `li D, 0; sub D, D, S` 折成
+  `sub D, zero, S`（要求 `S != D` 且无注释），消除 `fmul16`/`fdiv16` 等
+  取负留下的零常量。新增 `TestRV32FoldNeg`、
+  `TestRV32FoldNegSkipsSelfSource`、`TestRV32FoldNegSkipsComment`。
+
+**体积结果**：
+- RV32 `.tos` **263,400 B**，raw **357,820 B**；相对 `c55f1e8` 的
+  263,527 / 358,028 减少 **127 B（−0.05%）/ 208 B（−0.06%）**。35 个程序
+  变化，`.tos` 收益较大的是 `py` −18、`rvm` −16、`floattest` −15、`csc` −12、
+  `piperace` −11、`screen` −10，少数布局略增（`sh` +6、`csa` +4、`coremark` +4）。
+- ARM `.tos` **279,735 B**，raw **381,920 B**；相对上轮减少
+  **18 B（−0.006%）/ 88 B（−0.02%）**。5 个程序变化：`rvm` −48 raw / −8 tos、
+  `csa` −16 / −10、`stk` −16 / −6、`deep` −8 / −3、`py` 0 / +9。
+- 重点程序（`-Oz`，raw / `.tos`）：RV32 `sh` 14,448/10,858 →
+  14,448/10,864（raw 不变 / +6 tos），`rvm` 16,756/11,171 →
+  **16,740/11,155**（−16/−16）；ARM `sh` 16,516/12,162 不变，`rvm`
+  15,772/11,398 → **15,724/11,390**（−48/−8）。
+- 同 opt clang `-Oz` 差距：RV32 +38,180 B `.tos`（+16.95%）/ +74,444 B raw
+  （+26.27%）；ARM +70,479 B（+33.68%）/ +127,764 B（+50.27%）。
+- 默认 `-O2` 复核：RV32 306,037 B `.tos` / 440,352 B raw（仅 `tools/`
+  `.tos` −1 B 的既有目录顺序非确定性，其余逐字节一致）、ARM 335,201 B /
+  521,948 B，与 §138 一致。
+
+实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）与 §138 相同：
+RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44、
+`rcc` 136、`sh` 24 KiB。
+
+**验收（代码 `32f5fc4`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；
+  `go run ./cmd/tos build -target rv32` 与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
+---
+
 ## 待办与未完成事项汇总（2026-12-24）
 
 > 更新（§108–§125，第 83–100 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
