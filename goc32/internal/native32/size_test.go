@@ -190,6 +190,43 @@ entry:
 	}
 }
 
+func TestHotSymbolAddressesCachedInSizeModes(t *testing.T) {
+	src := `@g = global i32 1
+define i32 @f(i32 %x) {
+entry:
+  %a = load i32, ptr @g, align 4
+  %b = load i32, ptr @g, align 4
+  %c = load i32, ptr @g, align 4
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %s1, %c
+  %r = add i32 %s2, %x
+  ret i32 %r
+}
+`
+	m, err := parseModuleRaw(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv, err := EmitRV32Opt(m, EmitOptions{SizeLevel: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(rv, "la t5, g") != 1 {
+		t.Fatalf("RV32 symbol address not cached once:\n%s", rv)
+	}
+	m, err = parseModuleRaw(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm, err := EmitARMOpt(m, "cortex-m33", EmitOptions{SizeLevel: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(arm, "=g") != 1 {
+		t.Fatalf("ARM symbol address not cached once:\n%s", arm)
+	}
+}
+
 func TestArmFusedGEPAppliesFoldedOffset(t *testing.T) {
 	m, err := parseModuleRaw(`define i32 @f(ptr %p, i32 %i) {
 entry:

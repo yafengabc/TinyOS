@@ -9,6 +9,7 @@ package native32
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -57,19 +58,22 @@ type rv32 struct {
 	// poolLo/poolHi bound the per-block temporary pool.  A store into that
 	// range is dead at the block boundary, so it is tagged for the peephole,
 	// which may then delete it when the block has no later load of the slot.
-	poolLo   int
-	poolHi   int
-	saveOff  int
-	raOff    int
-	sretOff  int
-	leaf     bool
-	epilogue string
-	nFixed   int
-	cur      string
-	curInsts []*Inst
-	loops    []loopCtx
-	inLoop   map[string]bool
-	divQ     map[*Inst]Value
+	poolLo    int
+	poolHi    int
+	saveOff   int
+	raOff     int
+	sretOff   int
+	leaf      bool
+	epilogue  string
+	nFixed    int
+	cur       string
+	curInsts  []*Inst
+	loops     []loopCtx
+	inLoop    map[string]bool
+	divQ      map[*Inst]Value
+	sizeLevel int
+	symSlot   map[string]int
+	symOrder  []string
 }
 
 type loopCtx struct{ brk, cont string }
@@ -105,7 +109,7 @@ func EmitRV32Opt(m *Module, opt EmitOptions) (string, error) {
 	if opt.SizeLevel > 0 {
 		foldGEPOffsets(m, -2048, 2047)
 	}
-	e := &rv32{m: m, divQ: rv32PairConstDivRem(m)}
+	e := &rv32{m: m, divQ: rv32PairConstDivRem(m), sizeLevel: opt.SizeLevel}
 	e.b.WriteString("\t.text\n")
 	for _, g := range m.Globals {
 		e.emitGlobal(g)
@@ -460,11 +464,24 @@ func (e *rv32) emitFunc(f *Func) error {
 	if !leaf {
 		saveSlots++
 	}
+	// Cache the hottest global symbol addresses in low frame slots in size
+	// modes; `la` is an 8-byte auipc/addi pair every time, while a cached low
+	// slot is a single compressed lwsp.
+	e.symSlot = map[string]int{}
+	e.symOrder = nil
+	reserve := saveSlots * 4
+	if e.sizeLevel > 0 {
+		e.symOrder = rv32HotSymbols(f, 16)
+		for i, name := range e.symOrder {
+			e.symSlot[name] = e.outBytes + saveSlots*4 + i*4
+		}
+		reserve += len(e.symOrder) * 4
+	}
 	// Keep the callee-saved and return-address slots in the low reserved
 	// window right above the outgoing argument area.  Appending them after
 	// the layout put them past multi-KiB local arrays, where every prologue
 	// store and epilogue load needed a 32-bit offset calculation.
-	L := layoutSlots(f, e.outBytes, saveSlots*4, skip, false)
+	L := layoutSlots(f, e.outBytes, reserve, skip, false)
 	e.slots = L.slots
 	e.allocas = L.allocas
 	e.phiTmp = L.phiTmp
@@ -623,6 +640,10 @@ func (e *rv32) emitFunc(f *Func) error {
 			e.loadSlot(e.frame+(pl.sw+k)*4, "q0")
 			e.storeSlot(pl.off+k*4, "q0")
 		}
+	}
+	for _, name := range e.symOrder {
+		e.line("la t5, %s", name)
+		e.storeSlot(e.symSlot[name], "t5")
 	}
 	e.epilogue = fmt.Sprintf(".Lret_%s", sanitize(f.Name))
 	// Blocks.
@@ -883,6 +904,51 @@ func (e *rv32) addImm(reg string, imm int) {
 	e.line("add %s, %s, t5", reg, reg)
 }
 
+// rv32HotSymbols picks the most frequently materialised global symbols for
+// frame-slot caching in size modes.  A `la` pair costs 8 bytes every time; a
+// low cached slot costs one compressed lwsp after a single prologue init.
+func rv32HotSymbols(f *Func, limit int) []string {
+	counts := map[string]int{}
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			for _, op := range in.Ops {
+				if op.Kind == VGlobal {
+					counts[op.Name]++
+				}
+			}
+			for _, c := range in.Cases {
+				if c.Val.Kind == VGlobal {
+					counts[c.Val.Name]++
+				}
+			}
+		}
+	}
+	type cand struct {
+		name string
+		n    int
+	}
+	var cands []cand
+	for name, n := range counts {
+		if n >= 3 {
+			cands = append(cands, cand{name, n})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].n != cands[j].n {
+			return cands[i].n > cands[j].n
+		}
+		return cands[i].name < cands[j].name
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.name)
+	}
+	return out
+}
+
 func (e *rv32) loadVal(v Value, reg string) error {
 	switch v.Kind {
 	case VLocal:
@@ -914,6 +980,10 @@ func (e *rv32) loadVal(v Value, reg string) error {
 		}
 		e.loadSlot(off, reg)
 	case VGlobal:
+		if off, ok := e.symSlot[v.Name]; ok {
+			e.loadSlot(off, reg)
+			return nil
+		}
 		e.line("la %s, %s", reg, v.Name)
 	case VInt:
 		e.line("li %s, %d", reg, v.I)

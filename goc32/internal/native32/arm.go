@@ -8,6 +8,7 @@ package native32
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -67,6 +68,8 @@ type arm struct {
 	brCond    map[string]armBranch
 	skipCmp   map[*Inst]bool
 	sizeLevel int
+	symSlot   map[string]int
+	symOrder  []string
 }
 
 type armBranch struct {
@@ -136,7 +139,57 @@ func (e *arm) symAddr(reg, name string) {
 		}
 		return
 	}
+	if off, ok := e.symSlot[name]; ok {
+		e.loadSlot(off, reg)
+		return
+	}
 	e.litLoad(reg, name)
+}
+
+// armHotSymbols picks the most frequently materialised global symbols for
+// frame-slot caching.  An inline `ldr rX, =sym` costs a literal word plus a
+// branch (8-12 bytes) every time; a cached slot costs one 2/4-byte load after
+// a single prologue initialisation.  Used only by size modes.
+func armHotSymbols(f *Func, limit int) []string {
+	counts := map[string]int{}
+	for _, blk := range f.Blocks {
+		for _, in := range blk.Insts {
+			for _, op := range in.Ops {
+				if op.Kind == VGlobal {
+					counts[op.Name]++
+				}
+			}
+			for _, c := range in.Cases {
+				if c.Val.Kind == VGlobal {
+					counts[c.Val.Name]++
+				}
+			}
+		}
+	}
+	type cand struct {
+		name string
+		n    int
+	}
+	var cands []cand
+	for name, n := range counts {
+		if n >= 3 {
+			cands = append(cands, cand{name, n})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].n != cands[j].n {
+			return cands[i].n > cands[j].n
+		}
+		return cands[i].name < cands[j].name
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.name)
+	}
+	return out
 }
 
 // litLoad materialises a link-time constant (a symbol address or a large
@@ -437,11 +490,23 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	for _, r := range e.sRegs {
 		usedHigh[r] = true
 	}
+	// Cache the most frequent global symbol addresses in low frame slots in
+	// size modes.  The slots sit just above the r4 save word; the layout below
+	// reserves their bytes so every other offset moves past them.
+	e.symSlot = map[string]int{}
+	e.symOrder = nil
+	if e.sizeLevel > 0 && e.wide {
+		e.symOrder = armHotSymbols(f, 16)
+		for i, name := range e.symOrder {
+			e.symSlot[name] = e.outBytes + 4 + i*4
+		}
+	}
+	reserve := 4 + len(e.symOrder)*4
 	// r4 is free for a hoisted value as long as every slot stays within the
 	// Thumb-2 SP-relative range, so loadSlot/storeSlot never need it as an
 	// address scratch.  The first layout includes every slot, which is an
 	// upper bound on the final frame.
-	first := layoutSlots(f, e.outBytes, 4, nil, true)
+	first := layoutSlots(f, e.outBytes, reserve, nil, true)
 	scratchNeed := armNeeds64ShiftScratch(f)
 	allowR4 := e.wide && first.end <= 3900 && !scratchNeed
 	if allowR4 {
@@ -546,7 +611,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	for name := range e.alloc {
 		skip[name] = "reg"
 	}
-	L := layoutSlots(f, e.outBytes, 4, skip, true)
+	L := layoutSlots(f, e.outBytes, reserve, skip, true)
 	e.slots = L.slots
 	e.allocas = L.allocas
 	e.phiTmp = L.phiTmp
@@ -823,6 +888,15 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		if h.val > 0xffff {
 			e.line("movt %s, #%d", h.reg, (h.val>>16)&0xffff)
 		}
+	}
+	// Populate the cached symbol-address slots once, after the argument
+	// registers and r4 have been spilled.
+	for _, name := range e.symOrder {
+		if _, hoisted := e.hoistSym[name]; hoisted {
+			continue
+		}
+		e.litLoad("r0", name)
+		e.storeSlotReg(e.symSlot[name], "r0")
 	}
 	e.epilogue = fmt.Sprintf(".Lret_%s", sanitize(f.Name))
 	for _, blk := range f.Blocks {
