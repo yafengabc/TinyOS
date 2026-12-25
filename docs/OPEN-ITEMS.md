@@ -7393,6 +7393,44 @@ T1/T2 内核/T4 soak / RP2040 / ATK / ESP32-C6 / RP2350-RV32 真板 `NOT RUN`。
 - `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
 - T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
 
+## 132. toscc：`-Oz` 关闭内联，并修复 sret 尾调用误标记（2026-12-25，`fae8f92`）
+
+在 §131 基础上继续压缩 `-Oz`：
+
+- **`-Oz` 不做函数内联**：`main.inlineLimit(t, sizeLevel)` 在 `sizeLevel >= 2` 时返回 0，
+  跳过 `native32.InlineSmall`。此前内联预算为 40 条，且热循环内联预算高达 240 条，
+  会把 csc/rcc/sh 的静态辅助函数复制进多个调用点，显著放大代码和窗口；`-Oz` 下调用开销
+  比复制更小。`-Os` 与默认 `-O2` 的内联预算保持不变（`TOSCC_INLINE_LIMIT` 仍可覆盖）。
+- **sret 调用不再标成尾调用**：关闭内联后暴露 `csa` 的 `parse_type` 中 `return type_int()`
+  （返回 28 字节 `Type`）被 `rv32TailCallFunc` 标成 `Tail` 并清空 `Dst`，后端报
+  `sret call type_int without destination`。尾调用优化现在跳过 `sretType(call.Ty)` 的调用，
+  并新增 `TestRV32TailCallRejectsSretCall`。
+- 实际默认窗口（`csc/rcc/sh=-Oz`，`rvm=-O2`，4 KiB 粒度）：
+  - RV32：`csc` **128 → 124 KiB**，`rcc` **140 → 136 KiB**，`sh` **24 → 20 KiB**，`rvm` 40 KiB；
+  - ARM：`csc` **132 → 128 KiB**，`rcc` **140 → 136 KiB**，`sh` **28 → 24 KiB**，`rvm` 44 KiB。
+  - 对比同 opt 的 clang 仍有差距：RV32 `csc` 124/100、`rcc` 136/124、`sh` 20/16、`rvm` 40/28；
+    ARM `csc` 128/96、`rcc` 136/120、`sh` 24/16、`rvm` 44/32（toscc/clang）。
+
+**`-Oz` 体积结果（64 个用户程序合计，对比 clang `-O2`）**：
+- RV32 `.tos` **275,124 B（−8.69%）**，raw **385,520 B（−6.12%）**；
+  上一轮 286,837 / 402,336，本轮 −11,713 B（−4.08%）/ −16,816 B（−4.18%）。
+- ARM `.tos` **293,132 B（−17.97%）**，raw **409,212 B（−13.04%）**；
+  上一轮 306,158 / 428,800，本轮 −13,026 B（−4.25%）/ −19,588 B（−4.57%）。
+- 默认 `-O2` 复核：ARM raw 521,948 B（不变）；RV32 raw 440,352 B（+16 B，sret 尾调用
+  跳过修正/顺序差异），`.tos` 306,037 / 335,201 B。
+
+**验收（代码 `fae8f92`，2026-12-25）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32`
+  build/vet/test PASS；`gofmt -l` 空；`git diff --check` 干净；`go run ./cmd/tos build -target rv32`
+  与 toscc sample compile PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch all --keep-log`：**ALL TESTS PASS**。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（仅编译器改动，未上板）。
+
 
 ---
 
