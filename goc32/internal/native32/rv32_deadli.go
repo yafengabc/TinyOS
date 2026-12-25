@@ -174,9 +174,16 @@ func rv32KnownPlainOp(op string) bool {
 		"bgt", "ble", "bgtu", "bleu", "bgtz", "blez", "bgez", "bltz",
 		"j", "ret", "nop":
 		return true
+	case "la":
+		return rv32SizePlainLA
 	}
 	return false
 }
+
+// rv32SizePlainLA is set while the size-mode RV32 peephole pipeline runs so
+// liveness and dead-pure scans can see through `la`; the default -O2 pipeline
+// keeps its previous behaviour exactly.
+var rv32SizePlainLA bool
 
 // rv32ReturnReg reports whether reg carries a return value, which the caller
 // reads on the other side of a `ret`.

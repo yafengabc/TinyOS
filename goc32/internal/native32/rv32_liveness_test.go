@@ -1,6 +1,9 @@
 package native32
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func liveRegs(live []uint32, i int, regs ...string) []bool {
 	out := make([]bool, len(regs))
@@ -66,5 +69,29 @@ func TestLiveAfterSeesMemoryBase(t *testing.T) {
 	live := rv32LiveAfter(lines)
 	if got := liveRegs(live, 1, "a0"); !got[0] {
 		t.Fatalf("base register of lw not seen as used")
+	}
+}
+
+// A conditional branch straight back to its own block is a self-edge.  The
+// carried register may not be read by the branch itself (rec_sum advances a
+// pointer then loops on a different field), so dropping the self-edge makes
+// the pointer update look dead.
+func TestLiveAfterSelfLoopCarry(t *testing.T) {
+	lines := []string{
+		"f:",
+		"\tmv a3, a0",
+		".L1:",
+		"\tlw a4, 0(a3)",
+		"\taddi a3, a3, 20",
+		"\tbnez a4, .L1",
+		"\tret",
+	}
+	live := rv32LiveAfter(lines)
+	if got := liveRegs(live, 4, "a3"); !got[0] {
+		t.Fatalf("a3 not live after its update across the self-edge: %#x", live[4])
+	}
+	out := rv32DropDeadPureLive(lines)
+	if !strings.Contains(strings.Join(out, "\n"), "addi a3, a3, 20") {
+		t.Fatalf("self-loop pointer update was dropped:\n%s", strings.Join(out, "\n"))
 	}
 }

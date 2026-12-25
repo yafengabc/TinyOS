@@ -75,6 +75,18 @@ func armThreadBlocks(src string, wide bool) string {
 			if !strings.HasPrefix(line, "\t") {
 				continue
 			}
+			if lab, suffix, ok := armTbhTarget(line); ok {
+				if d, ok := dest[lab]; ok {
+					// tbh offsets are unsigned: keeping a forward trampoline
+					// is cheaper than losing the table when the final target
+					// lies before the table (for example a loop back edge).
+					if pos, okp := labelAt[d]; okp && pos > i {
+						lines[i] = "\t.tbhword " + d + suffix
+						changed = true
+					}
+				}
+				continue
+			}
 			m := armBranchRe.FindStringSubmatch(strings.TrimSpace(line))
 			if m == nil {
 				continue
@@ -112,6 +124,9 @@ func armThreadBlocks(src string, wide bool) string {
 			}
 			if f := strings.Fields(b); len(f) == 2 && f[0] == ".word" {
 				worded[f[1]] = true
+			}
+			if lab, _, ok := armTbhTarget(line); ok {
+				worded[lab] = true
 			}
 		}
 		dead := map[int]bool{}
@@ -152,6 +167,30 @@ func armThreadBlocks(src string, wide bool) string {
 		src = strings.Join(out, "\n")
 	}
 	return src
+}
+
+// armTbhTarget parses a `.tbhword label+addend` jump-table entry and returns
+// its target label and the trailing addend text (empty or starting with + or -).
+func armTbhTarget(line string) (label, suffix string, ok bool) {
+	if !strings.HasPrefix(line, "\t") {
+		return "", "", false
+	}
+	f := strings.Fields(strings.TrimSpace(line))
+	if len(f) != 2 || f[0] != ".tbhword" {
+		return "", "", false
+	}
+	expr := f[1]
+	cut := -1
+	for i := 1; i < len(expr); i++ {
+		if expr[i] == '+' || expr[i] == '-' {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		return expr, "", true
+	}
+	return expr[:cut], expr[cut:], true
 }
 
 func armBlockName(line string) (string, bool) {

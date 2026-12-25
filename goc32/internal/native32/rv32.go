@@ -345,7 +345,7 @@ func (e *rv32) emitFunc(f *Func) error {
 	// A leaf function has nothing to preserve across a call, so its variables
 	// can live in caller-saved registers: no save, no restore, and no frame
 	// slot when they all fit.  The pool is the registers the emitter itself
-	// never names — a0/a1 carry the return value, a4/a5 are the q0/q1 pair and
+	// never names: a0/a1 carry the return value, a4/a5 are the q0/q1 pair and
 	// t0-t6 are the constant, multiply and division scratch.  A local that a
 	// parameter is stored into stays callee-saved: the prologue copies it
 	// straight from a<i>, and two such copies could overwrite an argument a
@@ -931,7 +931,7 @@ func rv32HotSymbols(f *Func, limit int) []string {
 	}
 	var cands []cand
 	for name, n := range counts {
-		if n >= 3 {
+		if n >= 2 {
 			cands = append(cands, cand{name, n})
 		}
 	}
@@ -1984,7 +1984,29 @@ func (e *rv32) emitCall(in *Inst) error {
 		}
 		e.line("jalr ra, t2, 0")
 	} else {
-		e.line("call %s", name)
+		if e.sizeLevel > 0 {
+			var args []string
+			for i, v := range in.Ops {
+				_ = v
+				p := places[i]
+				if p.reg < 0 {
+					continue
+				}
+				nw := 1
+				if in.OpTys[i] != nil {
+					nw = words(in.OpTys[i])
+				}
+				for w := 0; w < nw; w++ {
+					args = append(args, fmt.Sprintf("a%d", p.reg+w))
+				}
+			}
+			if sret {
+				args = append(args, "a0")
+			}
+			e.line("call %s # goc32args=%s", name, strings.Join(args, ","))
+		} else {
+			e.line("call %s", name)
+		}
 	}
 	if in.Dst != "" && in.Ty != nil && in.Ty.Kind != KVoid {
 		if sret {

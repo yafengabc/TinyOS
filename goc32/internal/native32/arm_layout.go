@@ -85,6 +85,9 @@ func armBranchTargets(lines []string, label string) int {
 			(f[0] == "b" || armCondMnemonics[f[0]] || f[0] == ".word") && f[1] == label {
 			n++
 		}
+		if lab, _, ok := armTbhTarget(line); ok && lab == label {
+			n++
+		}
 	}
 	return n
 }

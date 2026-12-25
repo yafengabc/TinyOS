@@ -384,6 +384,38 @@ func TestThumb2Encodings(t *testing.T) {
 	}
 }
 
+func TestThumb2TbhTbbEncodings(t *testing.T) {
+	cases := []struct{ insn, want string }{
+		{"tbh [pc, r1, lsl #1]", "dfe811f0"},
+		{"tbb [pc, r1]", "dfe801f0"},
+	}
+	for _, c := range cases {
+		got := hex(assemble(t, Thumb2, "\t.text\n\t"+c.insn+"\n"))
+		if got != c.want {
+			t.Errorf("%s: got %s want %s", c.insn, got, c.want)
+		}
+	}
+}
+
+func TestThumb2TbhwordDirective(t *testing.T) {
+	src := ".syntax unified\n.thumb\n.text\nf:\n\ttbh [pc, r1, lsl #1]\n\t.tbhword target+4\ntarget:\n\tbx lr\n"
+	o, err := Assemble([]byte(src), Opt{Arch: Thumb2, File: "t.s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := o.Secs[0]
+	if got := hex(sec.Data[:6]); got != "dfe811f00000" {
+		t.Fatalf("tbh bytes = %s, want dfe811f00000", got)
+	}
+	if len(sec.Relocs) != 1 {
+		t.Fatalf("relocs = %+v, want one", sec.Relocs)
+	}
+	r := sec.Relocs[0]
+	if r.Kind != obj.ARMTBH || r.Off != 4 || r.Sym != "target" || r.Addend != 4 {
+		t.Fatalf("reloc = %+v, want ARMTBH off 4 target+4", r)
+	}
+}
+
 func TestThumb2RelaxedBranchStaysWide(t *testing.T) {
 	// A branch marked for widening by an earlier relaxation round must still
 	// emit four bytes after the settled layout would fit the 16-bit form.

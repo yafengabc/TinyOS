@@ -94,6 +94,9 @@ func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
 	if sizeLevel <= 0 {
 		return src
 	}
+	prevLA := rv32SizePlainLA
+	rv32SizePlainLA = true
+	defer func() { rv32SizePlainLA = prevLA }()
 	lines := strings.Split(src, "\n")
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); {
@@ -107,6 +110,8 @@ func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
 			}
 			fn := rv32UseZeroRegSize(lines[i:j], sizeLevel)
 			fn = rv32FoldImmediatesSize(fn, sizeLevel)
+			fn = rv32FoldBoolCompareSize(fn)
+			fn = rv32DropDeadPureLive(fn)
 			out = append(out, fn...)
 			i = j
 			continue
@@ -115,6 +120,26 @@ func rv32ZeroRegsAfterRename(src string, sizeLevel int) string {
 		i++
 	}
 	return strings.Join(out, "\n")
+}
+
+// rv32DropDeadPureLive removes side-effect-free instructions (`li`, `la`, and
+// plain ALU ops) whose destination is dead on every path, using the CFG
+// liveness of the final (renamed) assembly.  The older scan-based passes
+// cannot cross a conditional branch, so constants and computations orphaned
+// in front of a branch (common around i16 truncations) were left behind.
+func rv32DropDeadPureLive(lines []string) []string {
+	live := rv32LiveAfter(lines)
+	out := make([]string, 0, len(lines))
+	for i, line := range lines {
+		op, ops, ok := rv32Instr(lines, i)
+		if ok && len(ops) > 0 && !sameReg(ops[0], "sp") && !sameReg(ops[0], "ra") &&
+			(rv32DeadAluOp(op) || op == "li" || op == "la") &&
+			rv32RegDeadAt(live, i, ops[0]) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 func isFunctionStart(line string) bool {
@@ -160,6 +185,9 @@ func peepholeRV32Func(lines []string) []string {
 }
 
 func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
+	prevLA := rv32SizePlainLA
+	rv32SizePlainLA = opt.SizeLevel > 0
+	defer func() { rv32SizePlainLA = prevLA }()
 	for _, line := range lines {
 		if hasInlineAsmMarker(line) {
 			// Keep user assembly byte-for-byte; a later pass can make this
@@ -315,7 +343,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32FuseSetcc(rv32FoldImmediates(rv32FoldSelfUpdate(rv32FoldCopies(out))))
 	// A boolean that only feeds `beq/bne` against 0 or 1 is that branch's own
 	// test, once the constant is gone.
-	out = rv32FoldBoolCompare(out)
+	out = rv32FoldBoolCompareMode(out, opt.SizeLevel > 0)
 	out = rv32FoldCopies(out)
 	out = rv32FoldSingleUseCopies(out)
 	if os.Getenv("TOSCC_NO_MULTICOPY") == "" {
@@ -463,7 +491,7 @@ func peepholeRV32FuncOpt(lines []string, opt EmitOptions) []string {
 	out = rv32ForwardLiveSpills(out)
 	// Argument setup for a call: the key need not be copied out of its scratch
 	// register, and the call need not go through a copy either.
-	out = rv32FoldCallArgs(out)
+	out = rv32FoldCallArgsMode(out, opt.SizeLevel > 0)
 	// `li r, 0` in front of a compare is a branch against `zero`.
 	out = rv32UseZeroRegSize(out, opt.SizeLevel)
 	// the branch reads the masked value.

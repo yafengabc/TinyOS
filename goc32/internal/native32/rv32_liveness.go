@@ -70,7 +70,7 @@ var (
 // ones it writes.  Unknown mnemonics are modelled as reading and writing
 // everything, so a pass relying on this can only be too conservative.
 func rv32LineUseDef(line string) (use, def uint32) {
-	body, _, ok := rv32Body(line)
+	body, comment, ok := rv32Body(line)
 	if !ok {
 		return 0, 0
 	}
@@ -80,8 +80,20 @@ func rv32LineUseDef(line string) (use, def uint32) {
 		case "call", "jal", "jalr":
 			// A call reads the argument registers and any register named in
 			// its operand list; only the volatile scratch registers are
-			// clobbered without being read.
-			u := rv32RegsBit("a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7")
+			// clobbered without being read.  In size mode the emitter records
+			// the exact direct-call argument registers in a comment so later
+			// folds do not treat unused a4-a7 as live at the call.
+			var u uint32
+			if op == "call" && strings.HasPrefix(comment, "# goc32args=") {
+				argText := strings.TrimPrefix(comment, "# goc32args=")
+				if argText != "" {
+					for _, a := range strings.Split(argText, ",") {
+						u |= rv32RegBit(a)
+					}
+				}
+			} else {
+				u = rv32RegsBit("a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7")
+			}
 			for _, o := range ops {
 				u |= rv32OperandBits(o)
 			}
@@ -250,7 +262,7 @@ func rv32LiveAfter(lines []string) []uint32 {
 			}
 		case rv32CondBranchOp(lastOp):
 			if tgt, okt := rv32CondBranchTarget(lastBody); okt {
-				if j, ok := labelBlock[tgt]; ok && j != bi {
+				if j, ok := labelBlock[tgt]; ok {
 					succ[bi] = append(succ[bi], j)
 				}
 			}

@@ -509,6 +509,25 @@ func (a *asm) doDirective(text string, define bool) error {
 	case ".size", ".syntax", ".thumb", ".arm", ".ltorg", ".cpu", ".arch",
 		".fpu", ".eabi_attribute", ".file", ".ident", ".code":
 		// No effect on the bytes this assembler emits.
+	case ".tbhword":
+		for _, v := range strings.Split(rest, ",") {
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			e, err := parseExpr(v)
+			if err != nil {
+				return a.errf("%s: %v", d, err)
+			}
+			if !e.hasSym {
+				return a.errf(".tbhword needs a symbol")
+			}
+			a.addReloc(obj.ARMTBH, a.off, e.sym, e.add)
+			if a.emit {
+				a.put([]byte{0, 0})
+			}
+			a.advance(2)
+		}
 	case ".byte", ".hword", ".short", ".word", ".long", ".zero", ".space":
 		vals := strings.Split(rest, ",")
 		for _, v := range vals {

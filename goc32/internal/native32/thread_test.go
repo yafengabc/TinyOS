@@ -50,3 +50,32 @@ func TestArmThreadBlocks(t *testing.T) {
 		t.Fatalf("fallthrough trampoline removed: %q", got)
 	}
 }
+
+func TestArmThreadBlocksTbhForwardAndBackward(t *testing.T) {
+	in := strings.Join([]string{
+		".Lstart:",
+		"f:",
+		"\ttbh [pc, r1, lsl #1]",
+		"\t.tbhword .Lfwd+0",
+		"\t.tbhword .Lback+2",
+		"\tb .Lend",
+		".Lfwd:",
+		"\tb .Lreal",
+		".Lreal:",
+		"\tbx lr",
+		".Lback:",
+		"\tb .Lstart",
+		".Lend:",
+		"\tbx lr",
+	}, "\n")
+	out := armThreadBlocks(in, true)
+	if !strings.Contains(out, "\t.tbhword .Lreal+0") {
+		t.Fatalf("forward trampoline was not threaded:\n%s", out)
+	}
+	if strings.Contains(out, ".Lfwd:") {
+		t.Fatalf("unused forward trampoline was not removed:\n%s", out)
+	}
+	if !strings.Contains(out, "\t.tbhword .Lback+2") || !strings.Contains(out, ".Lback:") {
+		t.Fatalf("backward tbh target must keep its forward trampoline:\n%s", out)
+	}
+}

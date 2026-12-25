@@ -23,13 +23,23 @@ import (
 // rv32FoldBoolCompare folds a boolean compared against 0 or 1 into the branch
 // that test already implies.
 func rv32FoldBoolCompare(lines []string) []string {
+	return rv32FoldBoolCompareMode(lines, false)
+}
+
+// rv32FoldBoolCompareSize is the size-mode variant; it recognizes plain ALU
+// writes as overwriting the boolean as well.
+func rv32FoldBoolCompareSize(lines []string) []string {
+	return rv32FoldBoolCompareMode(lines, true)
+}
+
+func rv32FoldBoolCompareMode(lines []string, size bool) []string {
 	if os.Getenv("TOSCC_NO_BOOLCMP") != "" {
 		return lines
 	}
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
 		if i+2 < len(lines) {
-			if repl, ok := rv32BoolCompareAt(lines, i); ok {
+			if repl, ok := rv32BoolCompareAtMode(lines, i, size); ok {
 				out = append(out, repl...)
 				i += 2
 				continue
@@ -41,6 +51,10 @@ func rv32FoldBoolCompare(lines []string) []string {
 }
 
 func rv32BoolCompareAt(lines []string, i int) ([]string, bool) {
+	return rv32BoolCompareAtMode(lines, i, false)
+}
+
+func rv32BoolCompareAtMode(lines []string, i int, size bool) ([]string, bool) {
 	setOp, setOps, ok := rv32Instr(lines, i)
 	if !ok || (setOp != "snez" && setOp != "seqz") || len(setOps) != 2 {
 		return nil, false
@@ -68,7 +82,7 @@ func rv32BoolCompareAt(lines []string, i int) ([]string, bool) {
 	if !paired {
 		return nil, false
 	}
-	if rv32ReadsAhead(lines[i+3:], setOps[0]) || rv32ReadsAhead(lines[i+3:], liOps[0]) {
+	if rv32ReadsAheadMode(lines[i+3:], setOps[0], size) || rv32ReadsAheadMode(lines[i+3:], liOps[0], size) {
 		return nil, false
 	}
 	// Does the branch fire when the source satisfies the setcc's own test?
@@ -91,21 +105,42 @@ var rv32DestOnly = map[string]bool{
 	"snez": true, "seqz": true,
 }
 
+// rv32DestOnlySize adds the remaining plain ALU destinations that size modes
+// can treat as kills after the post-rename folds.
+var rv32DestOnlySize = map[string]bool{
+	"auipc": true, "neg": true, "not": true,
+	"add": true, "addi": true, "sub": true, "and": true, "andi": true,
+	"or": true, "ori": true, "xor": true, "xori": true,
+	"sll": true, "slli": true, "srl": true, "srli": true, "sra": true, "srai": true,
+	"slt": true, "slti": true, "sltu": true, "sltiu": true,
+	"mul": true, "mulh": true, "mulhsu": true, "mulhu": true,
+	"div": true, "divu": true, "rem": true, "remu": true,
+}
+
+func rv32DestOnlyOp(op string, size bool) bool {
+	return rv32DestOnly[op] || size && rv32DestOnlySize[op]
+}
+
 // rv32ReadsAhead reports whether reg is still read before something overwrites
 // it.  A block boundary does not make a scratch register free: the register
 // file is shared with whatever the next block does, so the scan keeps going
 // across labels until the register is written.
 func rv32ReadsAhead(lines []string, reg string) bool {
+	return rv32ReadsAheadMode(lines, reg, false)
+}
+
+func rv32ReadsAheadMode(lines []string, reg string, size bool) bool {
 	for j := 0; j < len(lines); j++ {
 		op, ops, ok := rv32Instr(lines, j)
 		if !ok || len(ops) == 0 {
 			continue
 		}
-		if rv32DestOnly[op] && sameReg(ops[0], reg) {
+		destOnly := rv32DestOnlyOp(op, size)
+		if destOnly && sameReg(ops[0], reg) {
 			return false
 		}
 		for k, o := range ops {
-			if k == 0 && rv32DestOnly[op] {
+			if k == 0 && destOnly {
 				continue
 			}
 			if sameReg(o, reg) || strings.HasSuffix(o, "("+reg+")") {

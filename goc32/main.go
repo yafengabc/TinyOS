@@ -767,13 +767,16 @@ func compileOne(src string, t target, incs, defs []string, o options, inlineLimi
 	if o.irOnly {
 		return ir, nil
 	}
-	m, err := native32.ParseModuleForTarget(ir, t.Arch, true)
+	m, err := native32.ParseModuleForTargetSize(ir, t.Arch, true, o.sizeLevel > 0)
 	if err != nil {
 		return "", fmt.Errorf("%s: IR parse: %w", src, err)
 	}
 	if inlineLimit > 0 {
 		native32.InlineSmall(m, inlineLimit)
 		native32.ReoptimizeAfterInline(m, t.Arch, true)
+	}
+	if o.sizeLevel > 0 {
+		native32.ThreadBoolChainLoads(m)
 	}
 	if scanHeap {
 		scanProgramHeap(m)

@@ -413,6 +413,14 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				if err := put16(p.sec, r.Off, encCB(off, rs1, f3)); err != nil {
 					return nil, err
 				}
+			case obj.ARMTBH:
+				off := S + r.Addend - P
+				if off < 0 || off > 0x1fffe || off%2 != 0 {
+					return nil, fmt.Errorf("%s: tbh table target %s out of range", p.o.Path, r.Sym)
+				}
+				if err := put16(p.sec, r.Off, uint16(off/2)); err != nil {
+					return nil, err
+				}
 			case obj.ARMBl, obj.ARMB:
 				off := (S &^ 1) + r.Addend - (P + 4)
 				a, b, err := encThumbBL(off)

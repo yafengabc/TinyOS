@@ -41,6 +41,23 @@ func TestFoldBoolCompareAllForms(t *testing.T) {
 	}
 }
 
+// In size mode a plain ALU write is a kill for the folded register.
+func TestFoldBoolCompareSeesLaterDestOnlyOverwrite(t *testing.T) {
+	src := []string{
+		"\tsnez a4, s3",
+		"\tli a5, 1",
+		"\tbeq a4, a5, .L2",
+		"L1:",
+		"\tmul a5, s1, t2",
+		"\tret",
+	}
+	out := rv32FoldBoolCompareSize(src)
+	want := "bnez s3, .L2"
+	if len(out) != 4 || strings.TrimSpace(out[0]) != want {
+		t.Fatalf("got %q, want first %q", out, want)
+	}
+}
+
 // A boolean that something else still reads has to keep its value.
 func TestFoldBoolCompareKeepsLiveBoolean(t *testing.T) {
 	src := []string{

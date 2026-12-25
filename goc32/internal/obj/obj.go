@@ -39,6 +39,7 @@ const (
 	RVCB                    // c.beqz/c.bnez S+A (RVC CB-type immediate)
 	ARMBl                   // bl S+A (Thumb BL, PC relative)
 	ARMB                    // b.w S+A (Thumb-2 B.W, PC relative; tail branch)
+	ARMTBH                  // tbh table entry: (S+Addend-P)/2 as u16
 )
 
 // Reloc is one unresolved reference.

@@ -714,7 +714,7 @@ func ParseModule(src string) (*Module, error) {
 // loop-invariant code motion pass.  This entry keeps the historical LICM
 // behaviour (including hoisting of loads from unwritten direct allocas).
 func ParseModuleWithLICM(src string, licm bool) (*Module, error) {
-	return parseModuleOpts(src, licm, true)
+	return parseModuleOpts(src, licm, true, false)
 }
 
 // ParseModuleForTarget selects target-aware LICM policy.  ARM keeps scalar
@@ -723,7 +723,13 @@ func ParseModuleWithLICM(src string, licm bool) (*Module, error) {
 // and reload inside hot loops, so ARM LICM only hoists pure arithmetic and
 // address expressions.
 func ParseModuleForTarget(src, arch string, licm bool) (*Module, error) {
-	return parseModuleOpts(src, licm, arch != "arm")
+	return parseModuleOpts(src, licm, arch != "arm", false)
+}
+
+// ParseModuleForTargetSize is ParseModuleForTarget with the size-mode boolean
+// chain threading enabled during the initial optimization pipeline.
+func ParseModuleForTargetSize(src, arch string, licm, sizeMode bool) (*Module, error) {
+	return parseModuleOpts(src, licm, arch != "arm", sizeMode)
 }
 
 // ReoptimizeAfterInline reruns the analysis and promotion passes on a module the
@@ -754,7 +760,7 @@ func ReoptimizeAfterInline(m *Module, arch string, licm bool) {
 	dceModule(m)
 }
 
-func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
+func parseModuleOpts(src string, licm, hoistAllocaLoads, chainBool bool) (*Module, error) {
 	m, err := parseModuleRaw(src)
 	if err != nil {
 		return nil, err
@@ -780,7 +786,7 @@ func parseModuleOpts(src string, licm, hoistAllocaLoads bool) (*Module, error) {
 	// that e.g. the two `mul i, N`/base-address computations in nested loops
 	// are the same expression and reuse the dominating outer-loop value.
 	forwardDirectLoads(m, 12, 4)
-	threadBoolLoads(m)
+	threadBoolLoadsMode(m, chainBool)
 	localCSEModule(m)
 	globalCVNModule(m)
 	if licm {

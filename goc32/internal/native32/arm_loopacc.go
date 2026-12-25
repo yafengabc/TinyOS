@@ -124,6 +124,12 @@ func armLoopLabelRefs(lines []string, label string) int {
 			n++
 			continue
 		}
+		if lab, _, ok := armTbhTarget(line); ok {
+			if lab == label {
+				n++
+			}
+			continue
+		}
 		ib, ok := armInsnText(line)
 		if !ok {
 			continue

@@ -398,6 +398,38 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 			return one(0xB400 | mask)
 		}
 		return one(0xBC00 | mask)
+	case "tbb", "tbh":
+		if a.arch != Thumb2 {
+			return nil, false, a.errf("%s needs Thumb-2", mn)
+		}
+		if len(ops) != 1 {
+			return nil, false, a.errf("%s takes a bracketed operand", mn)
+		}
+		inner := strings.TrimSpace(ops[0])
+		if len(inner) < 2 || inner[0] != '[' || inner[len(inner)-1] != ']' {
+			return nil, false, a.errf("%s takes a bracketed operand", mn)
+		}
+		parts := strings.Split(inner[1:len(inner)-1], ",")
+		if (mn == "tbb" && len(parts) != 2) || (mn == "tbh" && len(parts) != 3) {
+			return nil, false, a.errf("%s: bad operand list", mn)
+		}
+		rn, err := thReg(strings.TrimSpace(parts[0]))
+		if err != nil {
+			return nil, false, err
+		}
+		rm, err := thReg(strings.TrimSpace(parts[1]))
+		if err != nil {
+			return nil, false, err
+		}
+		if mn == "tbh" && strings.ReplaceAll(strings.TrimSpace(parts[2]), " ", "") != "lsl#1" {
+			return nil, false, a.errf("tbh requires lsl #1")
+		}
+		hw1 := uint16(0xE8D0) | uint16(rn&15)
+		hw2 := uint16(0xF000) | uint16(rm&15)
+		if mn == "tbh" {
+			hw2 |= 0x10
+		}
+		return t32(hw1, hw2), false, nil
 	case "svc":
 		v, err := imm(0)
 		if err != nil {

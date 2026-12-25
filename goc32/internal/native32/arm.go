@@ -172,7 +172,7 @@ func armHotSymbols(f *Func, limit int) []string {
 	}
 	var cands []cand
 	for name, n := range counts {
-		if n >= 3 {
+		if n >= 2 {
 			cands = append(cands, cand{name, n})
 		}
 	}
@@ -496,7 +496,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	e.symSlot = map[string]int{}
 	e.symOrder = nil
 	if e.sizeLevel > 0 && e.wide {
-		e.symOrder = armHotSymbols(f, 16)
+		e.symOrder = armHotSymbols(f, 32)
 		for i, name := range e.symOrder {
 			e.symSlot[name] = e.outBytes + 4 + i*4
 		}
@@ -2746,6 +2746,9 @@ func (e *arm) emitSwitch(in *Inst) error {
 		if err != nil {
 			return err
 		}
+		if e.wide && e.sizeLevel > 0 && cond != "r1" && e.emitArmSwitchTable(in, cond) {
+			return nil
+		}
 		for _, c := range in.Cases {
 			e.li("r1", uint64(uint32(c.Val.U)))
 			e.line("cmp %s, r1", cond)
@@ -2757,6 +2760,88 @@ func (e *arm) emitSwitch(in *Inst) error {
 	}
 	e.line("b %s", blockLabel(e.fn, in.Labels[0]))
 	return nil
+}
+
+// emitArmSwitchTable replaces a dense i32 switch compare chain with a
+// Thumb-2 tbh jump table.  All targets must be forward labels in the same
+// function, and the table is emitted inline immediately after the tbh so the
+// hardware PC base is the first table entry.
+func (e *arm) emitArmSwitchTable(in *Inst, cond string) bool {
+	if len(in.Cases) < 3 || len(in.Cases) > 256 {
+		return false
+	}
+	// Map current block and require every destination to be emitted later.
+	curIdx := -1
+	for i, b := range e.fn.Blocks {
+		if b.Label == e.cur {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		return false
+	}
+	blockIdx := map[string]int{}
+	for i, b := range e.fn.Blocks {
+		blockIdx[b.Label] = i
+	}
+	vals := make([]int64, 0, len(in.Cases))
+	dests := map[int64]string{}
+	var lo, hi int64
+	for i, c := range in.Cases {
+		v := int64(int32(uint32(c.Val.U)))
+		if v < 0 {
+			return false
+		}
+		if _, dup := dests[v]; dup {
+			return false
+		}
+		if bi, ok := blockIdx[c.Dest]; !ok || bi <= curIdx {
+			return false
+		}
+		dests[v] = blockLabel(e.fn, c.Dest)
+		vals = append(vals, v)
+		if i == 0 || v < lo {
+			lo = v
+		}
+		if i == 0 || v > hi {
+			hi = v
+		}
+	}
+	if lo > 255 {
+		return false
+	}
+	span := hi - lo + 1
+	if span <= 0 || span > 256 {
+		return false
+	}
+	// Linear form is roughly 6 bytes per case; table dispatch is 8 bytes plus
+	// one halfword per slot.
+	if 2*int(span)+8 >= 6*len(in.Cases) {
+		return false
+	}
+	def := e.newLabel()
+	if lo == 0 {
+		e.line("mov r1, %s", cond)
+	} else {
+		e.line("subs r1, %s, #%d", cond, lo)
+	}
+	e.line("cmp r1, #%d", span-1)
+	e.line("bhi %s", def)
+	e.line("tbh [pc, r1, lsl #1]")
+	for i := int64(0); i < span; i++ {
+		dest := def
+		if d, ok := dests[lo+i]; ok {
+			dest = d
+		}
+		e.line(".tbhword %s+%d", dest, 2*i)
+	}
+	e.label(def)
+	if err := e.emitPhiCopies(in.Labels[0], e.cur); err != nil {
+		return false
+	}
+	e.line("b %s", blockLabel(e.fn, in.Labels[0]))
+	return true
 }
 
 func (e *arm) emitPhiCopies(dest, pred string) error {
