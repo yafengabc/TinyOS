@@ -347,7 +347,9 @@ speed.
 
 `rp2040` emits the ARMv6-M subset; `arm` (Cortex-M3) and `rp2350` (Cortex-M33)
 use the wider Thumb-2 offset forms, so binaries are built per board. Absolute
-words in `.text` (Thumb-1 jump targets and `ldr rX, =expr` literals) are emitted
-as `R_ARM_RELATIVE` entries in `.rel.dyn` (the compact 8-byte implicit-addend
-form; RISC-V uses `.rela.dyn`), and TinyOS's loader applies them together with
-the load bias, so no `-z notext` is involved.
+words in `.text` (Thumb-1 jump targets and default `ldr rX, =expr` literals) are
+emitted as `R_ARM_RELATIVE` entries in `.rel.dyn` (the compact 8-byte
+implicit-addend form; RISC-V uses `.rela.dyn`), and TinyOS's loader applies them
+together with the load bias, so no `-z notext` is involved.  In Thumb-2 size
+modes symbol addresses use the assembler's `ldrpc` PC-relative sequence instead,
+which needs no dynamic relocation at all.

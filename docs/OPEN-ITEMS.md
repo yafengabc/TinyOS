@@ -7921,6 +7921,62 @@ RV32 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB；ARM `csc` 124、`rvm` 44�
 
 ---
 
+## 142. toscc：size 模式 ARM PC 相对符号装载消除重定位（2026-12-26，`c6bb64e`）
+
+继续以内存窗口为主指标：
+
+- 新增 `obj.ARMPCRelWord` 与 Thumb 内部指令伪操作 `ldrpc rX, sym`：在
+  Thumb-2 size 模式下展开为 4 字节对齐的
+  `ldr.w rX, [pc, #4]` / `add rX, pc` / `b skip` / `.word S+addend-P`（需要时
+  前导 `nop` 对齐）。literal 字正好位于 `add Rd, PC` 的 PC 值（P+8），链接器
+  直接按 `S+addend-P` 写入，**不再产生 `.rel/.rela.dyn` 动态重定位条目**。
+- ARM `symLit` 仅在 `SizeLevel > 0 && !v6m` 使用 `ldrpc`；默认 `-O2` 与
+  ARMv6-M 保持旧 `ldr =sym` 形式。`peepholethumb` 把 `ldrpc` 视为只写目标
+  寄存器、不读取目标旧值。新增汇编对齐/非对齐、链接器无动态段与后端 size/
+  default 分流单测；另以独立提交 `0b75f96` 更新 hot-symbol 缓存测试，接受
+  `ldrpc` 同样只物化一次符号地址。
+- ARM `sh`、`rcc` 的 `.dynamic`/重定位表完全消失；`csc` 只剩 25 个数据指针
+  重定位（200 B）。
+
+**内存窗口结果**（关键程序按生产 opt）：
+
+| 目标 | 程序 | ELF used（前→后） | 窗口（前→后） |
+|---|---|---:|---:|
+| ARM | `sh` | 20,704 → **19,984** | 24 → **20 KiB**（−4） |
+| ARM | `csc` | 122,432 → **120,336** | 120 → 120 KiB |
+| ARM | `rcc` | 134,056 → **132,648** | 132 → 132 KiB |
+| ARM | `rvm`（`-O2`） | 40,960 → 40,960 | 40 → 40 KiB（默认不变） |
+| RV32 | `sh/csc/rcc/rvm` | 不变 | 20/120/132/40 KiB |
+
+64 程序生产 opt 全量扫描（相对 `e9652f7`）：
+- **ARM** 新增 3 个程序跨越 4 KiB 粒度：`csa` 92→88、`sh` 24→20、
+  `tools` 20→16 KiB，窗口合计再省 **12 KiB**；ELF span 合计
+  860,160 → **847,872 B**（−12,288 B）。相对 `a538ed9` 累计 9 个 ARM 程序
+  各降一档。
+- **RV32** 无窗口边界变化（span 合计 851,968 B）。
+- 关键 ARM `.tos` 同步下降：`sh` 11,717→11,129 B、`csc` 35,786→34,183 B、
+  `rcc` 28,451→27,275 B。
+- ARM 关键窗口现在 `csc` 120、`rvm` 40、`rcc` 132、`sh` 20 KiB
+  （同 opt clang 96/32/120/16 KiB）。
+
+**验收（代码 `c6bb64e`，2026-12-26）**：
+- T0：root / `goc32` / `goc32/internal/as` / `goc32/internal/native32` /
+  `goc32/internal/ld` build/vet/test PASS；`gofmt -l` 空；`git diff --check`
+  干净；`go run ./cmd/tos build -target rv32` 与 toscc sample compile
+  （rv32/arm）PASS。
+- `python scripts/toscc-compile-all.py --arch all`：rv32/arm 53/53 + 11/11 PASS。
+- `python scripts/toscc-regress.py`：rv32 8 + arm 3 PASS。
+- `python scripts/toscc-diff.py --arch all --keep-log`：rv32 33/165/99、
+  arm 33/132/66 全量 PASS。
+- `python scripts/toscc-user.py --arch all --keep-log`：rv32/arm 各 11/11 PASS。
+- `python scripts/toscc-behavior.py --arch rv32|arm --keep-log`：均
+  **ALL TESTS PASS**（因主工作树 `build/` 被外部 `tools/test.py` 并发重写，
+  两者在隔离 worktree 运行）。
+- T1/T2 内核镜像、T3/T4 与真板测试 `NOT RUN`（toscc 汇编/链接/后端改动，
+  QEMU 已验证，未上板）。
+
+---
+
 ## 待办与未完成事项汇总（2026-12-24）
 
 > 更新（§108–§125，第 83–100 轮）：下条 1 的 ARM 行为闸门已补跑 PASS；
