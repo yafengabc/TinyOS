@@ -132,6 +132,14 @@ func EmitARMOpt(m *Module, cpu string, opt EmitOptions) (string, error) {
 	return out, nil
 }
 
+func (e *arm) symLit(reg, name string) {
+	if e.sizeLevel > 0 && e.wide {
+		e.line("ldrpc %s, %s", reg, name)
+		return
+	}
+	e.litLoad(reg, name)
+}
+
 func (e *arm) symAddr(reg, name string) {
 	if hr, ok := e.hoistSym[name]; ok {
 		if reg != hr {
@@ -143,7 +151,7 @@ func (e *arm) symAddr(reg, name string) {
 		e.loadSlot(off, reg)
 		return
 	}
-	e.litLoad(reg, name)
+	e.symLit(reg, name)
 }
 
 // armHotSymbols picks the most frequently materialised global symbols for
@@ -901,7 +909,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 	// the residence valid for the whole function.
 	for _, h := range e.hoist {
 		if h.sym != "" {
-			e.litLoad(h.reg, h.sym)
+			e.symLit(h.reg, h.sym)
 			continue
 		}
 		e.wideConst(h.reg, h.val)
@@ -912,7 +920,7 @@ func (e *arm) emitFunc(f *Func) (err error) {
 		if _, hoisted := e.hoistSym[name]; hoisted {
 			continue
 		}
-		e.litLoad("r0", name)
+		e.symLit("r0", name)
 		e.storeSlotReg(e.symSlot[name], "r0")
 	}
 	e.epilogue = fmt.Sprintf(".Lret_%s", sanitize(f.Name))
@@ -3013,7 +3021,7 @@ func (e *arm) reloadCallHoist() {
 			continue
 		}
 		if h.sym != "" {
-			e.litLoad(h.reg, h.sym)
+			e.symLit(h.reg, h.sym)
 			continue
 		}
 		e.wideConst(h.reg, h.val)

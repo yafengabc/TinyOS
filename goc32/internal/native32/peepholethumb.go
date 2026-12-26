@@ -890,7 +890,7 @@ func armReadsReg(body, reg string) bool {
 			switch op {
 			case "mov", "movs", "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "adr",
 				"movw", "movt", "mvn", "mvns", "rev", "rev16", "revsh",
-				"uxtb", "uxth", "sxtb", "sxth", "ldr.w":
+				"uxtb", "uxth", "sxtb", "sxth", "ldr.w", "ldrpc":
 				destRead = false
 			default:
 				destRead = true

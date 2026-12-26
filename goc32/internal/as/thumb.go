@@ -901,6 +901,8 @@ func (a *asm) thumbInsn(text string, off int, sizeOnly bool) ([]byte, bool, erro
 		return t32(hw1|uint16(rn), 0xF0F0|uint16(rd)<<8|uint16(rm)), false, nil
 	case "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh":
 		return a.thumbLoadStore(mn, ops, off, sizeOnly)
+	case "ldrpc":
+		return a.thumbPcRelSym(ops, off)
 	}
 	return nil, false, a.errf("unsupported Thumb instruction %q", mn)
 }
@@ -1476,6 +1478,53 @@ func (a *asm) thumbLoadStoreReg(mn string, rt uint32, parts []string) ([]byte, b
 		"ldrsb": 0xF910, "ldrsh": 0xF930,
 	}[mn]
 	return t32(w|uint16(rn&15), uint16(rt&15)<<12|uint16(shift)<<4|uint16(rm&15)), false, nil
+}
+
+// thumbPcRelSym expands `ldrpc rX, sym` into a PC-relative address load with
+// no load-time relocation:
+//
+//	ldr.w rX, .LlitN   ; loads S+addend-(add's PC) from P+8
+//	add   rX, pc       ; PC = P+8, so rX = S+addend
+//	b     .LlitendN
+//	.word S+addend-P
+//
+// The 32-bit LDR is 4-byte aligned by a leading Thumb NOP when necessary so
+// the ADD instruction and its PC value are unambiguous.  The literal word sits
+// exactly at the ADD's PC value, which lets the linker resolve the word with
+// the generic S+addend-P formula and no dynamic relocation.
+func (a *asm) thumbPcRelSym(ops []string, off int) ([]byte, bool, error) {
+	if a.arch != Thumb2 {
+		return nil, false, a.errf("ldrpc needs Thumb-2")
+	}
+	if len(ops) != 2 {
+		return nil, false, a.errf("ldrpc takes a register and a symbol")
+	}
+	rt, err := thReg(ops[0])
+	if err != nil {
+		return nil, false, err
+	}
+	e, err := parseExpr(ops[1])
+	if err != nil {
+		return nil, false, err
+	}
+	if !e.hasSym {
+		return nil, false, a.errf("ldrpc needs a symbol")
+	}
+	out := make([]byte, 0, 14)
+	p := off
+	if off%4 != 0 {
+		out = append(out, t16(0xBF00)...)
+		p = off + 2
+	}
+	// P is now 4-aligned.  LDR.W at P reads the word at P+8 (PC base P+4,
+	// imm=4); ADD at P+4 uses PC = P+8; the word itself is at P+8.
+	out = append(out, t32(0xF8DF, uint16(rt&15)<<12|4)...)
+	out = append(out, t16(0x4400|uint16((rt>>3)&1)<<7|0x78|uint16(rt&7))...)
+	// b .Llitend: branch at P+6 has PC P+10 and target P+12 -> +2.
+	out = append(out, t16(0xE001)...)
+	a.addReloc(obj.ARMPCRelWord, p+8, e.sym, e.add)
+	out = append(out, u32(uint32(e.add))...)
+	return out, false, nil
 }
 
 // thumbLitEq expands `ldr rX, =expr` into the same inline literal used on

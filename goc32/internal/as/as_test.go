@@ -572,3 +572,53 @@ func TestThumbCbzCbnz(t *testing.T) {
 		t.Fatal("non-encodable modified immediate accepted")
 	}
 }
+
+func TestThumbLdrpcPcRelativeLoad(t *testing.T) {
+	src := ".syntax unified\n.thumb\n\t.text\n\tldrpc r0, target\n\tnop\ntarget:\n\tnop\n"
+	o, err := Assemble([]byte(src), Opt{Arch: Thumb2, File: "pc.s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text *obj.Sec
+	for _, s := range o.Secs {
+		if s.Flags&obj.SHF_ALLOC != 0 && s.Type == obj.SHT_PROGBITS {
+			text = s
+			break
+		}
+	}
+	if text == nil || len(text.Data) < 12 {
+		t.Fatalf("no text section or short data: %+v", text)
+	}
+	if got := hex(text.Data[:12]); got != "dff80400784401e000000000" {
+		t.Fatalf("aligned ldrpc bytes = %s", got)
+	}
+	if len(text.Relocs) != 1 {
+		t.Fatalf("relocs = %+v, want one", text.Relocs)
+	}
+	r := text.Relocs[0]
+	if r.Kind != obj.ARMPCRelWord || r.Off != 8 || r.Sym != "target" || r.Addend != 0 {
+		t.Fatalf("ldrpc reloc = %+v", r)
+	}
+
+	src = ".syntax unified\n.thumb\n\t.text\n\tnop\n\tldrpc r10, target\n\tnop\ntarget:\n\tnop\n"
+	o, err = Assemble([]byte(src), Opt{Arch: Thumb2, File: "pc.s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = nil
+	for _, s := range o.Secs {
+		if s.Flags&obj.SHF_ALLOC != 0 && s.Type == obj.SHT_PROGBITS {
+			text = s
+			break
+		}
+	}
+	if text == nil || len(text.Data) < 16 {
+		t.Fatalf("no text section or short unaligned data: %+v", text)
+	}
+	if got := hex(text.Data[:16]); got != "00bf00bfdff804a0fa4401e000000000" {
+		t.Fatalf("unaligned ldrpc bytes = %s", got)
+	}
+	if len(text.Relocs) != 1 || text.Relocs[0].Kind != obj.ARMPCRelWord || text.Relocs[0].Off != 12 {
+		t.Fatalf("unaligned ldrpc relocs = %+v", text.Relocs)
+	}
+}

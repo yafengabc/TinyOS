@@ -449,3 +449,44 @@ func TestARMUsesCompactRel(t *testing.T) {
 		t.Fatalf("ARM dynamic table still carries DT_RELA: %v", tags)
 	}
 }
+
+func TestARMPCRelWordResolvesWithoutDynamicReloc(t *testing.T) {
+	o := obj.New("test")
+	text := o.Sec(".text.entry", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+	text.Add(make([]byte, 4))
+	o.Define("_start", text, 0, true, true)
+	data := o.Sec(".data.d", obj.SHF_ALLOC|obj.SHF_WRITE, obj.SHT_PROGBITS, 4)
+	data.Add([]byte{1, 2, 3, 4})
+	o.Define("d", data, 0, true, false)
+	text.Relocs = append(text.Relocs, obj.Reloc{Off: 0, Kind: obj.ARMPCRelWord, Sym: "d", Addend: 2})
+
+	image, err := Link([]*obj.Object{o}, Options{Machine: EM_ARM, Entry: "_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := binary.LittleEndian.Uint32(mustSection(t, f, ".text")[:4])
+	want := data.OutAddr + 2 - text.OutAddr
+	if got != want {
+		t.Fatalf("pc-rel word = %#x, want %#x", got, want)
+	}
+	if f.Section(".dynamic") != nil || f.Section(".rel.dyn") != nil {
+		t.Fatalf("PC-relative-only image still has relocation metadata")
+	}
+}
+
+func mustSection(t *testing.T, f *elf.File, name string) []byte {
+	t.Helper()
+	s := f.Section(name)
+	if s == nil {
+		t.Fatalf("missing section %s", name)
+	}
+	b, err := s.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

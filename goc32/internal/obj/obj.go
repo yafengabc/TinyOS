@@ -30,17 +30,18 @@ const (
 type RelKind uint8
 
 const (
-	Abs32    RelKind = iota // 32-bit absolute address (dynamic RELATIVE at load)
-	RVPCRel                 // auipc rd, %pcrel_hi(S+A) ; addi rd, rd, %pcrel_lo
-	RVCall                  // auipc ra, %pcrel_hi(S+A) ; jalr ra, ra, %pcrel_lo
-	RVJal                   // jal rd, S+A (J-type immediate)
-	RVBranch                // b<c>, S+A (B-type immediate)
-	RVCJ                    // c.j/c.jal S+A (RVC CJ-type immediate)
-	RVCB                    // c.beqz/c.bnez S+A (RVC CB-type immediate)
-	ARMBl                   // bl S+A (Thumb BL, PC relative)
-	ARMB                    // b.w S+A (Thumb-2 B.W, PC relative; tail branch)
-	ARMTBH                  // tbh table entry: (S+Addend-P)/2 as u16
-	RVTblOff                // rv32 jump table entry: S+Addend-P as s16
+	Abs32        RelKind = iota // 32-bit absolute address (dynamic RELATIVE at load)
+	RVPCRel                     // auipc rd, %pcrel_hi(S+A) ; addi rd, rd, %pcrel_lo
+	RVCall                      // auipc ra, %pcrel_hi(S+A) ; jalr ra, ra, %pcrel_lo
+	RVJal                       // jal rd, S+A (J-type immediate)
+	RVBranch                    // b<c>, S+A (B-type immediate)
+	RVCJ                        // c.j/c.jal S+A (RVC CJ-type immediate)
+	RVCB                        // c.beqz/c.bnez S+A (RVC CB-type immediate)
+	ARMBl                       // bl S+A (Thumb BL, PC relative)
+	ARMB                        // b.w S+A (Thumb-2 B.W, PC relative; tail branch)
+	ARMTBH                      // tbh table entry: (S+Addend-P)/2 as u16
+	RVTblOff                    // rv32 jump table entry: S+Addend-P as s16
+	ARMPCRelWord                // Thumb PC-relative literal word: S+Addend-P (P = literal word = add-pc value)
 )
 
 // Reloc is one unresolved reference.

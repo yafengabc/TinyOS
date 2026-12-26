@@ -371,6 +371,13 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 					typ    uint32
 					addend uint32
 				}{uint32(P), rel, val})
+			case obj.ARMPCRelWord:
+				// P is the address of the literal word, which equals the PC
+				// value read by the paired `add rX, pc` instruction.
+				val := uint32(S + r.Addend - P)
+				if err := put32(p.sec, r.Off, val); err != nil {
+					return nil, fmt.Errorf("%s: %v", p.o.Path, err)
+				}
 			case obj.RVPCRel, obj.RVCall:
 				delta := S + r.Addend - P
 				hi := (delta + 0x800) >> 12
