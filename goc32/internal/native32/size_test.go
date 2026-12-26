@@ -310,8 +310,8 @@ entry:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(arm, "=g") != 1 {
-		t.Fatalf("ARM symbol address not cached once:\n%s", arm)
+	if n := strings.Count(arm, "=g") + strings.Count(arm, "ldrpc r0, g"); n != 1 {
+		t.Fatalf("ARM symbol address materialised %d times, want 1:\n%s", n, arm)
 	}
 }
 
