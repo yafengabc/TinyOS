@@ -190,7 +190,7 @@ TinyGo 0.42（`-target=pico2`，默认 `-opt=z`）在 M33 上测得 12.0 / 14.0 
 |---|---:|---:|
 | RIR8 镜像（`RIR_MAX`） | 1 MiB | 1 MiB |
 | IR 指令（`PC_MAX`） | 65,536 | 8,192 |
-| 标签（`LABEL_MAX`） | 131,072 | 16,384 |
+| 标签（`LABEL_MAX`） | 131,072 | 12,288 |
 | Text（`TEXT_MAX`） | 1 MiB | 128 KiB |
 | 函数（`FUNC_MAX`） | 1,024 | 1,024 |
 | 字符串池（`RCC_STR_MAX`） | 4,096 B | 4,096 B |
@@ -205,15 +205,16 @@ TinyGo 0.42（`-target=pico2`，默认 `-opt=z`）在 M33 上测得 12.0 / 14.0 
 这个不对称正是成对存在的实际理由：在限制宽松的宿主上写和测，在限制紧张的地方部署，而同一份 IR 原样
 跨过这条边界。
 
-RIR8 输入**不**驻留内存：8 字节记录通过 4 KiB 滑动块加一个记录解码缓存读取，u16 函数表、字符串池与
+RIR8 输入**不**驻留内存：8 字节记录通过 2 KiB 滑动块加一个记录解码缓存读取，u16 函数表、字符串池与
 arena 各自只拷贝一次。RIR8 分支目标在解码期由 PC 相对转换为绝对。若镜像使用 `argc`/`argv` 原生，
 `rcc` 在 arena 尾部预留 `16 * 4 + 256 = 320` 字节用于 argv 偏移表与参数字符串。每个后端（RV32、
 Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程序看到的是普通的 arena 字符串偏移。
-板上标签/PC 表保持窄：第二遍的 `label_seen`/`label_used` 是位图（各 2 KiB，而不是 16 KiB 字节），
+板上标签/PC 表保持窄：第二遍的 `label_seen`/`label_used` 是位图（各 1.5 KiB，而不是 16 KiB 字节），
 `pc_label` 与标签引用是有符号 16 位索引，函数 PC/顺序/argc 表是 16 位；`label_off` 把每个偏移压进
-24 位（3 字节，16384 个标签共 48 KiB，而不是 64 KiB；16 位装不下 128 KiB 板上 text）。
-板上 `rcc.o` 的 `.bss` 现约 94,488 B，配合 `PC_MAX=8192`/`LABEL_MAX=16384`。C3/RV32 ELF 跨度
-124,776 B（取整到 124 KiB 窗口），Thumb-2 121,760 B（120 KiB），均低于 128 KiB 预算。
+24 位（3 字节，12,288 个标签共 36 KiB，而不是 64 KiB；16 位装不下 128 KiB 板上 text）。
+板上 `rcc.o` 的 `.bss` 现为 79,104 B，配合 `PC_MAX=8192`/`LABEL_MAX=12288`。C3/RV32 ELF 跨度
+109,416 B、Thumb-2 106,528 B，两者按 4 KiB 粒度取整都是 108 KiB 窗口，低于 128 KiB 预算；
+`LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，理论上界 11,271，留 9% 余量。
 
 容量说明：标签成本约为每条 IR 指令 1.45 个，因为 `%` 与 `/` 需要符号修正。超出上限的程序会带具名诊断
 停止（`pc out of range`、`too many labels`、`text overflow`、`cannot read input`）。
@@ -522,7 +523,7 @@ a favourable benchmark choice.
 |---|---:|---:|
 | RIR8 image (`RIR_MAX`) | 1 MiB | 1 MiB |
 | IR instructions (`PC_MAX`) | 65,536 | 8,192 |
-| Labels (`LABEL_MAX`) | 131,072 | 16,384 |
+| Labels (`LABEL_MAX`) | 131,072 | 12,288 |
 | Text (`TEXT_MAX`) | 1 MiB | 128 KiB |
 | Functions (`FUNC_MAX`) | 1,024 | 1,024 |
 | String pool (`RCC_STR_MAX`) | 4,096 B | 4,096 B |
@@ -538,18 +539,20 @@ window, which is why the board `PC_MAX`/`LABEL_MAX` are smaller than the host's.
 That asymmetry is the practical reason the pair exists: write and test on the host where limits are
 loose, deploy where they are tight, and let the same IR cross the boundary unchanged.
 
-The RIR8 input is **not** held in memory: 8-byte records are read through a 4 KiB sliding block with
+The RIR8 input is **not** held in memory: 8-byte records are read through a 2 KiB sliding block with
 a one-record decode cache, and the u16 function table, string pool and arena are each copied once.
 RIR8 branch targets are converted from PC-relative to absolute during decode. If the image uses the
 `argc`/`argv` natives, `rcc` reserves `16 * 4 + 256 = 320` extra bytes at the end of the arena for an
 argv offset table and argument strings. Every backend (RV32, Thumb-2 and Thumb-1) fills that table at
 startup from the TinyOS initial stack, so the IR program sees ordinary arena string offsets. The
-board label/PC tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB each
+board label/PC tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (1.5 KiB each
 instead of 16 KiB bytes), `pc_label` and label references are signed 16-bit indices, and function
-PC/order/argc tables are 16-bit; `label_off` packs each offset into 24 bits (48 KiB for 16,384 labels
-instead of 64 KiB, since 16 bits cannot cover 128 KiB of board text). The board `rcc.o` now has about
-`94,488 B` of `.bss` with `PC_MAX=8192`/`LABEL_MAX=16384`; the C3/RV32 ELF span is 124,776 B
-(rounded to a 124 KiB window) and Thumb-2 is 121,760 B (120 KiB), both under the 128 KiB budget.
+PC/order/argc tables are 16-bit; `label_off` packs each offset into 24 bits (36 KiB for 12,288 labels
+instead of 64 KiB, since 16 bits cannot cover 128 KiB of board text). The board `rcc.o` now has
+79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`; the C3/RV32 ELF span is 109,416 B and
+Thumb-2 is 106,528 B, both rounding to a 108 KiB window at the 4 KiB grain, under the 128 KiB
+budget. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
+ceiling is 11,271 — 9% of headroom.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and `/` need sign fixups. A
 program over a limit stops with a named diagnostic (`pc out of range`, `too many labels`,

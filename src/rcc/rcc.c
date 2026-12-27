@@ -18,7 +18,12 @@ TOS_STACK(16 * 1024);
 #if defined(__riscv) || defined(__arm__)
 #define RIR_MAX   (1 << 20)
 #define TEXT_MAX  (128 * 1024)
-#define LABEL_MAX 16384
+/* 12,288 labels, not 16,384.  Measured on 41 host-compiled images plus
+ * synthetic ones: labels = nir + ~2.05 * nfunc + 35, so the board ceiling
+ * (PC_MAX 8192 x FUNC_MAX 1024) needs about 10,300, and a pessimistic 3
+ * labels per function still only reaches 11,271.  12,288 keeps ~1,000 slots
+ * of headroom and saves 12 KiB of label_off plus 0.5 KiB of bitmaps. */
+#define LABEL_MAX 12288
 #define PC_MAX    8192
 #define FUNC_MAX  1024
 #else
@@ -34,7 +39,7 @@ TOS_STACK(16 * 1024);
 #define TEXT_OFF  0x100
 
 /* Label/PC indices and parser PCs fit 16-bit signed values on the board
- * limits (LABEL_MAX 8192, PC_MAX 4096); the host keeps 32-bit tables because
+ * limits (LABEL_MAX 12288, PC_MAX 8192); the host keeps 32-bit tables because
  * LABEL_MAX/PC_MAX are much larger there. */
 #if defined(__riscv) || defined(__arm__)
 typedef int16_t func_pc_t;
@@ -50,11 +55,13 @@ _Static_assert(FUNC_MAX <= 0xffff, "func_order is uint16_t");
 /* Opcodes, native ids and the container header all come from rir8.h. */
 #include "../rir8.h"
 
-/* The RIR8 image is read in 4 KiB blocks.  Both passes scan the instruction
+/* The RIR8 image is read in 2 KiB blocks.  Both passes scan the instruction
  * array sequentially, so a sliding window is all a compiler this size needs:
- * a 40 KiB image costs about ten reads per pass.  The function table, string
+ * a 40 KiB image costs about twenty reads per pass, each one a memcpy of the
+ * same bytes the 4 KiB window would have copied.  RIR_BLK must stay a power
+ * of two (rir_read masks the offset with it).  The function table, string
  * pool and arena are small and are kept separately. */
-#define RIR_BLK 4096
+#define RIR_BLK 2048
 static uint8_t rir_blk[RIR_BLK];
 static int rir_fd;
 static int rir_len;
@@ -85,8 +92,8 @@ static int dsize_img;
 #define RCC_ARG_MAX  16
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
-/* Offsets are packed into 24 bits so 16,384 labels cost 48 KiB instead of
- * 64 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
+/* Offsets are packed into 24 bits so 12,288 labels cost 36 KiB instead of
+ * 48 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
 #define LABEL_OFF_NONE 0xFFFFFFu
 static uint8_t label_off[LABEL_MAX * 3];
 static int label_off_get(int l)
@@ -104,8 +111,8 @@ static void label_off_set(int l, int v)
     p[1] = (uint8_t)(u >> 8);
     p[2] = (uint8_t)(u >> 16);
 }
-/* Per-label pass-2 flags used to be a byte each; bit-packing cuts 16 KiB to
- * 2 KiB on the board.  Labels are always < LABEL_MAX. */
+/* Per-label pass-2 flags used to be a byte each; bit-packing cuts 12 KiB to
+ * 1.5 KiB per set on the board.  Labels are always < LABEL_MAX. */
 #define LABEL_BITSET_BYTES ((LABEL_MAX + 7) / 8)
 static uint8_t label_seen[LABEL_BITSET_BYTES];
 static uint8_t label_used[LABEL_BITSET_BYTES]; /* referenced by emitted code */

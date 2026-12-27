@@ -754,6 +754,37 @@ int main(int argc, char **argv)
             case R_NE: r[q.d] = r[q.a] != r[q.b]; break;
             case R_LE: r[q.d] = r[q.a] <= r[q.b]; break;
             case R_GE: r[q.d] = r[q.a] >= r[q.b]; break;
+            /* RIR8+ ALU completion.  Same operand shape as the row above, so
+             * the dispatch loads nothing new; the unsigned variants reinterpret
+             * the same bits and the shift counts are masked so that a negative
+             * or oversized register count cannot become UB. */
+            case R_AND: r[q.d] = r[q.a] & r[q.b]; break;
+            case R_OR: r[q.d] = r[q.a] | r[q.b]; break;
+            case R_XOR: r[q.d] = r[q.a] ^ r[q.b]; break;
+            case R_NOT: r[q.d] = ~r[q.a]; break;
+            case R_SHL:
+                r[q.d] = (int)((uint32_t)r[q.a] << (r[q.b] & 31));
+                break;
+            case R_SHRU:
+                r[q.d] = (int)((uint32_t)r[q.a] >> (r[q.b] & 31));
+                break;
+            case R_SHR: r[q.d] = r[q.a] >> (r[q.b] & 31); break;
+            case R_LSRI: r[q.d] = (int)((uint32_t)r[q.a] >> q.b); break;
+            case R_LTU: r[q.d] = (uint32_t)r[q.a] < (uint32_t)r[q.b]; break;
+            case R_LEU: r[q.d] = (uint32_t)r[q.a] <= (uint32_t)r[q.b]; break;
+            case R_GTU: r[q.d] = (uint32_t)r[q.a] > (uint32_t)r[q.b]; break;
+            case R_GEU: r[q.d] = (uint32_t)r[q.a] >= (uint32_t)r[q.b]; break;
+            case R_DIVU: {
+                uint32_t b = (uint32_t)r[q.b];
+                r[q.d] = b ? (int)((uint32_t)r[q.a] / b) : 0;
+                break;
+            }
+            case R_MODU: {
+                uint32_t b = (uint32_t)r[q.b];
+                r[q.d] = b ? (int)((uint32_t)r[q.a] % b) : 0;
+                break;
+            }
+            case R_PUTC: if (verbose) putchar(r[q.a] & 0xff); break;
             case R_JZ: if (r[q.a] == 0) JUMP_DECODED(q.d, q.b); break;
             case R_JMP: JUMP_DECODED(q.d, q.a);
             case R_RET:

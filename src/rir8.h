@@ -110,15 +110,47 @@ enum {
     R_NE = 65,
     R_LE = 66,
     R_GE = 67,
-    R_NATIVEC = 68            /* last opcode that may appear in an image */
+    R_NATIVEC = 68,           /* native call whose arguments come from ARG */
+
+    /* ---- RIR8+ ALU completion (appended, never inserted) ------------------
+     *
+     * The original ALU was additive and signed only: no logic ops, no shift by
+     * a register, no logical (zero-filling) right shift, no unsigned compare or
+     * divide, and no way to print a character that already sits in a register.
+     * Everything here is the same shape as ADD (`r[d] = r[a] op r[b]`) or takes
+     * its constant in b, so no record grows and no new field appears: the
+     * interpreter's dispatch already loads a/b/c/d before the indirect jump.
+     *
+     * Appending instead of inserting keeps every opcode that is already in an
+     * image on its old number.  R_LAST is the new wire bound and the internal
+     * decode-cache opcodes move up with RIR8_OP_FIRST_INTERNAL. */
+    R_AND = 69,               /* r[d] = r[a] & r[b] */
+    R_OR = 70,                /* r[d] = r[a] | r[b] */
+    R_XOR = 71,               /* r[d] = r[a] ^ r[b] */
+    R_NOT = 72,               /* r[d] = ~r[a] */
+    R_SHL = 73,               /* r[d] = r[a] << (r[b] & 31) */
+    R_SHRU = 74,              /* r[d] = (unsigned)r[a] >> (r[b] & 31) */
+    R_SHR = 75,               /* r[d] = r[a] >> (r[b] & 31), arithmetic */
+    R_LSRI = 76,              /* r[d] = (unsigned)r[a] >> b, constant b */
+    R_LTU = 77,               /* r[d] = (unsigned)r[a] <  (unsigned)r[b] */
+    R_LEU = 78,
+    R_GTU = 79,
+    R_GEU = 80,
+    R_DIVU = 81,              /* unsigned /, 0 on divide-by-zero */
+    R_MODU = 82,              /* unsigned %, 0 on divide-by-zero */
+    R_PUTC = 83,              /* print the low byte of r[a] */
+
+    R_LAST = 83               /* last opcode that may appear in an image */
 };
 
-_Static_assert(R_NATIVEC < 0x80, "opcode leaks into the wide-escape bit");
+_Static_assert(R_LAST < 0x80, "opcode leaks into the wide-escape bit");
+_Static_assert(R_NATIVEC == 68 && R_LAST >= R_NATIVEC,
+               "RIR8+ opcodes are appended past the original wire range");
 
 /* rvm's decoded-cache-only opcodes start past the wire range: the fused loop
  * forms, an invalid-opcode marker and the end-of-code sentinel are never
  * encoded, they only exist inside the interpreter's decode cache. */
-#define RIR8_OP_FIRST_INTERNAL (R_NATIVEC + 1)
+#define RIR8_OP_FIRST_INTERNAL (R_LAST + 1)
 
 /* ---- native call ids --------------------------------------------------
  *
@@ -452,7 +484,7 @@ static inline void rir8_decode_fast(uint32_t w0, uint32_t w1,
     int raw = (int)(w0 & 0xffu);
 
     if (!(raw & 0x80)) {
-        *op = raw > R_NATIVEC ? -1 : raw;
+        *op = raw > R_LAST ? -1 : raw;
         *a = (int)((int32_t)(w0 << 12) >> 20);
         *b = (int)((int32_t)w0 >> 20);
         *c = (int)((int32_t)(w1 << 20) >> 20);
@@ -462,7 +494,7 @@ static inline void rir8_decode_fast(uint32_t w0, uint32_t w1,
     {
         int o = raw & 0x7f;
         int va = 0, vb = 0, vc = 0, vd = 0;
-        *op = o > R_NATIVEC ? -1 : o;
+        *op = o > R_LAST ? -1 : o;
         switch (o) {
         case R_CONST:
             va = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);

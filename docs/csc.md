@@ -81,45 +81,62 @@ csc input.c output.rir8
 | 每程序函数数 | 1024 | 256 |
 | 符号数 | 128 | 128 |
 | 结构体类型 / 字段 | 16 / 8 | 8 / 8 |
-| 字符串池 | 2048 B | 2048 B |
-| 字节 arena | 1024 B | 1024 B |
+| 字符串池 | 4096 B | 4096 B |
+| 字节 arena | 2048 B | 2048 B |
 | 声明/字段文本 | 每函数 3072 B | 相同 |
 
 触顶会打印诊断并以非零码退出，不会悄悄截断。板上限制仍低于宿主（每函数 IR 256 条、96 个 vreg、
-256 个函数），因此超过这些上限的程序在宿主编译、板上只跑 `rcc`；40 字节节点布局让当前用例
+256 个函数），因此超过这些上限的程序在宿主编译、板上只跑 `rcc`；24 字节节点布局让当前用例
 （包括 `bigbody` 与 `hugeir`）仍能装进板上 AST 上限。
 
 ### AST 表示
 
-32 位目标上，一个 AST 节点 40 字节：
+32 位目标上，一个 AST 节点 24 字节：
 
 ```c
-uint64_t hash;        /* 标识符的 64 位 FNV-1a；N_DECL：文本偏移 */
-union { Node *lhs; Node *els; Node *args; };   /* 按节点类型互斥 */
-Node *rhs;
-Node *cond;
-union { Node *body; Node *then; };             /* N_IF 用 then，不用 body */
-Node *next;
-union { int val; uint32_t field_off; };        /* 按节点类型互斥 */
+union { uint16_t lhs; uint16_t els; uint16_t args; };  /* 按节点类型互斥 */
+uint16_t rhs;
+uint16_t cond;                                         /* if / while / do / for */
+union { uint16_t body; uint16_t then; };               /* N_IF 用 then，不用 body */
+uint16_t next;
+union { int val; uint32_t field_off; };                /* 按节点类型互斥 */
+NameId hash;        /* 驻留名 id（name_pool 里的字节偏移）；N_DECL：文本偏移 */
 uint16_t alen, line;
 uint16_t kind : 6, stype : 5, ftype : 1, ctype : 2;
 ```
 
-被复用的指针与载荷从不在同一节点类型上同时存活：`IF` 用 `cond/then/els`，`FOR` 用
+子节点存的是 `nodes[]` 下标而不是指针：0 表示空，0 号节点永久保留为哑元、从不分配。访问时经
+`NODE_AT`/`NODE_IDX` 多一次乘加，换来孩子字段从 20 字节的指针压到 10 字节。
+
+被复用的载荷从不在同一节点类型上同时存活：`IF` 用 `cond/then/els`，`FOR` 用
 `lhs/cond/rhs/body`，调用用 `args`，块与循环用 `body`；`val` 只在字面量/格式/分支节点上，
-`field_off` 只在结构体成员节点上。相比旧的 56 字节布局，板上 AST 池从 256 个节点翻倍到 512 个，
-BSS 只多约 6 KiB。
+`field_off` 只在结构体成员节点上。名字只剩一个 16 位 id，与 `kind` 位域挤在同一对 32 位字里。
 
-其它板上表格也一起压缩了（32 位尺寸）：`Sig` 20 → 16 B（`name_off`/`entry_pc` 为 u16，函数入口
-范围在窄化之前先校验）、`Sym` 96 → 48 B（u16 字段加打包标志）、`StructType` 360 → 306 B
-（字段偏移/大小本来就被 64 字上限约束）、`RIR` 20 → 16 B（op 是 u8，c/d 是 i16）、
-`LoopCtx` 268 → 140 B、`SwitchCtx` 132 → 68 B、`BreakRef` 8 → 4 B，加上更窄的寄存器分配器数组。
-合计省下约 10 KiB BSS 与约 1.3 KiB 优化器栈空间，因此 512 节点 AST 池加紧凑表格比旧的 256 节点
-布局还少用约 3.8 KiB BSS。用 48 字节的 `Sym`，128 个符号占用的 6 KiB 与过去 64 个符号（96 字节）
-相当；更大的表同时容纳所有全局名以及当前函数的参数与局部变量。
+节点宽度走过三步：56 → 40 → 24 字节；板上池对应 256 × 56 B = 14 336 B、512 × 40 B = 20 480 B、
+512 × 24 B = **12 288 B**。也就是说节点数翻倍之后，占用反而比 56 字节那版少 2 KiB，比 40 字节
+那版少 8 192 B。
 
-标识符是哈希；符号、函数、结构体与常量表保留真实名字，因此哈希冲突（同哈希、不同拼写）在插入时
-就被发现并报错，而不是悄悄合并。只有声明与点分字段路径这类节点文本被保留，放在每函数重置的暂存池里。
+其它板上表格也在同一条线上压窄（32 位尺寸）：`Sig` 20 → 16 B（`name_off`/`entry_pc` 为 u16，
+函数入口范围在窄化之前先校验）、`Sym` 48 → 10 B（名字换成 `NameId`，5 位 `stype` 与 9 个
+单比特标志挤进同一个 u16）、`StructType` 306 → 36 B（名字与字段名全部 id 化，字段偏移/大小本来就被 64 字上限
+约束）、`Const` 8 B、`RIR` 20 → 16 B（op 是 u8，c/d 是 i16），加上更窄的寄存器分配器数组。
+
+板侧 `csc.o` 的 `.bss` 由此从 63 360 降到 **44 816 B**，`scripts/elfwin.py` 给出 84 KiB 任务
+窗口（RP2350 上实测 `wink` 同为 84）。主要项：
+
+| 项 | 大小 |
+|---|---:|
+| 512 个 AST 节点 | 12 288 B |
+| 函数表 / 名字池 | 4 096 B / 4 608 B |
+| IR 缓冲（原序 + 压缩/重排后的副本） | 4 096 B × 2 |
+| 字符串池 / arena / 函数文本 | 4 096 / 2 048 / 3 072 B |
+| 循环栈 / switch 栈 | 2 240 / 544 B |
+| 128 个符号 | 1 280 B |
+
+标识符是驻留 id，不是哈希值：`str_hash()` 把名字去重后写进 4.6 KiB 的 `name_pool`，返回它的
+字节偏移当 `NameId`（池上限 `SRC_MAX + 512`，整套用例实测峰值 241 B）。因此符号、函数、结构体
+与常量表之间的比较就是整数相等，**没有"哈希碰撞把两个名字合并"这类失败模式**；真正需要字节的
+只有声明与点分字段路径，它们放在每函数重置的 3 KiB 暂存池里。
 
 ### 原生函数
 
@@ -248,51 +265,69 @@ anything else falls back to `data_argbuf` and stays correct.
 | Functions per program | 1024 | 256 |
 | Symbols | 128 | 128 |
 | Struct types / fields | 16 / 8 | 8 / 8 |
-| String pool | 2048 B | 2048 B |
-| Byte arena | 1024 B | 1024 B |
+| String pool | 4096 B | 4096 B |
+| Byte arena | 2048 B | 2048 B |
 | Declaration/field text | per function, 3072 B | same |
 
 Hitting one prints a diagnostic and exits non-zero; nothing is truncated silently. The board limits
 are still below the host's (IR 256 instructions per function, 96 vregs, 256 functions), so programs
-past those ceilings are compiled on the host and only `rcc` runs on the target; the 40-byte node
+past those ceilings are compiled on the host and only `rcc` runs on the target; the 24-byte node
 layout lets the current tests including `bigbody` and `hugeir` fit the board AST cap.
 
 ### AST representation
 
-An AST node is 40 bytes on the 32-bit targets:
+An AST node is 24 bytes on the 32-bit targets:
 
 ```c
-uint64_t hash;        /* 64-bit FNV-1a of an identifier; N_DECL: text offset */
-union { Node *lhs; Node *els; Node *args; };   /* disjoint by node kind */
-Node *rhs;
-Node *cond;
-union { Node *body; Node *then; };             /* N_IF uses then, not body */
-Node *next;
-union { int val; uint32_t field_off; };        /* disjoint by node kind */
+union { uint16_t lhs; uint16_t els; uint16_t args; };  /* disjoint by node kind */
+uint16_t rhs;
+uint16_t cond;                                         /* if / while / do / for */
+union { uint16_t body; uint16_t then; };               /* N_IF uses then, not body */
+uint16_t next;
+union { int val; uint32_t field_off; };                /* disjoint by node kind */
+NameId hash;        /* interned id (byte offset into name_pool); N_DECL: text offset */
 uint16_t alen, line;
 uint16_t kind : 6, stype : 5, ftype : 1, ctype : 2;
 ```
 
-The overlaid pointers and payloads are never live on the same node kind: `IF` uses
-`cond/then/els`, `FOR` uses `lhs/cond/rhs/body`, calls use `args`, and blocks/loops use `body`;
-`val` is only on literal/format/case nodes while `field_off` is only on struct-member nodes.
-Compared with the previous 56-byte layout, the board AST pool doubles from 256 to 512 nodes with
-about 6 KiB more BSS.
+Children are indices into `nodes[]`, not pointers: 0 means none, and slot 0 is a permanent dummy that
+is never allocated. `NODE_AT`/`NODE_IDX` pay one multiply-add per hop and buy the five child fields
+10 bytes instead of 20.
 
-The other board tables were compacted too (32-bit sizes): `Sig` 20 → 16 B (`name_off`/`entry_pc`
-are u16, and the function-entry range is checked before narrowing), `Sym` 96 → 48 B (u16 fields
-plus packed flags), `StructType` 360 → 306 B (field offsets/sizes are already bounded by 64
-words), `RIR` 20 → 16 B (op is u8, c/d are i16), `LoopCtx` 268 → 140 B, `SwitchCtx` 132 → 68 B,
-`BreakRef` 8 → 4 B, plus narrower register-allocator arrays. Together those save about 10 KiB of
-BSS and ~1.3 KiB of optimizer stack, so the 512-node AST pool plus compact tables use about
-3.8 KiB less BSS than the old 256-node layout did. With the 48-byte `Sym`, 128 symbols use the
-same 6 KiB that 64 symbols used at 96 bytes; the larger table shares all global names plus the
-current function's parameters and locals.
+The overlaid payloads are never live on the same node kind: `IF` uses `cond/then/els`, `FOR` uses
+`lhs/cond/rhs/body`, calls use `args`, and blocks/loops use `body`; `val` is only on
+literal/format/case nodes while `field_off` is only on struct-member nodes. A name is a single 16-bit
+id, packed into the same two words as `alen`/`line`/the bitfield.
 
-Identifiers are hashes; the symbol, function, struct and constant tables keep the real names, so a
-collision (equal hash, different spelling) is detected at insertion and reported instead of
-silently merging. Declarations and dotted field paths are the only node text kept, in a scratch
-pool reset per function.
+The node went 56 → 40 → 24 bytes, which on the board is 256 × 56 B = 14,336 B, 512 × 40 B = 20,480 B
+and 512 × 24 B = **12,288 B**. Doubling the node count still ends 2 KiB below the 56-byte layout and
+8,192 B below the 40-byte one.
+
+The other board tables were narrowed along the same line (32-bit sizes): `Sig` 20 → 16 B
+(`name_off`/`entry_pc` are u16, and the function-entry range is checked before narrowing), `Sym`
+48 → 10 B (the name becomes a `NameId`, and the 5-bit `stype` plus 9 one-bit flags share a single
+u16), `StructType` 306 → 36 B (type and field names are all ids now; field offsets/sizes were already bounded by 64
+words), `Const` 8 B, `RIR` 20 → 16 B (op is u8, c/d are i16), plus narrower register-allocator
+arrays.
+
+Board `csc.o` `.bss` therefore drops from 63,360 to **44,816 B**, and `scripts/elfwin.py` reports an
+84 KiB task window (the measured RP2350 `wink` is 84 too). The main items:
+
+| Item | Size |
+|---|---:|
+| 512 AST nodes | 12,288 B |
+| function table / name pool | 4,096 B / 4,608 B |
+| IR buffers (current + reordered) | 4,096 B × 2 |
+| string pool / arena / function text | 4,096 / 2,048 / 3,072 B |
+| loop stack / switch stack | 2,240 / 544 B |
+| 128 symbols | 1,280 B |
+
+Identifiers are interned ids, not hashes: `str_hash()` deduplicates a name into the 4.6 KiB
+`name_pool` and returns its byte offset as the `NameId` (pool bound `SRC_MAX + 512`; measured peak
+over the suite is 241 B). Symbol, function, struct and constant lookups are therefore integer
+comparisons, and **a hash collision cannot merge two names** — that failure mode does not exist.
+Only declarations and dotted field paths still need the bytes, in a 3 KiB scratch pool reset per
+function.
 
 ### Native functions
 
