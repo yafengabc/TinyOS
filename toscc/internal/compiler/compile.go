@@ -283,6 +283,20 @@ func dumpInstr(fn *Func, in *Instr) string {
 		return bin("min")
 	case OpMax:
 		return bin("max")
+	case OpClz:
+		return d + fmt.Sprintf("clz %s", opndStr(in.X))
+	case OpCtz:
+		return d + fmt.Sprintf("ctz %s", opndStr(in.X))
+	case OpCpop:
+		return d + fmt.Sprintf("cpop %s", opndStr(in.X))
+	case OpRev8:
+		return d + fmt.Sprintf("rev8 %s", opndStr(in.X))
+	case OpOrcB:
+		return d + fmt.Sprintf("orc.b %s", opndStr(in.X))
+	case OpRol:
+		return bin("rol")
+	case OpRor:
+		return bin("ror")
 	case OpCmp:
 		cc := []string{"eq", "ne", "lt", "le", "gt", "ge"}[in.Cond]
 		u := ""

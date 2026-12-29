@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"math/bits"
 	"strings"
 	"testing"
 )
@@ -131,6 +132,58 @@ int main(void) {
 					t.Fatalf("speed=%v ext=%v contains %s=%v, want %v\n%s",
 						speed, ext, mn, has, ext, asm)
 				}
+			}
+		}
+	}
+}
+
+func orcB(x uint32) uint32 {
+	var out uint32
+	for i := uint(0); i < 32; i += 8 {
+		if (x>>i)&0xff != 0 {
+			out |= 0xff << i
+		}
+	}
+	return out
+}
+
+func TestRV32ZbbFullCoverage(t *testing.T) {
+	src := `
+volatile unsigned vx = 0x1234abcd;
+volatile unsigned vsh = 7;
+int main(void) {
+    unsigned x = vx;
+    unsigned sh = vsh;
+    unsigned clz = __builtin_clz(x);
+    unsigned ctz = __builtin_ctz(x);
+    unsigned pc = __builtin_popcount(x);
+    unsigned rv = __builtin_bswap32(x);
+    unsigned ob = __builtin_orcb(x);
+    unsigned rl = __builtin_rotateleft32(x, sh);
+    unsigned rr = __builtin_rotateright32(x, sh);
+    unsigned p1 = (x << 3) | (x >> 29);
+    unsigned p2 = (x >> 9) | (x << 23);
+    return (int)((clz + ctz + pc + rv + ob + rl + rr + p1 + p2) & 255);
+}
+`
+	vx := uint32(0x1234abcd)
+	sh := 7
+	want := (uint32(bits.LeadingZeros32(vx)) + uint32(bits.TrailingZeros32(vx)) +
+		uint32(bits.OnesCount32(vx)) + bits.ReverseBytes32(vx) + orcB(vx) +
+		bits.RotateLeft32(vx, sh) + bits.RotateLeft32(vx, -sh) +
+		bits.RotateLeft32(vx, 3) + bits.RotateLeft32(vx, -9)) & 255
+
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFTarget(t, src, speed, "rv32imc_zba_zcb_zcmp_zbb_zbs", RV32Options{
+			Compressed: true, Zba: true, Zcmp: true, Zbb: true, Zbs: true,
+		})
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != int32(want) {
+			t.Fatalf("speed=%v res=%d want=%d out=%q err=%v\n%s", speed, res, want, out, err, asm)
+		}
+		for _, mn := range []string{"clz", "ctz", "cpop", "rev8", "orc.b", "rol", "ror", "rori"} {
+			if !strings.Contains(asm, "\t"+mn+" ") {
+				t.Fatalf("speed=%v missing %s:\n%s", speed, mn, asm)
 			}
 		}
 	}

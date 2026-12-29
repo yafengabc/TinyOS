@@ -251,7 +251,12 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   `csc` 37616/29750/102400，`rcc` 31616/24998/126976；`-O2` `csc`
   40800/31456/106496，`rcc` 36224/26811/131072。min/max 折叠在
   rvm/rcc/ls 等程序里实际生成 20~30 条 min/minu/max/maxu（含 runtime），
-  带来主要体积收益；Zbb 逻辑与 Zbs 寄存器形式仍是覆盖为主。
+  带来主要体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
+  程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
+- 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
+  `zbbfull=192`，汇编包含 `clz/ctz/cpop/rev8/orc.b/rol/ror/rori` 全部八种；
+  含 Zba+Zbb+Zbs+Zcb+Zcmp 的 `zbb4_csc -> zbb4_rvm(405) -> zbb4_rcc ->
+  run zbb4_out.tos` 全链结果一致。
 - 真板 RP2350 Pico 2 Hazard3（COM10，现有镜像）：Zba+Zcb+Zcmp 编译的
   `csc`/`rvm`/`rcc` 跑通 `/tests/zcmp_csc /tests/state.c ->
   /tests/zcmp_state.rir -> zcmp_rvm -s (turns=8 sum=10 readsum=405) ->
@@ -260,9 +265,9 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 
 ## Zbb/Zbs 位操作（RP2350 Hazard3）
 
-按“高命中子集”接入；已含 Zbb `andn/orn/xnor`、`min/max/minu/maxu` 与 Zbs
-寄存器形式 `bset/bclr/binv`，不做 Zbb 的 `clz/ctz/cpop`、`rol/ror`、
-`rev8/orc.b`：
+Zbb RV32 指令已全部覆盖（`andn/orn/xnor/clz/ctz/cpop/min/minu/max/maxu/
+orc.b/rev8/rol/ror/rori/sext.b/sext.h/zext.h`），Zbs 八条指令也已全部覆盖
+（`bset/bseti/bclr/bclri/binv/binvi/bext/bexti`）：
 
 - `RV32Options.Zbb/Zbs` 与 `RV32MarchHasZbb/RV32MarchHasZbs`；解析 `_zbb`/
   `_zbs`（裸 `b` 也视为启用两者）；`-zbb`/`-zbs` 可单独启用。
@@ -279,9 +284,22 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   `cmp + br + 两个仅含 mov+jmp 的边块` 的三元选择菱形，改写为晚期的
   `OpMin/OpMax`（带 Unsigned），后端发 `min/minu/max/maxu`；仅当 Zbb
   启用时运行，其他后端不受影响。回归 `TestRV32ZbbMinMaxCodegen`。
-- 内置模拟器补齐上述 Zbb/Zbs 解码（含 `andn/orn/xnor` 与
-  `min/minu/max/maxu`）。回归：`TestRV32EmulatorZbbZbs`、
-  `TestRV32ZbbZbsCodegen`、`TestRV32ZbbMinMaxCodegen`、
+- 其他 Zbb 指令：
+  * 前端识别 `__builtin_clz/ctz/popcount`（`clz/ctz/cpop`）、
+    `__builtin_bswap32`（`rev8`）、`__builtin_orcb` / `__builtin_riscv_orc_b`
+    （`orc.b`）、`__builtin_rotateleft32` / `__builtin_rotateright32`
+    （`rol`/`ror` 或常量 `rori`）；这些内建当前要求目标启用 Zbb，否则在
+    RV32 后端报错；
+  * `foldZbbRotates` 在基本块内识别 `(x<<k)|(x>>(32-k))` 及其反方向
+    （两个移位结果均单次使用、源寄存器相同、立即数和为 32），折叠为
+    `OpRor` 立即数形式；后端发 `rori`；
+  * 模拟器补齐 `clz/ctz/cpop/rev8/orc.b/rol/ror/rori` 解码（含
+    `rotl/rotr` 低位掩码与 `orc.b` 字节非零转 0xff）；回归
+    `TestRV32ZbbFullCoverage`（内建 + 旋转模式，size/O2，核对独立期望值）。
+- 内置模拟器补齐全部 Zbb/Zbs 解码（含 `andn/orn/xnor`、
+  `min/minu/max/maxu` 与全量 Zbb/Zbs 指令）。回归：
+  `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、
+  `TestRV32ZbbMinMaxCodegen`、`TestRV32ZbbFullCoverage`、
   `TestRV32MarchHasZbbZbs`、`TestTinyOSRP2350UsesZbbZbs`（控制组不带
   `_zbb_zbs` 时不得出现上述助记符）。
 - 体积（rp2350rv-generic，相对 Zba+Zcb+Zcmp）：`ls` 3104/2494→3104/2483
@@ -291,9 +309,11 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   41824/31700→41568/31615（−85），`rcc` 36736/27005→36608/26954（−51），
   span 均不变。
 - 真板 RP2350 Pico 2 Hazard3（COM10）：`zbb_hw` 输出 `zbb=53`（覆盖
-  zext.h/sext.b/sext.h/bseti/bclri/binvi/bexti/bext）；用完整 march 编译的
-  `csc`/`rvm`/`rcc` 跑通 `csc /tests/state.c -> zbb_state.rir -> rvm
-  (turns=8 sum=10 readsum=405) -> rcc -> run zbb_out.tos` 同结果。
+  zext.h/sext.b/sext.h/bseti/bclri/binvi/bexti/bext）；`zbb_full` 输出
+  `zbbfull=192`（覆盖 clz/ctz/cpop/rev8/orc.b/rol/ror/rori）；用完整
+  march 编译的 `csc`/`rvm`/`rcc` 跑通 `csc /tests/state.c ->
+  zbb_state.rir -> rvm (turns=8 sum=10 readsum=405) -> rcc -> run
+  zbb_out.tos` 同结果。
 
 ## RVC 指令跨 4 KiB PMP 页
 

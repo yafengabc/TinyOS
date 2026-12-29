@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"strings"
 )
@@ -692,14 +693,20 @@ func (m *rv32Machine) run() error {
 			shamt := (inst >> 20) & 31
 			f7 := (inst >> 25) & 0x7f
 			top12 := (inst >> 20) & 0xfff
-			if f3 == 1 && f7 == 0x30 { // Zbb sext.b / sext.h
+			if f3 == 1 && f7 == 0x30 { // Zbb clz/ctz/cpop/sext.b/sext.h
 				switch top12 {
+				case 0x600:
+					set(uint32(bits.LeadingZeros32(a)))
+				case 0x601:
+					set(uint32(bits.TrailingZeros32(a)))
+				case 0x602:
+					set(uint32(bits.OnesCount32(a)))
 				case 0x604:
 					set(uint32(int32(int8(a))))
 				case 0x605:
 					set(uint32(int32(int16(a))))
 				default:
-					return fmt.Errorf("RV32 emulator: bad Zbb extend 0x%08x at pc=0x%08x", inst, m.pc)
+					return fmt.Errorf("RV32 emulator: bad Zbb unary instruction 0x%08x at pc=0x%08x", inst, m.pc)
 				}
 			} else if f3 == 1 && (f7 == 0x14 || f7 == 0x24 || f7 == 0x34) { // Zbs bseti/bclri/binvi
 				bit := uint32(1) << shamt
@@ -711,6 +718,18 @@ func (m *rv32Machine) run() error {
 				case 0x34:
 					set(a ^ bit)
 				}
+			} else if f3 == 5 && f7 == 0x14 && top12 == 0x287 { // Zbb orc.b
+				out := uint32(0)
+				for i := uint(0); i < 32; i += 8 {
+					if (a>>i)&0xff != 0 {
+						out |= 0xff << i
+					}
+				}
+				set(out)
+			} else if f3 == 5 && f7 == 0x30 { // Zbb rori
+				set(bits.RotateLeft32(a, -int(shamt)))
+			} else if f3 == 5 && f7 == 0x34 && top12 == 0x698 { // Zbb rev8
+				set(bits.ReverseBytes32(a))
 			} else if f3 == 5 && f7 == 0x24 { // Zbs bexti
 				set((a >> shamt) & 1)
 			} else {
@@ -807,6 +826,14 @@ func (m *rv32Machine) run() error {
 					}
 				default:
 					return fmt.Errorf("RV32 emulator: bad Zbb min/max instruction 0x%08x at pc=0x%08x", inst, m.pc)
+				}
+				break
+			}
+			if f7 == 0x30 && (f3 == 1 || f3 == 5) { // Zbb rol/ror
+				if f3 == 1 {
+					set(bits.RotateLeft32(a, int(b&31)))
+				} else {
+					set(bits.RotateLeft32(a, -int(b&31)))
 				}
 				break
 			}

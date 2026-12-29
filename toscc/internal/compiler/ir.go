@@ -64,6 +64,13 @@ const (
 	OpAshr
 	OpMin
 	OpMax
+	OpClz
+	OpCtz
+	OpCpop
+	OpRev8
+	OpOrcB
+	OpRol
+	OpRor
 	OpCmp
 	OpLoadGlobal
 	OpStoreGlobal
@@ -275,7 +282,8 @@ func (f *Func) addBlock() *Block {
 
 func (in Instr) writesVReg() (int, bool) {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
+	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
+		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp,
 		OpLoadGlobal, OpArrayLoad, OpVarGet, OpPhi,
 		OpAddrGlobal, OpAddrLocal, OpLoad, OpLoadIndexed, OpAddrFunc, OpFMul, OpFDiv,
 		OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi:
@@ -294,7 +302,8 @@ func (in Instr) isTerminator() bool {
 
 func (in Instr) isPure() bool {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv:
+	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
+		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv:
 		return true
 	}
 	return false
@@ -303,9 +312,9 @@ func (in Instr) isPure() bool {
 // eachUse calls fn for every register operand read by the instruction.
 func (in *Instr) eachUse(fn func(*Operand)) {
 	switch in.Op {
-	case OpMov:
+	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
 		fn(&in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(&in.X)
 		fn(&in.Y)
@@ -359,9 +368,9 @@ func (in *Instr) eachUse(fn func(*Operand)) {
 // eachUseRO is the same as eachUse for read-only inspection.
 func (in *Instr) eachUseRO(fn func(Operand)) {
 	switch in.Op {
-	case OpMov:
+	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
 		fn(in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(in.X)
 		fn(in.Y)

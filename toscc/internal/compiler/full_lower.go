@@ -2911,6 +2911,9 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 		l.writeLValue(lv, fvalue{op: next, typ: ap.typ}, x.Line)
 		return fvalue{op: val, typ: valTy}
 	}
+	if fv, ok := l.tryLowerZbbBuiltin(builtin, x); ok {
+		return fv
+	}
 	if fv, ok := l.tryLowerCSCBuiltin(x, x.Line); ok {
 		return fv
 	}

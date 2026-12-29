@@ -386,6 +386,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	if opts.Zbb {
 		for _, fn := range m.Funcs {
 			foldZbbMinMax(fn)
+			foldZbbRotates(fn)
 		}
 	}
 	var stats RV32Stats
@@ -2431,8 +2432,10 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	switch in.Op {
 	case OpMov:
 		g.emitMov(in)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax:
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor:
 		g.emitBin(in)
+	case OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
+		g.emitUnaryZbb(in)
 	case OpCmp:
 		dreg, spilled := g.destTarget(in.Dst)
 		g.emitCmpValue(dreg, in.Cond, in.Unsigned, in.X, in.Y)
@@ -3259,6 +3262,18 @@ func (g *rvGen) emitBin(in *Instr) {
 			g.E("srli %s, %s, %d", dreg, rx, u32(imm)&31)
 		case OpAshr:
 			g.E("srai %s, %s, %d", dreg, rx, u32(imm)&31)
+		case OpRor:
+			if g.zbb {
+				g.E("rori %s, %s, %d", dreg, rx, u32(imm)&31)
+			} else {
+				handled = false
+			}
+		case OpRol:
+			if g.zbb {
+				g.E("rori %s, %s, %d", dreg, rx, (32-(u32(imm)&31))&31)
+			} else {
+				handled = false
+			}
 		default:
 			handled = false
 		}
@@ -3309,7 +3324,41 @@ func (g *rvGen) emitBin(in *Instr) {
 			op += "u"
 		}
 		g.E("%s %s, %s, %s", op, dreg, rx, ry)
+	case OpRol, OpRor:
+		if !g.zbb {
+			g.errf("rotates require Zbb")
+			return
+		}
+		op := "rol"
+		if in.Op == OpRor {
+			op = "ror"
+		}
+		g.E("%s %s, %s, %s", op, dreg, rx, ry)
 	}
+	g.finishDest(in.Dst, spilled)
+}
+
+func (g *rvGen) emitUnaryZbb(in *Instr) {
+	if !g.zbb {
+		g.errf("Zbb bit-manipulation instruction requires Zbb")
+		return
+	}
+	dreg, spilled := g.destTarget(in.Dst)
+	rx := g.loadReg(in.X, "t0")
+	op := ""
+	switch in.Op {
+	case OpClz:
+		op = "clz"
+	case OpCtz:
+		op = "ctz"
+	case OpCpop:
+		op = "cpop"
+	case OpRev8:
+		op = "rev8"
+	case OpOrcB:
+		op = "orc.b"
+	}
+	g.E("%s %s, %s", op, dreg, rx)
 	g.finishDest(in.Dst, spilled)
 }
 

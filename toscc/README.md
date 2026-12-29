@@ -755,9 +755,12 @@ go test ./...
   `TestTinyOSRP2350ZcmpPageFixup`：解析 `_zcmp/_zce`，比较开/关 Zcmp 的
   `ls` payload，并验证 Zcmp rcc 页修复保留 RVC 与体积预算。
 - `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、
-  `TestRV32ZbbMinMaxCodegen`、`TestRV32MarchHasZbbZbs`、
-  `TestTinyOSRP2350UsesZbbZbs`：覆盖 Zbb
-  `zext.h/sext.b/sext.h/andn/orn/xnor/min/minu/max/maxu` 与 Zbs
+  `TestRV32ZbbMinMaxCodegen`、`TestRV32ZbbFullCoverage`、
+  `TestRV32MarchHasZbbZbs`、`TestTinyOSRP2350UsesZbbZbs`：覆盖全部 Zbb
+  （`zext.h/sext.b/sext.h/andn/orn/xnor/min/minu/max/maxu/clz/ctz/cpop/
+  rev8/orc.b/rol/ror/rori`）与 Zbs
   `bseti/bclri/binvi/bexti/bext/bset/bclr/binv` 的模拟器解码、完整 C
-  代码生成/执行（含 phi 消除后的 min/max 菱形折叠），以及 RP2350 目标
-  march 到后端的接线；控制组不应出现这些助记符。
+  代码生成/执行（含 phi 消除后的 min/max 菱形折叠、常量旋转折叠、
+  `__builtin_clz/ctz/popcount/bswap32/rotateleft32/rotateright32` 与
+  `__builtin_orcb` 内建），以及 RP2350 目标 march 到后端的接线；控制组
+  不应出现这些助记符。
