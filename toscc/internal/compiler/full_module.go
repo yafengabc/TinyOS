@@ -107,6 +107,8 @@ func stmtNeedsFull(s Stmt) bool {
 				return true
 			}
 		}
+	case *AsmStmt:
+		return true
 	case *ExprStmt:
 		return exprNeedsFull(x.X)
 	case *IfStmt:
@@ -405,6 +407,7 @@ func buildFullModule(prog *Program) *Module {
 		SigParams:   map[string][]Type{},
 		Sigs:        map[string]FuncSig{},
 		FullC:       true,
+		TopAsm:      append([]string(nil), prog.TopAsm...),
 		FixedFloat:  prog.FixedFloat,
 	}
 	ctx := &fullCtx{mod: m, prog: prog, strIntern: map[string]string{}, funcNames: map[string]bool{}, staticAliases: map[string]string{}}
@@ -524,24 +527,28 @@ func buildFullModule(prog *Program) *Module {
 	}
 	mainFD, ok := defined["main"]
 	if !ok {
-		panic(&CompileError{Msg: "missing definition of main"})
+		if !prog.AllowNoMain {
+			panic(&CompileError{Msg: "missing definition of main"})
+		}
+		m.Entry = -1
+	} else {
+		if mainFD.RetType.Kind != TypeInt {
+			panic(&CompileError{Line: mainFD.Line, Msg: "main must return int"})
+		}
+		if len(mainFD.Params) > 3 {
+			panic(&CompileError{Line: mainFD.Line, Msg: "main has too many parameters"})
+		}
+		if !prog.FixedFloat && prog.UsesArgcArgv && len(mainFD.Params) == 0 {
+			// The RV32 startup stub passes argc/argv in a0/a1 even for main().
+			// Capture them in hidden params so argc()/argv(i) work like csc.
+			argvTy := ptrTo(ptrTo(Type{Kind: TypeChar}))
+			mainFD.Params = append(mainFD.Params,
+				Param{Name: "__csc_argc", Type: Type{Kind: TypeInt}, Line: mainFD.Line},
+				Param{Name: "__csc_argv", Type: argvTy, Line: mainFD.Line},
+			)
+		}
+		m.Entry = m.FuncIndex["main"]
 	}
-	if mainFD.RetType.Kind != TypeInt {
-		panic(&CompileError{Line: mainFD.Line, Msg: "main must return int"})
-	}
-	if len(mainFD.Params) > 3 {
-		panic(&CompileError{Line: mainFD.Line, Msg: "main has too many parameters"})
-	}
-	if !prog.FixedFloat && prog.UsesArgcArgv && len(mainFD.Params) == 0 {
-		// The RV32 startup stub passes argc/argv in a0/a1 even for main().
-		// Capture them in hidden params so argc()/argv(i) work like csc.
-		argvTy := ptrTo(ptrTo(Type{Kind: TypeChar}))
-		mainFD.Params = append(mainFD.Params,
-			Param{Name: "__csc_argc", Type: Type{Kind: TypeInt}, Line: mainFD.Line},
-			Param{Name: "__csc_argv", Type: argvTy, Line: mainFD.Line},
-		)
-	}
-	m.Entry = m.FuncIndex["main"]
 
 	for i, fd := range defs {
 		lo := &fullLowerer{fullCtx: ctx, fn: m.Funcs[i]}

@@ -549,7 +549,7 @@ func cseGlobal(fn *Func) bool {
 			inI := &blk.Instrs[i]
 			switch inI.Op {
 			case OpCall, OpCallIndirect, OpTailCall, OpMemcpy, OpMemset, OpStoreGlobal, OpArrayStore,
-				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpNative:
+				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpInlineAsm, OpNative:
 				killAllMem()
 			case OpStore:
 				killStoreMem(inI)
@@ -687,7 +687,7 @@ func cseGlobal(fn *Func) bool {
 			inI := blk.Instrs[i]
 			switch inI.Op {
 			case OpCall, OpCallIndirect, OpTailCall, OpMemcpy, OpMemset, OpStoreGlobal, OpArrayStore,
-				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpNative:
+				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpInlineAsm, OpNative:
 				killAllMem()
 			case OpStore:
 				killStoreMem(&inI)
@@ -822,7 +822,7 @@ func cseMemoryBlock(fn *Func) bool {
 		for _, in := range blk.Instrs {
 			switch in.Op {
 			case OpCall, OpCallIndirect, OpTailCall, OpMemcpy, OpMemset,
-				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpNative:
+				OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpInlineAsm, OpNative:
 				known = map[memKey]Operand{}
 			case OpStore:
 				sc := storeClass(in.X)
@@ -893,7 +893,7 @@ func forwardGlobals(fn *Func) bool {
 				}
 			case OpStoreGlobal:
 				known[in.Word] = in.X
-			case OpCall, OpCallIndirect, OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpNative:
+			case OpCall, OpCallIndirect, OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi, OpInlineAsm, OpNative:
 				known = map[int]Operand{}
 			}
 			out = append(out, in)
@@ -1823,7 +1823,7 @@ func dseGlobals(fn *Func) bool {
 				live[in.Word] = true
 			case OpLoadGlobal:
 				delete(live, in.Word)
-			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpNative:
+			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpInlineAsm, OpNative:
 				live = map[int]bool{}
 			}
 			rev = append(rev, in)
@@ -1867,7 +1867,7 @@ func propagateGlobalConsts(fn *Func) bool {
 				} else {
 					delete(out, in.Word)
 				}
-			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpNative:
+			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpInlineAsm, OpNative:
 				out = map[int]int32{}
 			}
 		}
@@ -1939,7 +1939,7 @@ func propagateGlobalConsts(fn *Func) bool {
 				} else {
 					delete(st, in.Word)
 				}
-			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpNative:
+			case OpCall, OpCallIndirect, OpTailCall, OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpInlineAsm, OpNative:
 				st = map[int]int32{}
 			}
 			out = append(out, in)
@@ -2097,6 +2097,14 @@ func pruneUnreachableFunctions(m *Module) {
 		for _, rel := range g.Relocs {
 			if _, ok := m.FuncIndex[rel.Sym]; ok {
 				visit(rel.Sym)
+			}
+		}
+	}
+	// Raw file-scope assembly may call C helpers by symbol name.
+	for _, raw := range m.TopAsm {
+		for name := range m.FuncIndex {
+			if strings.Contains(raw, name) {
+				visit(name)
 			}
 		}
 	}

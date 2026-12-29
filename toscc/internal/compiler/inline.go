@@ -244,7 +244,7 @@ func funcIsPureForInline(m *Module, start *Func) bool {
 				in := &blk.Instrs[i]
 				switch in.Op {
 				case OpStore, OpStoreGlobal, OpArrayStore, OpMemcpy, OpMemset, OpVarSet,
-					OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpNative:
+					OpPrintInt, OpPrintFix, OpPrintStr, OpStrCpy, OpStrCat, OpNative, OpInlineAsm:
 					ok = false
 				case OpCallIndirect:
 					ok = false

@@ -13,7 +13,7 @@
     {
       "file": "aeabi.c",
       "status": "compile-error",
-      "error": "line 235: expected a type"
+      "error": "line 36: unsupported memory access size 8 for type unsigned long long"
     },
     {
       "file": "bench.c",
@@ -26,13 +26,21 @@
     },
     {
       "file": "crash.c",
-      "status": "compile-error",
-      "error": "line 386: expected ';' after expression, got \"volatile\""
+      "status": "ok",
+      "asm_bytes": 877,
+      "toscc_text": 28,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "deep.c",
-      "status": "compile-error",
-      "error": "line 387: expected ';' after expression, got \"__volatile__\""
+      "status": "ok",
+      "asm_bytes": 1234,
+      "toscc_text": 138,
+      "clang_text": 120,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "dhcp.c",
@@ -63,7 +71,12 @@
     },
     {
       "file": "faeabi.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 20801,
+      "toscc_text": 2080,
+      "clang_text": 116,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "fb.c",
@@ -76,11 +89,21 @@
     },
     {
       "file": "fix16.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 11395,
+      "toscc_text": 1360,
+      "clang_text": 584,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "floatprint.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 39685,
+      "toscc_text": 4750,
+      "clang_text": 776,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "floattest.c",
@@ -111,7 +134,12 @@
     },
     {
       "file": "heap.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 4984,
+      "toscc_text": 510,
+      "clang_text": 296,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "hello.c",
@@ -196,8 +224,12 @@
     },
     {
       "file": "lib.c",
-      "status": "compile-error",
-      "error": "line 688: expected an expression, got \"int\""
+      "status": "ok",
+      "asm_bytes": 21669,
+      "toscc_text": 2354,
+      "clang_text": 1912,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "ls.c",
@@ -354,8 +386,12 @@
     },
     {
       "file": "screen.c",
-      "status": "compile-error",
-      "error": "line 388: undefined identifier \"__builtin_va_end\""
+      "status": "ok",
+      "asm_bytes": 22227,
+      "toscc_text": 1800,
+      "clang_text": 1398,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "sleep.c",
@@ -368,8 +404,12 @@
     },
     {
       "file": "smp.c",
-      "status": "compile-error",
-      "error": "line 382: expected a type"
+      "status": "ok",
+      "asm_bytes": 10242,
+      "toscc_text": 934,
+      "clang_text": 810,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "smpbench.c",
@@ -382,8 +422,12 @@
     },
     {
       "file": "softfloat32.c",
-      "status": "compile-error",
-      "error": "line 438: expected ';' after expression, got \"volatile\""
+      "status": "ok",
+      "asm_bytes": 34455,
+      "toscc_text": 3688,
+      "clang_text": 1600,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "spi.c",
@@ -414,8 +458,12 @@
     },
     {
       "file": "stk.c",
-      "status": "compile-error",
-      "error": "line 392: expected ';' after expression, got \"__volatile__\""
+      "status": "ok",
+      "asm_bytes": 1433,
+      "toscc_text": 134,
+      "clang_text": 124,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "swcost.c",
@@ -428,11 +476,19 @@
     },
     {
       "file": "syscall.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 14903,
+      "toscc_text": 1142,
+      "clang_text": 676,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "thread.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 32,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "threadbench.c",

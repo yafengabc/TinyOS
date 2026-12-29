@@ -228,6 +228,13 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	codeText = outlineRepeatedTails(codeText)
 	sb.Reset()
 	sb.WriteString(codeText)
+	for _, raw := range m.TopAsm {
+		sb.WriteString("\n")
+		sb.WriteString(raw)
+		if !strings.HasSuffix(raw, "\n") {
+			sb.WriteByte('\n')
+		}
+	}
 	if m.FullC {
 		emitFullGlobals(&sb, fullOrder, fullOff, fullOff2)
 	} else if len(m.Globals) > 0 {
@@ -1905,6 +1912,11 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 		g.emitMemset(in)
 	case OpSwitch:
 		g.emitSwitch(in)
+	case OpInlineAsm:
+		g.sb.WriteString(in.InlineAsm)
+		if !strings.HasSuffix(in.InlineAsm, "\n") {
+			g.sb.WriteByte('\n')
+		}
 	case OpPhi, OpVarGet, OpVarSet:
 		g.errf("frontend pseudo instruction survived into RV32 backend")
 	default:

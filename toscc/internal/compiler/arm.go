@@ -115,6 +115,13 @@ func EmitARM(m *Module, opts ARMOptions) (string, ARMStats, error) {
 	if !strings.HasSuffix(codeText, "\n") {
 		sb.WriteByte('\n')
 	}
+	for _, raw := range m.TopAsm {
+		sb.WriteString("\n")
+		sb.WriteString(raw)
+		if !strings.HasSuffix(raw, "\n") {
+			sb.WriteByte('\n')
+		}
+	}
 	if m.FullC {
 		emitARMGlobalsLayout(&sb, m, glayout)
 	} else {
@@ -2474,6 +2481,12 @@ func (g *armGen) emitInstr(in *Instr, nextBlk int) error {
 		}
 		if in.Else >= 0 && in.Else != nextBlk {
 			g.emitUncondJump(g.blockLabel(in.Else))
+		}
+		return nil
+	case OpInlineAsm:
+		g.sb.WriteString(in.InlineAsm)
+		if !strings.HasSuffix(in.InlineAsm, "\n") {
+			g.sb.WriteByte('\n')
 		}
 		return nil
 	case OpFMul, OpFDiv, OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen,

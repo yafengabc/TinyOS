@@ -45,6 +45,7 @@ func buildModule(prog *Program) *Module {
 		GlobalIndex: map[string]int{},
 		SigReturn:   map[string]Type{},
 		SigParams:   map[string][]Type{},
+		TopAsm:      append([]string(nil), prog.TopAsm...),
 	}
 	// global layout: each scalar consumes one word, arrays consume their length
 	for _, g := range prog.Globals {
@@ -125,13 +126,17 @@ func buildModule(prog *Program) *Module {
 		m.Funcs = append(m.Funcs, fn)
 	}
 	if _, ok := defs["main"]; !ok {
-		panic(&CompileError{Msg: "missing definition of main"})
+		if !prog.AllowNoMain {
+			panic(&CompileError{Msg: "missing definition of main"})
+		}
+		m.Entry = -1
+	} else {
+		mainSig := sigs["main"]
+		if mainSig.ret.Kind != TypeInt || len(mainSig.args) != 0 {
+			panic(&CompileError{Msg: "main must be declared as int main(void)"})
+		}
+		m.Entry = m.FuncIndex["main"]
 	}
-	mainSig := sigs["main"]
-	if mainSig.ret.Kind != TypeInt || len(mainSig.args) != 0 {
-		panic(&CompileError{Msg: "main must be declared as int main(void)"})
-	}
-	m.Entry = m.FuncIndex["main"]
 	// Lower definitions in source order (m.Funcs is already in that order).
 	for _, name := range defOrder {
 		fd := defs[name]
@@ -240,6 +245,10 @@ func (l *lowerer) lowerStmt(s Stmt) {
 		l.lowerBlockBody(st.Items)
 		l.popScope()
 	case *EmptyStmt:
+	case *AsmStmt:
+		if st.Template != "" {
+			panic(&CompileError{Line: st.Line, Msg: "inline asm requires the full C path"})
+		}
 		// nothing
 	case *ExprStmt:
 		l.evalExpr(st.X)

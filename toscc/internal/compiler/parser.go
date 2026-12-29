@@ -3,22 +3,25 @@ package compiler
 import "fmt"
 
 type parser struct {
-	toks      []Token
-	pos       int
-	typedefs  map[string]Type
-	tags      map[string]Type
-	enums     map[string]int32
-	usesFloat     bool
-	usesCSC       bool
-	usesArgcArgv  bool
+	toks         []Token
+	pos          int
+	typedefs     map[string]Type
+	tags         map[string]Type
+	enums        map[string]int32
+	usesFloat    bool
+	usesCSC      bool
+	usesArgcArgv bool
 }
 
 func newParser(src string) *parser {
+	charTy := Type{Kind: TypeChar}
 	return &parser{
-		toks:     lexAll(src),
-		typedefs: map[string]Type{},
-		tags:     map[string]Type{},
-		enums:    map[string]int32{},
+		toks: lexAll(src),
+		typedefs: map[string]Type{
+			"__builtin_va_list": {Kind: TypePtr, Elem: &charTy},
+		},
+		tags:  map[string]Type{},
+		enums: map[string]int32{},
 	}
 }
 
@@ -785,6 +788,55 @@ func (p *parser) initArrayLength(init Expr) int {
 	return -1
 }
 
+func isAsmIdent(lit string) bool { return lit == "__asm__" || lit == "asm" }
+
+func (p *parser) parseAsmStatement() (template string, extended bool, line int, ok bool) {
+	t := p.cur()
+	if t.Kind != TIdent || !isAsmIdent(t.Lit) {
+		return "", false, 0, false
+	}
+	line = t.Line
+	p.advance()
+	for {
+		q := p.cur()
+		if q.Kind == KVolatile || q.Kind == KInline ||
+			(q.Kind == TIdent && (q.Lit == "__volatile__" || q.Lit == "__volatile" || q.Lit == "volatile" || q.Lit == "goto" || q.Lit == "__inline__")) {
+			p.advance()
+			continue
+		}
+		break
+	}
+	p.expect(TLParen, "'(' after asm")
+	var sb []byte
+	for p.cur().Kind == TString {
+		sb = append(sb, p.advance().Str...)
+	}
+	template = string(sb)
+	if p.cur().Kind == TRParen {
+		p.advance()
+		p.expect(TSemi, "';' after asm")
+		return template, false, line, true
+	}
+	extended = true
+	depth := 1 // outer asm '(' consumed
+	for p.cur().Kind != TEOF && depth > 0 {
+		switch p.cur().Kind {
+		case TLParen:
+			depth++
+		case TRParen:
+			depth--
+			if depth == 0 {
+				p.advance()
+				p.expect(TSemi, "';' after asm")
+				return template, true, line, true
+			}
+		}
+		p.advance()
+	}
+	p.errf(line, "unterminated asm statement")
+	return "", false, line, false
+}
+
 func parseProgram(src string) *Program {
 	p := newParser(src)
 	prog := &Program{Enums: map[string]int32{}}
@@ -796,6 +848,16 @@ func parseProgram(src string) *Program {
 		}
 		if p.cur().Kind == KStaticAssert {
 			p.skipStaticAssert()
+			continue
+		}
+		if p.cur().Kind == TIdent && isAsmIdent(p.cur().Lit) {
+			tmpl, extended, line, _ := p.parseAsmStatement()
+			if extended {
+				p.errf(line, "file-scope extended asm is not supported")
+			}
+			if tmpl != "" {
+				prog.TopAsm = append(prog.TopAsm, tmpl)
+			}
 			continue
 		}
 		base, flags := p.parseDeclSpecs()
@@ -995,6 +1057,10 @@ func (p *parser) parseStmt() Stmt {
 		p.advance()
 		p.expect(TSemi, "';' after continue")
 		return &ContinueStmt{Line: t.Line}
+	}
+	if p.cur().Kind == TIdent && isAsmIdent(p.cur().Lit) {
+		tmpl, extended, line, _ := p.parseAsmStatement()
+		return &AsmStmt{Line: line, Template: tmpl, Extended: extended}
 	}
 	if p.cur().Kind == TIdent && p.peekKind(1) == TColon {
 		name := p.advance()
@@ -1334,12 +1400,19 @@ func (p *parser) parsePostfixExpr() Expr {
 				}
 			}
 			if p.cur().Kind != TRParen {
-				for {
+				if call.Name == "__builtin_va_arg" {
 					call.Args = append(call.Args, p.parseAssignExpr())
-					if p.match(TComma) {
-						continue
+					p.expect(TComma, "',' after va_arg list")
+					typ := p.parseTypeName(true)
+					call.TypeArg = &typ
+				} else {
+					for {
+						call.Args = append(call.Args, p.parseAssignExpr())
+						if p.match(TComma) {
+							continue
+						}
+						break
 					}
-					break
 				}
 			}
 			p.expect(TRParen, "')' after arguments")

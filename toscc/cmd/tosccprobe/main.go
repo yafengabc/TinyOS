@@ -83,7 +83,6 @@ func main() {
 		defs = append(defs,
 			"__attribute__(x)=",
 			"__declspec(x)=",
-			"__builtin_va_list=char*",
 		)
 	}
 	targetArgs := []string{"--target=riscv32-unknown-elf", "-march=rv32im"}
@@ -129,11 +128,8 @@ func main() {
 			panic(err)
 		}
 		var m *compiler.Module
-		if arch == "arm" {
-			m, err = compiler.CompileForBackendTarget(text, "arm")
-		} else {
-			m, err = compiler.CompileForBackend(text)
-		}
+		targetName := arch
+		m, err = compiler.CompileForBackendTargetOptions(text, targetName, true)
 		if err != nil {
 			msg := err.Error()
 			if strings.Contains(msg, "missing definition of main") {

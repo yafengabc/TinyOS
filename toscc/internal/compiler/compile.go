@@ -43,22 +43,29 @@ func CompileForBackendRIR8(src string) (*Module, error) {
 }
 
 func CompileForBackendTarget(src, target string) (*Module, error) {
+	return CompileForBackendTargetOptions(src, target, false)
+}
+
+// CompileForBackendTargetOptions is CompileForBackendTarget with extra
+// translation-unit options. allowNoMain is used for TinyOS runtime/library
+// sources that intentionally have no main().
+func CompileForBackendTargetOptions(src, target string, allowNoMain bool) (*Module, error) {
 	switch target {
 	case "rir8":
-		return compileForBackendWithOptions(src, true, false)
+		return compileForBackendWithOptions(src, true, false, allowNoMain)
 	case "arm", "thumb1":
-		return compileForBackendWithOptions(src, false, true)
+		return compileForBackendWithOptions(src, false, true, allowNoMain)
 	default:
-		return compileForBackendWithMode(src, false)
+		return compileForBackendWithOptions(src, false, false, allowNoMain)
 	}
 }
 
 func compileForBackendWithMode(src string, rir8 bool) (*Module, error) {
-	return compileForBackendWithOptions(src, rir8, false)
+	return compileForBackendWithOptions(src, rir8, false, false)
 }
 
-func compileForBackendWithOptions(src string, rir8, armOpt bool) (*Module, error) {
-	m, err := compileWithOptions(src, rir8, armOpt)
+func compileForBackendWithOptions(src string, rir8, armOpt, allowNoMain bool) (*Module, error) {
+	m, err := compileWithOptionsMode(src, rir8, armOpt, allowNoMain)
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +78,10 @@ func compileWithMode(src string, rir8 bool) (mod *Module, err error) {
 }
 
 func compileWithOptions(src string, rir8, armOpt bool) (mod *Module, err error) {
+	return compileWithOptionsMode(src, rir8, armOpt, false)
+}
+
+func compileWithOptionsMode(src string, rir8, armOpt, allowNoMain bool) (mod *Module, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if ce, ok := r.(*CompileError); ok {
@@ -82,6 +93,7 @@ func compileWithOptions(src string, rir8, armOpt bool) (mod *Module, err error) 
 		}
 	}()
 	prog := parseProgram(src)
+	prog.AllowNoMain = allowNoMain
 	prog.FixedFloat = rir8
 	prog.RIR8Mode = rir8
 	if needsFullC(prog) {
@@ -106,6 +118,7 @@ func EliminateAllPhis(m *Module) {
 // IR during its own pre-codegen cleanup without affecting another backend.
 func cloneModule(m *Module) *Module {
 	nm := *m
+	nm.TopAsm = append([]string(nil), m.TopAsm...)
 	nm.Funcs = make([]*Func, len(m.Funcs))
 	for i, f := range m.Funcs {
 		nf := *f

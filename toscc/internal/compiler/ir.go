@@ -114,6 +114,9 @@ const (
 	// OpStoreIdx stores Z and has no result.
 	OpLoadIndexed
 	OpStoreIndexed
+
+	// OpInlineAsm emits one raw no-operand assembly template verbatim.
+	OpInlineAsm
 )
 
 type PhiArg struct {
@@ -138,6 +141,8 @@ type Instr struct {
 	Offset  int32  // byte offset folded into OpLoad / OpStore
 	SymName string // symbol for OpAddrGlobal
 	Width   int    // access width in bytes (1, 2, 4) for OpLoad / OpStore
+	// inline assembly template for OpInlineAsm
+	InlineAsm string
 	// call / control flow
 	FuncName string
 	Args     []Operand
@@ -232,8 +237,9 @@ type Module struct {
 	SigParams   map[string][]Type
 	// Full-C front end metadata.
 	FullC       bool
-	FixedFloat  bool // Q16.16 fixed-point value semantics (RIR8/csc mode)
-	ARMCodeSize bool // ARM/Thumb target: allow more aggressive size inlining
+	TopAsm      []string // raw file-scope asm blocks appended to .text
+	FixedFloat  bool     // Q16.16 fixed-point value semantics (RIR8/csc mode)
+	ARMCodeSize bool     // ARM/Thumb target: allow more aggressive size inlining
 	Sigs        map[string]FuncSig
 }
 

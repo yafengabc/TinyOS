@@ -12,7 +12,8 @@
     },
     {
       "file": "aeabi.c",
-      "status": "runtime(no-main)"
+      "status": "compile-error",
+      "error": "line 36: unsupported memory access size 8 for type unsigned long long"
     },
     {
       "file": "bench.c",
@@ -25,13 +26,21 @@
     },
     {
       "file": "crash.c",
-      "status": "compile-error",
-      "error": "line 386: expected ';' after expression, got \"volatile\""
+      "status": "ok",
+      "asm_bytes": 843,
+      "toscc_text": 38,
+      "clang_text": 48,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "deep.c",
-      "status": "compile-error",
-      "error": "line 387: expected ';' after expression, got \"__volatile__\""
+      "status": "ok",
+      "asm_bytes": 1370,
+      "toscc_text": 218,
+      "clang_text": 202,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "dhcp.c",
@@ -62,7 +71,12 @@
     },
     {
       "file": "faeabi.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 19116,
+      "toscc_text": 2384,
+      "clang_text": 208,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "fb.c",
@@ -75,11 +89,21 @@
     },
     {
       "file": "fix16.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 9950,
+      "toscc_text": 1452,
+      "clang_text": 678,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "floatprint.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 31664,
+      "toscc_text": 4350,
+      "clang_text": 928,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "floattest.c",
@@ -110,7 +134,12 @@
     },
     {
       "file": "heap.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 4447,
+      "toscc_text": 540,
+      "clang_text": 358,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "hello.c",
@@ -195,8 +224,12 @@
     },
     {
       "file": "lib.c",
-      "status": "compile-error",
-      "error": "line 688: expected an expression, got \"int\""
+      "status": "ok",
+      "asm_bytes": 21039,
+      "toscc_text": 2712,
+      "clang_text": 2458,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "ls.c",
@@ -353,8 +386,12 @@
     },
     {
       "file": "screen.c",
-      "status": "compile-error",
-      "error": "line 388: undefined identifier \"__builtin_va_end\""
+      "status": "ok",
+      "asm_bytes": 20543,
+      "toscc_text": 2202,
+      "clang_text": 1938,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "sleep.c",
@@ -385,8 +422,12 @@
     },
     {
       "file": "softfloat32.c",
-      "status": "compile-error",
-      "error": "line 438: expected ';' after expression, got \"volatile\""
+      "status": "ok",
+      "asm_bytes": 31932,
+      "toscc_text": 4244,
+      "clang_text": 2048,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "spi.c",
@@ -417,8 +458,12 @@
     },
     {
       "file": "stk.c",
-      "status": "compile-error",
-      "error": "line 392: expected ';' after expression, got \"__volatile__\""
+      "status": "ok",
+      "asm_bytes": 1509,
+      "toscc_text": 208,
+      "clang_text": 198,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "swcost.c",
@@ -431,11 +476,19 @@
     },
     {
       "file": "syscall.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 10834,
+      "toscc_text": 850,
+      "clang_text": 1148,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "thread.c",
-      "status": "runtime(no-main)"
+      "status": "ok",
+      "asm_bytes": 7,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
     },
     {
       "file": "threadbench.c",

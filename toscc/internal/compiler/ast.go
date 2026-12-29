@@ -197,10 +197,11 @@ type CondExpr struct {
 func (e *CondExpr) exprLine() int { return e.Line }
 
 type CallExpr struct {
-	Line   int
-	Name   string
-	Callee Expr
-	Args   []Expr
+	Line    int
+	Name    string
+	Callee  Expr
+	Args    []Expr
+	TypeArg *Type // __builtin_va_arg(ap, type)
 }
 
 func (e *CallExpr) exprLine() int { return e.Line }
@@ -275,6 +276,16 @@ func (s *ExprStmt) stmtLine() int { return s.Line }
 type EmptyStmt struct{ Line int }
 
 func (s *EmptyStmt) stmtLine() int { return s.Line }
+
+// AsmStmt is a function-scope basic/extended asm statement. Only empty
+// extended barriers and no-operand basic templates are emitted for now.
+type AsmStmt struct {
+	Line     int
+	Template string
+	Extended bool
+}
+
+func (s *AsmStmt) stmtLine() int { return s.Line }
 
 type IfStmt struct {
 	Line int
@@ -392,12 +403,14 @@ type GlobalDecl struct {
 }
 
 type Program struct {
-	Funcs      []*FuncDecl
-	Globals    []*GlobalDecl
-	Enums      map[string]int32
-	UsesFloat     bool
-	UsesCSC       bool
-	UsesArgcArgv  bool
-	FixedFloat    bool // RIR8 target: Q16.16 fixed point like csc
-	RIR8Mode      bool
+	Funcs        []*FuncDecl
+	Globals      []*GlobalDecl
+	TopAsm       []string // file-scope basic __asm__ blocks
+	Enums        map[string]int32
+	UsesFloat    bool
+	UsesCSC      bool
+	UsesArgcArgv bool
+	FixedFloat   bool // RIR8 target: Q16.16 fixed point like csc
+	RIR8Mode     bool
+	AllowNoMain  bool // compile a library/runtime translation unit without main
 }

@@ -489,6 +489,14 @@ func (l *fullLowerer) lowerStmt(s Stmt) {
 		l.lowerBlockBody(st.Items)
 		l.popScope()
 	case *EmptyStmt:
+	case *AsmStmt:
+		if st.Template == "" {
+			break
+		}
+		if st.Extended {
+			l.errf(st.Line, "extended inline asm with operands is not supported yet")
+		}
+		l.emit(Instr{Op: OpInlineAsm, InlineAsm: st.Template, Line: st.Line})
 	case *ExprStmt:
 		l.evalExpr(st.X)
 	case *DeclStmt:
@@ -2759,6 +2767,48 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 		ptr := l.addImm(base, off, ptrTo(Type{Kind: TypeChar}), x.Line)
 		l.writeLValue(lv, fvalue{op: ptr, typ: ptrTo(Type{Kind: TypeChar})}, x.Line)
 		return fvalue{void: true, typ: Type{Kind: TypeVoid}}
+	}
+	if builtin == "__builtin_va_end" {
+		if len(x.Args) != 1 {
+			l.errf(x.Line, "va_end expects 1 argument")
+		}
+		return fvalue{void: true, typ: Type{Kind: TypeVoid}}
+	}
+	if builtin == "__builtin_va_copy" {
+		if len(x.Args) != 2 {
+			l.errf(x.Line, "va_copy expects 2 arguments")
+		}
+		dst := l.lowerLValue(x.Args[0])
+		src := l.evalExpr(x.Args[1])
+		if src.void {
+			l.errf(x.Line, "void value in va_copy")
+		}
+		l.writeLValue(dst, src, x.Line)
+		return fvalue{void: true, typ: Type{Kind: TypeVoid}}
+	}
+	if builtin == "__builtin_va_arg" {
+		if l.prog.FixedFloat {
+			l.errf(x.Line, "variadic functions are not supported for RIR8")
+		}
+		if len(x.Args) != 1 || x.TypeArg == nil {
+			l.errf(x.Line, "va_arg expects (ap, type)")
+		}
+		lv := l.lowerLValue(x.Args[0])
+		ap := l.readLValue(lv, x.Line)
+		if ap.void || !typeIsPtr(ap.typ) {
+			l.errf(x.Line, "va_arg first argument must be a va_list")
+		}
+		valTy := *x.TypeArg
+		sz := typeSize(valTy)
+		if sz != 1 && sz != 2 && sz != 4 {
+			l.errf(x.Line, "va_arg type %s is not supported yet", valTy.String())
+		}
+		zeroExt := typeIsUnsigned(valTy) || valTy.Kind == TypePtr || typeIsFloat(valTy)
+		val := l.emitDef(Instr{Op: OpLoad, X: ap.op, Offset: 0, Width: sz, Unsigned: zeroExt, Line: x.Line}, valTy)
+		step := int32(4)
+		next := l.addImm(ap.op, step, ap.typ, x.Line)
+		l.writeLValue(lv, fvalue{op: next, typ: ap.typ}, x.Line)
+		return fvalue{op: val, typ: valTy}
 	}
 	if fv, ok := l.tryLowerCSCBuiltin(x, x.Line); ok {
 		return fv

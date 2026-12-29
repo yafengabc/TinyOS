@@ -276,5 +276,3 @@ func constEvalIntTyped(enums map[string]int32, typeOf func(Expr) (Type, bool), e
 	}
 	return 0, Type{}, false
 }
-
-

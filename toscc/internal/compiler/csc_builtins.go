@@ -5,31 +5,31 @@ import "math"
 // Native ids shared with tinyos-script's rir8.h. rv32c treats the same names
 // as compiler builtins so it is a superset of csc's script language.
 const (
-	NAT_GPIO_COUNT  = 0
-	NAT_GPIO_MODE   = 1
-	NAT_GPIO_WRITE  = 2
-	NAT_GPIO_READ   = 3
-	NAT_ADC_COUNT   = 4
-	NAT_ADC_READ    = 5
-	NAT_PWM_COUNT   = 6
-	NAT_PWM_SET     = 7
-	NAT_PWM_OFF     = 8
-	NAT_SLEEP       = 9
-	NAT_UPTIME      = 10
-	NAT_RUN         = 11
-	NAT_OPEN        = 12
-	NAT_CREATE      = 13
-	NAT_READ        = 14
-	NAT_WRITE       = 15
-	NAT_CLOSE       = 16
-	NAT_UNLINK      = 17
-	NAT_CAPTURE     = 18
-	NAT_READDIR     = 19
-	NAT_ISDIR       = 20
-	NAT_YIELD       = 21
-	NAT_READY       = 22
-	NAT_ARGC        = 23
-	NAT_ARGV        = 24
+	NAT_GPIO_COUNT = 0
+	NAT_GPIO_MODE  = 1
+	NAT_GPIO_WRITE = 2
+	NAT_GPIO_READ  = 3
+	NAT_ADC_COUNT  = 4
+	NAT_ADC_READ   = 5
+	NAT_PWM_COUNT  = 6
+	NAT_PWM_SET    = 7
+	NAT_PWM_OFF    = 8
+	NAT_SLEEP      = 9
+	NAT_UPTIME     = 10
+	NAT_RUN        = 11
+	NAT_OPEN       = 12
+	NAT_CREATE     = 13
+	NAT_READ       = 14
+	NAT_WRITE      = 15
+	NAT_CLOSE      = 16
+	NAT_UNLINK     = 17
+	NAT_CAPTURE    = 18
+	NAT_READDIR    = 19
+	NAT_ISDIR      = 20
+	NAT_YIELD      = 21
+	NAT_READY      = 22
+	NAT_ARGC       = 23
+	NAT_ARGV       = 24
 )
 
 type nativeDesc struct {
