@@ -191,8 +191,13 @@ type rvGen struct {
 	setupGPBase bool // this function must load/save the TU's gp base
 	needTPBase  bool
 	needGPBase  bool
-	tpSaveOff   int
-	gpSaveOff   int
+	// directTP/directGP keep tp/gp out of a size-mode function whose few
+	// global references are cheaper as PC-relative addresses than as a
+	// save+install+restore base setup.
+	directTP  bool
+	directGP  bool
+	tpSaveOff int
+	gpSaveOff int
 }
 
 func (g *rvGen) regName(c int) string {
@@ -1131,8 +1136,45 @@ func emitDataBytes(sb *strings.Builder, data []byte) {
 	sb.WriteString("\n")
 }
 
+// computeDirectGlobals decides whether a size-mode TinyOSPIE function should
+// avoid installing tp/gp for just one or two global references. A base costs
+// about 12 bytes (save, auipc/addi setup, restore); a direct PC-relative
+// access costs about 8 bytes vs 4 for a base-relative one, so up to two
+// references per base are cheaper without the base.
+func (g *rvGen) computeDirectGlobals() {
+	g.directTP, g.directGP = false, false
+	if !g.tinyosPIE || g.speed || !g.m.FullC || g.symOff == nil {
+		return
+	}
+	tpRefs, gpRefs := 0, 0
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			switch in.Op {
+			case OpAddrGlobal:
+				if _, ok := g.symOff[in.SymName]; ok {
+					tpRefs++
+				} else if _, ok := g.symOff2[in.SymName]; ok {
+					gpRefs++
+				}
+			case OpLoadGlobal, OpStoreGlobal, OpArrayLoad, OpArrayStore:
+				// Legacy global ops use baseReg() directly; keep the base
+				// path for this whole function.
+				return
+			}
+		}
+	}
+	if g.setupTPBase && tpRefs > 0 && tpRefs <= 2 {
+		g.directTP = true
+	}
+	if g.setupGPBase && gpRefs > 0 && gpRefs <= 2 {
+		g.directGP = true
+	}
+}
+
 func (g *rvGen) prepare(globalName map[int]string) {
 	hoistRepeatedConstantsSpeed(g.fn, g.speed, g.zbb, g.zbs)
+	g.computeDirectGlobals()
 	objUses := make([]int, len(g.fn.Objects))
 	for _, blk := range g.fn.Blocks {
 		for i := range blk.Instrs {
@@ -1323,8 +1365,8 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	if g.leaf && g.compressed && !g.speed {
 		g.decideCompressedBase()
 	}
-	g.needTPBase = g.setupTPBase
-	g.needGPBase = g.setupGPBase
+	g.needTPBase = g.setupTPBase && !g.directTP
+	g.needGPBase = g.setupGPBase && !g.directGP
 	g.useZcmp = false
 	// Zcmp moves ra/s-reg saves to the top of the frame; the rest of the frame
 	// (spills, objects, tp/gp) stays below it. Frames larger than stack_adj get
@@ -1622,6 +1664,9 @@ func (g *rvGen) buildFusedGlobals() {
 			if in.Op != OpAddrGlobal || in.Dst < 0 {
 				continue
 			}
+			if g.directGlobal(in.SymName) {
+				continue
+			}
 			base := ""
 			var baseOff int64
 			if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
@@ -1726,9 +1771,9 @@ func (g *rvGen) buildRematTable() {
 					defs[in.Dst] = rematDef{kind: rematImm, imm: in.X.Imm}
 				}
 			case OpAddrGlobal:
-				if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
+				if off, ok := g.symOff[in.SymName]; ok && !g.directTP && fits12(int64(off)) {
 					defs[in.Dst] = rematDef{kind: rematTP, off: int32(off)}
-				} else if off, ok := g.symOff2[in.SymName]; ok && fits12(int64(off)) {
+				} else if off, ok := g.symOff2[in.SymName]; ok && !g.directGP && fits12(int64(off)) {
 					defs[in.Dst] = rematDef{kind: rematGP, off: int32(off)}
 				}
 			case OpAddrLocal:
@@ -1855,6 +1900,20 @@ func (g *rvGen) baseReg() string {
 		return "s0"
 	}
 	return "tp"
+}
+
+func (g *rvGen) directGlobal(name string) bool {
+	if g.directTP {
+		if _, ok := g.symOff[name]; ok {
+			return true
+		}
+	}
+	if g.directGP {
+		if _, ok := g.symOff2[name]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *rvGen) addrTmp() string {
@@ -2447,6 +2506,11 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 			if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
 				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
 				g.rawUseCount[in.Dst] == 1 {
+				if g.directGlobal(in.SymName) {
+					g.emitMemAbsFused(nxt, in.SymName)
+					i++
+					continue
+				}
 				if base, ok := g.symOff[in.SymName]; ok {
 					total := int64(base) + int64(nxt.Offset)
 					if fits12(total) {
@@ -2644,6 +2708,11 @@ func (g *rvGen) emitPCAddr(dst, sym string) {
 
 func (g *rvGen) emitAddrGlobal(in *Instr) {
 	dreg, spilled := g.destTarget(in.Dst)
+	if g.directGlobal(in.SymName) {
+		g.emitPCAddr(dreg, in.SymName)
+		g.finishDest(in.Dst, spilled)
+		return
+	}
 	if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
 		g.E("addi %s, tp, %d", dreg, off)
 		g.finishDest(in.Dst, spilled)
@@ -3052,73 +3121,62 @@ func (g *rvGen) emitMemAbsFused(in *Instr, sym string) {
 	} else if in.Offset < 0 {
 		symExpr = fmt.Sprintf("%s%d", sym, in.Offset)
 	}
+	// In TinyOSPIE emit the paired AUIPC+load/store directly (the low
+	// relocation lives in the memory instruction, not a separate ADDI).
+	hi := ""
+	if g.tinyosPIE {
+		g.labelSeq++
+		hi = fmt.Sprintf(".L%s_pca%d", g.labelBase, g.labelSeq)
+		g.L(hi)
+		g.E("auipc t3, %%pcrel_hi(%s)", symExpr)
+	}
 	if in.Op == OpLoad {
 		dreg, spilled := g.destTarget(in.Dst)
+		lo := symExpr
 		if g.tinyosPIE {
-			g.emitPCAddr("t3", symExpr)
-			switch in.Width {
-			case 1:
-				if in.Unsigned {
-					g.E("lbu %s, 0(t3)", dreg)
-				} else {
-					g.E("lb %s, 0(t3)", dreg)
-				}
-			case 2:
-				if in.Unsigned {
-					g.E("lhu %s, 0(t3)", dreg)
-				} else {
-					g.E("lh %s, 0(t3)", dreg)
-				}
-			default:
-				g.E("lw %s, 0(t3)", dreg)
-			}
+			lo = "%pcrel_lo(" + hi + ")"
 		} else {
+			lo = "%lo(" + symExpr + ")"
+		}
+		if !g.tinyosPIE {
 			g.E("lui t3, %%hi(%s)", symExpr)
-			switch in.Width {
-			case 1:
-				if in.Unsigned {
-					g.E("lbu %s, %%lo(%s)(t3)", dreg, symExpr)
-				} else {
-					g.E("lb %s, %%lo(%s)(t3)", dreg, symExpr)
-				}
-			case 2:
-				if in.Unsigned {
-					g.E("lhu %s, %%lo(%s)(t3)", dreg, symExpr)
-				} else {
-					g.E("lh %s, %%lo(%s)(t3)", dreg, symExpr)
-				}
-			default:
-				g.E("lw %s, %%lo(%s)(t3)", dreg, symExpr)
+		}
+		switch in.Width {
+		case 1:
+			if in.Unsigned {
+				g.E("lbu %s, %s(t3)", dreg, lo)
+			} else {
+				g.E("lb %s, %s(t3)", dreg, lo)
 			}
+		case 2:
+			if in.Unsigned {
+				g.E("lhu %s, %s(t3)", dreg, lo)
+			} else {
+				g.E("lh %s, %s(t3)", dreg, lo)
+			}
+		default:
+			g.E("lw %s, %s(t3)", dreg, lo)
 		}
 		g.finishDest(in.Dst, spilled)
 		return
 	}
 	ry := g.loadReg(in.Y, "t1")
-	if g.tinyosPIE {
-		g.emitPCAddr("t3", symExpr)
-	} else {
+	if !g.tinyosPIE {
 		g.E("lui t3, %%hi(%s)", symExpr)
+	}
+	lo := symExpr
+	if g.tinyosPIE {
+		lo = "%pcrel_lo(" + hi + ")"
+	} else {
+		lo = "%lo(" + symExpr + ")"
 	}
 	switch in.Width {
 	case 1:
-		if g.tinyosPIE {
-			g.E("sb %s, 0(t3)", ry)
-		} else {
-			g.E("sb %s, %%lo(%s)(t3)", ry, symExpr)
-		}
+		g.E("sb %s, %s(t3)", ry, lo)
 	case 2:
-		if g.tinyosPIE {
-			g.E("sh %s, 0(t3)", ry)
-		} else {
-			g.E("sh %s, %%lo(%s)(t3)", ry, symExpr)
-		}
+		g.E("sh %s, %s(t3)", ry, lo)
 	default:
-		if g.tinyosPIE {
-			g.E("sw %s, 0(t3)", ry)
-		} else {
-			g.E("sw %s, %%lo(%s)(t3)", ry, symExpr)
-		}
+		g.E("sw %s, %s(t3)", ry, lo)
 	}
 }
 

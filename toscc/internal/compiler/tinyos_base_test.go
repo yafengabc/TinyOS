@@ -21,6 +21,45 @@ func asmFunctionText(asm, name string) string {
 // TestTinyOSSharedStaticBaseO2 checks that -O2 lets static non-address-taken
 // helpers inherit the translation unit's tp/gp base from their caller, while
 // main/exported/address-taken entries still install and save/restore it.
+func TestTinyOSDirectGlobalBase(t *testing.T) {
+	src := `
+int a = 1, b = 2, c = 3, d = 4;
+int one(void) { return a; }
+int two(void) { return a + b; }
+int many(void) { return a + b + c + d; }
+int (*volatile f1)(void) = one;
+int (*volatile f2)(void) = two;
+int (*volatile f3)(void) = many;
+int main(void) { return f1() + f2() + f3(); }
+`
+	m, err := CompileForBackendTargetOptions(src, "rv32", false)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	asm, _, err := EmitRV32Opts(m, RV32Options{Compressed: true, TinyOSPIE: true})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	for _, fn := range []string{"one", "two"} {
+		body := asmFunctionText(asm, fn)
+		if body == "" {
+			t.Fatalf("missing %s in asm:\n%s", fn, asm)
+		}
+		if strings.Contains(body, "auipc tp,") || strings.Contains(body, "auipc gp,") ||
+			strings.Contains(body, "sw tp,") || strings.Contains(body, "sw gp,") {
+			t.Fatalf("%s should use direct PC-relative globals, got base setup:\n%s", fn, body)
+		}
+		if !strings.Contains(body, "auipc t3, %pcrel_hi(") ||
+			!strings.Contains(body, "%pcrel_lo(") {
+			t.Fatalf("%s missing direct PC-relative access:\n%s", fn, body)
+		}
+	}
+	many := asmFunctionText(asm, "many")
+	if many == "" || !strings.Contains(many, "auipc tp,") || !strings.Contains(many, "sw tp,") {
+		t.Fatalf("many-global function should keep the tp base:\n%s", many)
+	}
+}
+
 func TestTinyOSSharedStaticBaseO2(t *testing.T) {
 	src := `
 int g;
