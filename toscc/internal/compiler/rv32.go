@@ -408,8 +408,17 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	var fullOff, fullOff2 map[string]int
 	var fullOrder []*GlobalVar
 	if m.FullC {
+		// Constant-return table lookups shrunk RP2350 raw binaries, but on
+		// plain rv32imc the higher-entropy byte table made the compressed O2
+		// rcc payload grow (+98 B) despite a smaller raw ELF. Keep the
+		// compression-friendly jump tables unless the full RP2350 Z-series
+		// ISA/ABI is active.
+		lookupOK := opts.Compressed && opts.Zba && opts.Zbb && opts.Zbs && opts.Zcmp
 		for _, fn := range m.Funcs {
 			foldSwitchChains(fn)
+			if lookupOK {
+				foldSwitchLookup(fn)
+			}
 		}
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
 	}
@@ -2619,6 +2628,8 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 		g.emitMemset(in)
 	case OpSwitch:
 		g.emitSwitch(in)
+	case OpLookup:
+		g.emitLookup(in)
 	case OpInlineAsm:
 		g.sb.WriteString(in.InlineAsm)
 		if !strings.HasSuffix(in.InlineAsm, "\n") {
@@ -2747,6 +2758,144 @@ func foldSwitchChains(fn *Func) {
 	}
 }
 
+// foldSwitchLookup rewrites a dense OpSwitch whose every arm (including the
+// default) returns an immediate constant through a shared return block into a
+// byte/halfword table lookup followed by return. This is the common shape of
+// small mapping functions (token/opcode classification); it removes the jump
+// table, dispatch chain and per-case li/ret blocks when the constant values
+// fit in signed/unsigned 8/16-bit table entries.
+func foldSwitchLookup(fn *Func) {
+	preds, _ := buildCFG(fn)
+	changed := false
+	for _, blk := range fn.Blocks {
+		n := len(blk.Instrs)
+		if n == 0 {
+			continue
+		}
+		sw := &blk.Instrs[n-1]
+		if sw.Op != OpSwitch || len(sw.SwitchVals) == 0 {
+			continue
+		}
+		resolve := func(bi int) (val int32, dst int, join int, ok bool) {
+			if bi < 0 || bi >= len(fn.Blocks) {
+				return 0, -1, -1, false
+			}
+			b := fn.Blocks[bi]
+			if len(b.Instrs) == 1 {
+				r := &b.Instrs[0]
+				if r.Op == OpRet && r.HasVal && r.X.Kind == OpndImm {
+					return r.X.Imm, -1, -1, true
+				}
+				return 0, -1, -1, false
+			}
+			if len(b.Instrs) != 2 {
+				return 0, -1, -1, false
+			}
+			m, j := &b.Instrs[0], &b.Instrs[1]
+			if m.Op != OpMov || m.Dst < 0 || m.X.Kind != OpndImm || j.Op != OpJmp {
+				return 0, -1, -1, false
+			}
+			join = j.Then
+			if join < 0 || join >= len(fn.Blocks) {
+				return 0, -1, -1, false
+			}
+			jb := fn.Blocks[join]
+			if len(jb.Instrs) != 1 {
+				return 0, -1, -1, false
+			}
+			r := &jb.Instrs[0]
+			if r.Op != OpRet || !r.HasVal || r.X.Kind != OpndReg || r.X.Reg != m.Dst {
+				return 0, -1, -1, false
+			}
+			return m.X.Imm, m.Dst, join, true
+		}
+		// A target shared with other control flow would remain in the CFG,
+		// so only fold when every arm is private to this switch (removing the
+		// arm blocks then guarantees a size win).
+		private := func(bi int) bool {
+			if bi < 0 || bi >= len(fn.Blocks) {
+				return false
+			}
+			p := preds[bi]
+			return len(p) == 1 && p[0] == blk.ID
+		}
+		if !private(sw.Else) {
+			continue
+		}
+		defVal, retDst, join, ok := resolve(sw.Else)
+		if !ok {
+			continue
+		}
+		armVals := make([]int32, len(sw.SwitchVals))
+		good := true
+		for i, target := range sw.SwitchTargets {
+			if !private(target) {
+				good = false
+				break
+			}
+			v, d, j, ok := resolve(target)
+			if !ok || d != retDst || j != join {
+				good = false
+				break
+			}
+			armVals[i] = v
+		}
+		if !good {
+			continue
+		}
+		minV, maxV := sw.SwitchVals[0], sw.SwitchVals[0]
+		for _, v := range sw.SwitchVals[1:] {
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		span := int64(maxV) - int64(minV) + 1
+		if span <= 0 || span > 512 {
+			continue
+		}
+		table := make([]int32, span)
+		for i := range table {
+			table[i] = defVal
+		}
+		for i, v := range sw.SwitchVals {
+			table[int(v-minV)] = armVals[i]
+		}
+		lo, hi := table[0], table[0]
+		for _, v := range table[1:] {
+			if v < lo {
+				lo = v
+			}
+			if v > hi {
+				hi = v
+			}
+		}
+		fits8s := lo >= -128 && hi <= 127
+		fits8u := lo >= 0 && hi <= 255
+		fits16s := lo >= -32768 && hi <= 32767
+		fits16u := lo >= 0 && hi <= 65535
+		if !fits8s && !fits8u && !fits16s && !fits16u {
+			continue
+		}
+		if retDst < 0 {
+			retDst = fn.newVReg(fn.RetType)
+		}
+		out := append([]Instr{}, blk.Instrs[:n-1]...)
+		out = append(out,
+			Instr{Op: OpLookup, Dst: retDst, X: sw.X, LookupMin: minV,
+				LookupDefault: defVal, LookupVals: table, Line: sw.Line},
+			Instr{Op: OpRet, HasVal: true, X: regOp(retDst), Line: sw.Line},
+		)
+		blk.Instrs = out
+		changed = true
+	}
+	if changed {
+		removeUnreachable(fn)
+	}
+}
+
 func (g *rvGen) emitSwitch(in *Instr) {
 	minV, maxV := in.SwitchVals[0], in.SwitchVals[0]
 	for _, v := range in.SwitchVals[1:] {
@@ -2808,6 +2957,98 @@ func (g *rvGen) emitSwitch(in *Instr) {
 	g.tables.WriteString(tlabel + ":\n")
 	for _, tg := range table {
 		fmt.Fprintf(&g.tables, "\t.word %s-%s\n", g.blockLabel(tg), tlabel)
+	}
+	g.tables.WriteString("\t.popsection\n")
+}
+
+func (g *rvGen) emitLookup(in *Instr) {
+	vals := in.LookupVals
+	lo, hi := vals[0], vals[0]
+	for _, v := range vals[1:] {
+		if v < lo {
+			lo = v
+		}
+		if v > hi {
+			hi = v
+		}
+	}
+	width := 1
+	load := "lb"
+	switch {
+	case lo >= -128 && hi <= 127:
+		width, load = 1, "lb"
+	case lo >= 0 && hi <= 255:
+		width, load = 1, "lbu"
+	case lo >= -32768 && hi <= 32767:
+		width, load = 2, "lh"
+	default:
+		width, load = 2, "lhu"
+	}
+	g.swSeq++
+	tlabel := fmt.Sprintf(".L%s_lut%d", g.labelBase, g.swSeq)
+	hiLabel := fmt.Sprintf(".L%s_luthi%d", g.labelBase, g.swSeq)
+	defLabel := fmt.Sprintf(".L%s_lutdef%d", g.labelBase, g.swSeq)
+	doneLabel := fmt.Sprintf(".L%s_lutdone%d", g.labelBase, g.swSeq)
+	dreg, spilled := g.destTarget(in.Dst)
+	rx := g.loadReg(in.X, "t0")
+	idx := rx
+	if in.LookupMin != 0 {
+		neg := -int64(in.LookupMin)
+		if rx == "t0" {
+			if fits12(neg) {
+				g.E("addi t0, t0, %d", neg)
+			} else {
+				g.li("t1", in.LookupMin)
+				g.E("sub t0, t0, t1")
+			}
+		} else if fits12(neg) {
+			g.E("addi t0, %s, %d", rx, neg)
+			idx = "t0"
+		} else {
+			g.li("t1", in.LookupMin)
+			g.E("sub t0, %s, t1", rx)
+			idx = "t0"
+		}
+	}
+	g.E("li t1, %d", len(vals))
+	g.E("bgeu %s, t1, %s", idx, defLabel)
+	g.L(hiLabel)
+	g.E("auipc t4, %%pcrel_hi(%s)", tlabel)
+	g.E("addi t4, t4, %%pcrel_lo(%s)", hiLabel)
+	if width == 1 {
+		g.E("add t4, t4, %s", idx)
+	} else {
+		g.E("slli t1, %s, 1", idx)
+		g.E("add t4, t4, t1")
+	}
+	g.E("%s %s, 0(t4)", load, dreg)
+	g.E("j %s", doneLabel)
+	g.L(defLabel)
+	g.E("li %s, %d", dreg, in.LookupDefault)
+	g.L(doneLabel)
+	g.finishDest(in.Dst, spilled)
+	g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n")
+	if width == 2 {
+		g.tables.WriteString("\t.balign 2\n")
+	}
+	g.tables.WriteString(tlabel + ":\n")
+	directive := ".byte"
+	if width == 2 {
+		directive = ".short"
+	}
+	for i := 0; i < len(vals); i += 16 {
+		end := i + 16
+		if end > len(vals) {
+			end = len(vals)
+		}
+		g.tables.WriteString("\t" + directive + " ")
+		for j := i; j < end; j++ {
+			if j > i {
+				g.tables.WriteString(", ")
+			}
+			fmt.Fprintf(&g.tables, "%d", vals[j])
+		}
+		g.tables.WriteString("\n")
 	}
 	g.tables.WriteString("\t.popsection\n")
 }

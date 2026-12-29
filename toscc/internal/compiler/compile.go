@@ -161,6 +161,9 @@ func cloneFunc(f *Func) *Func {
 			if in.SwitchTargets != nil {
 				ni.SwitchTargets = append([]int(nil), in.SwitchTargets...)
 			}
+			if in.LookupVals != nil {
+				ni.LookupVals = append([]int32(nil), in.LookupVals...)
+			}
 			nb.Instrs[ii] = ni
 		}
 		nf.Blocks[bi] = nb
@@ -378,6 +381,8 @@ func dumpInstr(fn *Func, in *Instr) string {
 		return fmt.Sprintf("memcpy [%s], [%s], %d", opndStr(in.X), opndStr(in.Y), in.Len)
 	case OpMemset:
 		return fmt.Sprintf("memset [%s], %s, %d", opndStr(in.X), opndStr(in.Y), in.Len)
+	case OpLookup:
+		return d + fmt.Sprintf("lookup %s min=%d n=%d", opndStr(in.X), in.LookupMin, len(in.LookupVals))
 	case OpSwitch:
 		return fmt.Sprintf("switch %s, %d cases, default %s", opndStr(in.X), len(in.SwitchVals), blockName(fn, in.Else))
 	case OpFMul:

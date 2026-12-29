@@ -104,6 +104,7 @@ const (
 	OpAddrFunc     // Dst = address/identifier of function SymName
 	OpCallIndirect // call function pointer X with Args, result in Dst if >= 0
 	OpSwitch       // dense switch jump table: X against SwitchVals -> SwitchTargets, Else default
+	OpLookup       // dense constant-return lookup: Dst = LookupVals[X-LookupMin]
 
 	// csc-compatible builtins and fixed-point operations. RIR8 lowers these
 	// directly to csc's native opcodes (R_FMUL/R_FDIV/R_PRINT*/R_STR*/R_NATIVE).
@@ -161,6 +162,11 @@ type Instr struct {
 	// from dense compare/branch chains, so it never needs RIR8 lowering.
 	SwitchVals    []int32
 	SwitchTargets []int
+	// OpLookup byte/halfword table (created in the RV32 backend from a switch
+	// whose targets all return small constants).
+	LookupMin     int32
+	LookupDefault int32
+	LookupVals    []int32
 	HasVal        bool
 	NoReturn      bool // OpTailCall to a noreturn target: frame restore skipped
 	Line          int
@@ -284,7 +290,7 @@ func (in Instr) writesVReg() (int, bool) {
 	switch in.Op {
 	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
 		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp,
-		OpLoadGlobal, OpArrayLoad, OpVarGet, OpPhi,
+		OpLoadGlobal, OpArrayLoad, OpVarGet, OpPhi, OpLookup,
 		OpAddrGlobal, OpAddrLocal, OpLoad, OpLoadIndexed, OpAddrFunc, OpFMul, OpFDiv,
 		OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi:
 		return in.Dst, true
@@ -303,7 +309,7 @@ func (in Instr) isTerminator() bool {
 func (in Instr) isPure() bool {
 	switch in.Op {
 	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
-		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv:
+		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv, OpLookup:
 		return true
 	}
 	return false
@@ -312,7 +318,7 @@ func (in Instr) isPure() bool {
 // eachUse calls fn for every register operand read by the instruction.
 func (in *Instr) eachUse(fn func(*Operand)) {
 	switch in.Op {
-	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
+	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpLookup:
 		fn(&in.X)
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
@@ -368,7 +374,7 @@ func (in *Instr) eachUse(fn func(*Operand)) {
 // eachUseRO is the same as eachUse for read-only inspection.
 func (in *Instr) eachUseRO(fn func(Operand)) {
 	switch in.Op {
-	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
+	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpLookup:
 		fn(in.X)
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
