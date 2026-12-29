@@ -20,15 +20,16 @@ import (
 var runtimeFiles embed.FS
 
 type Options struct {
-	TOSRoot     string
-	Source      string
-	Output      string // .tos output path
-	Clang       string
-	LLD         string
-	WorkDir     string // optional persistent work directory
-	Keep        bool
-	IncludeDirs []string
-	Defines     []string
+	TOSRoot      string
+	Source       string
+	Output       string // .tos output path
+	Clang        string
+	LLD          string
+	WorkDir      string // optional persistent work directory
+	Keep         bool
+	StackDefault int
+	IncludeDirs  []string
+	Defines      []string
 }
 
 type Result struct {
@@ -53,6 +54,36 @@ func (o *Options) defaults() {
 		base := strings.TrimSuffix(filepath.Base(o.Source), filepath.Ext(o.Source))
 		o.Output = base + ".tos"
 	}
+	if o.StackDefault <= 0 {
+		o.StackDefault = 4096
+	}
+}
+
+// Preprocess runs the TinyOS include/define setup and clang -E for one source.
+func Preprocess(o Options) (string, error) {
+	if o.Clang == "" {
+		o.Clang = "clang"
+	}
+	root, err := findTOS(o.TOSRoot)
+	if err != nil {
+		return "", err
+	}
+	incs := append([]string{}, o.IncludeDirs...)
+	incs = append(incs,
+		filepath.Join(root, "user"),
+		filepath.Join(root, "include"),
+		filepath.Join(root, "kernel"),
+		filepath.Join(root, "arch", "rv32"),
+	)
+	// The goc usys shim avoids GCC extended inline asm in syscall.c.
+	if st, err := os.Stat(filepath.Join(root, "goc32", "tinyos", "goc", "usys.h")); err == nil && !st.IsDir() {
+		incs = append([]string{filepath.Join(root, "goc32", "tinyos", "goc")}, incs...)
+	}
+	defs := []string{"__TINYOS__=1", "__riscv=1"}
+	defs = append(defs, buildConfigDefines(root, "rv32")...)
+	defs = append(defs, o.Defines...)
+	return compiler.PreprocessFileFor(o.Clang, o.Source, incs, defs,
+		"--target=riscv32-unknown-elf", "-march=rv32im")
 }
 
 func Build(o Options) (*Result, error) {
@@ -101,6 +132,7 @@ func Build(o Options) (*Result, error) {
 	defs = append(defs, o.Defines...)
 
 	var objs []string
+	maxFrame := 0
 	addObj := func(stem string) { objs = append(objs, filepath.Join(work, stem+".o")) }
 
 	compileTinyOS := func(src, stem string, needMain bool) (*compiler.Module, error) {
@@ -113,9 +145,12 @@ func Build(o Options) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", src, err)
 		}
-		asm, _, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: true})
+		asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: true})
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", src, err)
+		}
+		if st.MaxFrame > maxFrame {
+			maxFrame = st.MaxFrame
 		}
 		asmPath := filepath.Join(work, stem+".s")
 		if err := os.WriteFile(asmPath, []byte(asm), 0o644); err != nil {
@@ -189,6 +224,24 @@ func Build(o Options) (*Result, error) {
 	if _, err := trimELFSections(elf); err != nil {
 		return nil, fmt.Errorf("trim ELF sections: %w", err)
 	}
+	// Stack-fit check: the largest frame must leave the same 512-byte margin
+	// for argv/return addresses that goc32 reserves.
+	rawELF, err := os.ReadFile(elf)
+	if err != nil {
+		return nil, err
+	}
+	hint, err := tosfmt.WindowHint(rawELF)
+	if err != nil {
+		return nil, fmt.Errorf("read ELF hints: %w", err)
+	}
+	stackLimit := int(hint.StackAsk)
+	if stackLimit == 0 {
+		stackLimit = o.StackDefault
+	}
+	if maxFrame+512 > stackLimit {
+		return nil, fmt.Errorf("largest function needs a %d-byte stack frame; this program gets %d bytes (no/inadequate TOS_STACK); raise TOS_STACK(%d) or move large arrays to .bss/heap",
+			maxFrame, stackLimit, nextPow2(maxFrame+512))
+	}
 	outAbs, err := filepath.Abs(o.Output)
 	if err != nil {
 		return nil, err
@@ -237,6 +290,14 @@ func scanHeapUsage(m *compiler.Module) (used, hasNote bool) {
 		}
 	}
 	return used, hasNote
+}
+
+func nextPow2(n int) int {
+	want := 4096
+	for want < n {
+		want <<= 1
+	}
+	return want
 }
 
 func clangAssemble(clang, asmPath, objPath string) error {

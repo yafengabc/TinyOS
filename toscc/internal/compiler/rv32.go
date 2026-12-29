@@ -12,6 +12,7 @@ import (
 // calls never need caller-save spilling; t0..t6 are scratch registers.
 type RV32Stats struct {
 	AsmBytes int
+	MaxFrame int
 }
 
 type RV32Options struct {
@@ -230,6 +231,9 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		}
 		if g.err != nil {
 			return "", stats, fmt.Errorf("function %s: %w", fn.Name, g.err)
+		}
+		if g.frame > stats.MaxFrame {
+			stats.MaxFrame = g.frame
 		}
 		sb.WriteString(g.sb.String())
 	}

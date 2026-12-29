@@ -278,3 +278,9 @@ int main(int argc, char **argv) { return (int)calc((uint64_t)argc, (uint64_t)3);
 		}
 	}
 }
+
+func TestFullCVLARejected(t *testing.T) {
+	if _, err := CompileForBackend("int main(int n) { char buf[n]; buf[0] = 1; return buf[0]; }\n"); err == nil {
+		t.Fatal("variable-length array should be rejected")
+	}
+}

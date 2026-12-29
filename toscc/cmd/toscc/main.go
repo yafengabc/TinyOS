@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"toscc/internal/compiler"
 	"toscc/internal/tinyos"
+	"tosfmt"
 )
 
 func main() {
@@ -21,6 +23,9 @@ func main() {
 	lldPath := flag.String("lld", "ld.lld", "ld.lld executable for TinyOS linking")
 	keep := flag.Bool("keep", false, "keep temporary build directory")
 	workDir := flag.String("work", "", "explicit work directory for TinyOS build")
+	stackDefault := flag.Int("stack-default", 4096, "stack bytes assumed when a TinyOS program declares no TOS_STACK")
+	packOnly := flag.Bool("pack", false, "wrap an already linked ELF in LZ4TOS")
+	preOnly := flag.Bool("E", false, "preprocess only")
 	var incDirs, defines []string
 	flag.Func("I", "preprocessor include directory (repeatable)", func(s string) error {
 		incDirs = append(incDirs, s)
@@ -36,6 +41,39 @@ func main() {
 		os.Exit(2)
 	}
 	srcPath := flag.Arg(0)
+	if *packOnly {
+		out := *out
+		if out == "" {
+			out = strings.TrimSuffix(srcPath, filepath.Ext(srcPath)) + ".tos"
+		}
+		res, err := tosfmt.Pack(srcPath, out)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "toscc: pack: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "toscc: %s: %d -> %d bytes (LZ4TOS, hint %d/%d/%d)\n",
+			out, res.RawSize, res.CompSize, res.Hint.Span, res.Hint.StackAsk, res.Hint.HeapAsk)
+		return
+	}
+	if *preOnly && *tosRoot != "" {
+		text, err := tinyos.Preprocess(tinyos.Options{
+			TOSRoot: *tosRoot, Source: srcPath, Clang: *clangPath,
+			IncludeDirs: incDirs, Defines: defines,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
+			os.Exit(1)
+		}
+		if *out == "" {
+			os.Stdout.WriteString(text)
+			return
+		}
+		if err := os.WriteFile(*out, []byte(text), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *tosRoot != "" {
 		if *target != "rv32" {
 			fmt.Fprintf(os.Stderr, "toscc: TinyOS M1 driver currently supports -target rv32 only, got %q\n", *target)
@@ -44,7 +82,7 @@ func main() {
 		res, err := tinyos.Build(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
 			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
-			IncludeDirs: incDirs, Defines: defines,
+			StackDefault: *stackDefault, IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)

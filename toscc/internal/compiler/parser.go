@@ -624,9 +624,11 @@ func (p *parser) parseDeclNode(allowAbstract bool) *declNode {
 			dim := 0
 			if p.cur().Kind != TRBrack {
 				e := p.parseAssignExpr()
-				if v, ok := p.constEval(e); ok {
-					dim = int(v)
+				v, ok := p.constEval(e)
+				if !ok {
+					p.errf(exprLine(e), "variable-length arrays are not supported")
 				}
+				dim = int(v)
 			}
 			p.expect(TRBrack, "']'")
 			if len(n.suffixes) > 0 && !n.suffixes[len(n.suffixes)-1].isFunc {
