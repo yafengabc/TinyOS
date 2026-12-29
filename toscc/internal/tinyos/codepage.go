@@ -1,0 +1,278 @@
+package tinyos
+
+import (
+	"debug/dwarf"
+	"debug/elf"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type codePageStraddle struct {
+	Addr uint32
+	Size int
+	Hit  bool
+}
+
+// findCodePageStraddle scans executable PT_LOAD segments of an ELF32 little
+// endian RV32 image and returns the first instruction that crosses a 4 KiB
+// boundary. Hazard3 (RP2350 RV32) and ESP32-C6 map an executable window with
+// page-granular PMP entries, so a single fetch covering two entries faults
+// even when both grant execute. With RVC a 32-bit instruction can start two
+// bytes before a page boundary; without RVC all instructions are 4-byte
+// aligned and cannot straddle.
+func findCodePageStraddle(image []byte) codePageStraddle {
+	if len(image) < 52 || string(image[:4]) != "\x7fELF" || image[4] != 1 || image[5] != 1 {
+		return codePageStraddle{}
+	}
+	phoff := uint64(binary.LittleEndian.Uint32(image[28:]))
+	phentsize := uint64(binary.LittleEndian.Uint16(image[42:]))
+	phnum := uint64(binary.LittleEndian.Uint16(image[44:]))
+	if phentsize < 32 || phnum == 0 {
+		return codePageStraddle{}
+	}
+	for i := uint64(0); i < phnum; i++ {
+		off := phoff + i*phentsize
+		if off+32 > uint64(len(image)) {
+			break
+		}
+		h := image[off:]
+		if binary.LittleEndian.Uint32(h[0:]) != 1 { // PT_LOAD
+			continue
+		}
+		poff := uint64(binary.LittleEndian.Uint32(h[4:]))
+		va := binary.LittleEndian.Uint32(h[8:])
+		filesz := uint64(binary.LittleEndian.Uint32(h[16:]))
+		flags := binary.LittleEndian.Uint32(h[24:])
+		if flags&1 == 0 || filesz == 0 || poff+filesz > uint64(len(image)) {
+			continue
+		}
+		if addr, size, ok := instructionStraddle(image[poff:poff+filesz], va); ok {
+			return codePageStraddle{Addr: addr, Size: size, Hit: true}
+		}
+	}
+	return codePageStraddle{}
+}
+
+// instructionStraddle walks an instruction stream of mixed 16/32-bit RV32
+// instructions. The low two bits of the first halfword give the length:
+// 0b11 means 32-bit, anything else 16-bit.
+func instructionStraddle(code []byte, base uint32) (addr uint32, size int, ok bool) {
+	const page = 4096
+	for off := 0; off+2 <= len(code); {
+		hw := uint32(code[off]) | uint32(code[off+1])<<8
+		sz := 2
+		if hw&3 == 3 {
+			sz = 4
+		}
+		if off+sz > len(code) {
+			return 0, 0, false
+		}
+		va := base + uint32(off)
+		if va/page != (va+uint32(sz)-1)/page {
+			return va, sz, true
+		}
+		off += sz
+	}
+	return 0, 0, false
+}
+
+// sourceLineForAddress resolves a linked code address to the assembly source
+// line recorded by the clang integrated assembler with -g.  TinyOS PIE emits
+// one input .s/.S file per translation unit/shim; debug line tables let us
+// patch the exact instruction that shifts a later fetch across a page.
+func sourceLineForAddress(elfPath string, addr uint32) (name string, line int, ok bool) {
+	f, err := elf.Open(elfPath)
+	if err != nil {
+		return "", 0, false
+	}
+	defer f.Close()
+	d, err := f.DWARF()
+	if err != nil {
+		return "", 0, false
+	}
+	r := d.Reader()
+	for {
+		e, err := r.Next()
+		if err != nil || e == nil {
+			break
+		}
+		if e.Tag != dwarf.TagCompileUnit {
+			continue
+		}
+		lr, err := d.LineReader(e)
+		if err != nil || lr == nil {
+			continue
+		}
+		var le dwarf.LineEntry
+		if err := lr.SeekPC(uint64(addr), &le); err != nil {
+			continue
+		}
+		if le.File == nil || le.Line <= 0 || le.EndSequence || le.Address > uint64(addr) {
+			continue
+		}
+		return le.File.Name, le.Line, true
+	}
+	return "", 0, false
+}
+
+func resolveTinyOSAsmPath(workDir, debugName string) (string, bool) {
+	name := strings.ReplaceAll(debugName, "\\", "/")
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	name = filepath.Base(name)
+	if name == "" || name == "." {
+		return "", false
+	}
+	candidates := []string{
+		filepath.Join(workDir, name),
+		filepath.Join(workDir, "shim", name),
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func reassembleTinyOSAsm(clang, asmPath, workDir string) error {
+	base := filepath.Base(asmPath)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	return clangAssemble(clang, asmPath, filepath.Join(workDir, stem+".o"), true, true)
+}
+
+// insertAsmNopBefore inserts a 2-byte c.nop before the 1-based source line.
+func insertAsmNopBefore(path string, line int) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	if line < 1 || line > len(lines) {
+		return os.ErrInvalid
+	}
+	lines = append(lines[:line-1], append([]string{"\t.2byte 0x0001"}, lines[line-1:]...)...)
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+}
+
+// expandAsmLineToNC wraps one assembly instruction line in .option norvc so
+// its compressed 16-bit encoding becomes the 32-bit non-compressed form,
+// shifting following instructions by two bytes while preserving semantics.
+// Returns the original file contents and whether the line was a plain
+// instruction.
+func expandAsmLineToNC(path string, line int) ([]byte, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false, err
+	}
+	lines := strings.Split(string(data), "\n")
+	if line < 1 || line > len(lines) {
+		return data, false, nil
+	}
+	text := lines[line-1]
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "#") || strings.HasSuffix(trimmed, ":") {
+		return data, false, nil
+	}
+	lines[line-1] = "\t.option push\n\t.option norvc\n" + text + "\n\t.option pop"
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		return data, false, err
+	}
+	return data, true, nil
+}
+
+// repairCodePageStraddles keeps RVC and fixes each 32-bit fetch that would
+// cross a 4 KiB page by expanding the preceding 16-bit instruction to its
+// 32-bit NC form (shifting the crossing instruction to the next page), or by
+// inserting a 2-byte c.nop if NC expansion makes no progress.  It returns the
+// number of fixups and true when the linked image no longer straddles.
+func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error) (int, bool) {
+	const maxRepairs = 64
+	pads := 0
+	for pads < maxRepairs {
+		data, err := os.ReadFile(elfPath)
+		if err != nil {
+			return pads, false
+		}
+		st := findCodePageStraddle(data)
+		if !st.Hit {
+			return pads, true
+		}
+		if st.Size != 4 || st.Addr < 2 || st.Addr%4 != 2 {
+			return pads, false
+		}
+		curName, curLine, curOK := sourceLineForAddress(elfPath, st.Addr)
+		prevName, prevLine, prevOK := sourceLineForAddress(elfPath, st.Addr-2)
+		// Prefer replacing the preceding compressed instruction with its NC
+		// encoding: same size delta as c.nop, no extra instruction executed.
+		if prevOK {
+			if prevPath, ok := resolveTinyOSAsmPath(workDir, prevName); ok {
+				backup, changed, perr := expandAsmLineToNC(prevPath, prevLine)
+				if perr == nil && changed {
+					relinked := false
+					if rerr := reassembleTinyOSAsm(clang, prevPath, workDir); rerr == nil {
+						if rerr = relink(); rerr == nil {
+							relinked = true
+							if afterData, rerr := os.ReadFile(elfPath); rerr == nil {
+								after := findCodePageStraddle(afterData)
+								if !after.Hit || after.Addr != st.Addr || after.Size != st.Size {
+									pads++
+									continue
+								}
+							}
+						}
+					}
+					// Restore and try the c.nop fallback below.
+					_ = os.WriteFile(prevPath, backup, 0o644)
+					_ = reassembleTinyOSAsm(clang, prevPath, workDir)
+					if relinked {
+						_ = relink()
+					}
+				}
+			}
+		}
+		if !curOK {
+			return pads, false
+		}
+		curPath, ok := resolveTinyOSAsmPath(workDir, curName)
+		if !ok {
+			return pads, false
+		}
+		backup, err := os.ReadFile(curPath)
+		if err != nil {
+			return pads, false
+		}
+		if err := insertAsmNopBefore(curPath, curLine); err != nil {
+			return pads, false
+		}
+		if err := reassembleTinyOSAsm(clang, curPath, workDir); err != nil {
+			_ = os.WriteFile(curPath, backup, 0o644)
+			return pads, false
+		}
+		if err := relink(); err != nil {
+			_ = os.WriteFile(curPath, backup, 0o644)
+			_ = reassembleTinyOSAsm(clang, curPath, workDir)
+			return pads, false
+		}
+		afterData, err := os.ReadFile(elfPath)
+		if err != nil {
+			return pads, false
+		}
+		after := findCodePageStraddle(afterData)
+		if after.Hit && after.Addr == st.Addr && after.Size == st.Size {
+			_ = os.WriteFile(curPath, backup, 0o644)
+			_ = reassembleTinyOSAsm(clang, curPath, workDir)
+			_ = relink()
+			return pads, false
+		}
+		pads++
+	}
+	return pads, false
+}

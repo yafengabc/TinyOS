@@ -28,6 +28,8 @@ type Options struct {
 	WorkDir      string // optional persistent work directory
 	Keep         bool
 	StackDefault int
+	NoRVC        bool
+	RVCFallback  bool
 	IncludeDirs  []string
 	Defines      []string
 }
@@ -41,6 +43,15 @@ type Result struct {
 	StackAsk int
 	HeapAsk  int
 	WorkDir  string
+	NoRVC    bool
+	// RVCFallback reports that the first RVC-enabled link contained an
+	// instruction crossing a 4 KiB page and the image was rebuilt without RVC.
+	RVCFallback  bool
+	StraddleAddr uint32
+	StraddleSize int
+	// PagePads counts inline-RVC page fixups (NC expansion/c.nop insertion)
+	// applied while keeping compressed instructions enabled.
+	PagePads int
 }
 
 func (o *Options) defaults() {
@@ -131,134 +142,211 @@ func Build(o Options) (*Result, error) {
 	defs = append(defs, buildConfigDefines(root, "rv32")...)
 	defs = append(defs, o.Defines...)
 
-	var objs []string
-	maxFrame := 0
-	addObj := func(stem string) { objs = append(objs, filepath.Join(work, stem+".o")) }
+	// attempt compiles and links the runtime and user translation unit with
+	// RVC enabled or disabled. A nil Result with a straddle hit means the
+	// image needs the no-RVC retry.
+	attempt := func(useRVC bool) (*Result, codePageStraddle, error) {
+		needDebug := useRVC && o.RVCFallback
+		var objs []string
+		maxFrame := 0
+		addObj := func(stem string) { objs = append(objs, filepath.Join(work, stem+".o")) }
 
-	compileTinyOS := func(src, stem string, needMain bool) (*compiler.Module, error) {
-		text, err := compiler.PreprocessFileFor(o.Clang, src, incs, defs,
-			"--target=riscv32-unknown-elf", "-march=rv32im")
+		compileTinyOS := func(src, stem string, needMain bool) (*compiler.Module, error) {
+			text, err := compiler.PreprocessFileFor(o.Clang, src, incs, defs,
+				"--target=riscv32-unknown-elf", "-march=rv32im")
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", src, err)
+			}
+			m, err := compiler.CompileForBackendTargetOptions(text, "rv32", !needMain)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", src, err)
+			}
+			asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: useRVC, TinyOSPIE: true})
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", src, err)
+			}
+			if st.MaxFrame > maxFrame {
+				maxFrame = st.MaxFrame
+			}
+			asmPath := filepath.Join(work, stem+".s")
+			if err := os.WriteFile(asmPath, []byte(asm), 0o644); err != nil {
+				return nil, err
+			}
+			return m, clangAssemble(o.Clang, asmPath, addObjPath(work, stem), useRVC, needDebug)
+		}
+		// TinyOS runtime order mirrors userRuntimeSources().
+		runtime := []string{"lib.c", "syscall.c", "heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c", "softfloat32.c"}
+		if containsDefine(defs, "TOS_KTHREADS") {
+			runtime = append(runtime, "thread.c")
+		}
+		for _, name := range runtime {
+			src := filepath.Join(root, "user", name)
+			stem := strings.TrimSuffix(name, ".c")
+			addObj(stem)
+			if _, err := compileTinyOS(src, stem, false); err != nil {
+				return nil, codePageStraddle{}, err
+			}
+		}
+		// User translation unit.
+		userStem := "userprog"
+		addObj(userStem)
+		userMod, err := compileTinyOS(o.Source, userStem, true)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", src, err)
+			return nil, codePageStraddle{}, err
 		}
-		m, err := compiler.CompileForBackendTargetOptions(text, "rv32", !needMain)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", src, err)
-		}
-		asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: true})
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", src, err)
-		}
-		if st.MaxFrame > maxFrame {
-			maxFrame = st.MaxFrame
-		}
-		asmPath := filepath.Join(work, stem+".s")
-		if err := os.WriteFile(asmPath, []byte(asm), 0o644); err != nil {
-			return nil, err
-		}
-		return m, clangAssemble(o.Clang, asmPath, addObjPath(work, stem))
-	}
-	// TinyOS runtime order mirrors userRuntimeSources().
-	runtime := []string{"lib.c", "syscall.c", "heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c", "softfloat32.c"}
-	if containsDefine(defs, "TOS_KTHREADS") {
-		runtime = append(runtime, "thread.c")
-	}
-	for _, name := range runtime {
-		src := filepath.Join(root, "user", name)
-		stem := strings.TrimSuffix(name, ".c")
-		addObj(stem)
-		if _, err := compileTinyOS(src, stem, false); err != nil {
-			return nil, err
-		}
-	}
-	// User translation unit.
-	userStem := "userprog"
-	addObj(userStem)
-	userMod, err := compileTinyOS(o.Source, userStem, true)
-	if err != nil {
-		return nil, err
-	}
-	// goc32 injects a default 8 KiB TOS_HEAP note when the program uses heap
-	// APIs without declaring TOS_HEAP() itself.
-	heapUsed, heapNote := scanHeapUsage(userMod)
-	if heapUsed && !heapNote {
-		nsPath := filepath.Join(work, "default_heap.S")
-		src := "\t.section .note.tos,\"a\",@note\n\t.balign 4\n\t.word 7\n\t.word 4\n\t.word 2\n\t.byte 84,105,110,121,79,83,0\n\t.balign 4\n\t.word 8192\n"
-		if err := os.WriteFile(nsPath, []byte(src), 0o644); err != nil {
-			return nil, err
-		}
-		obj := addObjPath(work, "default_heap")
-		if err := clangAssemble(o.Clang, nsPath, obj); err != nil {
-			return nil, err
-		}
-		objs = append(objs, obj)
-	}
-	// crt0 and syscall entry assembly.
-	for _, name := range []string{"crt0_rv32", "syscall_rv32"} {
-		obj := addObjPath(work, name)
-		if err := clangAssemble(o.Clang, filepath.Join(shim, name+".S"), obj); err != nil {
-			return nil, err
-		}
-		// put crt0 first for deterministic link order
-		if name == "crt0_rv32" {
-			objs = append([]string{obj}, objs...)
-		} else {
+		// goc32 injects a default 8 KiB TOS_HEAP note when the program uses heap
+		// APIs without declaring TOS_HEAP() itself.
+		heapUsed, heapNote := scanHeapUsage(userMod)
+		if heapUsed && !heapNote {
+			nsPath := filepath.Join(work, "default_heap.S")
+			src := "\t.section .note.tos,\"a\",@note\n\t.balign 4\n\t.word 7\n\t.word 4\n\t.word 2\n\t.byte 84,105,110,121,79,83,0\n\t.balign 4\n\t.word 8192\n"
+			if err := os.WriteFile(nsPath, []byte(src), 0o644); err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			obj := addObjPath(work, "default_heap")
+			if err := clangAssemble(o.Clang, nsPath, obj, useRVC, needDebug); err != nil {
+				return nil, codePageStraddle{}, err
+			}
 			objs = append(objs, obj)
 		}
+		// crt0 and syscall entry assembly.
+		for _, name := range []string{"crt0_rv32", "syscall_rv32"} {
+			obj := addObjPath(work, name)
+			if err := clangAssemble(o.Clang, filepath.Join(shim, name+".S"), obj, useRVC, needDebug); err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			// put crt0 first for deterministic link order
+			if name == "crt0_rv32" {
+				objs = append([]string{obj}, objs...)
+			} else {
+				objs = append(objs, obj)
+			}
+		}
+		elf := filepath.Join(work, "userprog.elf")
+		linkELF := func(strip bool) error {
+			linkArgs := []string{
+				"-m", "elf32lriscv",
+				"-T", filepath.Join(root, "user", "user.ld"),
+				"-nostdlib", "-pie", "--gc-sections",
+				"-z", "max-page-size=16", "-z", "now",
+			}
+			if strip {
+				linkArgs = append(linkArgs, "-s")
+			}
+			linkArgs = append(linkArgs, "-o", elf)
+			linkArgs = append(linkArgs, objs...)
+			if out, err := runTool(o.LLD, linkArgs...); err != nil {
+				return fmt.Errorf("link: %v\n%s", err, out)
+			}
+			return nil
+		}
+		if err := linkELF(!needDebug); err != nil {
+			return nil, codePageStraddle{}, err
+		}
+		rawELF, err := os.ReadFile(elf)
+		if err != nil {
+			return nil, codePageStraddle{}, err
+		}
+		// RP2350/Hazard3 and ESP32-C6 split executable PMP runs at 4 KiB
+		// page granularity; with RVC a 32-bit fetch can cross two entries and
+		// fault. Prefer a local 2-byte page fixup (expand the preceding
+		// compressed instruction to NC, or insert c.nop) so RVC is kept for
+		// the rest of the program; only fall back to a whole-program no-RVC
+		// rebuild if the fixup cannot converge.
+		straddle := findCodePageStraddle(rawELF)
+		pagePads := 0
+		if useRVC && o.RVCFallback && needDebug {
+			ok := !straddle.Hit
+			if straddle.Hit {
+				var pads int
+				pads, ok = repairCodePageStraddles(elf, work, o.Clang, func() error { return linkELF(false) })
+				if ok {
+					pagePads = pads
+				}
+			}
+			if ok {
+				// Relink stripped so the final ELF layout matches a normal
+				// build (debug sections were only needed for line findups).
+				if err := linkELF(true); err != nil {
+					return nil, codePageStraddle{}, err
+				}
+				rawELF, err = os.ReadFile(elf)
+				if err != nil {
+					return nil, codePageStraddle{}, err
+				}
+				straddle = findCodePageStraddle(rawELF)
+			}
+		}
+		if straddle.Hit {
+			if useRVC && o.RVCFallback {
+				return nil, straddle, nil
+			}
+			if !useRVC {
+				return nil, straddle, fmt.Errorf("%s: %d-byte instruction at 0x%08x crosses a 4 KiB page even without RVC", o.Source, straddle.Size, straddle.Addr)
+			}
+		}
+		// Drop ELF section headers before packing, like TinyOS's own build does.
+		if _, err := trimELFSections(elf); err != nil {
+			return nil, codePageStraddle{}, fmt.Errorf("trim ELF sections: %w", err)
+		}
+		// Stack-fit check: the largest frame must leave the same 512-byte margin
+		// for argv/return addresses that goc32 reserves.
+		rawELF, err = os.ReadFile(elf)
+		if err != nil {
+			return nil, codePageStraddle{}, err
+		}
+		hint, err := tosfmt.WindowHint(rawELF)
+		if err != nil {
+			return nil, codePageStraddle{}, fmt.Errorf("read ELF hints: %w", err)
+		}
+		stackLimit := int(hint.StackAsk)
+		if stackLimit == 0 {
+			stackLimit = o.StackDefault
+		}
+		if maxFrame+512 > stackLimit {
+			return nil, codePageStraddle{}, fmt.Errorf("largest function needs a %d-byte stack frame; this program gets %d bytes (no/inadequate TOS_STACK); raise TOS_STACK(%d) or move large arrays to .bss/heap",
+				maxFrame, stackLimit, nextPow2(maxFrame+512))
+		}
+		outAbs, err := filepath.Abs(o.Output)
+		if err != nil {
+			return nil, codePageStraddle{}, err
+		}
+		if err := os.MkdirAll(filepath.Dir(outAbs), 0o755); err != nil {
+			return nil, codePageStraddle{}, err
+		}
+		packed, err := tosfmt.Pack(elf, outAbs)
+		if err != nil {
+			return nil, codePageStraddle{}, fmt.Errorf("pack: %w", err)
+		}
+		return &Result{
+			ELFPath: elf, TOSPath: outAbs,
+			RawSize: packed.RawSize, CompSize: packed.CompSize,
+			Span: int(packed.Hint.Span), StackAsk: int(packed.Hint.StackAsk), HeapAsk: int(packed.Hint.HeapAsk),
+			WorkDir: work, NoRVC: !useRVC, PagePads: pagePads,
+		}, straddle, nil
 	}
-	// Fix duplicate entries because addObj names were projected above for
-	// runtime/user objects (we only appended paths, not files).
-	elf := filepath.Join(work, "userprog.elf")
-	linkArgs := []string{
-		"-m", "elf32lriscv",
-		"-T", filepath.Join(root, "user", "user.ld"),
-		"-nostdlib", "-pie", "--gc-sections",
-		"-z", "max-page-size=16", "-z", "now", "-s",
-		"-o", elf,
-	}
-	linkArgs = append(linkArgs, objs...)
-	if out, err := runTool(o.LLD, linkArgs...); err != nil {
-		return nil, fmt.Errorf("link: %v\n%s", err, out)
-	}
-	// Drop ELF section headers before packing, like TinyOS's own build does.
-	if _, err := trimELFSections(elf); err != nil {
-		return nil, fmt.Errorf("trim ELF sections: %w", err)
-	}
-	// Stack-fit check: the largest frame must leave the same 512-byte margin
-	// for argv/return addresses that goc32 reserves.
-	rawELF, err := os.ReadFile(elf)
+
+	res, straddle, err := attempt(!o.NoRVC)
 	if err != nil {
 		return nil, err
 	}
-	hint, err := tosfmt.WindowHint(rawELF)
-	if err != nil {
-		return nil, fmt.Errorf("read ELF hints: %w", err)
+	if res != nil {
+		return res, nil
 	}
-	stackLimit := int(hint.StackAsk)
-	if stackLimit == 0 {
-		stackLimit = o.StackDefault
-	}
-	if maxFrame+512 > stackLimit {
-		return nil, fmt.Errorf("largest function needs a %d-byte stack frame; this program gets %d bytes (no/inadequate TOS_STACK); raise TOS_STACK(%d) or move large arrays to .bss/heap",
-			maxFrame, stackLimit, nextPow2(maxFrame+512))
-	}
-	outAbs, err := filepath.Abs(o.Output)
+	// The RVC image straddled a 4 KiB page; rebuild the whole program without
+	// RVC (all objects use rv32im/rv32ima-style non-compressed instructions).
+	res, second, err := attempt(false)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(outAbs), 0o755); err != nil {
-		return nil, err
+	if second.Hit {
+		return nil, fmt.Errorf("%s: still crosses a 4 KiB page after rebuilding without RVC (%d-byte instruction at 0x%08x)", o.Source, second.Size, second.Addr)
 	}
-	packed, err := tosfmt.Pack(elf, outAbs)
-	if err != nil {
-		return nil, fmt.Errorf("pack: %w", err)
-	}
-	return &Result{
-		ELFPath: elf, TOSPath: outAbs,
-		RawSize: packed.RawSize, CompSize: packed.CompSize,
-		Span: int(packed.Hint.Span), StackAsk: int(packed.Hint.StackAsk), HeapAsk: int(packed.Hint.HeapAsk),
-		WorkDir: work,
-	}, nil
+	res.NoRVC = true
+	res.RVCFallback = true
+	res.StraddleAddr = straddle.Addr
+	res.StraddleSize = straddle.Size
+	return res, nil
 }
 
 // objs is populated with placeholders for runtime/user objects by addObj;
@@ -300,11 +388,18 @@ func nextPow2(n int) int {
 	return want
 }
 
-func clangAssemble(clang, asmPath, objPath string) error {
-	args := []string{
-		"--target=riscv32-unknown-elf", "-march=rv32imc", "-mabi=ilp32",
-		"-c", asmPath, "-o", objPath,
+func clangAssemble(clang, asmPath, objPath string, rvc, debug bool) error {
+	march := "rv32imc"
+	if !rvc {
+		march = "rv32im"
 	}
+	args := []string{
+		"--target=riscv32-unknown-elf", "-march=" + march, "-mabi=ilp32",
+	}
+	if debug {
+		args = append(args, "-g")
+	}
+	args = append(args, "-c", asmPath, "-o", objPath)
 	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("assemble %s: %v\n%s", asmPath, err, out)
 	}

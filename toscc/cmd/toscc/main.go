@@ -24,6 +24,8 @@ func main() {
 	keep := flag.Bool("keep", false, "keep temporary build directory")
 	workDir := flag.String("work", "", "explicit work directory for TinyOS build")
 	stackDefault := flag.Int("stack-default", 4096, "stack bytes assumed when a TinyOS program declares no TOS_STACK")
+	noRVC := flag.Bool("no-rvc", false, "assemble TinyOS user code without RVC compressed instructions")
+	rvcFallback := flag.Bool("rvc-fallback", false, "retry a TinyOS build without RVC when an instruction straddles a 4 KiB PMP page (RP2350RV/ESP32-C6)")
 	packOnly := flag.Bool("pack", false, "wrap an already linked ELF in LZ4TOS")
 	preOnly := flag.Bool("E", false, "preprocess only")
 	var incDirs, defines []string
@@ -82,14 +84,24 @@ func main() {
 		res, err := tinyos.Build(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
 			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
-			StackDefault: *stackDefault, IncludeDirs: incDirs, Defines: defines,
+			StackDefault: *stackDefault, NoRVC: *noRVC, RVCFallback: *rvcFallback,
+			IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stderr, "toscc: built %s (LZ4TOS %d -> %d bytes, hint %d/%d/%d)\n",
-			res.TOSPath, res.RawSize, res.CompSize, res.Span, res.StackAsk, res.HeapAsk)
+		if res.PagePads > 0 {
+			fmt.Fprintf(os.Stderr, "toscc: %s: applied %d 4 KiB page fixup(s), keeping RVC\n",
+				srcPath, res.PagePads)
+		}
+		if res.RVCFallback {
+			fmt.Fprintf(os.Stderr, "toscc: %s: %d-byte instruction at 0x%08x crossed a 4 KiB page; rebuilt without RVC\n",
+				srcPath, res.StraddleSize, res.StraddleAddr)
+		}
+		fmt.Fprintf(os.Stderr, "toscc: built %s (LZ4TOS %d -> %d bytes, hint %d/%d/%d%s)\n",
+			res.TOSPath, res.RawSize, res.CompSize, res.Span, res.StackAsk, res.HeapAsk,
+			map[bool]string{true: ", no-rvc"}[res.NoRVC])
 		return
 	}
 	var data []byte
