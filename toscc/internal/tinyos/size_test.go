@@ -9,9 +9,11 @@ import (
 )
 
 // TestTinyOSProgramSizeBudgets compiles a spread of TinyOS user programs in
-// default size mode and -O2, checking both compressed payload and task-window
-// span ceilings. The ceilings leave a little slack for benign layout shuffles
-// but immediately catch a noticeable code-size or page-window regression.
+// default size mode and -O2, checking the in-memory image size (RawSize) and
+// task-window span ceilings. LZ4TOS payload is a transport metric only and is
+// intentionally not budgeted here. The ceilings leave a little slack for
+// benign layout shuffles but immediately catch a memory-image or page-window
+// regression.
 func TestTinyOSProgramSizeBudgets(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	cases := []struct {
@@ -19,17 +21,15 @@ func TestTinyOSProgramSizeBudgets(t *testing.T) {
 		src         string
 		sizeMaxSpan int
 		o2MaxSpan   int
-		sizeMaxComp int
-		o2MaxComp   int
 		sizeMaxRaw  int
 		o2MaxRaw    int
 	}{
-		{"hello", "user/hello.c", 4096, 4096, 720, 710, 1152, 1152},
-		{"hello_printf", "user/hello_printf.c", 4096, 4096, 1260, 1250, 1808, 1808},
-		{"ls", "user/ls.c", 4096, 4096, 2570, 2540, 3360, 3360},
-		{"stk", "user/stk.c", 4096, 4096, 532, 536, 960, 960},
-		{"floattest", "user/floattest.c", 4096, 4096, 3790, 3775, 4556, 4556},
-		{"rvm", "user/rvm/rvm.c", 28672, 28672, 8730, 8770, 10912, 11168},
+		{"hello", "user/hello.c", 4096, 4096, 1152, 1152},
+		{"hello_printf", "user/hello_printf.c", 4096, 4096, 1808, 1808},
+		{"ls", "user/ls.c", 4096, 4096, 3360, 3360},
+		{"stk", "user/stk.c", 4096, 4096, 960, 960},
+		{"floattest", "user/floattest.c", 4096, 4096, 4556, 4556},
+		{"rvm", "user/rvm/rvm.c", 28672, 28672, 10912, 11168},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,12 +57,6 @@ func TestTinyOSProgramSizeBudgets(t *testing.T) {
 			if o2Res.Span > tc.o2MaxSpan {
 				t.Errorf("O2 span=%d > %d", o2Res.Span, tc.o2MaxSpan)
 			}
-			if sizeRes.CompSize > tc.sizeMaxComp {
-				t.Errorf("size payload=%d > %d", sizeRes.CompSize, tc.sizeMaxComp)
-			}
-			if o2Res.CompSize > tc.o2MaxComp {
-				t.Errorf("O2 payload=%d > %d", o2Res.CompSize, tc.o2MaxComp)
-			}
 			if sizeRes.RawSize > tc.sizeMaxRaw {
 				t.Errorf("size raw=%d > %d", sizeRes.RawSize, tc.sizeMaxRaw)
 			}
@@ -71,9 +65,6 @@ func TestTinyOSProgramSizeBudgets(t *testing.T) {
 			}
 			if o2Res.Span > sizeRes.Span {
 				t.Errorf("O2 span=%d > size span=%d", o2Res.Span, sizeRes.Span)
-			}
-			if o2Res.CompSize > sizeRes.CompSize+64 {
-				t.Errorf("O2 payload=%d > size payload=%d + 64", o2Res.CompSize, sizeRes.CompSize)
 			}
 			if o2Res.NoRVC || o2Res.RVCFallback || sizeRes.NoRVC || sizeRes.RVCFallback {
 				t.Errorf("unexpected no-RVC fallback: size NoRVC=%v RVCFallback=%v O2 NoRVC=%v RVCFallback=%v",
@@ -116,7 +107,7 @@ func TestTinyOSRP2350UsesZba(t *testing.T) {
 // TestTinyOSRP2350UsesZcb compares the RP2350 target's march (which enables
 // Zcb) with the same target overriding MArch to Zba-only. Clang's assembler
 // auto-compresses lbu/lh/lhu/sb/sh/mul/not/zext.b into 16-bit Zcb forms, so
-// the Zcb payload must be smaller.
+// the in-memory raw image must be smaller.
 func TestTinyOSRP2350UsesZcb(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	build := func(march string) *Result {
@@ -140,10 +131,16 @@ func TestTinyOSRP2350UsesZcb(t *testing.T) {
 	}
 	withZcb := build("")
 	withoutZcb := build("rv32imac_zba_zbb_zbs_zcmp")
-	if withZcb.CompSize >= withoutZcb.CompSize {
-		t.Fatalf("Zcb did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
-			withZcb.CompSize, withoutZcb.CompSize, withZcb.RawSize, withoutZcb.RawSize,
+	if withZcb.RawSize > withoutZcb.RawSize {
+		t.Fatalf("Zcb grew raw image: with=%d without=%d (payload %d/%d, span %d/%d)",
+			withZcb.RawSize, withoutZcb.RawSize, withZcb.CompSize, withoutZcb.CompSize,
 			withZcb.Span, withoutZcb.Span)
+	}
+	withCode := executableFileBytes(t, withZcb.ELFPath)
+	withoutCode := executableFileBytes(t, withoutZcb.ELFPath)
+	if withCode >= withoutCode {
+		t.Fatalf("Zcb did not shrink executable image: with=%d without=%d (raw %d/%d)",
+			withCode, withoutCode, withZcb.RawSize, withoutZcb.RawSize)
 	}
 }
 
@@ -175,7 +172,7 @@ func TestTinyOSRP2350ZcbPageFixup(t *testing.T) {
 	if res.PagePads == 0 {
 		t.Fatal("expected at least one page fixup for Zcb csc")
 	}
-	if res.Span > 102400 || res.CompSize > 30620 {
+	if res.Span > 102400 || res.RawSize > 38800 {
 		t.Fatalf("Zcb csc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
@@ -225,8 +222,40 @@ func TestTinyOSRP2350NoRVCStripsZcb(t *testing.T) {
 
 // TestTinyOSRP2350UsesZcmp compares the RP2350 target (which now enables
 // Zcmp) with the same target overriding MArch to Zba+Zcb-only. toscc emits
-// cm.push/cm.popret for eligible non-leaf functions, so the Zcmp payload must
-// shrink and the assembly must actually contain cm.push.
+// cm.push/cm.popret for eligible non-leaf functions, so the in-memory raw
+// image must shrink and the assembly must actually contain cm.push.
+// executableFileBytes sums p_filesz of executable PT_LOAD segments. This is
+// the part of the memory image that actually has to be loaded/decoded; the
+// whole-file RawSize can stay equal when segment alignment padding absorbs a
+// small code shrink.
+func executableFileBytes(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 52 || string(data[:4]) != "\x7fELF" || data[4] != 1 || data[5] != 1 {
+		t.Fatalf("%s: not a little-endian ELF32", path)
+	}
+	phoff := int(binary.LittleEndian.Uint32(data[28:]))
+	phentsize := int(binary.LittleEndian.Uint16(data[42:]))
+	phnum := int(binary.LittleEndian.Uint16(data[44:]))
+	total := 0
+	for i := 0; i < phnum; i++ {
+		off := phoff + i*phentsize
+		if off < 0 || off+32 > len(data) {
+			t.Fatalf("%s: truncated program header %d", path, i)
+		}
+		typ := binary.LittleEndian.Uint32(data[off:])
+		filesz := int(binary.LittleEndian.Uint32(data[off+16:]))
+		flags := binary.LittleEndian.Uint32(data[off+24:])
+		if typ == 1 && flags&1 != 0 { // PT_LOAD, PF_X
+			total += filesz
+		}
+	}
+	return total
+}
+
 func TestTinyOSRP2350UsesZcmp(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	build := func(march string) (*Result, string) {
@@ -261,9 +290,9 @@ func TestTinyOSRP2350UsesZcmp(t *testing.T) {
 	if !strings.Contains(asm, "\tcm.mvsa01 ") || !strings.Contains(asm, "\tcm.mva01s ") {
 		t.Fatalf("RP2350 Zcmp build did not emit cm.mvsa01/cm.mva01s:\n%s", asm)
 	}
-	if withZcmp.CompSize >= withoutZcmp.CompSize {
-		t.Fatalf("Zcmp did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
-			withZcmp.CompSize, withoutZcmp.CompSize, withZcmp.RawSize, withoutZcmp.RawSize,
+	if withZcmp.RawSize >= withoutZcmp.RawSize {
+		t.Fatalf("Zcmp did not shrink raw image: with=%d without=%d (payload %d/%d, span %d/%d)",
+			withZcmp.RawSize, withoutZcmp.RawSize, withZcmp.CompSize, withoutZcmp.CompSize,
 			withZcmp.Span, withoutZcmp.Span)
 	}
 }
@@ -354,9 +383,9 @@ int main(void) {
 			t.Fatalf("control build without Zbb/Zbs unexpectedly emitted %s:\n%s", mn, noAsm)
 		}
 	}
-	if withExt.CompSize > withoutExt.CompSize {
-		t.Fatalf("Zbb/Zbs increased payload: with=%d without=%d (raw %d/%d)",
-			withExt.CompSize, withoutExt.CompSize, withExt.RawSize, withoutExt.RawSize)
+	if withExt.RawSize > withoutExt.RawSize {
+		t.Fatalf("Zbb/Zbs increased raw image: with=%d without=%d (payload %d/%d)",
+			withExt.RawSize, withoutExt.RawSize, withExt.CompSize, withoutExt.CompSize)
 	}
 }
 
@@ -383,7 +412,7 @@ func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
 	if res.PagePads == 0 {
 		t.Fatal("expected at least one page fixup for Zcmp rcc")
 	}
-	if res.Span > 126976 || res.CompSize > 25100 || res.RawSize > 32000 {
+	if res.Span > 126976 || res.RawSize > 32000 {
 		t.Fatalf("Zcmp rcc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
