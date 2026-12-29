@@ -138,38 +138,42 @@ func EliminateAllPhis(m *Module) {
 
 // cloneModule deep-copies functions/instructions so a backend can mutate the
 // IR during its own pre-codegen cleanup without affecting another backend.
+func cloneFunc(f *Func) *Func {
+	nf := *f
+	nf.Params = append([]int(nil), f.Params...)
+	nf.Vars = append([]VarInfo(nil), f.Vars...)
+	nf.VTypes = append([]Type(nil), f.VTypes...)
+	nf.Objects = append([]StackObject(nil), f.Objects...)
+	nf.Blocks = make([]*Block, len(f.Blocks))
+	for bi, b := range f.Blocks {
+		nb := &Block{ID: b.ID, Instrs: make([]Instr, len(b.Instrs))}
+		for ii, in := range b.Instrs {
+			ni := in
+			if in.Args != nil {
+				ni.Args = append([]Operand(nil), in.Args...)
+			}
+			if in.PhiArgs != nil {
+				ni.PhiArgs = append([]PhiArg(nil), in.PhiArgs...)
+			}
+			if in.SwitchVals != nil {
+				ni.SwitchVals = append([]int32(nil), in.SwitchVals...)
+			}
+			if in.SwitchTargets != nil {
+				ni.SwitchTargets = append([]int(nil), in.SwitchTargets...)
+			}
+			nb.Instrs[ii] = ni
+		}
+		nf.Blocks[bi] = nb
+	}
+	return &nf
+}
+
 func cloneModule(m *Module) *Module {
 	nm := *m
 	nm.TopAsm = append([]string(nil), m.TopAsm...)
 	nm.Funcs = make([]*Func, len(m.Funcs))
 	for i, f := range m.Funcs {
-		nf := *f
-		nf.Params = append([]int(nil), f.Params...)
-		nf.Vars = append([]VarInfo(nil), f.Vars...)
-		nf.VTypes = append([]Type(nil), f.VTypes...)
-		nf.Objects = append([]StackObject(nil), f.Objects...)
-		nf.Blocks = make([]*Block, len(f.Blocks))
-		for bi, b := range f.Blocks {
-			nb := &Block{ID: b.ID, Instrs: make([]Instr, len(b.Instrs))}
-			for ii, in := range b.Instrs {
-				ni := in
-				if in.Args != nil {
-					ni.Args = append([]Operand(nil), in.Args...)
-				}
-				if in.PhiArgs != nil {
-					ni.PhiArgs = append([]PhiArg(nil), in.PhiArgs...)
-				}
-				if in.SwitchVals != nil {
-					ni.SwitchVals = append([]int32(nil), in.SwitchVals...)
-				}
-				if in.SwitchTargets != nil {
-					ni.SwitchTargets = append([]int(nil), in.SwitchTargets...)
-				}
-				nb.Instrs[ii] = ni
-			}
-			nf.Blocks[bi] = nb
-		}
-		nm.Funcs[i] = &nf
+		nm.Funcs[i] = cloneFunc(f)
 	}
 	return &nm
 }

@@ -135,9 +135,14 @@ type rvGen struct {
 	sb          strings.Builder
 	err         error
 
-	frame       int
-	hasCalls    bool
-	leaf        bool
+	frame    int
+	hasCalls bool
+	leaf     bool
+	// leafMixed allocates callee-saved s0..s11 in a leaf under Zcmp so high
+	// register pressure avoids spills; caller-saved registers are still
+	// tried first, and cm.push/cm.popret save the used s registers.
+	leafMixed   bool
+	noLeafMixed bool
 	compressed  bool
 	regNames    []string
 	raOff       int
@@ -420,13 +425,10 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
-	for fidx, fn := range m.Funcs {
-		setTP, setGP := false, false
-		if setupTP != nil {
-			setTP, setGP = setupTP[fidx], setupGP[fidx]
-		}
+	genOne := func(fidx int, fn *Func, setTP, setGP bool, noLeafMixed bool) (string, int, bool, int, error) {
+		cfn := cloneFunc(fn)
 		g := &rvGen{
-			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
+			m: m, fn: cfn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
 			compressed:  opts.Compressed,
 			tinyosPIE:   opts.TinyOSPIE,
 			speed:       opts.Speed,
@@ -434,26 +436,65 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			zcmp:        opts.Zcmp,
 			zbb:         opts.Zbb,
 			zbs:         opts.Zbs,
+			noLeafMixed: noLeafMixed,
 			setupTPBase: setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
 		}
 		g.prepare(globalName)
+		spills := 0
+		if g.alloc != nil {
+			spills = g.alloc.NumSpills
+		}
 		if err := g.genFunction(globalName); err != nil {
-			return "", stats, fmt.Errorf("function %s: %w", fn.Name, err)
+			return "", 0, false, 0, fmt.Errorf("function %s: %w", fn.Name, err)
 		}
 		if g.err != nil {
-			return "", stats, fmt.Errorf("function %s: %w", fn.Name, g.err)
+			return "", 0, false, 0, fmt.Errorf("function %s: %w", fn.Name, g.err)
 		}
-		if g.frame > stats.MaxFrame {
-			stats.MaxFrame = g.frame
-		}
-		funcCodes[fidx] = g.sb.String()
+		code := g.sb.String()
 		if opts.Zcmp && opts.Compressed {
-			funcCodes[fidx] = combineZcmpMoves(funcCodes[fidx])
+			code = combineZcmpMoves(code)
 		}
-		funcSizes[fidx] = estimateBodyBytes(funcCodes[fidx])
+		return code, g.frame, g.leaf, spills, nil
+	}
+	for fidx, fn := range m.Funcs {
+		setTP, setGP := false, false
+		if setupTP != nil {
+			setTP, setGP = setupTP[fidx], setupGP[fidx]
+		}
+		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, true)
+		if err != nil {
+			return "", stats, err
+		}
+		// A leaf under Zcmp usually prefers caller-saved registers, but with
+		// high pressure allowing s registers lets cm.push/popret replace
+		// stack spills. Emit both variants only when the old palette spilled
+		// and keep whichever body is smaller; this avoids regressions in
+		// functions where uncompressed s2..s11 operands cost more than the
+		// few spills they remove.
+		if leaf && spills > 0 && m.FullC && opts.Zcmp && opts.Compressed {
+			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, false)
+			if err2 != nil {
+				return "", stats, err2
+			}
+			sz1, sz2 := estimateBodyBytes(code), estimateBodyBytes(code2)
+			if sz1 < 8 {
+				sz1 = 8
+			}
+			if sz2 < 8 {
+				sz2 = 8
+			}
+			if sz2 < sz1 {
+				code, frame = code2, frame2
+			}
+		}
+		if frame > stats.MaxFrame {
+			stats.MaxFrame = frame
+		}
+		funcCodes[fidx] = code
+		funcSizes[fidx] = estimateBodyBytes(code)
 		if funcSizes[fidx] < 8 {
 			funcSizes[fidx] = 8
 		}
@@ -1122,7 +1163,20 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	fixed := map[int]int{}
 	reserveFixed := false
 	calleeColors := 0
-	if g.leaf {
+	if g.leaf && g.m.FullC && g.zcmp && g.compressed && !g.noLeafMixed {
+		// Zcmp leaf mixed palette: caller-saved registers are preferred by
+		// the allocator (CalleeColors > 0), but spills can use s0..s11; the
+		// used s registers are saved by the leaf's cm.push/cm.popret frame.
+		g.regNames = []string{
+			"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+			"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6",
+		}
+		for i := range g.regNames {
+			palette = append(palette, i)
+		}
+		calleeColors = 12
+		g.leafMixed = true
+	} else if g.leaf {
 		g.regNames = []string{"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6"}
 		for i := range g.regNames {
 			palette = append(palette, i)
@@ -1157,7 +1211,9 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	// and return values so argument setup and result moves disappear.
 	pref := map[int]int{}
 	argBase := -1
-	if g.leaf {
+	if g.leafMixed {
+		argBase = 12 // a0..a7 are colors 12..19 in the mixed palette
+	} else if g.leaf {
 		argBase = 0 // a0..a7 are colors 0..7 in the leaf palette
 	} else if g.m.FullC {
 		argBase = 12 // a0..a7 are colors 12..19 in the mixed palette
@@ -1252,7 +1308,7 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	g.leaf = !g.hasCalls
 	g.buildFusedGlobals()
 	g.savedColors = make([]int, 0, 12)
-	if !g.leaf {
+	if !g.leaf || g.leafMixed {
 		limit := len(g.regNames)
 		if g.m.FullC {
 			limit = 12 // only s0..s11 are callee-saved in the mixed palette
@@ -1765,6 +1821,17 @@ func (g *rvGen) decideCompressedBase() {
 	gainS0 := scalarSavings - 10
 	gainS1 := varSavings - 8
 	gainBoth := scalarSavings + varSavings - 14
+	if g.leafMixed {
+		// In the Zcmp leaf mixed palette s0/s1 may already hold live values
+		// from the allocator; only use them as compressed bases when free.
+		const unavailable = -1 << 30
+		if g.alloc.UsedColor[0] {
+			gainS0, gainBoth = unavailable, unavailable
+		}
+		if g.alloc.UsedColor[1] {
+			gainS1, gainBoth = unavailable, unavailable
+		}
+	}
 	best := 0
 	switch {
 	case gainBoth > best:

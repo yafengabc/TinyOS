@@ -260,6 +260,81 @@ int main(int argc, char **argv) { return f(argc + 4, argc + 9) & 255; }
 	}
 }
 
+func TestRV32ZcmpLeafMixedPalette(t *testing.T) {
+	src := `
+enum { FORCE_FULLC = 1 };
+volatile int vx = 1;
+int leaf(int a, int b, int c, int d, int e, int f, int g, int h) {
+    int p = a * b + 1;
+    int q = c * d + 2;
+    int r = e * f + 3;
+    int s = g * h + 4;
+    int u = p ^ q;
+    int v = r ^ s;
+    return (a + b + c + d + e + f + g + h + p + q + r + s + u + v) & 255;
+}
+int tiny(int x) { return x + 1; }
+int (* volatile fp)(int, int, int, int, int, int, int, int) = leaf;
+int (* volatile tfp)(int) = tiny;
+int main(int argc, char **argv) {
+    return (fp(vx, vx + 1, vx + 2, vx + 3, vx + 4, vx + 5, vx + 6, vx + 7) +
+            tfp(vx)) & 255;
+}
+`
+	body := func(asm, fn string) string {
+		start := strings.Index(asm, "\n"+fn+":\n")
+		if start < 0 {
+			return ""
+		}
+		start += len(fn) + 3
+		end := strings.Index(asm[start:], "\n\t.size "+fn+",")
+		if end < 0 {
+			return asm[start:]
+		}
+		return asm[start : start+end]
+	}
+	for _, speed := range []bool{false, true} {
+		for _, zcmp := range []bool{false, true} {
+			march := "rv32imc_zba_zcb"
+			if zcmp {
+				march += "_zcmp"
+			}
+			elf, asm := buildFullCELFTarget(t, src, speed, march, RV32Options{
+				Compressed: true,
+				Zba:        true,
+				Zcmp:       zcmp,
+			})
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != 190 {
+				t.Fatalf("speed=%v zcmp=%v res=%d out=%q err=%v\n%s",
+					speed, zcmp, res, out, err, asm)
+			}
+			leafBody := body(asm, "leaf")
+			tinyBody := body(asm, "tiny")
+			if leafBody == "" || tinyBody == "" {
+				t.Fatalf("speed=%v zcmp=%v: missing leaf/tiny body\n%s", speed, zcmp, asm)
+			}
+			if zcmp {
+				if !strings.Contains(leafBody, "\tcm.push {ra, s") ||
+					!strings.Contains(leafBody, "\tcm.popret ") {
+					t.Fatalf("speed=%v: high-pressure leaf did not use Zcmp s-register frame\n%s",
+						speed, leafBody)
+				}
+				if strings.Contains(leafBody, "\tlw ") || strings.Contains(leafBody, "\tsw ") {
+					t.Fatalf("speed=%v: mixed leaf still spills to the stack\n%s",
+						speed, leafBody)
+				}
+			} else if strings.Contains(leafBody, "\tcm.") {
+				t.Fatalf("speed=%v zcmp=false: unexpected Zcmp in leaf\n%s", speed, leafBody)
+			}
+			if strings.Contains(tinyBody, "\tcm.") || strings.Contains(tinyBody, "\ts0") {
+				t.Fatalf("speed=%v zcmp=%v: frameless tiny leaf gained a frame/register\n%s",
+					speed, zcmp, tinyBody)
+			}
+		}
+	}
+}
+
 func TestRV32MarchHasZcmp(t *testing.T) {
 	cases := []struct {
 		march string
