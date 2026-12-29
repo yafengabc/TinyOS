@@ -29,8 +29,8 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | 程序 | toscc raw / payload / span | 页修复 | clang -Oz raw / payload / span | toscc / clang payload |
 |---|---:|---:|---:|---:|
 | `hello` | 896 / 644 / 4,096 | 0 | 960 / 603 / 4,096 | 1.068× |
-| `hello_printf` | 1,552 / 1,186 / 4,096 | 0 | 1,344 / 991 / 4,096 | 1.197× |
-| `ls` | 2,976 / 2,407 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.120× |
+| `hello_printf` | 1,552 / 1,126 / 4,096 | 0 | 1,344 / 991 / 4,096 | 1.136× |
+| `ls` | 2,976 / 2,343 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.090× |
 | `stk`（TOS_STACK=16 KiB） | 832 / 460 / 4,096 | 0 | 704 / 407 / 4,096 | 1.130× |
 | `floattest` | 4,044 / 3,485 / 4,096 | 0 | 3,872 / 3,369 / 4,096 | 1.034× |
 | `rvm` | 10,144 / 8,396 / 28,672 | 1 | 9,040 / 7,776 / 28,672 | 1.080× |
@@ -46,7 +46,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   的最终 march 已与 toscc 不同。toscc 用页修复保留 RVC（`rvm`/`csc`/`rcc`
   分别 1/2/3 处）。
 - 对同 march 完整 RVC 的 clang，size 模式 toscc 的 payload 在小程序上高
-  3.4%~19.7%，大工具上高 8.0%（`rvm`）/ 6.2%（`csc`）/ 7.1%（`rcc`）。
+  3.4%~13.6%，大工具上高 8.0%（`rvm`）/ 6.2%（`csc`）/ 7.1%（`rcc`）。
 - `floattest` 经过单调用点内联 `printfloat -> printfloat_n` 和 size-aware 布局后
   窗口从 8 KiB 降到 4 KiB；`rvm` / `rcc` 窗口与 clang 相同，`csc` 高一档。
 - 之前 `csc` 在真板运行失败暴露出的数据布局问题已修复：负 `tp` 偏移的全局
@@ -98,8 +98,8 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | 程序 | toscc size raw / payload / span | toscc `-O2` raw / payload / span | clang `-O2` raw / payload / span | `-O2` toscc / clang payload |
 |---|---:|---:|---:|---:|
 | `hello` | 896 / 644 / 4,096 | 896 / 634 / 4,096 | 960 / 624 / 4,096 | 1.016× |
-| `hello_printf` | 1,552 / 1,186 / 4,096 | 1,552 / 1,172 / 4,096 | 1,472 / 1,072 / 4,096 | 1.093× |
-| `ls` | 2,976 / 2,407 / 4,096 | 2,976 / 2,375 / 4,096 | 2,880 / 2,313 / 4,096 | 1.027× |
+| `hello_printf` | 1,552 / 1,126 / 4,096 | 1,552 / 1,160 / 4,096 | 1,472 / 1,072 / 4,096 | 1.082× |
+| `ls` | 2,976 / 2,343 / 4,096 | 2,976 / 2,354 / 4,096 | 2,880 / 2,313 / 4,096 | 1.018× |
 | `stk` | 832 / 460 / 4,096 | 832 / 467 / 4,096 | 832 / 441 / 4,096 | 1.059× |
 | `floattest` | 4,044 / 3,485 / 4,096 | 4,044 / 3,478 / 4,096 | 4,032 / 3,495 / 4,096 | 0.995× |
 | `rvm` | 10,144 / 8,396 / 28,672 | 10,400 / 8,486 / 28,672 | 10,704 / 8,897 / 28,672 | 0.954× |
@@ -111,7 +111,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 分别 +1.7/+1.8 KiB、窗口各 +4 KiB。clang `-O2` 列同样取同 march 的完整 RVC
 重链结果（实际构建器对 `rvm`/`csc`/`rcc` 回退无 RVC，payload 为
 10,602/51,984/45,409 B，更大）；相对该完整 RVC clang，toscc `-O2` 在小程序上
-为 -0.5%~+9.3%，在 `rvm`/`csc`/`rcc` 上反而小 4.6%/32.1%/33.7%，`csc`/`rcc`
+为 -0.5%~+8.2%，在 `rvm`/`csc`/`rcc` 上反而小 4.6%/32.1%/33.7%，`csc`/`rcc`
 窗口也分别低 20 KiB/28 KiB。测试套件用 `TestTinyOSProgramSizeBudgets` 对
 `hello`/`hello_printf`/`ls`/`stk`/`floattest`/`rvm` 的 raw/payload/span 设上限
 （并保证 O2 span 不高于 size），`TestTinyOSRVCPageFixupKeepsRVC*` 另行约束
@@ -262,13 +262,22 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   `rcc` 32000/25350/126976（−373 B，页修复 1 处）；`-O2` `csc`
   41824/31700/106496（payload −108 B，页修复 2 处），`rcc`
   36736/27005/131072（payload −180 B，span 135168→131072，页修复 2 处）。
-- 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠及 Zbb/Zbs 常量提升修复后，
-  当前全部启用时（size，raw/payload/span）：`ls` 2976/2407/4096，
-  `rvm` 10144/8396/28672，`csc` 37616/29736/102400，`rcc` 31616/24947/126976，
-  `floattest` 4044/3485/4096；`-O2` `csc` 40800/31447/106496，`rcc`
-  35968/26723/131072。min/max 折叠在
-  rvm/rcc/ls 等程序里实际生成 20~30 条 min/minu/max/maxu（含 runtime），
-  带来主要体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
+- Zcmp 叶子混合寄存器调色板：Zcmp 目标的叶子函数默认仍优先使用 caller-saved
+  `a0-a7/t6`；若基线调色板产生 stack spill，则同时生成使用 `s0-s11` 的候选，
+  按 `estimateBodyBytes` 选较小者。`s0/s1` 若已被分配器占用，压缩基址优化不再
+  占用它们；无 spill 的简单叶子保持无帧。回归
+  `TestRV32ZcmpLeafMixedPalette`（高压力叶子用 `cm.push {...,s}` 且无栈溢出，
+  简单叶子仍无帧）。`tos_vsnprintf` 646→584 B，`ls` payload 2407→2343
+  （−64），`hello_printf` 1186→1126（−60）；`-O2` `ls` 2375→2354、
+  `hello_printf` 1172→1160；span 不变，其余程序不变。
+- 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复及
+  Zcmp 叶子调色板选择后，当前全部启用时（size，raw/payload/span）：
+  `ls` 2976/2343/4096，`hello_printf` 1552/1126/4096，`rvm` 10144/8396/28672，
+  `csc` 37616/29736/102400，`rcc` 31616/24947/126976，
+  `floattest` 4044/3485/4096；`-O2` `ls` 2976/2354/4096，
+  `hello_printf` 1552/1160/4096，`csc` 40800/31447/106496，`rcc`
+  35968/26723/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
+  带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
   程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
   `zbbfull=192`，汇编包含 `clz/ctz/cpop/rev8/orc.b/rol/ror/rori` 全部八种；
@@ -340,6 +349,8 @@ orc.b/rev8/rol/ror/rori/sext.b/sext.h/zext.h`），Zbs 八条指令也已全部�
   zbb_state.rir -> rvm (turns=8 sum=10 readsum=405) -> rcc -> run
   zbb_out.tos` 同结果。常量提升修复后 `ch_hw` 输出 `ch=-9874196`；
   `floattest` 正常；`ch_csc -> ch_rvm(405) -> ch_rcc -> run` 全链结果一致。
+  Zcmp 叶子调色板后 `lm_hprintf`、`lm_ls /tests`、`lm_float` 正常，
+  `lm_csc -> lm_rvm(405) -> lm_rcc -> run` 全链结果一致。
 
 ## RVC 指令跨 4 KiB PMP 页
 
