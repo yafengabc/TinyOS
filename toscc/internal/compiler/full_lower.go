@@ -2446,7 +2446,28 @@ func (l *fullLowerer) add64(a, b fvalue, sub bool, line int) fvalue {
 	return fvalue{op: lo, hi: hi, typ: a.typ}
 }
 
+// mul64Wide32 lowers a 64-bit multiply on RV32 using the M extension's
+// mul/mulhu for the 32x32 products, then summing the cross terms modulo 2^32.
+func (l *fullLowerer) mul64Wide32(a, b fvalue, typ Type, line int) fvalue {
+	ut := Type{Kind: TypeInt, Unsigned: true}
+	bit := func(op OpKind, x, y Operand) Operand {
+		return l.emitDef(Instr{Op: op, X: x, Y: y, Line: line}, ut)
+	}
+	lo := bit(OpMul, a.op, b.op)
+	hi := bit(OpMulHigh, a.op, b.op)
+	if b.hi.Kind != OpndImm || b.hi.Imm != 0 {
+		hi = bit(OpAdd, hi, bit(OpMul, a.op, b.hi))
+	}
+	if a.hi.Kind != OpndImm || a.hi.Imm != 0 {
+		hi = bit(OpAdd, hi, bit(OpMul, a.hi, b.op))
+	}
+	return fvalue{op: lo, hi: hi, typ: typ}
+}
+
 func (l *fullLowerer) mul64Const(a fvalue, m uint32, typ Type, line int) fvalue {
+	if l.prog.RV32 {
+		return l.mul64Wide32(a, fvalue{op: immOp(int32(m)), hi: immOp(0), typ: typ}, typ, line)
+	}
 	ut := Type{Kind: TypeInt, Unsigned: true}
 	res := fvalue{op: immOp(0), hi: immOp(0), typ: typ}
 	shift := a
@@ -2469,6 +2490,9 @@ func (l *fullLowerer) mul64Const(a fvalue, m uint32, typ Type, line int) fvalue 
 }
 
 func (l *fullLowerer) mul64Var(a, b fvalue, rt Type, line int) fvalue {
+	if l.prog.RV32 {
+		return l.mul64Wide32(a, b, rt, line)
+	}
 	ut := Type{Kind: TypeInt, Unsigned: true}
 	mask := immOp(0xffff)
 	bit := func(op OpKind, x, y Operand) Operand {

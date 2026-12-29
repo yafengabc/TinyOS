@@ -279,6 +279,52 @@ int main(int argc, char **argv) { return (int)calc((uint64_t)argc, (uint64_t)3);
 	}
 }
 
+func TestRV32Uint64MulUsesMulhu(t *testing.T) {
+	src := `
+enum { FORCE_FULLC = 1 };
+typedef unsigned long long u64;
+typedef union { u64 u; unsigned w[2]; } U;
+volatile unsigned int va = 0x12345678u;
+volatile unsigned int vb = 0x9abcdef0u;
+volatile u64 vc = 1099511628211ULL;
+int main(void) {
+    U x, y, z, w, q;
+    x.w[0] = vb;
+    x.w[1] = va;
+    y.u = x.u * 1099511628211ULL;
+    z.u = x.u * vc;
+    w.u = (u64)va * (u64)vb;
+    q.u = x.u * 305419896u;
+    unsigned r = y.w[0] ^ y.w[1] ^ z.w[0] ^ z.w[1] ^
+                 w.w[0] ^ w.w[1] ^ q.w[0] ^ q.w[1];
+    return (int)(r & 255);
+}
+`
+	a, b := uint32(0x12345678), uint32(0x9abcdef0)
+	x := uint64(a)<<32 | uint64(b)
+	y := x * 1099511628211
+	z := x * 1099511628211
+	w := uint64(a) * uint64(b)
+	q := x * 305419896
+	r := uint32(y>>32) ^ uint32(y) ^ uint32(z>>32) ^ uint32(z) ^
+		uint32(w>>32) ^ uint32(w) ^ uint32(q>>32) ^ uint32(q)
+	want := int32(r & 255)
+
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFTarget(t, src, speed, "rv32imc_zba_zbb_zbs_zcb_zcmp", RV32Options{
+			Compressed: true, Zba: true, Zcmp: true, Zbb: true, Zbs: true,
+		})
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != want {
+			t.Fatalf("speed=%v res=%d want=%d out=%q err=%v\n%s",
+				speed, res, want, out, err, asm)
+		}
+		if !strings.Contains(asm, "\tmulhu ") {
+			t.Fatalf("speed=%v: 64-bit multiply did not use mulhu\n%s", speed, asm)
+		}
+	}
+}
+
 func TestFullCVLARejected(t *testing.T) {
 	if _, err := CompileForBackend("int main(int n) { char buf[n]; buf[0] = 1; return buf[0]; }\n"); err == nil {
 		t.Fatal("variable-length array should be rejected")

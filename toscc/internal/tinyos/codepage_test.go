@@ -100,8 +100,8 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{
 		TOSRoot:      root,
-		Source:       filepath.Join(root, "user", "csc", "csc.c"),
-		Output:       filepath.Join(t.TempDir(), "csc.tos"),
+		Source:       filepath.Join(root, "user", "rcc", "rcc.c"),
+		Output:       filepath.Join(t.TempDir(), "rcc.tos"),
 		WorkDir:      t.TempDir(),
 		StackDefault: 4096,
 		RVCFallback:  true,
@@ -113,10 +113,10 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 		t.Fatalf("expected RVC kept via local page fixup, got NoRVC=%v RVCFallback=%v", res.NoRVC, res.RVCFallback)
 	}
 	if res.PagePads == 0 {
-		t.Fatal("expected at least one page fixup for csc")
+		t.Fatal("expected at least one page fixup for rcc")
 	}
-	if res.Span > 102400 || res.RawSize > 39000 {
-		t.Fatalf("csc size budget exceeded: raw=%d payload=%d span=%d",
+	if res.Span > 126976 || res.RawSize > 33000 {
+		t.Fatalf("rcc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
 	data, err := os.ReadFile(res.ELFPath)

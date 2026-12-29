@@ -54,6 +54,7 @@ const (
 	OpAdd
 	OpSub
 	OpMul
+	OpMulHigh // unsigned high 32 bits of a 32x32 multiply (RV32 mulhu)
 	OpDiv
 	OpMod
 	OpAnd
@@ -288,7 +289,7 @@ func (f *Func) addBlock() *Block {
 
 func (in Instr) writesVReg() (int, bool) {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
+	case OpMov, OpAdd, OpSub, OpMul, OpMulHigh, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
 		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp,
 		OpLoadGlobal, OpArrayLoad, OpVarGet, OpPhi, OpLookup,
 		OpAddrGlobal, OpAddrLocal, OpLoad, OpLoadIndexed, OpAddrFunc, OpFMul, OpFDiv,
@@ -308,7 +309,7 @@ func (in Instr) isTerminator() bool {
 
 func (in Instr) isPure() bool {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
+	case OpMov, OpAdd, OpSub, OpMul, OpMulHigh, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr,
 		OpMin, OpMax, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpRol, OpRor, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv, OpLookup:
 		return true
 	}
@@ -320,7 +321,7 @@ func (in *Instr) eachUse(fn func(*Operand)) {
 	switch in.Op {
 	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpLookup:
 		fn(&in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
+	case OpAdd, OpSub, OpMul, OpMulHigh, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(&in.X)
 		fn(&in.Y)
@@ -376,7 +377,7 @@ func (in *Instr) eachUseRO(fn func(Operand)) {
 	switch in.Op {
 	case OpMov, OpClz, OpCtz, OpCpop, OpRev8, OpOrcB, OpLookup:
 		fn(in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
+	case OpAdd, OpSub, OpMul, OpMulHigh, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(in.X)
 		fn(in.Y)

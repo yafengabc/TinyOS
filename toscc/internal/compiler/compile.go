@@ -117,6 +117,7 @@ func compileWithOptionsModeSpeed(src string, rir8, armOpt, allowNoMain, speed bo
 	prog.AllowNoMain = allowNoMain
 	prog.FixedFloat = rir8
 	prog.RIR8Mode = rir8
+	prog.RV32 = !rir8 && !armOpt
 	if needsFullC(prog) {
 		mod = buildFullModule(prog)
 	} else {
@@ -270,6 +271,8 @@ func dumpInstr(fn *Func, in *Instr) string {
 		return bin("sub")
 	case OpMul:
 		return bin("mul")
+	case OpMulHigh:
+		return bin("mulhu")
 	case OpDiv:
 		return bin("div")
 	case OpMod:

@@ -414,5 +414,6 @@ type Program struct {
 	UsesArgcArgv bool
 	FixedFloat   bool // RIR8 target: Q16.16 fixed point like csc
 	RIR8Mode     bool
+	RV32         bool // RV32 target: use 32-bit M-extension operations where possible
 	AllowNoMain  bool // compile a library/runtime translation unit without main
 }

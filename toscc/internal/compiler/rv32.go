@@ -2500,7 +2500,7 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	switch in.Op {
 	case OpMov:
 		g.emitMov(in)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor:
+	case OpAdd, OpSub, OpMul, OpMulHigh, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpRol, OpRor:
 		g.emitBin(in)
 	case OpClz, OpCtz, OpCpop, OpRev8, OpOrcB:
 		g.emitUnaryZbb(in)
@@ -3591,6 +3591,8 @@ func (g *rvGen) emitBin(in *Instr) {
 		g.E("sub %s, %s, %s", dreg, rx, ry)
 	case OpMul:
 		g.E("mul %s, %s, %s", dreg, rx, ry)
+	case OpMulHigh:
+		g.E("mulhu %s, %s, %s", dreg, rx, ry)
 	case OpDiv:
 		if in.Unsigned {
 			g.E("divu %s, %s, %s", dreg, rx, ry)
