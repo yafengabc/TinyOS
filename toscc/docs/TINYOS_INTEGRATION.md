@@ -274,15 +274,16 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   `OpSwitch` 后，如果所有 case/default 目标都是只返回常量的私有块，且常量
   全落在 signed/unsigned 8/16-bit 范围，就改写成一个 `OpLookup` + `OpRet`，
   用 `.byte`/`.short` 表替代 4B 跳转表与逐 case `li/ret`；越界走默认值。
-  回归 `TestRV32SwitchLookup`（执行 + `.byte`/`.short`/`lb`/`lhu` 且无
-  `_swtbl`）。当前只在完整 RP2350 ISA/ABI（Compressed+Zba+Zbb+Zbs+Zcmp）
-  启用：普通 `rv32imc` O2 rcc 虽然 raw −640 B，但压缩 payload 反而 +98 B
-  （高熵查表 + 页布局），会超出既有预算。RP2350 上 `csc` raw/payload
-  37616/29736→36976/29575（−640/−161，页修复 2→1），`rcc`
-  31616/24947→30976/24852（−640/−95，页修复 3→2）；`-O2` `csc`
-  40800/31447→40288/31317（−512/−130），`rcc` 35968/26723→35328/26650
-  （−640/−73）；`arith_op` 从跳转表 12 个返回块变为 11 字节查表；
-  span 均不变。
+  回归 `TestRV32SwitchLookup`（覆盖 full-z 与 plain `rv32imc`、size/O2，
+  执行 + `.byte`/`.short`/`lb`/`lhu` 且无 `_swtbl`）。该优化对所有 RV32
+  Full-C 目标启用；普通 `rv32imc` O2 rcc raw −640 B（38272→37632）、
+  span 不变，虽然高熵查表 + 页布局使 LZ4 payload +98 B（27368→27466），
+  但内存镜像/窗口变小才是目标，因此测试预算改为约束 `RawSize` 与 `Span`
+  而不是 payload。RP2350 上 `csc` raw/payload 37616/29736→36976/29575
+  （−640/−161，页修复 2→1），`rcc` 31616/24947→30976/24852
+  （−640/−95，页修复 3→2）；`-O2` `csc` 40800/31447→40288/31317
+  （−512/−130），`rcc` 35968/26723→35328/26650（−640/−73）；`arith_op`
+  从跳转表 12 个返回块变为 11 字节查表；span 均不变。
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
   Zcmp 叶子调色板选择及常量返回 switch 查表后，当前全部启用时
   （size，raw/payload/span）：`ls` 2976/2343/4096，`hello_printf`
