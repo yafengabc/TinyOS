@@ -279,6 +279,10 @@ volatile unsigned u = 0x1234abcd;
 volatile unsigned vb4 = 0xf0f0f0f0;
 volatile unsigned vb5 = 0xf0f0f0f0;
 volatile unsigned vb6 = 0xf0f0f0f0;
+volatile unsigned vmin_a = 5;
+volatile unsigned vmin_b = 9;
+volatile int smin_a = -3;
+volatile int smax_b = 7;
 volatile int bit = 6;
 volatile int bit2 = 6;
 volatile int bit3 = 6;
@@ -302,8 +306,13 @@ int main(void) {
     unsigned r4 = u & ~vb4;
     unsigned r5 = u | ~vb5;
     unsigned r6 = u ^ ~vb6;
+    unsigned umin = vmin_a < vmin_b ? vmin_a : vmin_b;
+    unsigned umax = vmin_a > vmin_b ? vmin_a : vmin_b;
+    int smin = smin_a < smax_b ? smin_a : smax_b;
+    int smax = smin_a > smax_b ? smin_a : smax_b;
     return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh +
-                  r1 + r2 + r3 + r4 + r5 + r6) & 255);
+                  r1 + r2 + r3 + r4 + r5 + r6 + umin + umax +
+                  (unsigned)smin + (unsigned)smax) & 255);
 }
 `
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
@@ -336,7 +345,7 @@ int main(void) {
 	withExt, asm := build("")
 	withoutExt, noAsm := build("rv32imac_zba_zcb_zcmp")
 	mnemonics := []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext",
-		"bset", "bclr", "binv", "andn", "orn", "xnor"}
+		"bset", "bclr", "binv", "andn", "orn", "xnor", "min", "minu", "max", "maxu"}
 	for _, mn := range mnemonics {
 		if !strings.Contains(asm, "\t"+mn+" ") {
 			t.Fatalf("RP2350 Zbb/Zbs build missing %s:\n%s", mn, asm)

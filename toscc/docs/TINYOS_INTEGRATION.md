@@ -247,11 +247,11 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   41824/31700/106496（payload −108 B，页修复 2 处），`rcc`
   36736/27005/131072（payload −180 B，span 135168→131072，页修复 2 处）。
 - 大帧/叶子扩展及 `cm.mvsa01/cm.mva01s` 移动对折叠后，当前全部启用时
-  （size，raw/payload/span）：`ls` 2976/2411/4096，`rvm` 10144/8474/28672，
-  `csc` 37616/29748/102400，`rcc` 31872/25080/126976；`-O2` `csc`
-  40800/31456/106496，`rcc` 36224/26849/131072。Zbb 逻辑与 Zbs 寄存器
-  形式主要补齐覆盖，TinyOS 大程序里命中数有限（每程序约 10 个 bset 等），
-  体积变化多在数字节/页填充级别。
+  （size，raw/payload/span）：`ls` 2976/2407/4096，`rvm` 10144/8441/28672，
+  `csc` 37616/29750/102400，`rcc` 31616/24998/126976；`-O2` `csc`
+  40800/31456/106496，`rcc` 36224/26811/131072。min/max 折叠在
+  rvm/rcc/ls 等程序里实际生成 20~30 条 min/minu/max/maxu（含 runtime），
+  带来主要体积收益；Zbb 逻辑与 Zbs 寄存器形式仍是覆盖为主。
 - 真板 RP2350 Pico 2 Hazard3（COM10，现有镜像）：Zba+Zcb+Zcmp 编译的
   `csc`/`rvm`/`rcc` 跑通 `/tests/zcmp_csc /tests/state.c ->
   /tests/zcmp_state.rir -> zcmp_rvm -s (turns=8 sum=10 readsum=405) ->
@@ -260,8 +260,8 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 
 ## Zbb/Zbs 位操作（RP2350 Hazard3）
 
-按“高命中子集”接入；已含 Zbb `andn/orn/xnor` 与 Zbs 寄存器形式
-`bset/bclr/binv`，不做 Zbb 的 `min/max`、`clz/ctz/cpop`、`rol/ror`、
+按“高命中子集”接入；已含 Zbb `andn/orn/xnor`、`min/max/minu/maxu` 与 Zbs
+寄存器形式 `bset/bclr/binv`，不做 Zbb 的 `clz/ctz/cpop`、`rol/ror`、
 `rev8/orc.b`：
 
 - `RV32Options.Zbb/Zbs` 与 `RV32MarchHasZbb/RV32MarchHasZbs`；解析 `_zbb`/
@@ -275,9 +275,15 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 - 寄存器位/逻辑：单次使用的 `(1<<k)` 与 `|`/`^`/`&~` 融合为 `bset`/`binv`/
   `bclr`（`&~` 经相邻 `xor -1` 融合）；`~y` 被 `&`/`|`/`^` 消费时融合为
   `andn`/`orn`/`xnor`。
-- 内置模拟器补齐上述 Zbb/Zbs 解码（含 `andn/orn/xnor`）。回归：
-  `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、`TestRV32MarchHasZbbZbs`、
-  `TestTinyOSRP2350UsesZbbZbs`（控制组不带 `_zbb_zbs` 时不得出现上述助记符）。
+- min/max：在 RV32 代码生成前（phi 消除后的 CFG）识别
+  `cmp + br + 两个仅含 mov+jmp 的边块` 的三元选择菱形，改写为晚期的
+  `OpMin/OpMax`（带 Unsigned），后端发 `min/minu/max/maxu`；仅当 Zbb
+  启用时运行，其他后端不受影响。回归 `TestRV32ZbbMinMaxCodegen`。
+- 内置模拟器补齐上述 Zbb/Zbs 解码（含 `andn/orn/xnor` 与
+  `min/minu/max/maxu`）。回归：`TestRV32EmulatorZbbZbs`、
+  `TestRV32ZbbZbsCodegen`、`TestRV32ZbbMinMaxCodegen`、
+  `TestRV32MarchHasZbbZbs`、`TestTinyOSRP2350UsesZbbZbs`（控制组不带
+  `_zbb_zbs` 时不得出现上述助记符）。
 - 体积（rp2350rv-generic，相对 Zba+Zcb+Zcmp）：`ls` 3104/2494→3104/2483
   （payload −11），`rvm` 10272/8562→10272/8542（−20），
   `csc` 38128/30032→38000/29985（−47），`rcc` 32000/25350→32128/25307

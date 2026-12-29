@@ -62,6 +62,8 @@ const (
 	OpShl
 	OpShr // logical right shift
 	OpAshr
+	OpMin
+	OpMax
 	OpCmp
 	OpLoadGlobal
 	OpStoreGlobal
@@ -273,7 +275,7 @@ func (f *Func) addBlock() *Block {
 
 func (in Instr) writesVReg() (int, bool) {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpCmp,
+	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
 		OpLoadGlobal, OpArrayLoad, OpVarGet, OpPhi,
 		OpAddrGlobal, OpAddrLocal, OpLoad, OpLoadIndexed, OpAddrFunc, OpFMul, OpFDiv,
 		OpStrLen, OpStrCmp, OpStrCpy, OpStrCat, OpAtoi:
@@ -292,7 +294,7 @@ func (in Instr) isTerminator() bool {
 
 func (in Instr) isPure() bool {
 	switch in.Op {
-	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv:
+	case OpMov, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp, OpLoadGlobal, OpArrayLoad, OpFMul, OpFDiv:
 		return true
 	}
 	return false
@@ -303,7 +305,7 @@ func (in *Instr) eachUse(fn func(*Operand)) {
 	switch in.Op {
 	case OpMov:
 		fn(&in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpCmp,
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(&in.X)
 		fn(&in.Y)
@@ -359,7 +361,7 @@ func (in *Instr) eachUseRO(fn func(Operand)) {
 	switch in.Op {
 	case OpMov:
 		fn(in.X)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpCmp,
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax, OpCmp,
 		OpArrayLoad, OpArrayStore:
 		fn(in.X)
 		fn(in.Y)

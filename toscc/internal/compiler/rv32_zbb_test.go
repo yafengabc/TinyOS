@@ -136,6 +136,47 @@ int main(void) {
 	}
 }
 
+func TestRV32ZbbMinMaxCodegen(t *testing.T) {
+	src := `
+volatile unsigned vua = 5;
+volatile unsigned vub = 9;
+volatile int vsa = -3;
+volatile int vsb = 7;
+int main(void) {
+    unsigned a = vua, b = vub;
+    int c = vsa, d = vsb;
+    unsigned umin = a < b ? a : b;
+    unsigned umax = a > b ? a : b;
+    int smin = c < d ? c : d;
+    int smax = c > d ? c : d;
+    return (int)((umin + umax + (unsigned)smin + (unsigned)smax) & 255);
+}
+`
+	// a=5,b=9,c=-3,d=7: 5+9-3+7 = 18.
+	for _, speed := range []bool{false, true} {
+		for _, zbb := range []bool{false, true} {
+			march := "rv32imc_zba_zcb_zcmp"
+			if zbb {
+				march += "_zbb"
+			}
+			elf, asm := buildFullCELFTarget(t, src, speed, march, RV32Options{
+				Compressed: true, Zba: true, Zcmp: true, Zbb: zbb,
+			})
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != 18 {
+				t.Fatalf("speed=%v zbb=%v res=%d out=%q err=%v\n%s", speed, zbb, res, out, err, asm)
+			}
+			for _, mn := range []string{"minu", "maxu", "min", "max"} {
+				has := strings.Contains(asm, "\t"+mn+" ")
+				if has != zbb {
+					t.Fatalf("speed=%v zbb=%v contains %s=%v, want %v\n%s",
+						speed, zbb, mn, has, zbb, asm)
+				}
+			}
+		}
+	}
+}
+
 func TestRV32MarchHasZbbZbs(t *testing.T) {
 	cases := []struct {
 		march   string

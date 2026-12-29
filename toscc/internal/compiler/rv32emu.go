@@ -779,6 +779,37 @@ func (m *rv32Machine) run() error {
 				}
 				break
 			}
+			if f7 == 0x05 { // Zbb min/minu/max/maxu
+				switch f3 {
+				case 4:
+					if int32(a) < int32(b) {
+						set(a)
+					} else {
+						set(b)
+					}
+				case 5:
+					if a < b {
+						set(a)
+					} else {
+						set(b)
+					}
+				case 6:
+					if int32(a) > int32(b) {
+						set(a)
+					} else {
+						set(b)
+					}
+				case 7:
+					if a > b {
+						set(a)
+					} else {
+						set(b)
+					}
+				default:
+					return fmt.Errorf("RV32 emulator: bad Zbb min/max instruction 0x%08x at pc=0x%08x", inst, m.pc)
+				}
+				break
+			}
 			if f7 == 0x10 { // Zba address generation
 				switch f3 {
 				case 2: // SH1ADD

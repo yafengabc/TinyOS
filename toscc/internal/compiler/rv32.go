@@ -383,6 +383,11 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	// longer reachable from main after constant folding/inlining. This only
 	// affects RV32 output; the shared module used by RIR8 stays untouched.
 	pruneUnreachableFunctions(m)
+	if opts.Zbb {
+		for _, fn := range m.Funcs {
+			foldZbbMinMax(fn)
+		}
+	}
 	var stats RV32Stats
 	var sb strings.Builder
 	globalName := map[int]string{}
@@ -2426,7 +2431,7 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	switch in.Op {
 	case OpMov:
 		g.emitMov(in)
-	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr:
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpMin, OpMax:
 		g.emitBin(in)
 	case OpCmp:
 		dreg, spilled := g.destTarget(in.Dst)
@@ -3295,6 +3300,15 @@ func (g *rvGen) emitBin(in *Instr) {
 		g.E("srl %s, %s, %s", dreg, rx, ry)
 	case OpAshr:
 		g.E("sra %s, %s, %s", dreg, rx, ry)
+	case OpMin, OpMax:
+		op := "min"
+		if in.Op == OpMax {
+			op = "max"
+		}
+		if in.Unsigned {
+			op += "u"
+		}
+		g.E("%s %s, %s, %s", op, dreg, rx, ry)
 	}
 	g.finishDest(in.Dst, spilled)
 }

@@ -279,6 +279,10 @@ func dumpInstr(fn *Func, in *Instr) string {
 		return bin("shr")
 	case OpAshr:
 		return bin("ashr")
+	case OpMin:
+		return bin("min")
+	case OpMax:
+		return bin("max")
 	case OpCmp:
 		cc := []string{"eq", "ne", "lt", "le", "gt", "ge"}[in.Cond]
 		u := ""
