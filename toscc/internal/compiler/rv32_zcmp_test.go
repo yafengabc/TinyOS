@@ -1,0 +1,171 @@
+package compiler
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestRV32EmulatorZcmp(t *testing.T) {
+	m := newRV32Machine()
+	exec16 := func(inst uint32) uint32 {
+		t.Helper()
+		m.pc = 0x1000
+		next, err := m.stepCompressed(inst)
+		if err != nil {
+			t.Fatalf("stepCompressed(%#04x): %v", inst, err)
+		}
+		return next
+	}
+
+	// cm.push {ra,s0-s2}, -32 (rlist=7, spimm=1)
+	m.regs[2] = 0x3000
+	m.regs[1], m.regs[8], m.regs[9], m.regs[18] = 0x1110, 0x2222, 0x3333, 0x4444
+	exec16(0xb876)
+	if m.regs[2] != 0x2fe0 {
+		t.Fatalf("cm.push sp=%#x, want 0x2fe0", m.regs[2])
+	}
+	// ra is at the lowest address of the save area, then s0..s2 upward.
+	if got := []uint32{m.read32(0x2ff0), m.read32(0x2ff4), m.read32(0x2ff8), m.read32(0x2ffc)}; got[0] != 0x1110 || got[1] != 0x2222 || got[2] != 0x3333 || got[3] != 0x4444 {
+		t.Fatalf("cm.push saved memory = %#x, want [0x1110 0x2222 0x3333 0x4444]", got)
+	}
+
+	// Clobber the saved registers, then cm.popret {ra,s0-s2}, 32.
+	m.regs[1], m.regs[8], m.regs[9], m.regs[18] = 0, 0, 0, 0
+	next := exec16(0xbe76)
+	if m.regs[1] != 0x1110 || m.regs[8] != 0x2222 || m.regs[9] != 0x3333 || m.regs[18] != 0x4444 {
+		t.Fatalf("cm.popret restored ra/s0-s2 = %#x/%#x/%#x/%#x",
+			m.regs[1], m.regs[8], m.regs[9], m.regs[18])
+	}
+	if m.regs[2] != 0x3000 {
+		t.Fatalf("cm.popret sp=%#x, want 0x3000", m.regs[2])
+	}
+	if next != 0x1110 {
+		t.Fatalf("cm.popret nextPC=%#x, want 0x1110", next)
+	}
+
+	// cm.push {ra}, -16 then cm.popretz {ra}, 16.
+	m.regs[2] = 0x3000
+	m.regs[1] = 0x2222
+	exec16(0xb842)
+	if m.regs[2] != 0x2ff0 || m.read32(0x2ffc) != 0x2222 {
+		t.Fatalf("cm.push {ra} sp=%#x mem=%#x", m.regs[2], m.read32(0x2ffc))
+	}
+	m.regs[10] = 77
+	next = exec16(0xbc42)
+	if m.regs[2] != 0x3000 || m.regs[10] != 0 || next != 0x2222 {
+		t.Fatalf("cm.popretz sp=%#x a0=%d next=%#x", m.regs[2], m.regs[10], next)
+	}
+
+	// rlist=15 includes s0..s11 (nreg=13); verify the s10/s11 slots and
+	// cm.pop without return.
+	for i := 0; i < 13; i++ {
+		m.regs[[13]uint32{1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}[i]] = uint32(0x100 + i)
+	}
+	m.regs[2] = 0x4000
+	exec16(0xb8fe) // cm.push {ra,s0-s11}, -112
+	if m.regs[2] != 0x3f90 {
+		t.Fatalf("cm.push rlist15 sp=%#x, want 0x3f90", m.regs[2])
+	}
+	if got := m.read32(0x3fcc); got != 0x100 {
+		t.Fatalf("rlist15 ra slot = %#x, want 0x100", got)
+	}
+	if got := m.read32(0x3ffc); got != 0x10c {
+		t.Fatalf("rlist15 s11 slot = %#x, want 0x10c", got)
+	}
+	for i := 0; i < 13; i++ {
+		m.regs[[13]uint32{1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}[i]] = 0
+	}
+	if next = exec16(0xbafe); next != 0x1002 { // cm.pop {ra,s0-s11}, 112 (rlist=15, spimm=3)
+		t.Fatalf("cm.pop rlist15 nextPC=%#x, want 0x1002", next)
+	}
+	if m.regs[2] != 0x4000 || m.regs[1] != 0x100 || m.regs[27] != 0x10c {
+		t.Fatalf("rlist15 pop sp/ra/s11 = %#x/%#x/%#x", m.regs[2], m.regs[1], m.regs[27])
+	}
+}
+
+func TestRV32ZcmpWithLocalObjects(t *testing.T) {
+	src := `
+volatile int sink;
+int g(int x) { sink = x; return x * 3 + 1; }
+int (* volatile fp)(int) = g;
+int f(int a, int b) {
+    int arr[6];
+    for (int i = 0; i < 6; i++) arr[i] = a + i * b;
+    int x = arr[2] + arr[5];
+    int y = fp(a);
+    return x + y + arr[1] + b;
+}
+int main(int argc, char **argv) { return f(argc + 4, argc + 9) & 255; }
+`
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFTarget(t, src, speed, "rv32imc_zba_zcb_zcmp", RV32Options{
+			Compressed: true,
+			Zba:        true,
+			Zcmp:       true,
+		})
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != 121 {
+			t.Fatalf("speed=%v res=%d out=%q err=%v\n%s", speed, res, out, err, asm)
+		}
+		if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
+			t.Fatalf("speed=%v: Zcmp not emitted for local-object function\n%s", speed, asm)
+		}
+	}
+}
+
+func TestRV32ZcmpPrologueAndExecution(t *testing.T) {
+	src := `
+volatile int sink;
+int g(int x) { sink = x; return x * 3 + 1; }
+int (* volatile fp)(int) = g;
+int f(int a, int b) {
+    int x = a * 7 + b;
+    int y = fp(a);
+    return x + y + b;
+}
+int main(int argc, char **argv) { return f(argc + 4, argc + 9) & 255; }
+`
+	for _, speed := range []bool{false, true} {
+		for _, zcmp := range []bool{false, true} {
+			march := "rv32imc_zba_zcb"
+			if zcmp {
+				march += "_zcmp"
+			}
+			elf, asm := buildFullCELFTarget(t, src, speed, march, RV32Options{
+				Compressed: true,
+				Zba:        true,
+				Zcmp:       zcmp,
+			})
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != 71 {
+				t.Fatalf("speed=%v zcmp=%v res=%d out=%q err=%v\n%s", speed, zcmp, res, out, err, asm)
+			}
+			hasPush := strings.Contains(asm, "\tcm.push ")
+			hasPopret := strings.Contains(asm, "\tcm.popret ")
+			if hasPush != zcmp || hasPopret != zcmp {
+				t.Fatalf("speed=%v zcmp=%v cm.push=%v cm.popret=%v\n%s",
+					speed, zcmp, hasPush, hasPopret, asm)
+			}
+		}
+	}
+}
+
+func TestRV32MarchHasZcmp(t *testing.T) {
+	cases := []struct {
+		march string
+		want  bool
+	}{
+		{"rv32imc", false},
+		{"rv32imac_zba_zcb", false},
+		{"rv32imac_zba_zcb_zcmp", true},
+		{"rv32imac_zcb_zcmp", true},
+		{"rv32imac_zce", true},
+		{"rv32imac_zcmt", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := RV32MarchHasZcmp(tc.march); got != tc.want {
+			t.Errorf("RV32MarchHasZcmp(%q)=%v, want %v", tc.march, got, tc.want)
+		}
+	}
+}

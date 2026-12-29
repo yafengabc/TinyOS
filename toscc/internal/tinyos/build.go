@@ -196,7 +196,8 @@ func Build(o Options) (*Result, error) {
 			}
 			asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{
 				Compressed: useRVC, TinyOSPIE: true, Speed: o.Speed,
-				Zba: compiler.RV32MarchHasZba(asmMarch),
+				Zba:  compiler.RV32MarchHasZba(asmMarch),
+				Zcmp: compiler.RV32MarchHasZcmp(asmMarch),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)

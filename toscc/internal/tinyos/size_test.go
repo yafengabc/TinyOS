@@ -189,8 +189,9 @@ func TestTinyOSRP2350ZcbPageFixup(t *testing.T) {
 	}
 }
 
-// TestTinyOSRP2350NoRVCStripsZcb checks that NoRVC on a Zcb target also drops
-// the underscore Zcb extension, not just the single-letter C in the base ISA.
+// TestTinyOSRP2350NoRVCStripsZcb checks that NoRVC on a Zc* target also drops
+// the underscore Zcb/Zcmp extensions, not just the single-letter C in the
+// base ISA string.
 func TestTinyOSRP2350NoRVCStripsZcb(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{
@@ -213,9 +214,90 @@ func TestTinyOSRP2350NoRVCStripsZcb(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(data) < 40 || binary.LittleEndian.Uint32(data[36:])&1 != 0 {
-		t.Fatal("NoRVC ELF still has EF_RISCV_RVC (Zcb not stripped from march?)")
+		t.Fatal("NoRVC ELF still has EF_RISCV_RVC (Zcb/Zcmp not stripped from march?)")
 	}
 	if st := findCodePageStraddle(data); st.Hit {
 		t.Fatalf("NoRVC ELF still has compressed instructions/straddle: %+v", st)
+	}
+}
+
+// TestTinyOSRP2350UsesZcmp compares the RP2350 target (which now enables
+// Zcmp) with the same target overriding MArch to Zba+Zcb-only. toscc emits
+// cm.push/cm.popret for eligible non-leaf functions, so the Zcmp payload must
+// shrink and the assembly must actually contain cm.push.
+func TestTinyOSRP2350UsesZcmp(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	build := func(march string) (*Result, string) {
+		t.Helper()
+		work := t.TempDir()
+		res, err := Build(Options{
+			TOSRoot:      root,
+			Source:       filepath.Join(root, "user", "ls.c"),
+			Output:       filepath.Join(t.TempDir(), "ls.tos"),
+			WorkDir:      work,
+			StackDefault: 4096,
+			Target:       "rp2350rv-generic",
+			MArch:        march,
+		})
+		if err != nil {
+			t.Fatalf("Build march=%q: %v", march, err)
+		}
+		if res.NoRVC || res.RVCFallback {
+			t.Fatalf("march=%q unexpected no-RVC fallback: NoRVC=%v RVCFallback=%v", march, res.NoRVC, res.RVCFallback)
+		}
+		asm, err := os.ReadFile(filepath.Join(work, "userprog.s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, string(asm)
+	}
+	withZcmp, asm := build("")
+	withoutZcmp, _ := build("rv32imac_zba_zcb")
+	if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
+		t.Fatalf("RP2350 Zcmp build did not emit cm.push/cm.popret:\n%s", asm)
+	}
+	if withZcmp.CompSize >= withoutZcmp.CompSize {
+		t.Fatalf("Zcmp did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
+			withZcmp.CompSize, withoutZcmp.CompSize, withZcmp.RawSize, withoutZcmp.RawSize,
+			withZcmp.Span, withoutZcmp.Span)
+	}
+}
+
+// TestTinyOSRP2350ZcmpPageFixup verifies that csc built with Zba+Zcb+Zcmp
+// keeps RVC through the page straddle fixup while using cm.push/cm.popret.
+func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	res, err := Build(Options{
+		TOSRoot:      root,
+		Source:       filepath.Join(root, "user", "csc", "csc.c"),
+		Output:       filepath.Join(t.TempDir(), "csc.tos"),
+		WorkDir:      t.TempDir(),
+		StackDefault: 4096,
+		Target:       "rp2350rv-generic",
+		RVCFallback:  true,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if res.NoRVC || res.RVCFallback {
+		t.Fatalf("expected RVC kept via local page fixup, got NoRVC=%v RVCFallback=%v (pads=%d straddle=%#x/%d)",
+			res.NoRVC, res.RVCFallback, res.PagePads, res.StraddleAddr, res.StraddleSize)
+	}
+	if res.PagePads == 0 {
+		t.Fatal("expected at least one page fixup for Zcmp csc")
+	}
+	if res.Span > 102400 || res.CompSize > 30100 || res.RawSize > 38200 {
+		t.Fatalf("Zcmp csc size budget exceeded: raw=%d payload=%d span=%d",
+			res.RawSize, res.CompSize, res.Span)
+	}
+	data, err := os.ReadFile(res.ELFPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 40 || binary.LittleEndian.Uint32(data[36:])&1 == 0 {
+		t.Fatal("final ELF lost EF_RISCV_RVC")
+	}
+	if st := findCodePageStraddle(data); st.Hit {
+		t.Fatalf("straddle remains after fixup: %+v", st)
 	}
 }

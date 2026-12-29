@@ -84,6 +84,9 @@ go run ./cmd/toscc -target rv32 -O2 -o out-o2.s tests/cases/sieve.c
 # Zba 地址生成指令（RP2350 Hazard3）：独立汇编需用支持 zba 的 -march 汇编
 go run ./cmd/toscc -target rv32 -zba -o out-zba.s tests/cases/sieve.c
 
+# Zcmp 序言/尾声（RP2350 Hazard3）：需用支持 zcmp 的 -march 汇编
+go run ./cmd/toscc -target rv32 -zcmp -o out-zcmp.s tests/cases/sieve.c
+
 # TinyOS 用户程序直接生成 .tos（默认 size 模式，可加 -O2）
 go run ./cmd/toscc -tos .. -target rv32 -o hello.tos ../user/hello.c
 go run ./cmd/toscc -tos .. -target rv32 -O2 -o hello-o2.tos ../user/hello.c
@@ -733,7 +736,14 @@ go test ./...
   size/O2 结果正确。
 - `TestWithoutRVCStripsCodeSizeExtensions`（toscc 与根 `internal/build`）：
   no-RVC 回退会从 `-march` 同时删掉 `C` 和所有 `zc*` 压缩扩展，避免
-  `rv32imac_zba_zcb` 回退后残留 Zcb 指令。
+  `rv32imac_zba_zcb_zcmp` 回退后残留 Zcb/Zcmp 指令。
 - `TestTinyOSRP2350ZcbPageFixup`、`TestTinyOSRP2350NoRVCStripsZcb`：验证
   Zcb 下页修复保留 RVC（含 `%pcrel_lo` 相邻行安全插入）及 NoRVC 构建的
   ELF 不再带压缩标记/跨页指令。
+- `TestRV32EmulatorZcmp`、`TestRV32ZcmpWithLocalObjects`、
+  `TestRV32ZcmpPrologueAndExecution`：覆盖内置模拟器对 Zcmp
+  `cm.push/cm.pop/cm.popret/cm.popretz` 的解码与保存区布局，验证本地对象、
+  调用间寄存器和帧尺寸下的 `cm.push/cm.popret` 结果。
+- `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
+  `TestTinyOSRP2350ZcmpPageFixup`：解析 `_zcmp/_zce`，比较开/关 Zcmp 的
+  `ls` payload，并验证 Zcmp csc 页修复保留 RVC。

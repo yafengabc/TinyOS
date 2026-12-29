@@ -33,6 +33,9 @@ type RV32Options struct {
 	// for targets that implement the extension. RP2350's Hazard3 cores do;
 	// ESP32-C3/C6 do not.
 	Zba bool
+	// Zcmp enables the push/pop prologue/epilogue instructions when the
+	// saved-register list and frame fit the encoding. Requires Compressed.
+	Zcmp bool
 }
 
 // RV32MarchHasZba reports whether a RISC-V -march string enables the Zba
@@ -48,6 +51,21 @@ func RV32MarchHasZba(march string) bool {
 	}
 	for _, e := range strings.Split(ext, "_") {
 		if strings.EqualFold(e, "zba") {
+			return true
+		}
+	}
+	return false
+}
+
+// RV32MarchHasZcmp reports whether a RISC-V -march string enables the Zcmp
+// push/pop extension (directly or through the combined Zce extension).
+func RV32MarchHasZcmp(march string) bool {
+	_, ext, hasExt := strings.Cut(march, "_")
+	if !hasExt {
+		return false
+	}
+	for _, e := range strings.Split(ext, "_") {
+		if strings.EqualFold(e, "zcmp") || strings.EqualFold(e, "zce") {
 			return true
 		}
 	}
@@ -123,6 +141,10 @@ type rvGen struct {
 	speed bool
 	// Zba address-generation instructions (shNadd) enabled.
 	zba bool
+	// Zcmp push/pop prologue/epilogue enabled for this function.
+	zcmp        bool
+	useZcmp     bool
+	zcmpRegList string
 
 	// TinyOSPIE per-translation-unit data bases (tp/gp).
 	tinyosPIE   bool
@@ -369,6 +391,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			tinyosPIE:   opts.TinyOSPIE,
 			speed:       opts.Speed,
 			zba:         opts.Zba,
+			zcmp:        opts.Zcmp,
 			setupTPBase: setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
@@ -1198,13 +1221,30 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	if g.leaf && g.compressed && !g.speed {
 		g.decideCompressedBase()
 	}
-	// Frame layout: [ra] [saved s regs] [compressed-base saves] [spill slots],
-	// 16-byte aligned.
+	g.needTPBase = g.setupTPBase
+	g.needGPBase = g.setupGPBase
+	g.useZcmp = false
+	// Zcmp moves ra/s-reg saves to the top of the frame; use it only when the
+	// pushed register list and 16-byte frame fit the instruction's limits.
+	if g.zcmp && g.compressed && !g.leaf && !g.useCompBase && !g.needAddrTmp {
+		g.layoutFrameZcmp(objUses)
+	}
+	if !g.useZcmp {
+		g.layoutFrameNormal(objUses)
+	}
+	g.epilogue = fmt.Sprintf(".L%s_ret", g.labelBase)
+	g.buildRematTable()
+}
+
+// layoutFrameNormal is the traditional frame layout: [ra] [saved s regs]
+// [compressed-base saves] [tp/gp saves] [spill slots] [objects], 16-byte aligned.
+func (g *rvGen) layoutFrameNormal(objUses []int) {
 	off := 0
 	if g.hasCalls {
 		g.raOff = off
 		off += 4
 	}
+	g.colorOff = map[int]int{}
 	for _, c := range g.savedColors {
 		g.colorOff[c] = off
 		off += 4
@@ -1217,8 +1257,6 @@ func (g *rvGen) prepare(globalName map[int]string) {
 		g.compS1Off = off
 		off += 4
 	}
-	g.needTPBase = g.setupTPBase
-	g.needGPBase = g.setupGPBase
 	if g.needTPBase {
 		g.tpSaveOff = off
 		off += 4
@@ -1230,11 +1268,110 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	g.spillBase = off
 	g.spillCount = g.alloc.NumSpills
 	off += 4 * g.spillCount
-	// Full-C stack objects (local arrays/structs and address-taken scalars)
-	// follow the spill area. Keep hot, compact objects within the first 2 KiB
-	// so their addresses use a single sp-relative addi and can fuse with field
-	// loads/stores; large cold objects go behind them.
-	g.objOff = make([]int, len(g.fn.Objects))
+	objOff, end := g.placeFrameObjects(off, objUses)
+	g.objOff = objOff
+	g.frame = (end + 15) &^ 15
+}
+
+// layoutFrameZcmp lays out locals/spills at the bottom of the frame and lets
+// cm.push/pop own the top save area. Every reg_list includes ra and a
+// contiguous range s0..sL-1; holes in savedColors are filled by saving the
+// unused lower s registers too (harmless, though it costs stack slots).
+func (g *rvGen) layoutFrameZcmp(objUses []int) {
+	maxColor := -1
+	for _, c := range g.savedColors {
+		if c < 0 || c > 11 {
+			return
+		}
+		if c > maxColor {
+			maxColor = c
+		}
+	}
+	L := 0
+	if maxColor >= 0 {
+		L = maxColor + 1
+		if L == 11 { // {ra,s0-s10} is not encodable; include s11 as well
+			L = 12
+		}
+	}
+	if L > 12 {
+		return
+	}
+	// cm.push can only save a prefix s0..s(L-1); avoid inflating the frame by
+	// pushing many unused gap registers just to reach one high s register.
+	if L-len(g.savedColors) > 2 {
+		return
+	}
+	rlist := 4 + L
+	if rlist > 15 {
+		rlist = 15
+	}
+	nreg := 1 + L
+	if rlist == 15 {
+		nreg = 13
+	}
+	minAdj, maxAdj := 0, 0
+	switch {
+	case rlist <= 7:
+		minAdj, maxAdj = 16, 64
+	case rlist <= 11:
+		minAdj, maxAdj = 32, 80
+	case rlist <= 14:
+		minAdj, maxAdj = 48, 96
+	default:
+		minAdj, maxAdj = 64, 112
+	}
+
+	tpOff, gpOff := -1, -1
+	off := 0
+	if g.needTPBase {
+		tpOff = off
+		off += 4
+	}
+	if g.needGPBase {
+		gpOff = off
+		off += 4
+	}
+	spillBase := off
+	off += 4 * g.alloc.NumSpills
+	objOff, end := g.placeFrameObjects(off, objUses)
+	frame := (end + nreg*4 + 15) &^ 15
+	if frame < minAdj {
+		frame = minAdj
+	}
+	if frame > maxAdj {
+		return
+	}
+
+	g.useZcmp = true
+	g.frame = frame
+	g.tpSaveOff, g.gpSaveOff = tpOff, gpOff
+	g.spillBase = spillBase
+	g.spillCount = g.alloc.NumSpills
+	g.objOff = objOff
+	g.raOff = frame - nreg*4
+	g.colorOff = map[int]int{}
+	for _, c := range g.savedColors {
+		g.colorOff[c] = g.raOff + 4*(c+1)
+	}
+	switch L {
+	case 0:
+		g.zcmpRegList = "{ra}"
+	case 1:
+		g.zcmpRegList = "{ra, s0}"
+	case 12:
+		g.zcmpRegList = "{ra, s0-s11}"
+	default:
+		g.zcmpRegList = fmt.Sprintf("{ra, s0-s%d}", L-1)
+	}
+}
+
+// placeFrameObjects assigns stack-object offsets starting at start. Hot,
+// compact objects stay within the first 2 KiB so their addresses use a single
+// sp-relative addi and can fuse with field loads/stores; large cold objects go
+// behind them.
+func (g *rvGen) placeFrameObjects(start int, objUses []int) ([]int, int) {
+	objOff := make([]int, len(g.fn.Objects))
 	type objCand struct {
 		idx        int
 		count, sz  int
@@ -1273,13 +1410,14 @@ func (g *rvGen) prepare(globalName map[int]string) {
 		}
 		return cands[i].idx < cands[j].idx
 	})
+	off := start
 	placedObj := make([]bool, len(g.fn.Objects))
 	var deferred []int
 	for _, c := range cands {
 		if c.count > 0 {
 			noff := (off + int(c.align) - 1) &^ (int(c.align) - 1)
 			if noff+c.sz <= 2040 {
-				g.objOff[c.idx] = noff
+				objOff[c.idx] = noff
 				off = noff + c.sz
 				placedObj[c.idx] = true
 				continue
@@ -1314,7 +1452,7 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	}
 	if closePos >= 0 {
 		idx := deferred[closePos]
-		g.objOff[idx] = closeOff
+		objOff[idx] = closeOff
 		placedObj[idx] = true
 		off = closeOff + g.fn.Objects[idx].Size
 		deferred = append(deferred[:closePos], deferred[closePos+1:]...)
@@ -1326,13 +1464,11 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			al = 1
 		}
 		off = (off + al - 1) &^ (al - 1)
-		g.objOff[idx] = off
+		objOff[idx] = off
 		off += obj.Size
 	}
-	frame := (off + 15) &^ 15
-	g.frame = frame
-	g.epilogue = fmt.Sprintf(".L%s_ret", g.labelBase)
-	g.buildRematTable()
+	_ = placedObj
+	return objOff, off
 }
 
 func (g *rvGen) emitRemat(dst string, rd rematDef) {
@@ -1612,20 +1748,24 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	g.L(fnl)
 	// Prologue (possibly outlined into a shared helper after emission).
 	g.E("# __RV_PRO_BEGIN")
-	if g.frame > 0 {
-		g.emitSpAdjust(-g.frame)
-	}
-	if g.hasCalls {
-		g.E("sw ra, %d(sp)", g.raOff)
-	}
-	for _, c := range g.savedColors {
-		g.E("sw %s, %d(sp)", g.regName(c), g.colorOff[c])
-	}
-	if g.useCompBase {
-		g.E("sw s0, %d(sp)", g.compS0Off)
-	}
-	if g.needAddrTmp {
-		g.E("sw s1, %d(sp)", g.compS1Off)
+	if g.useZcmp {
+		g.E("cm.push %s, -%d", g.zcmpRegList, g.frame)
+	} else {
+		if g.frame > 0 {
+			g.emitSpAdjust(-g.frame)
+		}
+		if g.hasCalls {
+			g.E("sw ra, %d(sp)", g.raOff)
+		}
+		for _, c := range g.savedColors {
+			g.E("sw %s, %d(sp)", g.regName(c), g.colorOff[c])
+		}
+		if g.useCompBase {
+			g.E("sw s0, %d(sp)", g.compS0Off)
+		}
+		if g.needAddrTmp {
+			g.E("sw s1, %d(sp)", g.compS1Off)
+		}
 	}
 	if g.needTPBase {
 		g.E("sw tp, %d(sp)", g.tpSaveOff)
@@ -1768,8 +1908,12 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	if hasRet && !(g.leaf && g.frame == 0) {
 		g.L(g.epilogue)
 		g.E("# __RV_EPI_BEGIN")
-		g.emitFrameRestore()
-		g.E("ret")
+		if g.useZcmp {
+			g.emitFrameRestore(true)
+		} else {
+			g.emitFrameRestore(false)
+			g.E("ret")
+		}
 		g.E("# __RV_EPI_END")
 	}
 	g.E(".size %s, .-%s", fnl, fnl)
@@ -1788,8 +1932,24 @@ func (g *rvGen) emitSpAdjust(delta int) {
 	g.E("add sp, sp, t0")
 }
 
-func (g *rvGen) emitFrameRestore() {
+func (g *rvGen) emitFrameRestore(returning bool) {
 	if g.frame == 0 {
+		return
+	}
+	if g.useZcmp {
+		// tp/gp are not part of the Zcmp register list; restore them from the
+		// local area before cm.pop/cm.popret releases the frame.
+		if g.needTPBase {
+			g.E("lw tp, %d(sp)", g.tpSaveOff)
+		}
+		if g.needGPBase {
+			g.E("lw gp, %d(sp)", g.gpSaveOff)
+		}
+		if returning {
+			g.E("cm.popret %s, %d", g.zcmpRegList, g.frame)
+		} else {
+			g.E("cm.pop %s, %d", g.zcmpRegList, g.frame)
+		}
 		return
 	}
 	for _, c := range g.savedColors {
@@ -2180,7 +2340,7 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	case OpTailCall:
 		g.emitArgs(in.Args)
 		if !in.NoReturn {
-			g.emitFrameRestore()
+			g.emitFrameRestore(false)
 			g.E("j %s", in.FuncName)
 		} else {
 			// Noreturn callee never returns: keep the caller frame (and any

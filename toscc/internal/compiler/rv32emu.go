@@ -499,6 +499,61 @@ func (m *rv32Machine) stepCompressed(inst uint32) (uint32, error) {
 			uimm := ((inst >> 9) & 0xf) << 2
 			uimm |= ((inst >> 7) & 3) << 6
 			m.write32(reg(2)+uimm, reg(rs2))
+		case 5: // Zcmp cm.push/cm.pop/cm.popret/cm.popretz
+			top := inst & 0xff00
+			switch top {
+			case 0xb800, 0xba00, 0xbc00, 0xbe00:
+			default:
+				return 0, fmt.Errorf("RV32C: unsupported quadrant-2 instruction 0x%04x at pc=0x%08x", inst, m.pc)
+			}
+			rlist := (inst >> 4) & 0xf
+			if rlist < 4 {
+				return 0, fmt.Errorf("Zcmp: reserved rlist %d at pc=0x%08x", rlist, m.pc)
+			}
+			nreg := int(rlist) - 3
+			if rlist == 15 {
+				nreg = 13
+			}
+			baseAdj := 0
+			switch {
+			case rlist <= 7:
+				baseAdj = 16
+			case rlist <= 11:
+				baseAdj = 32
+			case rlist <= 14:
+				baseAdj = 48
+			default:
+				baseAdj = 64
+			}
+			stackAdj := uint32(baseAdj + int((inst>>2)&3)*16)
+			zregs := [13]uint32{1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27}
+			oldSP := reg(2)
+			if top == 0xb800 { // cm.push
+				base := oldSP - uint32(nreg*4)
+				for i := 0; i < nreg; i++ {
+					m.write32(base+uint32(i*4), reg(zregs[i]))
+				}
+				m.regs[2] = oldSP - stackAdj
+			} else {
+				// cm.pop / cm.popret / cm.popretz restore the saved area at
+				// the top of the current frame before releasing stackAdj bytes.
+				base := oldSP + stackAdj - uint32(nreg*4)
+				var vals [13]uint32
+				for i := 0; i < nreg; i++ {
+					vals[i] = m.read32(base + uint32(i*4))
+				}
+				for i := 0; i < nreg; i++ {
+					setReg(zregs[i], vals[i])
+				}
+				m.regs[2] = oldSP + stackAdj
+				switch top {
+				case 0xbe00: // cm.popret
+					nextPC = reg(1) &^ 1
+				case 0xbc00: // cm.popretz
+					setReg(10, 0)
+					nextPC = reg(1) &^ 1
+				}
+			}
 		default:
 			return 0, fmt.Errorf("RV32C: unsupported quadrant-2 instruction 0x%04x at pc=0x%08x", inst, m.pc)
 		}
