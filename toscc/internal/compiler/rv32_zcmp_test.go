@@ -113,6 +113,57 @@ int main(int argc, char **argv) { return f(argc + 4, argc + 9) & 255; }
 	}
 }
 
+func TestRV32ZcmpLargeFrameAndLeaf(t *testing.T) {
+	largeSrc := `
+volatile int sink;
+int g(int x) { sink = x; return x * 3 + 1; }
+int (* volatile fp)(int) = g;
+int f(int a, int b) {
+    int arr[40];
+    for (int i = 0; i < 40; i++) arr[i] = a + i * b;
+    int x = arr[7] + arr[33];
+    int y = fp(a);
+    return x + y + arr[1] + b;
+}
+int main(int argc, char **argv) { return f(argc + 4, argc + 9) & 255; }
+`
+	leafSrc := `
+volatile int sink;
+int leaff(int a) {
+    int arr[8];
+    for (int i = 0; i < 8; i++) arr[i] = a + i * 3;
+    sink = arr[3];
+    return arr[3] + arr[6] + a;
+}
+int (* volatile fp)(int) = leaff;
+int main(int argc, char **argv) { return fp(argc + 1) & 255; }
+`
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFTarget(t, largeSrc, speed, "rv32imc_zba_zcb_zcmp", RV32Options{
+			Compressed: true, Zba: true, Zcmp: true,
+		})
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != 195 {
+			t.Fatalf("large speed=%v res=%d out=%q err=%v\n%s", speed, res, out, err, asm)
+		}
+		if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") ||
+			!strings.Contains(asm, "\taddi sp, sp, -") {
+			t.Fatalf("large speed=%v: expected cm.push + extra sp adjust + cm.popret\n%s", speed, asm)
+		}
+
+		elf, asm = buildFullCELFTarget(t, leafSrc, speed, "rv32imc_zba_zcb_zcmp", RV32Options{
+			Compressed: true, Zba: true, Zcmp: true,
+		})
+		res, out, err = RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != 33 {
+			t.Fatalf("leaf speed=%v res=%d out=%q err=%v\n%s", speed, res, out, err, asm)
+		}
+		if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
+			t.Fatalf("leaf speed=%v: expected cm.push/cm.popret for leaf frame\n%s", speed, asm)
+		}
+	}
+}
+
 func TestRV32ZcmpPrologueAndExecution(t *testing.T) {
 	src := `
 volatile int sink;

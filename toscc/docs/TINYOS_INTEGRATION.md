@@ -220,25 +220,32 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 自动融合）：
 
 - `RV32Options.Zcmp` 控制；`RV32MarchHasZcmp(march)` 识别 `_zcmp`（及 `_zce`）。
-  TinyOS 目标 march 追加 `_zcmp` 后，仅在支持压缩且非叶子函数、
-  `useCompBase/needAddrTmp` 未启用时尝试 Zcmp。
+  TinyOS 目标 march 追加 `_zcmp` 后，支持压缩的函数都可能尝试 Zcmp：
+  非叶子函数、带局部状态/压缩基址的叶子函数；frameless 叶子仍直接 `ret`。
 - 满足约束才发射：保存列表按 Zcmp 编码只能是 `{ra, s0}`…`{ra, s0-s9}` 或
   `{ra, s0-s11}`；toscc 取已用 callee 寄存器最大编号，必要时补 0..2 个空位
-  寄存器（不补过多）；帧 16 字节对齐并落在该 rlist 对应的 Zcmp `stack_adj`
-  范围内（RV32 最大 112 B），否则回到普通序言/尾声。
+  寄存器（不补过多）。帧 16 字节对齐：不超过该 rlist 的 Zcmp `stack_adj`
+  上限（RV32 最大 112 B）时直接 `cm.push ... -frame`；超过上限时先
+  `cm.push ... -maxAdj`，再额外 `addi sp, sp, -extra` 调整（尾声反向
+  `addi sp, sp, extra` 后 `cm.popret ... maxAdj`），因此大帧也可用 Zcmp。
 - Zcmp 帧布局：局部/溢出槽/对象放低地址，`cm.push` 把 `ra` 放保存区最低
-  地址、`s0..` 依次向上，`sp` 调整 `stack_adj`；`tp/gp` 仍在普通槽中存取，
-  尾声先恢复 `tp/gp` 再 `cm.popret`；尾调用用 `cm.pop` 后 `j` 目标。
+  地址、`s0..` 依次向上；`tp/gp` 仍在普通槽中存取，尾声先恢复 `tp/gp`，
+  再调整 extra 后 `cm.popret`；尾调用用 `cm.pop` 后 `j` 目标。
 - 内置模拟器补齐 `cm.push/cm.pop/cm.popret/cm.popretz` 解码与保存/恢复布局
   （含 `rlist=15`）。回归：`TestRV32EmulatorZcmp`、`TestRV32ZcmpWithLocalObjects`、
-  `TestRV32ZcmpPrologueAndExecution`、`TestRV32MarchHasZcmp`、
-  `TestTinyOSRP2350UsesZcmp`、`TestTinyOSRP2350ZcmpPageFixup`（csc 保留 RVC）。
-- 当前实测（rp2350rv-generic，相对 Zba+Zcb）：size `ls` 3104/2494/4096
-  （raw/payload/span，payload −33 B），`rvm` 10272/8562/28672（−47 B），
-  `csc` 38128/30032/102400（−515 B，页修复 4 处），
+  `TestRV32ZcmpLargeFrameAndLeaf`、`TestRV32ZcmpPrologueAndExecution`、
+  `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
+  `TestTinyOSRP2350ZcmpPageFixup`（csc 保留 RVC）。
+- 首次接入时（当时 march 为 Zba+Zcb+Zcmp，相对 Zba+Zcb）：size `ls`
+  3104/2494/4096（raw/payload/span，payload −33 B），`rvm` 10272/8562/28672
+  （−47 B），`csc` 38128/30032/102400（−515 B，页修复 4 处），
   `rcc` 32000/25350/126976（−373 B，页修复 1 处）；`-O2` `csc`
   41824/31700/106496（payload −108 B，页修复 2 处），`rcc`
   36736/27005/131072（payload −180 B，span 135168→131072，页修复 2 处）。
+- 大帧/叶子扩展后，当前全部启用时（size，raw/payload/span）：`ls`
+  2976/2420/4096，`rvm` 10144/8479/28672，`csc` 37744/29790/102400，
+  `rcc` 32000/25222/126976；`-O2` `csc` 40928/31490/106496，`rcc`
+  36224/26835/131072。
 - 真板 RP2350 Pico 2 Hazard3（COM10，现有镜像）：Zba+Zcb+Zcmp 编译的
   `csc`/`rvm`/`rcc` 跑通 `/tests/zcmp_csc /tests/state.c ->
   /tests/zcmp_state.rir -> zcmp_rvm -s (turns=8 sum=10 readsum=405) ->

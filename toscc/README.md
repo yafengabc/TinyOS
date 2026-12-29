@@ -739,14 +739,15 @@ go test ./...
   size/O2 结果正确。
 - `TestWithoutRVCStripsCodeSizeExtensions`（toscc 与根 `internal/build`）：
   no-RVC 回退会从 `-march` 同时删掉 `C` 和所有 `zc*` 压缩扩展，避免
-  `rv32imac_zba_zcb_zcmp` 回退后残留 Zcb/Zcmp 指令。
+  `rv32imac_zba_zbb_zbs_zcb_zcmp` 回退后残留 Zcb/Zcmp 指令。
 - `TestTinyOSRP2350ZcbPageFixup`、`TestTinyOSRP2350NoRVCStripsZcb`：验证
   Zcb 下页修复保留 RVC（含 `%pcrel_lo` 相邻行安全插入）及 NoRVC 构建的
   ELF 不再带压缩标记/跨页指令。
 - `TestRV32EmulatorZcmp`、`TestRV32ZcmpWithLocalObjects`、
-  `TestRV32ZcmpPrologueAndExecution`：覆盖内置模拟器对 Zcmp
-  `cm.push/cm.pop/cm.popret/cm.popretz` 的解码与保存区布局，验证本地对象、
-  调用间寄存器和帧尺寸下的 `cm.push/cm.popret` 结果。
+  `TestRV32ZcmpLargeFrameAndLeaf`、`TestRV32ZcmpPrologueAndExecution`：
+  覆盖内置模拟器对 Zcmp `cm.push/cm.pop/cm.popret/cm.popretz` 的解码与保存区
+  布局，验证本地对象、调用间寄存器、超过 112 B 的大帧（额外 sp 调整）和
+  叶子函数帧下的 `cm.push/cm.popret` 结果。
 - `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
   `TestTinyOSRP2350ZcmpPageFixup`：解析 `_zcmp/_zce`，比较开/关 Zcmp 的
   `ls` payload，并验证 Zcmp csc 页修复保留 RVC。

@@ -174,6 +174,8 @@ type rvGen struct {
 	zcmp        bool
 	useZcmp     bool
 	zcmpRegList string
+	zcmpAdj     int
+	zcmpExtra   int
 	// Zbb/Zbs bit manipulation extensions enabled.
 	zbb bool
 	zbs bool
@@ -1258,9 +1260,10 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	g.needTPBase = g.setupTPBase
 	g.needGPBase = g.setupGPBase
 	g.useZcmp = false
-	// Zcmp moves ra/s-reg saves to the top of the frame; use it only when the
-	// pushed register list and 16-byte frame fit the instruction's limits.
-	if g.zcmp && g.compressed && !g.leaf && !g.useCompBase && !g.needAddrTmp {
+	// Zcmp moves ra/s-reg saves to the top of the frame; the rest of the frame
+	// (spills, objects, tp/gp) stays below it. Frames larger than stack_adj get
+	// a separate sp adjustment outside the cm.push/cm.pop pair.
+	if g.zcmp && g.compressed {
 		g.layoutFrameZcmp(objUses)
 	}
 	if !g.useZcmp {
@@ -1321,6 +1324,19 @@ func (g *rvGen) layoutFrameZcmp(objUses []int) {
 			maxColor = c
 		}
 	}
+	extraSaves := 0
+	if g.useCompBase {
+		extraSaves++
+		if maxColor < 0 {
+			maxColor = 0
+		}
+	}
+	if g.needAddrTmp {
+		extraSaves++
+		if maxColor < 1 {
+			maxColor = 1
+		}
+	}
 	L := 0
 	if maxColor >= 0 {
 		L = maxColor + 1
@@ -1333,7 +1349,7 @@ func (g *rvGen) layoutFrameZcmp(objUses []int) {
 	}
 	// cm.push can only save a prefix s0..s(L-1); avoid inflating the frame by
 	// pushing many unused gap registers just to reach one high s register.
-	if L-len(g.savedColors) > 2 {
+	if L-(len(g.savedColors)+extraSaves) > 2 {
 		return
 	}
 	rlist := 4 + L
@@ -1369,16 +1385,24 @@ func (g *rvGen) layoutFrameZcmp(objUses []int) {
 	spillBase := off
 	off += 4 * g.alloc.NumSpills
 	objOff, end := g.placeFrameObjects(off, objUses)
-	frame := (end + nreg*4 + 15) &^ 15
+	if g.leaf && end == 0 && maxColor < 0 {
+		return // frameless leaf: plain ret is smaller than save/restore ra
+	}
+	req := end + nreg*4
+	frame := (req + 15) &^ 15
 	if frame < minAdj {
 		frame = minAdj
 	}
+	adj := frame
+	extra := 0
 	if frame > maxAdj {
-		return
+		adj = maxAdj
+		extra = frame - maxAdj
 	}
 
 	g.useZcmp = true
 	g.frame = frame
+	g.zcmpAdj, g.zcmpExtra = adj, extra
 	g.tpSaveOff, g.gpSaveOff = tpOff, gpOff
 	g.spillBase = spillBase
 	g.spillCount = g.alloc.NumSpills
@@ -1783,7 +1807,10 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	// Prologue (possibly outlined into a shared helper after emission).
 	g.E("# __RV_PRO_BEGIN")
 	if g.useZcmp {
-		g.E("cm.push %s, -%d", g.zcmpRegList, g.frame)
+		g.E("cm.push %s, -%d", g.zcmpRegList, g.zcmpAdj)
+		if g.zcmpExtra > 0 {
+			g.emitSpAdjust(-g.zcmpExtra)
+		}
 	} else {
 		if g.frame > 0 {
 			g.emitSpAdjust(-g.frame)
@@ -1979,10 +2006,13 @@ func (g *rvGen) emitFrameRestore(returning bool) {
 		if g.needGPBase {
 			g.E("lw gp, %d(sp)", g.gpSaveOff)
 		}
+		if g.zcmpExtra > 0 {
+			g.emitSpAdjust(g.zcmpExtra)
+		}
 		if returning {
-			g.E("cm.popret %s, %d", g.zcmpRegList, g.frame)
+			g.E("cm.popret %s, %d", g.zcmpRegList, g.zcmpAdj)
 		} else {
-			g.E("cm.pop %s, %d", g.zcmpRegList, g.frame)
+			g.E("cm.pop %s, %d", g.zcmpRegList, g.zcmpAdj)
 		}
 		return
 	}
