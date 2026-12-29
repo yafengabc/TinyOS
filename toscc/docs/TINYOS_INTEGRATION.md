@@ -96,7 +96,11 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
 
 小程序的 span 不变（`floattest` 仍为 4,096 B），payload 甚至略小；体积代价
 集中在大工具（`csc` 窗口 +4 KiB、payload 约 +1.3 KiB；`rcc` 窗口 +8 KiB、
-payload 约 +1.4 KiB）。共享 static 基址、循环加权 spill、热循环常量提升和
+payload 约 +1.4 KiB）。测试套件用 `TestTinyOSProgramSizeBudgets` 对
+`hello`/`hello_printf`/`ls`/`stk`/`floattest`/`rvm` 的 raw/payload/span 设上限
+（并保证 O2 span 不高于 size），`TestTinyOSRVCPageFixupKeepsRVC*` 另行约束
+`csc`/`rcc` 的 payload/span；`TestO2AndSizeSemanticsCases` 用 9 个 C 用例
+在 size/O2 两种模式下核对独立期望值。共享 static 基址、循环加权 spill、热循环常量提升和
 有符号 2 的幂强度削减后，O2 的 `csc` payload 从最初 32,632 降到 32,040、
 `rcc` 从 28,042 降到 27,361，同时去掉了内部调用热路径上的每次基址保存/
 恢复/重载、循环内大常量物化和慢速硬件 div/rem。

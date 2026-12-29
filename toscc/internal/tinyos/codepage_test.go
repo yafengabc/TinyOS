@@ -115,6 +115,10 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 	if res.PagePads == 0 {
 		t.Fatal("expected at least one page fixup for csc")
 	}
+	if res.Span > 102400 || res.CompSize > 30760 {
+		t.Fatalf("csc size budget exceeded: raw=%d payload=%d span=%d",
+			res.RawSize, res.CompSize, res.Span)
+	}
 	data, err := os.ReadFile(res.ELFPath)
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +155,10 @@ func TestTinyOSRVCPageFixupKeepsRVCWithRelaxation(t *testing.T) {
 	}
 	if res.PagePads < 2 {
 		t.Fatalf("expected multiple page fixups for O2 rcc, got %d", res.PagePads)
+	}
+	if res.Span > 135168 || res.CompSize > 27450 {
+		t.Fatalf("O2 rcc size budget exceeded: raw=%d payload=%d span=%d",
+			res.RawSize, res.CompSize, res.Span)
 	}
 	data, err := os.ReadFile(res.ELFPath)
 	if err != nil {

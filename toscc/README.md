@@ -710,3 +710,10 @@ go test ./...
   序列（覆盖负数与 INT_MIN），不再发出 `div/rem`，结果正确。
 - `TestRV32ImmediateCompareValues`：物化立即数比较改用 `sltiu/slti` 或
   scratch `addi+seqz/snez`，覆盖有符号/无符号边界常量，少指令且缩体积。
+- `TestO2AndSizeSemanticsCases`：9 个完整 C 用例（嵌套循环、数组排序、结构体
+  按值、函数指针、有/无符号算术、大全局、switch、volatile、字节访问）在
+  size 与 `-O2` 两种模式下逐例执行并核对独立期望值。
+- `TestTinyOSProgramSizeBudgets`：对 `hello`/`hello_printf`/`ls`/`stk`/
+  `floattest`/`rvm` 编译 size 与 `-O2` 两套 TinyOS `.tos`，约束 raw/payload/
+  span 上限并检查 O2 span 不高于 size；`csc`/`rcc` 的现有集成测试也带
+  payload/span 预算断言。
