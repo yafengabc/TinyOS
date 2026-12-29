@@ -704,3 +704,5 @@ go test ./...
   `tp`/`gp` 基址，而 `main`/导出/地址被取用函数仍自行安装并保存恢复基址。
 - `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation`：`-O2` `rcc` 在链接器分支
   松弛改变指令位置后仍能继续页修复并保留 RVC。
+- `TestO2HoistsLoopConstants`：`-O2` 在无调用热循环前物化大常量（LCG 乘法
+  常数等），循环体内不再每轮 `li`，且计算结果与 size 模式一致。

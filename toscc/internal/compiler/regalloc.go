@@ -101,6 +101,10 @@ type RegAllocConfig struct {
 	// SpillDegreeSquared selects cost/degree^2 instead of cost/degree as the
 	// spill priority, favoring high-degree low-cost spill candidates.
 	SpillDegreeSquared bool
+	// SpillLoopWeight multiplies spill costs by a natural-loop nesting
+	// weight, keeping hot loop values in registers at the expense of cold
+	// code outside loops (-O2).
+	SpillLoopWeight bool
 }
 
 type RegAllocResult struct {
@@ -179,19 +183,123 @@ func analyzeLiveness(fn *Func) *livenessInfo {
 	return li
 }
 
+// loopBlockWeights returns a natural-loop nesting weight per block: 1 outside
+// loops, 8 for one level, 64 for two, 512 for three or more.
+func loopBlockWeights(fn *Func) []int {
+	return loopBlockWeightsMode(fn, false)
+}
+
+// callFreeLoopBlockWeights is loopBlockWeights restricted to natural loops
+// whose body contains no calls. Hoisting a constant in a call-containing loop
+// would force it into a callee-saved register and pay a frame save/restore on
+// every call, which usually loses to simply rematerializing the constant.
+func callFreeLoopBlockWeights(fn *Func) []int {
+	return loopBlockWeightsMode(fn, true)
+}
+
+func loopBlockWeightsMode(fn *Func, callFreeOnly bool) []int {
+	nb := len(fn.Blocks)
+	weights := make([]int, nb)
+	for i := range weights {
+		weights[i] = 1
+	}
+	if nb == 0 {
+		return weights
+	}
+	preds, succs := buildCFG(fn)
+	depth := make([]int, nb)
+	color := make([]int, nb)
+	seenEdge := map[[2]int]bool{}
+	var walk func(int)
+	walk = func(b int) {
+		color[b] = 1
+		for _, s := range succs[b] {
+			if s < 0 || s >= nb {
+				continue
+			}
+			if color[s] == 1 {
+				key := [2]int{b, s}
+				if seenEdge[key] {
+					continue
+				}
+				seenEdge[key] = true
+				body := map[int]bool{s: true}
+				stack := []int{b}
+				for len(stack) > 0 {
+					q := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					if q < 0 || q >= nb || body[q] {
+						continue
+					}
+					body[q] = true
+					for _, p := range preds[q] {
+						if p >= 0 && p < nb && !body[p] {
+							stack = append(stack, p)
+						}
+					}
+				}
+				if callFreeOnly {
+					hasCall := false
+					for q := range body {
+						for i := range fn.Blocks[q].Instrs {
+							switch fn.Blocks[q].Instrs[i].Op {
+							case OpCall, OpCallIndirect, OpTailCall, OpInlineAsm:
+								hasCall = true
+							}
+						}
+						if hasCall {
+							break
+						}
+					}
+					if hasCall {
+						continue
+					}
+				}
+				for q := range body {
+					depth[q]++
+				}
+			} else if color[s] == 0 {
+				walk(s)
+			}
+		}
+		color[b] = 2
+	}
+	if fn.Entry >= 0 && fn.Entry < nb {
+		walk(fn.Entry)
+	}
+	for b, d := range depth {
+		if d > 3 {
+			d = 3
+		}
+		if d > 0 {
+			weights[b] = 1 << uint(3*d)
+		}
+	}
+	return weights
+}
+
 // allocRegisters runs graph coloring with move coalescing hints and spills.
 func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 	li := analyzeLiveness(fn)
 	n := li.n
 	active := make([]bool, n)
 	spillCost := make([]int, n)
-	for _, blk := range fn.Blocks {
+	blockSpillWeight := make([]int, len(fn.Blocks))
+	for i := range blockSpillWeight {
+		blockSpillWeight[i] = 1
+	}
+	if cfg.SpillLoopWeight {
+		blockSpillWeight = loopBlockWeights(fn)
+	}
+	for bi, blk := range fn.Blocks {
+		bw := blockSpillWeight[bi]
 		for i := range blk.Instrs {
 			in := &blk.Instrs[i]
 			useWeight := cfg.SpillUseWeight
 			if useWeight < 1 {
 				useWeight = 1
 			}
+			useWeight *= bw
 			for _, u := range instrUseRegs(in) {
 				if u >= 0 && u < n {
 					active[u] = true
@@ -200,7 +308,7 @@ func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 			}
 			if d, ok := in.writesVReg(); ok && d >= 0 && d < n {
 				active[d] = true
-				spillCost[d]++
+				spillCost[d] += bw
 			}
 		}
 	}

@@ -129,7 +129,7 @@ func main() {
 		msg := fmt.Sprintf("parsed %d functions, %d globals\n", len(prog.Funcs), len(prog.Globals))
 		result = []byte(msg)
 	case "ir":
-		m, err := compiler.Compile(string(data))
+		m, err := compiler.CompileSpeed(string(data), *optO2)
 		if err != nil {
 			fail(srcPath, err)
 		}

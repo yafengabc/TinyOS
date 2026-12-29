@@ -58,51 +58,59 @@ func constSlotCost(in *Instr, isY bool, imm int32) int {
 // materializes as a value. For each slot it also reports the estimated
 // materialization cost; zero-cost slots are skipped.
 func visitConstSlots(fn *Func, fnop func(op *Operand, cost int)) {
-	visit := func(op *Operand, isY bool, in *Instr) {
+	visitConstSlotsWeighted(fn, nil, func(op *Operand, cost, _ int) { fnop(op, cost) })
+}
+
+func visitConstSlotsWeighted(fn *Func, weights []int, fnop func(op *Operand, cost, weight int)) {
+	visit := func(weight int, op *Operand, isY bool, in *Instr) {
 		if op.Kind == OpndImm {
 			if c := constSlotCost(in, isY, op.Imm); c > 0 {
-				fnop(op, c)
+				fnop(op, c, weight)
 			}
 		}
 	}
-	for _, blk := range fn.Blocks {
+	for bi, blk := range fn.Blocks {
+		weight := 1
+		if weights != nil && bi < len(weights) {
+			weight = weights[bi]
+		}
 		for i := range blk.Instrs {
 			in := &blk.Instrs[i]
 			switch in.Op {
 			case OpMov:
-				visit(&in.X, false, in)
+				visit(weight, &in.X, false, in)
 			case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr, OpCmp:
-				visit(&in.X, false, in)
-				visit(&in.Y, true, in)
+				visit(weight, &in.X, false, in)
+				visit(weight, &in.Y, true, in)
 			case OpStoreGlobal:
-				visit(&in.X, false, in)
+				visit(weight, &in.X, false, in)
 			case OpStore:
-				visit(&in.Y, true, in)
+				visit(weight, &in.Y, true, in)
 			case OpArrayStore:
-				visit(&in.Y, true, in)
+				visit(weight, &in.Y, true, in)
 			case OpMemset:
-				visit(&in.Y, true, in)
+				visit(weight, &in.Y, true, in)
 			case OpCall, OpTailCall:
 				for j := range in.Args {
-					visit(&in.Args[j], false, in)
+					visit(weight, &in.Args[j], false, in)
 				}
 			case OpCallIndirect:
-				visit(&in.X, false, in)
+				visit(weight, &in.X, false, in)
 				for j := range in.Args {
-					visit(&in.Args[j], false, in)
+					visit(weight, &in.Args[j], false, in)
 				}
 			case OpFMul, OpFDiv, OpStrCmp:
-				visit(&in.X, false, in)
-				visit(&in.Y, true, in)
+				visit(weight, &in.X, false, in)
+				visit(weight, &in.Y, true, in)
 			case OpPrintInt, OpPrintFix, OpPrintStr, OpStrLen, OpAtoi:
-				visit(&in.X, false, in)
+				visit(weight, &in.X, false, in)
 			case OpStrCpy, OpStrCat, OpNative:
 				for j := range in.Args {
-					visit(&in.Args[j], false, in)
+					visit(weight, &in.Args[j], false, in)
 				}
 			case OpRet:
 				if in.HasVal {
-					visit(&in.X, false, in)
+					visit(weight, &in.X, false, in)
 				}
 			}
 		}
@@ -115,7 +123,16 @@ func visitConstSlots(fn *Func, fnop func(op *Operand, cost int)) {
 // instead of emitting lui/addi at every use. Only constants whose repeated
 // materialization clearly exceeds the hoisting overhead are chosen.
 func hoistRepeatedConstants(fn *Func) {
-	hoistRepeatedConstantsMin(fn, 8)
+	hoistRepeatedConstantsMode(fn, 8, false)
+}
+
+// hoistRepeatedConstantsSpeed additionally weights constant uses by natural
+// loop nesting: a single use inside a hot loop is worth hoisting even when
+// its compressed materialization is only 2 bytes (e.g. a loop bound loaded
+// every iteration), because the hoisted register removes one instruction
+// from every iteration.
+func hoistRepeatedConstantsSpeed(fn *Func, speed bool) {
+	hoistRepeatedConstantsMode(fn, 8, speed)
 }
 
 // hoistRepeatedConstantsARM uses a higher threshold for ARM, where a
@@ -123,20 +140,31 @@ func hoistRepeatedConstants(fn *Func) {
 // constants are worth occupying a live register or spill slot.
 func hoistRepeatedConstantsARM(fn *Func, thumb1 bool) {
 	if thumb1 {
-		hoistRepeatedConstantsMin(fn, 64)
+		hoistRepeatedConstantsMode(fn, 64, false)
 		return
 	}
-	hoistRepeatedConstantsMin(fn, 128)
+	hoistRepeatedConstantsMode(fn, 128, false)
 }
 
-func hoistRepeatedConstantsMin(fn *Func, minNet int) {
+func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool) {
 	type info struct {
 		count int
 		total int
 	}
+	var weights []int
+	if speed {
+		weights = callFreeLoopBlockWeights(fn)
+	}
 	stats := map[int32]*info{}
-	visitConstSlots(fn, func(op *Operand, cost int) {
-		if cost < 4 {
+	visitConstSlotsWeighted(fn, weights, func(op *Operand, cost, weight int) {
+		if speed {
+			// Only hot constants whose materialization is large enough to
+			// matter (c.li is 2 bytes and hoisting tiny constants tends to
+			// add register pressure more than it saves).
+			if liMaterializeBytes(op.Imm) < 4 {
+				return
+			}
+		} else if cost < 4 {
 			return
 		}
 		st := stats[op.Imm]
@@ -144,8 +172,8 @@ func hoistRepeatedConstantsMin(fn *Func, minNet int) {
 			st = &info{}
 			stats[op.Imm] = st
 		}
-		st.count++
-		st.total += cost
+		st.count += weight
+		st.total += cost * weight
 	})
 	var chosen []int32
 	for imm, st := range stats {
@@ -167,8 +195,9 @@ func hoistRepeatedConstantsMin(fn *Func, minNet int) {
 	}
 	// Replace only slots whose materialization cost is nonzero, so that an
 	// immediate consumed directly by an ALU/shift instruction stays in that
-	// compact immediate form.
-	visitConstSlots(fn, func(op *Operand, _ int) {
+	// compact immediate form. In speed mode the weighted visit selected only
+	// hot-enough constants.
+	visitConstSlotsWeighted(fn, nil, func(op *Operand, _ int, _ int) {
 		if v, ok := constReg[op.Imm]; ok {
 			*op = regOp(v)
 		}

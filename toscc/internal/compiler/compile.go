@@ -29,6 +29,12 @@ func Compile(src string) (*Module, error) {
 	return compileWithMode(src, false)
 }
 
+// CompileSpeed is Compile with optional -O2 speed-mode optimizations, keeping
+// SSA phis so -target ir can show the optimized SSA module.
+func CompileSpeed(src string, speed bool) (*Module, error) {
+	return compileWithOptionsModeSpeed(src, false, false, false, speed)
+}
+
 // CompileForBackend runs compilation and lowers the SSA module out of SSA
 // (phi elimination + edge copies). Code generators run on this module.
 func CompileForBackend(src string) (*Module, error) {

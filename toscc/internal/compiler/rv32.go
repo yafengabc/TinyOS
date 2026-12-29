@@ -996,7 +996,7 @@ func emitDataBytes(sb *strings.Builder, data []byte) {
 }
 
 func (g *rvGen) prepare(globalName map[int]string) {
-	hoistRepeatedConstants(g.fn)
+	hoistRepeatedConstantsSpeed(g.fn, g.speed)
 	objUses := make([]int, len(g.fn.Objects))
 	for _, blk := range g.fn.Blocks {
 		for i := range blk.Instrs {
@@ -1126,9 +1126,14 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			}
 		}
 	}
+	spillUseWeight, spillLoopWeight := 0, false
+	if g.speed {
+		spillUseWeight, spillLoopWeight = 4, true
+	}
 	g.alloc = allocRegisters(g.fn, RegAllocConfig{
 		Palette: palette, Fixed: fixed, ReserveFixed: reserveFixed, CoalesceMoves: true,
 		CalleeColors: calleeColors, Pref: pref, CompressBenefit: compressBenefit,
+		SpillUseWeight: spillUseWeight, SpillLoopWeight: spillLoopWeight,
 	})
 	pruneNoopMoves(g.fn, g.alloc)
 	simplifyCFGPostSSA(g.fn)
