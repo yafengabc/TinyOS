@@ -186,6 +186,7 @@ type Func struct {
 	// prologue saves a0..a7 for a variadic function.
 	VaSaveVar int
 	Variadic  bool
+	Export    bool // externally visible (non-static) function
 }
 
 type StackObject struct {
@@ -224,6 +225,7 @@ type GlobalVar struct {
 	Relocs   []GlobalReloc
 	ReadOnly bool
 	Extern   bool
+	Export   bool
 }
 
 type Module struct {

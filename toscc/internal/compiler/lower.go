@@ -121,7 +121,7 @@ func buildModule(prog *Program) *Module {
 	}
 	for _, name := range defOrder {
 		fd := defs[name]
-		fn := &Func{Name: name, RetType: sigs[name].ret, Line: fd.Line, VaSaveVar: -1, Variadic: fd.Variadic}
+		fn := &Func{Name: name, RetType: sigs[name].ret, Line: fd.Line, VaSaveVar: -1, Variadic: fd.Variadic, Export: true}
 		m.FuncIndex[name] = len(m.Funcs)
 		m.Funcs = append(m.Funcs, fn)
 	}

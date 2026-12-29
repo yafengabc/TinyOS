@@ -36,6 +36,9 @@ SECTIONS
        takes the address. */
     . = ALIGN(128);
     .data : ALIGN(128) {
+        KEEP(*(.rvneg*))
+        __rv_globals = .;
+        KEEP(*(.rvdata*))
         *(.data.rel.ro*)
         *(.data*)
         *(.got*)
@@ -55,6 +58,8 @@ SECTIONS
     }
 
     .bss : ALIGN(16) {
+        __rv_globals2 = .;
+        KEEP(*(.rvbss2*))
         *(.bss*)
         *(COMMON)
     }

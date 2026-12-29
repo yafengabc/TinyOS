@@ -7,12 +7,20 @@ import (
 	"path/filepath"
 
 	"toscc/internal/compiler"
+	"toscc/internal/tinyos"
 )
 
 func main() {
 	target := flag.String("target", "rv32", "output target: ir | rir8 | rv32 | arm | thumb1 | pp | parse")
 	out := flag.String("o", "", "output file (default stdout for ir/rv32)")
 	pp := flag.Bool("pp", false, "preprocess source with clang -E before compiling")
+	allowNoMain := flag.Bool("allow-no-main", false, "compile a library/runtime translation unit without main()")
+	tinyosPIE := flag.Bool("tinyos-pie", false, "emit TinyOS PIE-style per-translation-unit RV32 data bases")
+	tosRoot := flag.String("tos", "", "TinyOS checkout root; build a TinyOS user .tos program (M1 prototype)")
+	clangPath := flag.String("clang", "clang", "clang executable for TinyOS preprocessing/assembly")
+	lldPath := flag.String("lld", "ld.lld", "ld.lld executable for TinyOS linking")
+	keep := flag.Bool("keep", false, "keep temporary build directory")
+	workDir := flag.String("work", "", "explicit work directory for TinyOS build")
 	var incDirs, defines []string
 	flag.Func("I", "preprocessor include directory (repeatable)", func(s string) error {
 		incDirs = append(incDirs, s)
@@ -28,6 +36,24 @@ func main() {
 		os.Exit(2)
 	}
 	srcPath := flag.Arg(0)
+	if *tosRoot != "" {
+		if *target != "rv32" {
+			fmt.Fprintf(os.Stderr, "toscc: TinyOS M1 driver currently supports -target rv32 only, got %q\n", *target)
+			os.Exit(2)
+		}
+		res, err := tinyos.Build(tinyos.Options{
+			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
+			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
+			IncludeDirs: incDirs, Defines: defines,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "toscc: built %s (LZ4TOS %d -> %d bytes, hint %d/%d/%d)\n",
+			res.TOSPath, res.RawSize, res.CompSize, res.Span, res.StackAsk, res.HeapAsk)
+		return
+	}
 	var data []byte
 	if *pp || *target == "pp" {
 		text, err := compiler.PreprocessFile("clang", srcPath, incDirs, defines)
@@ -74,18 +100,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "toscc: RIR8 %d bytes, %d IR, %d funcs, %d spills\n",
 			stats.ImageBytes, stats.IRCount, stats.FuncCount, stats.Spills)
 	case "rv32":
-		m, err := compiler.CompileForBackend(string(data))
+		m, err := compiler.CompileForBackendTargetOptions(string(data), "rv32", *allowNoMain)
 		if err != nil {
 			fail(srcPath, err)
 		}
-		asm, stats, err := compiler.EmitRV32(m)
+		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE})
 		if err != nil {
 			fail(srcPath, err)
 		}
 		result = []byte(asm)
 		fmt.Fprintf(os.Stderr, "toscc: RV32 assembly %d bytes\n", stats.AsmBytes)
 	case "arm", "thumb1":
-		m, err := compiler.CompileForBackendTarget(string(data), *target)
+		m, err := compiler.CompileForBackendTargetOptions(string(data), *target, *allowNoMain)
 		if err != nil {
 			fail(srcPath, err)
 		}

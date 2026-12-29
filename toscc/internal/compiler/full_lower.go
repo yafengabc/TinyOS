@@ -170,7 +170,7 @@ func (l *fullLowerer) lowerFunction(fd *FuncDecl) {
 	l.vaSaveVar = -1
 	collectAddrTaken(fd.Body, l.addrTaken)
 	l.pushScope()
-	l.retAgg = fd.RetType.Kind == TypeStruct || fd.RetType.Kind == TypeUnion
+	l.retAgg = fd.RetType.Kind == TypeStruct || fd.RetType.Kind == TypeUnion || fd.RetType.Kind == TypeLongLong
 	if fd.Variadic {
 		elem := Type{Kind: TypeInt}
 		typ := Type{Kind: TypeArray, Elem: &elem, Dims: []int{8}, ArrayLen: 8}
@@ -221,10 +221,12 @@ func (l *fullLowerer) declareParam(p Param) {
 	if typ.Kind == TypeArray {
 		typ = typeDecay(typ)
 	}
-	if typ.Kind == TypeStruct || typ.Kind == TypeUnion {
-		// Aggregate parameters are passed by pointer to a caller-owned copy
-		// (see evalCallFull). The callee can mutate its parameter storage
-		// without touching the caller's original object.
+	if typ.Kind == TypeStruct || typ.Kind == TypeUnion || typ.Kind == TypeLongLong {
+		// Aggregate and 64-bit integer parameters are passed by pointer to a
+		// caller-owned copy (see evalCallFull). This keeps the backend's
+		// 32-bit register ABI simple while all translation units agree on the
+		// convention; the callee can mutate its copy without touching the
+		// caller's object.
 		ptr := ptrTo(typ)
 		v := l.fn.newVReg(ptr)
 		l.fn.Params = append(l.fn.Params, v)
@@ -739,6 +741,13 @@ func (l *fullLowerer) lowerReturn(st *ReturnStmt) {
 	val := l.evalExpr(st.Val)
 	if val.void {
 		l.errf(st.Line, "void value in return")
+	}
+	if l.fn.RetType.Kind == TypeLongLong {
+		conv := l.convertToType(val, l.fn.RetType, st.Line)
+		dst := l.emitDef(Instr{Op: OpVarGet, Var: l.sretVar, Line: st.Line}, ptrTo(l.fn.RetType))
+		l.storeScalarValue(dst, 0, l.fn.RetType, conv, st.Line)
+		l.emitTerm(Instr{Op: OpRet, HasVal: false, Line: st.Line})
+		return
 	}
 	if l.retAgg {
 		if !val.agg {
@@ -2478,6 +2487,20 @@ func (l *fullLowerer) compare64Values(op TokKind, a, b fvalue, unsigned bool, li
 	return fvalue{op: res, typ: Type{Kind: TypeInt}}
 }
 
+func (l *fullLowerer) callInt64ShiftHelper(name string, value fvalue, shift Operand, line int) fvalue {
+	ll := Type{Kind: TypeLongLong}
+	retObj := l.newObject("<i64ret>", ll, line)
+	retAddr := l.emitDef(Instr{Op: OpAddrLocal, Var: retObj, Line: line}, ptrTo(ll))
+	argObj := l.newObject("<i64arg>", ll, line)
+	argAddr := l.emitDef(Instr{Op: OpAddrLocal, Var: argObj, Line: line}, ptrTo(ll))
+	l.storeScalarValue(argAddr, 0, ll, value, line)
+	l.emit(Instr{Op: OpCall, Dst: -1, FuncName: name, Args: []Operand{retAddr, argAddr, shift}, Line: line})
+	ut := Type{Kind: TypeInt, Unsigned: true}
+	lo := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 0, Width: 4, Unsigned: true, Line: line}, ut)
+	hi := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 4, Width: 4, Unsigned: true, Line: line}, ut)
+	return fvalue{op: lo, hi: hi, typ: ll}
+}
+
 func (l *fullLowerer) emitBinaryFull(op TokKind, x, y fvalue, line int) fvalue {
 	x = l.decayValue(x, line)
 	y = l.decayValue(y, line)
@@ -2588,6 +2611,16 @@ func (l *fullLowerer) emitBinaryFull(op TokKind, x, y fvalue, line int) fvalue {
 			lo := l.emitDef(Instr{Op: irOp, X: a.op, Y: b.op, Line: line}, ut)
 			hi := l.emitDef(Instr{Op: irOp, X: a.hi, Y: b.hi, Line: line}, ut)
 			return fvalue{op: lo, hi: hi, typ: rt}
+		case TShl:
+			sh := l.convertToType(y, Type{Kind: TypeInt}, line)
+			return l.callInt64ShiftHelper("__ashldi3", a, sh.op, line)
+		case TShr:
+			sh := l.convertToType(y, Type{Kind: TypeInt}, line)
+			helper := "__ashrdi3"
+			if rt.Unsigned {
+				helper = "__lshrdi3"
+			}
+			return l.callInt64ShiftHelper(helper, a, sh.op, line)
 		}
 		l.errf(line, "unsupported 64-bit binary operator")
 	}
@@ -2845,8 +2878,9 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 	}
 	args := make([]Operand, 0, len(x.Args)+1)
 	retAgg := sig.Ret.Kind == TypeStruct || sig.Ret.Kind == TypeUnion
+	retLong := sig.Ret.Kind == TypeLongLong
 	var retAddr Operand
-	if retAgg {
+	if retAgg || retLong {
 		obj := l.newObject("<ret>", sig.Ret, x.Line)
 		retAddr = l.emitDef(Instr{Op: OpAddrLocal, Var: obj, Line: x.Line}, ptrTo(sig.Ret))
 		args = append(args, retAddr)
@@ -2871,15 +2905,19 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 				pt = typeDecay(v.typ)
 			}
 		}
-		if pt.Kind == TypeStruct || pt.Kind == TypeUnion {
-			if !v.agg {
+		if pt.Kind == TypeStruct || pt.Kind == TypeUnion || pt.Kind == TypeLongLong {
+			if (pt.Kind == TypeStruct || pt.Kind == TypeUnion) && !v.agg {
 				l.errf(x.Line, "aggregate parameter to %q requires an aggregate argument", callDesc)
 			}
 			// Pass a pointer to a caller-owned copy so the callee may treat
 			// the parameter as ordinary mutable local storage.
 			obj := l.newObject("<arg>", pt, x.Line)
 			tmpAddr := l.emitDef(Instr{Op: OpAddrLocal, Var: obj, Line: x.Line}, ptrTo(pt))
-			l.emitAggregateCopy(tmpAddr, v.op, pt, x.Line)
+			if pt.Kind == TypeLongLong {
+				l.storeScalarValue(tmpAddr, 0, pt, l.convertToType(v, pt, x.Line), x.Line)
+			} else {
+				l.emitAggregateCopy(tmpAddr, v.op, pt, x.Line)
+			}
 			args = append(args, tmpAddr)
 			continue
 		}
@@ -2893,7 +2931,17 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 	if len(args) > maxArgs {
 		l.errf(x.Line, "call to %q has more than %d ABI arguments", callDesc, maxArgs)
 	}
+	loadLongReturn := func(addr Operand) fvalue {
+		ut := Type{Kind: TypeInt, Unsigned: true}
+		lo := l.emitDef(Instr{Op: OpLoad, X: addr, Offset: 0, Width: 4, Unsigned: true, Line: x.Line}, ut)
+		hi := l.emitDef(Instr{Op: OpLoad, X: addr, Offset: 4, Width: 4, Unsigned: true, Line: x.Line}, ut)
+		return fvalue{op: lo, hi: hi, typ: sig.Ret}
+	}
 	if indirect {
+		if retLong {
+			l.emit(Instr{Op: OpCallIndirect, Dst: -1, X: target.op, Args: args, Line: x.Line})
+			return loadLongReturn(retAddr)
+		}
 		if retAgg {
 			l.emit(Instr{Op: OpCallIndirect, Dst: -1, X: target.op, Args: args, Line: x.Line})
 			return fvalue{op: retAddr, typ: sig.Ret, agg: true}
@@ -2905,6 +2953,10 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 		dst := l.fn.newVReg(sig.Ret)
 		l.emit(Instr{Op: OpCallIndirect, Dst: dst, X: target.op, Args: args, Line: x.Line})
 		return fvalue{op: regOp(dst), typ: sig.Ret}
+	}
+	if retLong {
+		l.emit(Instr{Op: OpCall, Dst: -1, FuncName: directName, Args: args, Line: x.Line})
+		return loadLongReturn(retAddr)
 	}
 	if retAgg {
 		l.emit(Instr{Op: OpCall, Dst: -1, FuncName: directName, Args: args, Line: x.Line})

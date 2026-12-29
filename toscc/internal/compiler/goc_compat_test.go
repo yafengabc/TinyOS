@@ -155,3 +155,97 @@ int main(void) {
 		t.Fatalf("arm asm missing raw asm text:\n%s", asm)
 	}
 }
+
+func TestFullCUint64ABIAndShiftsRV32(t *testing.T) {
+	if _, err := exec.LookPath("clang"); err != nil {
+		t.Skip("clang not available")
+	}
+	if _, err := exec.LookPath("ld.lld"); err != nil {
+		t.Skip("ld.lld not available")
+	}
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "u64.c")
+	src := `
+typedef unsigned long long uint64_t;
+typedef union { uint64_t u; unsigned w[2]; } U;
+
+uint64_t __ashldi3(uint64_t v, int n) {
+    U a, r;
+    a.u = v;
+    if (n <= 0) r = a;
+    else if (n >= 64) { r.w[0] = 0; r.w[1] = 0; }
+    else if (n >= 32) { r.w[1] = a.w[0] << (n - 32); r.w[0] = 0; }
+    else { r.w[1] = (a.w[1] << n) | (a.w[0] >> (32 - n)); r.w[0] = a.w[0] << n; }
+    return r.u;
+}
+uint64_t __lshrdi3(uint64_t v, int n) {
+    U a, r;
+    a.u = v;
+    if (n <= 0) r = a;
+    else if (n >= 64) { r.w[0] = 0; r.w[1] = 0; }
+    else if (n >= 32) { r.w[0] = a.w[1] >> (n - 32); r.w[1] = 0; }
+    else { r.w[0] = (a.w[0] >> n) | (a.w[1] << (32 - n)); r.w[1] = a.w[1] >> n; }
+    return r.u;
+}
+uint64_t rot(uint64_t v, int n) {
+    return (v << n) | (v >> (64 - n));
+}
+int main(void) {
+    uint64_t x = ((uint64_t)0x12345678u << 32) | (uint64_t)0x9abcdef0u;
+    uint64_t y = rot(x, 8);
+    if ((unsigned)(y >> 32) != 0x3456789au) return 1;
+    if ((unsigned)y != 0xbcdef012u) return 2;
+    return 0;
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	elf := buildFullCElf(t, root, srcPath, nil, nil, dir, "u64abi")
+	res, out, err := RunRV32ELFArgs(elf, []string{"u64"})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res != 0 {
+		t.Fatalf("u64 abi result=%d want 0 (stdout=%q)", res, out)
+	}
+}
+
+func TestFullCTinyOSPIEAndNotesEmit(t *testing.T) {
+	src := `
+struct note {
+    unsigned namesz, descsz, type;
+    char name[8];
+    unsigned value;
+};
+static const struct note tos_stack_note = { 7u, 4u, 1u, "TinyOS", 16384u };
+int g = 7;
+int main(void) { return g; }
+`
+	m, err := CompileForBackendTargetOptions(src, "rv32", false)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	asm, _, err := EmitRV32Opts(m, RV32Options{Compressed: true, TinyOSPIE: true})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	for _, want := range []string{
+		".section .text.main,\"ax\",@progbits",
+		".note.tos,\"a\",@note",
+		"auipc tp, %pcrel_hi(.Lrv_globals)",
+		"sw tp,",
+	} {
+		if !strings.Contains(asm, want) {
+			t.Fatalf("TinyOSPIE asm missing %q:\n%s", want, asm)
+		}
+	}
+	// Library mode compiles a no-main translation unit.
+	if _, err := CompileForBackendTargetOptions("int helper(int x) { return x + 1; }\n", "rv32", true); err != nil {
+		t.Fatalf("allow-no-main library compile: %v", err)
+	}
+}

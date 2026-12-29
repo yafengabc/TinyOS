@@ -20,6 +20,10 @@ type RV32Options struct {
 	// compressible s0/s1 registers as a global-address cache/base in leaf
 	// functions, at the cost of saving them in the frame.
 	Compressed bool
+	// TinyOSPIE emits position-independent TinyOS user code: every
+	// translation unit loads its own tp/gp data base from its local
+	// .rvdata/.rvbss2 symbols and saves/restores the previous bases.
+	TinyOSPIE bool
 }
 
 type rematKind int
@@ -82,6 +86,12 @@ type rvGen struct {
 
 	// Temporary sp adjustment while staging arguments 8+ at the call site.
 	spBias int
+	// TinyOSPIE per-translation-unit data bases (tp/gp).
+	tinyosPIE  bool
+	needTPBase bool
+	needGPBase bool
+	tpSaveOff  int
+	gpSaveOff  int
 }
 
 func (g *rvGen) regName(c int) string {
@@ -209,7 +219,9 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		g := &rvGen{
 			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
 			compressed: opts.Compressed,
-			useCount:   map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
+			tinyosPIE:  opts.TinyOSPIE,
+			tpSaveOff:  -1, gpSaveOff: -1,
+			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
 		}
 		g.prepare(globalName)
@@ -223,9 +235,12 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	}
 	// Outline repeated prologue/epilogue instruction sequences across
 	// functions before globals/sections are appended.
-	codeText := outlineFunctionSequences(sb.String())
-	codeText = outlineRepeatedStraightLine(codeText)
-	codeText = outlineRepeatedTails(codeText)
+	codeText := sb.String()
+	if !opts.TinyOSPIE {
+		codeText = outlineFunctionSequences(codeText)
+		codeText = outlineRepeatedStraightLine(codeText)
+		codeText = outlineRepeatedTails(codeText)
+	}
 	sb.Reset()
 	sb.WriteString(codeText)
 	for _, raw := range m.TopAsm {
@@ -674,6 +689,9 @@ func emitOneGlobal(sb *strings.Builder, gl *GlobalVar) {
 		align = 1
 	}
 	fmt.Fprintf(sb, "\t.balign %d\n", align)
+	if gl.Export {
+		fmt.Fprintf(sb, "\t.globl %s\n", gl.Name)
+	}
 	fmt.Fprintf(sb, "\t.type %s, @object\n", gl.Name)
 	fmt.Fprintf(sb, "\t.size %s, %d\n", gl.Name, gl.Size)
 	fmt.Fprintf(sb, "%s:\n", gl.Name)
@@ -719,8 +737,12 @@ func emitFullGlobals(sb *strings.Builder, list []*GlobalVar, tpOff, gpOff map[st
 	// Hot tp-window globals live contiguously in .rvdata at the start of
 	// .data (tp=__rv_globals); zero-initialized hot globals live in .rvbss2
 	// at the start of .bss (gp=__rv_globals2), also within a 2 KiB window.
-	var negWindow, window, gpWindow, rodata, data, bss []*GlobalVar
+	var negWindow, window, gpWindow, rodata, data, bss, notes []*GlobalVar
 	for _, gl := range list {
+		if gl.Name == "tos_stack_note" || gl.Name == "tos_heap_note" || gl.Name == "tos_window_note" {
+			notes = append(notes, gl)
+			continue
+		}
 		if off, ok := tpOff[gl.Name]; ok {
 			if off < 0 {
 				negWindow = append(negWindow, gl)
@@ -760,8 +782,27 @@ func emitFullGlobals(sb *strings.Builder, list []*GlobalVar, tpOff, gpOff map[st
 		sb.WriteString("\t.balign 4\n")
 		sb.WriteString("\t.popsection\n")
 	}
-	emitSec(".rvdata", "aw", "progbits", window)
-	emitSec(".rvbss2", "aw", "nobits", gpWindow)
+	if len(window) > 0 {
+		fmt.Fprintf(sb, "\n\t.pushsection .rvdata,\"aw\",@progbits\n\t.Lrv_globals:\n")
+		for _, gl := range window {
+			emitOneGlobal(sb, gl)
+		}
+		sb.WriteString("\t.popsection\n")
+	}
+	if len(gpWindow) > 0 {
+		fmt.Fprintf(sb, "\n\t.pushsection .rvbss2,\"aw\",@nobits\n\t.Lrv_globals2:\n")
+		for _, gl := range gpWindow {
+			emitOneGlobal(sb, gl)
+		}
+		sb.WriteString("\t.popsection\n")
+	}
+	if len(notes) > 0 {
+		sb.WriteString("\n\t.pushsection .note.tos,\"a\",@note\n")
+		for _, gl := range notes {
+			emitOneGlobal(sb, gl)
+		}
+		sb.WriteString("\t.popsection\n")
+	}
 	emitSec(".rodata", "a", "progbits", rodata)
 	emitSec(".data", "aw", "progbits", data)
 	emitSec(".bss", "aw", "nobits", bss)
@@ -970,6 +1011,30 @@ func (g *rvGen) prepare(globalName map[int]string) {
 	}
 	if g.needAddrTmp {
 		g.compS1Off = off
+		off += 4
+	}
+	if g.tinyosPIE && g.m.FullC {
+		for _, blk := range g.fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				if in.Op != OpAddrGlobal {
+					continue
+				}
+				if _, ok := g.symOff[in.SymName]; ok {
+					g.needTPBase = true
+				}
+				if _, ok := g.symOff2[in.SymName]; ok {
+					g.needGPBase = true
+				}
+			}
+		}
+	}
+	if g.needTPBase {
+		g.tpSaveOff = off
+		off += 4
+	}
+	if g.needGPBase {
+		g.gpSaveOff = off
 		off += 4
 	}
 	g.spillBase = off
@@ -1338,8 +1403,11 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	} else {
 		g.E(".p2align 2")
 	}
-	if fnl == "main" {
-		g.E(".globl main")
+	if g.tinyosPIE {
+		g.E(".section .text.%s,\"ax\",@progbits", fnl)
+	}
+	if fnl == "main" || g.fn.Export {
+		g.E(".globl %s", fnl)
 	}
 	g.E(".type %s, @function", fnl)
 	g.L(fnl)
@@ -1359,6 +1427,24 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	}
 	if g.needAddrTmp {
 		g.E("sw s1, %d(sp)", g.compS1Off)
+	}
+	if g.needTPBase {
+		g.E("sw tp, %d(sp)", g.tpSaveOff)
+	}
+	if g.needGPBase {
+		g.E("sw gp, %d(sp)", g.gpSaveOff)
+	}
+	if g.needTPBase {
+		hi := fmt.Sprintf(".L%s_tpbase", g.labelBase)
+		g.L(hi)
+		g.E("auipc tp, %%pcrel_hi(.Lrv_globals)")
+		g.E("addi tp, tp, %%pcrel_lo(%s)", hi)
+	}
+	if g.needGPBase {
+		hi := fmt.Sprintf(".L%s_gpbase", g.labelBase)
+		g.L(hi)
+		g.E("auipc gp, %%pcrel_hi(.Lrv_globals2+2048)")
+		g.E("addi gp, gp, %%pcrel_lo(%s)", hi)
 	}
 	if g.useCompBase {
 		g.E("mv s0, tp")
@@ -1502,6 +1588,12 @@ func (g *rvGen) emitFrameRestore() {
 	}
 	if g.useCompBase {
 		g.E("lw s0, %d(sp)", g.compS0Off)
+	}
+	if g.needTPBase {
+		g.E("lw tp, %d(sp)", g.tpSaveOff)
+	}
+	if g.needGPBase {
+		g.E("lw gp, %d(sp)", g.gpSaveOff)
 	}
 	if g.hasCalls {
 		g.E("lw ra, %d(sp)", g.raOff)
@@ -2070,16 +2162,19 @@ func (g *rvGen) emitSwitch(in *Instr) {
 	}
 	g.E("li t1, %d", span)
 	g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
-	g.E("lui t2, %%hi(%s)", tlabel)
-	g.E("addi t2, t2, %%lo(%s)", tlabel)
 	g.E("slli t0, %s, 2", idxReg)
-	g.E("add t2, t2, t0")
-	g.E("lw t2, 0(t2)")
+	hiLabel := fmt.Sprintf(".L%s_swhi%d", g.labelBase, g.swSeq)
+	g.L(hiLabel)
+	g.E("auipc t2, %%pcrel_hi(%s)", tlabel)
+	g.E("addi t2, t2, %%pcrel_lo(%s)", hiLabel)
+	g.E("add t3, t2, t0")
+	g.E("lw t3, 0(t3)")
+	g.E("add t2, t2, t3")
 	g.E("jr t2")
 	g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n\t.balign 4\n")
 	g.tables.WriteString(tlabel + ":\n")
 	for _, tg := range table {
-		fmt.Fprintf(&g.tables, "\t.word %s\n", g.blockLabel(tg))
+		fmt.Fprintf(&g.tables, "\t.word %s-%s\n", g.blockLabel(tg), tlabel)
 	}
 	g.tables.WriteString("\t.popsection\n")
 }

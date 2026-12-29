@@ -1,5 +1,7 @@
 package compiler
 
+import "strings"
+
 import "fmt"
 
 // ---- selection between the legacy scalar-subset path and the full-C path ----
@@ -423,7 +425,9 @@ func buildFullModule(prog *Program) *Module {
 		idx := len(m.Globals)
 		m.GlobalIndex[g.Name] = idx
 		m.Globals = append(m.Globals, &GlobalVar{Name: g.Name, Rich: true, Type: g.Type, Line: g.Line})
-		m.Globals[idx] = buildGlobalFromDecl(ctx, g.Name, g.Type, g.Init, g.IsExtern, false, g.Line)
+		gv := buildGlobalFromDecl(ctx, g.Name, g.Type, g.Init, g.IsExtern, false, g.Line)
+		gv.Export = !g.IsStatic && !g.IsExtern
+		m.Globals[idx] = gv
 	}
 
 	// Gather block-scope prototypes and extern declarations from all bodies.
@@ -521,7 +525,8 @@ func buildFullModule(prog *Program) *Module {
 		}
 		defined[fd.Name] = fd
 		defs = append(defs, fd)
-		fn := &Func{Name: fd.Name, RetType: fd.RetType, Line: fd.Line, VaSaveVar: -1, Variadic: fd.Variadic}
+		fn := &Func{Name: fd.Name, RetType: fd.RetType, Line: fd.Line, VaSaveVar: -1, Variadic: fd.Variadic,
+			Export: !fd.IsStatic && !strings.HasPrefix(fd.Name, "__rvc_sf_")}
 		m.FuncIndex[fd.Name] = len(m.Funcs)
 		m.Funcs = append(m.Funcs, fn)
 	}

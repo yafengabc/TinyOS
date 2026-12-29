@@ -1145,8 +1145,8 @@ func (g *armGen) condCode(cc CmpCond, uns bool) string {
 func (g *armGen) emitFunc() error {
 	g.line("")
 	g.line(".p2align 1")
-	if g.fn.Name == "main" {
-		g.line(".globl main")
+	if g.fn.Name == "main" || g.fn.Export {
+		g.line(".globl %s", g.fn.Name)
 	}
 	g.line(".type %s, %%function", g.fn.Name)
 	g.line(".thumb_func")
