@@ -37,7 +37,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | `stk`（TOS_STACK=16 KiB） | 832 / 460 / 4,096 | 0 | 704 / 407 / 4,096 | 1.130× |
 | `floattest` | 4,044 / 3,485 / 4,096 | 0 | 3,872 / 3,369 / 4,096 | 1.034× |
 | `rvm` | 10,144 / 8,396 / 28,672 | 1 | 9,040 / 7,776 / 28,672 | 1.080× |
-| `csc` | 36,976 / 29,575 / 102,400 | 1 | 34,864 / 27,992 / 98,304 | 1.057× |
+| `csc` | 36,848 / 29,433 / 102,400 | 2 | 34,864 / 27,992 / 98,304 | 1.052× |
 | `rcc` | 30,976 / 24,852 / 126,976 | 2 | 29,008 / 23,299 / 126,976 | 1.067× |
 
 要点：
@@ -49,7 +49,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   的最终 march 已与 toscc 不同。toscc 用页修复保留 RVC（`rvm`/`csc`/`rcc`
   分别 1/2/3 处）。
 - 对同 march 完整 RVC 的 clang，size 模式 toscc 的 payload 在小程序上高
-  3.4%~13.6%，大工具上高 8.0%（`rvm`）/ 5.7%（`csc`）/ 6.7%（`rcc`）。
+  3.4%~13.6%，大工具上高 8.0%（`rvm`）/ 5.2%（`csc`）/ 6.7%（`rcc`）。
 - `floattest` 经过单调用点内联 `printfloat -> printfloat_n` 和 size-aware 布局后
   窗口从 8 KiB 降到 4 KiB；`rvm` / `rcc` 窗口与 clang 相同，`csc` 高一档。
 - 之前 `csc` 在真板运行失败暴露出的数据布局问题已修复：负 `tp` 偏移的全局
@@ -106,7 +106,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | `stk` | 832 / 460 / 4,096 | 832 / 467 / 4,096 | 832 / 441 / 4,096 | 1.059× |
 | `floattest` | 4,044 / 3,485 / 4,096 | 4,044 / 3,478 / 4,096 | 4,032 / 3,495 / 4,096 | 0.995× |
 | `rvm` | 10,144 / 8,396 / 28,672 | 10,400 / 8,486 / 28,672 | 10,704 / 8,897 / 28,672 | 0.954× |
-| `csc` | 36,976 / 29,575 / 102,400 | 40,288 / 31,317 / 106,496 | 61,360 / 46,330 / 126,976 | 0.676× |
+| `csc` | 36,848 / 29,433 / 102,400 | 40,032 / 31,162 / 106,496 | 61,360 / 46,330 / 126,976 | 0.673× |
 | `rcc` | 30,976 / 24,852 / 126,976 | 35,328 / 26,650 / 131,072 | 64,464 / 40,292 / 159,744 | 0.661× |
 
 小程序的 span 不变（`floattest` 仍为 4,096 B），`hello`/`hello_printf`/`ls`/
@@ -114,7 +114,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 分别 +1.7/+1.8 KiB、窗口各 +4 KiB。clang `-O2` 列同样取同 march 的完整 RVC
 重链结果（实际构建器对 `rvm`/`csc`/`rcc` 回退无 RVC，payload 为
 10,602/51,984/45,409 B，更大）；相对该完整 RVC clang，toscc `-O2` 在小程序上
-为 -0.5%~+8.2%，在 `rvm`/`csc`/`rcc` 上反而小 4.6%/32.4%/33.9%，`csc`/`rcc`
+为 -0.5%~+8.2%，在 `rvm`/`csc`/`rcc` 上反而小 4.6%/32.7%/33.9%，`csc`/`rcc`
 窗口也分别低 20 KiB/28 KiB。测试套件用 `TestTinyOSProgramSizeBudgets` 对
 `hello`/`hello_printf`/`ls`/`stk`/`floattest`/`rvm` 的 raw/payload/span 设上限
 （并保证 O2 span 不高于 size），`TestTinyOSRVCPageFixupKeepsRVC*` 另行约束
@@ -287,13 +287,19 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   （−640/−95，页修复 3→2）；`-O2` `csc` 40800/31447→40288/31317
   （−512/−130），`rcc` 35968/26723→35328/26650（−640/−73）；`arith_op`
   从跳转表 12 个返回块变为 11 字节查表；span 均不变。
+- RV32 64 位乘法改用 M 扩展 `mul`/`mulhu`（`OpMulHigh` + `mul64Wide32`）：
+  低位 `a.lo*b.lo`，高位 `mulhu(a.lo,b.lo) + a.lo*b.hi + a.hi*b.lo`，替代原先
+  的 16-bit 分块乘法；仅 RV32 目标走该路径，RIR8/ARM 保持旧 lowering。回归
+  `TestRV32Uint64MulUsesMulhu`（常量/变量/32x32 乘法执行 + `mulhu` 断言）。
+  `csc`（FNV-1a `str_hash`）size raw/payload 36976/29575→36848/29433
+  （−128/−142），`-O2` 40288/31317→40032/31162（−256/−155）；其余程序不变。
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
-  Zcmp 叶子调色板选择及常量返回 switch 查表后，当前全部启用时
+  Zcmp 叶子调色板选择、常量返回 switch 查表及 64 位 `mulhu` 后，当前全部启用时
   （size，raw/payload/span）：`ls` 2976/2343/4096，`hello_printf`
-  1552/1126/4096，`rvm` 10144/8396/28672，`csc` 36976/29575/102400，
+  1552/1126/4096，`rvm` 10144/8396/28672，`csc` 36848/29433/102400，
   `rcc` 30976/24852/126976，`floattest` 4044/3485/4096；`-O2` `ls`
   2976/2354/4096，`hello_printf` 1552/1160/4096，`csc`
-  40288/31317/106496，`rcc` 35328/26650/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
+  40032/31162/106496，`rcc` 35328/26650/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
   带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
   程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
@@ -370,6 +376,8 @@ orc.b/rev8/rol/ror/rori/sext.b/sext.h/zext.h`），Zbs 八条指令也已全部�
   `lm_csc -> lm_rvm(405) -> lm_rcc -> run` 全链结果一致。
   switch 查表后 `lut_hw` 输出 `lut=39872`，`lut_csc -> lut_rvm(405) ->
   lut_rcc -> run` 全链结果一致。
+  64 位乘法改用 mulhu 后 `m64_csc -> m64_rvm(405) -> m64_rcc -> run` 全链
+  结果一致。
 
 ## RVC 指令跨 4 KiB PMP 页
 
