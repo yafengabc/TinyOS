@@ -2864,6 +2864,54 @@ func (g *rvGen) emitCmpValue(dreg string, cond CmpCond, unsigned bool, x, y Oper
 		}
 		return
 	}
+	// Materialized immediate comparisons: use the immediate forms directly
+	// (slti/sltiu, or a scratch addi for eq/ne) instead of materializing the
+	// constant into t1 first. Saves one instruction and the constant `li`.
+	if y.Kind == OpndImm {
+		rx := g.loadReg(x, "t0")
+		imm := y.Imm
+		if cond == CmpEq || cond == CmpNe {
+			if fits12(-int64(imm)) {
+				g.E("addi t0, %s, %d", rx, -int64(imm))
+				if cond == CmpEq {
+					g.E("seqz %s, t0", dreg)
+				} else {
+					g.E("snez %s, t0", dreg)
+				}
+				return
+			}
+		}
+		cc := "slti"
+		if unsigned {
+			cc = "sltiu"
+		}
+		switch cond {
+		case CmpLt:
+			if fits12(int64(imm)) {
+				g.E("%s %s, %s, %d", cc, dreg, rx, imm)
+				return
+			}
+		case CmpGe:
+			if fits12(int64(imm)) {
+				g.E("%s %s, %s, %d", cc, dreg, rx, imm)
+				g.E("xori %s, %s, 1", dreg, dreg)
+				return
+			}
+		case CmpGt:
+			next := int64(imm) + 1
+			if (!unsigned || imm >= 0) && fits12(next) {
+				g.E("%s %s, %s, %d", cc, dreg, rx, next)
+				g.E("xori %s, %s, 1", dreg, dreg)
+				return
+			}
+		case CmpLe:
+			next := int64(imm) + 1
+			if (!unsigned || imm >= 0) && fits12(next) {
+				g.E("%s %s, %s, %d", cc, dreg, rx, next)
+				return
+			}
+		}
+	}
 	rx := g.loadReg(x, "t0")
 	ry := g.loadReg(y, "t1")
 	slt := "slt"

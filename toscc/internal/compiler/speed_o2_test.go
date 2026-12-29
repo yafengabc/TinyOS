@@ -107,3 +107,59 @@ int main(void) {
 		}
 	}
 }
+
+// TestRV32ImmediateCompareValues covers materialized comparisons against
+// constants (slti/sltiu and scratch addi for eq/ne), including boundaries.
+func TestRV32ImmediateCompareValues(t *testing.T) {
+	src := `
+volatile int vin;
+int main(void) {
+    vin = 1;
+    unsigned sum = 0;
+    for (int i = -3100; i <= 3100; i += 37) {
+        int x = i + vin - 1;
+        unsigned u = (unsigned)x;
+        sum += (unsigned)(x == 100) + 2u * (unsigned)(x != 100);
+        sum += 3u * (unsigned)(x < 2047) + 5u * (unsigned)(x >= -2048);
+        sum += 7u * (unsigned)(x > 2047) + 11u * (unsigned)(x <= -2048);
+        sum += 13u * (unsigned)(x < -1) + 17u * (unsigned)(x >= 0);
+        sum += 19u * (unsigned)(x > -1) + 23u * (unsigned)(x <= 0);
+        sum += 29u * (unsigned)(u < 2047u) + 31u * (unsigned)(u >= 2047u);
+        sum += 37u * (unsigned)(u > 2046u) + 41u * (unsigned)(u <= 2046u);
+        sum += 43u * (unsigned)(u < 4294967295u) + 47u * (unsigned)(u >= 4294967295u);
+        sum += 53u * (unsigned)(u > 0xfffffffeu) + 59u * (unsigned)(u <= 0xfffffffeu);
+        sum += 61u * (unsigned)(u == 4294967295u) + 67u * (unsigned)(u != 4294967295u);
+    }
+    return (int)(sum & 255u);
+}
+`
+	var want uint32
+	b2u := func(b bool) uint32 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	for i := int32(-3100); i <= 3100; i += 37 {
+		x := i
+		u := uint32(x)
+		want += b2u(x == 100) + 2*b2u(x != 100)
+		want += 3*b2u(x < 2047) + 5*b2u(x >= -2048)
+		want += 7*b2u(x > 2047) + 11*b2u(x <= -2048)
+		want += 13*b2u(x < -1) + 17*b2u(x >= 0)
+		want += 19*b2u(x > -1) + 23*b2u(x <= 0)
+		want += 29*b2u(u < 2047) + 31*b2u(u >= 2047)
+		want += 37*b2u(u > 2046) + 41*b2u(u <= 2046)
+		want += 43*b2u(u < 4294967295) + 47*b2u(u >= 4294967295)
+		want += 53*b2u(u > 0xfffffffe) + 59*b2u(u <= 0xfffffffe)
+		want += 61*b2u(u == 4294967295) + 67*b2u(u != 4294967295)
+	}
+	want &= 255
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFSpeed(t, src, speed)
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != int32(want) {
+			t.Fatalf("speed=%v res=%d want=%d out=%q err=%v\n%s", speed, res, want, out, err, asm)
+		}
+	}
+}

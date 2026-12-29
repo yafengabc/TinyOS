@@ -708,3 +708,5 @@ go test ./...
   常数等），循环体内不再每轮 `li`，且计算结果与 size 模式一致。
 - `TestO2SignedPow2DivMod`：`-O2` 有符号除以/模 2 的幂常量强度削减为移位
   序列（覆盖负数与 INT_MIN），不再发出 `div/rem`，结果正确。
+- `TestRV32ImmediateCompareValues`：物化立即数比较改用 `sltiu/slti` 或
+  scratch `addi+seqz/snez`，覆盖有符号/无符号边界常量，少指令且缩体积。
