@@ -142,10 +142,10 @@ func resolveTinyOSAsmPath(workDir, debugName string) (string, bool) {
 	return "", false
 }
 
-func reassembleTinyOSAsm(clang, asmPath, workDir string) error {
+func reassembleTinyOSAsm(clang, asmPath, workDir, march string) error {
 	base := filepath.Base(asmPath)
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	return clangAssemble(clang, asmPath, filepath.Join(workDir, stem+".o"), true, true)
+	return clangAssemble(clang, asmPath, filepath.Join(workDir, stem+".o"), march, true)
 }
 
 // insertAsmNopBefore inserts a 2-byte c.nop before the 1-based source line.
@@ -193,7 +193,7 @@ func expandAsmLineToNC(path string, line int) ([]byte, bool, error) {
 // 32-bit NC form (shifting the crossing instruction to the next page), or by
 // inserting a 2-byte c.nop if NC expansion makes no progress.  It returns the
 // number of fixups and true when the linked image no longer straddles.
-func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error) (int, bool) {
+func repairCodePageStraddles(elfPath, workDir, clang, march string, relink func() error) (int, bool) {
 	const maxRepairs = 64
 	pads := 0
 	for pads < maxRepairs {
@@ -217,7 +217,7 @@ func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error
 				backup, changed, perr := expandAsmLineToNC(prevPath, prevLine)
 				if perr == nil && changed {
 					relinked := false
-					if rerr := reassembleTinyOSAsm(clang, prevPath, workDir); rerr == nil {
+					if rerr := reassembleTinyOSAsm(clang, prevPath, workDir, march); rerr == nil {
 						if rerr = relink(); rerr == nil {
 							relinked = true
 							if afterData, rerr := os.ReadFile(elfPath); rerr == nil {
@@ -231,7 +231,7 @@ func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error
 					}
 					// Restore and try the c.nop fallback below.
 					_ = os.WriteFile(prevPath, backup, 0o644)
-					_ = reassembleTinyOSAsm(clang, prevPath, workDir)
+					_ = reassembleTinyOSAsm(clang, prevPath, workDir, march)
 					if relinked {
 						_ = relink()
 					}
@@ -252,13 +252,13 @@ func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error
 		if err := insertAsmNopBefore(curPath, curLine); err != nil {
 			return pads, false
 		}
-		if err := reassembleTinyOSAsm(clang, curPath, workDir); err != nil {
+		if err := reassembleTinyOSAsm(clang, curPath, workDir, march); err != nil {
 			_ = os.WriteFile(curPath, backup, 0o644)
 			return pads, false
 		}
 		if err := relink(); err != nil {
 			_ = os.WriteFile(curPath, backup, 0o644)
-			_ = reassembleTinyOSAsm(clang, curPath, workDir)
+			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
 			return pads, false
 		}
 		afterData, err := os.ReadFile(elfPath)
@@ -268,7 +268,7 @@ func repairCodePageStraddles(elfPath, workDir, clang string, relink func() error
 		after := findCodePageStraddle(afterData)
 		if after.Hit && after.Addr == st.Addr && after.Size == st.Size {
 			_ = os.WriteFile(curPath, backup, 0o644)
-			_ = reassembleTinyOSAsm(clang, curPath, workDir)
+			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
 			_ = relink()
 			return pads, false
 		}

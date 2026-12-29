@@ -313,3 +313,42 @@ int main(int argc, char **argv) {
 		}
 	}
 }
+
+func TestFullCNegativeTPWindowStaysInRVVData(t *testing.T) {
+	src := `
+char a[1500] = { 1 };
+char b[600] = { 2 };
+int main(int argc, char **argv) { return a[argc] + b[argc]; }
+`
+	m, err := CompileForBackendTargetOptions(src, "rv32", false)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	asm, _, err := EmitRV32Opts(m, RV32Options{Compressed: true, TinyOSPIE: true})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	if strings.Contains(asm, ".pushsection .rvneg") {
+		t.Fatalf("negative tp-window globals must not use a separate .rvneg section:\n%s", asm)
+	}
+	start := strings.Index(asm, `.pushsection .rvdata,"aw",@progbits`)
+	if start < 0 {
+		t.Fatalf("missing .rvdata section:\n%s", asm)
+	}
+	endRel := strings.Index(asm[start:], ".popsection")
+	if endRel < 0 {
+		t.Fatalf("unterminated .rvdata section:\n%s", asm)
+	}
+	sec := asm[start : start+endRel]
+	la := strings.Index(sec, "\na:")
+	lb := strings.Index(sec, "\nb:")
+	lbl := strings.Index(sec, ".Lrv_globals:")
+	if la < 0 || lb < 0 || lbl < 0 {
+		t.Fatalf("expected a, b and .Lrv_globals in one .rvdata section:\n%s", sec)
+	}
+	// One of the two globals must be in the negative-window portion (before
+	// the local tp base label) and the other in the positive portion.
+	if !((la < lbl && lb > lbl) || (lb < lbl && la > lbl)) {
+		t.Fatalf("expected one global before and one after .Lrv_globals:\n%s", sec)
+	}
+}

@@ -815,16 +815,19 @@ func emitFullGlobals(sb *strings.Builder, list []*GlobalVar, tpOff, gpOff map[st
 		}
 		sb.WriteString("\t.popsection\n")
 	}
-	if len(negWindow) > 0 {
-		sb.WriteString("\n\t.pushsection .rvneg,\"aw\",@progbits\n")
+	// Negative tp offsets and positive tp offsets must live in the same
+	// per-TU .rvdata input section: each TU's .Lrv_globals label is local and
+	// another object's .rvdata can be linked between separate .rvneg and
+	// .rvdata sections, which would shift every negative offset.
+	if len(negWindow) > 0 || len(window) > 0 {
+		sb.WriteString("\n\t.pushsection .rvdata,\"aw\",@progbits\n")
 		for _, gl := range negWindow {
 			emitOneGlobal(sb, gl)
 		}
-		sb.WriteString("\t.balign 4\n")
-		sb.WriteString("\t.popsection\n")
-	}
-	if len(window) > 0 {
-		fmt.Fprintf(sb, "\n\t.pushsection .rvdata,\"aw\",@progbits\n\t.Lrv_globals:\n")
+		if len(negWindow) > 0 {
+			sb.WriteString("\t.balign 4\n")
+		}
+		sb.WriteString("\t.Lrv_globals:\n")
 		for _, gl := range window {
 			emitOneGlobal(sb, gl)
 		}

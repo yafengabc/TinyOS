@@ -30,8 +30,12 @@ type Options struct {
 	StackDefault int
 	NoRVC        bool
 	RVCFallback  bool
-	IncludeDirs  []string
-	Defines      []string
+	// Target is a TinyOS target name from targets/*.conf (default rv32).
+	// Aliases esp32c3, esp32c6 and rp2350rv are accepted.
+	Target      string
+	MArch       string
+	IncludeDirs []string
+	Defines     []string
 }
 
 type Result struct {
@@ -79,6 +83,10 @@ func Preprocess(o Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	ti, err := resolveTinyOSTarget(root, o.Target)
+	if err != nil {
+		return "", err
+	}
 	incs := append([]string{}, o.IncludeDirs...)
 	incs = append(incs,
 		filepath.Join(root, "user"),
@@ -91,7 +99,10 @@ func Preprocess(o Options) (string, error) {
 		incs = append([]string{filepath.Join(root, "goc32", "tinyos", "goc")}, incs...)
 	}
 	defs := []string{"__TINYOS__=1", "__riscv=1"}
-	defs = append(defs, buildConfigDefines(root, "rv32")...)
+	if ti.AppGrain > 0 {
+		defs = append(defs, fmt.Sprintf("TOS_APP_GRAIN=%d", ti.AppGrain))
+	}
+	defs = append(defs, buildConfigDefines(root, ti.Name)...)
 	defs = append(defs, o.Defines...)
 	return compiler.PreprocessFileFor(o.Clang, o.Source, incs, defs,
 		"--target=riscv32-unknown-elf", "-march=rv32im")
@@ -104,6 +115,20 @@ func Build(o Options) (*Result, error) {
 		return nil, err
 	}
 	o.TOSRoot = root
+	ti, err := resolveTinyOSTarget(root, o.Target)
+	if err != nil {
+		return nil, err
+	}
+	o.Target = ti.Name
+	if o.MArch == "" {
+		o.MArch = ti.March
+	}
+	if !hasRVC(o.MArch) || ti.UserRVC == "no" {
+		o.NoRVC = true
+	}
+	if ti.UserRVC == "auto" && !o.NoRVC {
+		o.RVCFallback = true
+	}
 	work := o.WorkDir
 	if work == "" {
 		work, err = os.MkdirTemp("", "toscc-tinyos-*")
@@ -139,7 +164,10 @@ func Build(o Options) (*Result, error) {
 		filepath.Join(root, "arch", arch),
 	)
 	defs := []string{"__TINYOS__=1", "__riscv=1"}
-	defs = append(defs, buildConfigDefines(root, "rv32")...)
+	if ti.AppGrain > 0 {
+		defs = append(defs, fmt.Sprintf("TOS_APP_GRAIN=%d", ti.AppGrain))
+	}
+	defs = append(defs, buildConfigDefines(root, o.Target)...)
 	defs = append(defs, o.Defines...)
 
 	// attempt compiles and links the runtime and user translation unit with
@@ -147,6 +175,10 @@ func Build(o Options) (*Result, error) {
 	// image needs the no-RVC retry.
 	attempt := func(useRVC bool) (*Result, codePageStraddle, error) {
 		needDebug := useRVC && o.RVCFallback
+		asmMarch := o.MArch
+		if !useRVC {
+			asmMarch = withoutRVC(o.MArch)
+		}
 		var objs []string
 		maxFrame := 0
 		addObj := func(stem string) { objs = append(objs, filepath.Join(work, stem+".o")) }
@@ -172,7 +204,7 @@ func Build(o Options) (*Result, error) {
 			if err := os.WriteFile(asmPath, []byte(asm), 0o644); err != nil {
 				return nil, err
 			}
-			return m, clangAssemble(o.Clang, asmPath, addObjPath(work, stem), useRVC, needDebug)
+			return m, clangAssemble(o.Clang, asmPath, addObjPath(work, stem), asmMarch, needDebug)
 		}
 		// TinyOS runtime order mirrors userRuntimeSources().
 		runtime := []string{"lib.c", "syscall.c", "heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c", "softfloat32.c"}
@@ -204,7 +236,7 @@ func Build(o Options) (*Result, error) {
 				return nil, codePageStraddle{}, err
 			}
 			obj := addObjPath(work, "default_heap")
-			if err := clangAssemble(o.Clang, nsPath, obj, useRVC, needDebug); err != nil {
+			if err := clangAssemble(o.Clang, nsPath, obj, asmMarch, needDebug); err != nil {
 				return nil, codePageStraddle{}, err
 			}
 			objs = append(objs, obj)
@@ -212,7 +244,7 @@ func Build(o Options) (*Result, error) {
 		// crt0 and syscall entry assembly.
 		for _, name := range []string{"crt0_rv32", "syscall_rv32"} {
 			obj := addObjPath(work, name)
-			if err := clangAssemble(o.Clang, filepath.Join(shim, name+".S"), obj, useRVC, needDebug); err != nil {
+			if err := clangAssemble(o.Clang, filepath.Join(shim, name+".S"), obj, asmMarch, needDebug); err != nil {
 				return nil, codePageStraddle{}, err
 			}
 			// put crt0 first for deterministic link order
@@ -259,7 +291,7 @@ func Build(o Options) (*Result, error) {
 			ok := !straddle.Hit
 			if straddle.Hit {
 				var pads int
-				pads, ok = repairCodePageStraddles(elf, work, o.Clang, func() error { return linkELF(false) })
+				pads, ok = repairCodePageStraddles(elf, work, o.Clang, asmMarch, func() error { return linkELF(false) })
 				if ok {
 					pagePads = pads
 				}
@@ -388,10 +420,9 @@ func nextPow2(n int) int {
 	return want
 }
 
-func clangAssemble(clang, asmPath, objPath string, rvc, debug bool) error {
-	march := "rv32imc"
-	if !rvc {
-		march = "rv32im"
+func clangAssemble(clang, asmPath, objPath, march string, debug bool) error {
+	if march == "" {
+		march = "rv32imc"
 	}
 	args := []string{
 		"--target=riscv32-unknown-elf", "-march=" + march, "-mabi=ilp32",

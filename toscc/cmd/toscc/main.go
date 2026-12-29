@@ -60,7 +60,7 @@ func main() {
 	if *preOnly && *tosRoot != "" {
 		text, err := tinyos.Preprocess(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Clang: *clangPath,
-			IncludeDirs: incDirs, Defines: defines,
+			Target: *target, IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
@@ -77,15 +77,11 @@ func main() {
 		return
 	}
 	if *tosRoot != "" {
-		if *target != "rv32" {
-			fmt.Fprintf(os.Stderr, "toscc: TinyOS M1 driver currently supports -target rv32 only, got %q\n", *target)
-			os.Exit(2)
-		}
 		res, err := tinyos.Build(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
 			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
 			StackDefault: *stackDefault, NoRVC: *noRVC, RVCFallback: *rvcFallback,
-			IncludeDirs: incDirs, Defines: defines,
+			Target: *target, IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
