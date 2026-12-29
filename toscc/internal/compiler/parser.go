@@ -162,6 +162,43 @@ func (p *parser) skipStaticAssert() {
 	p.expect(TSemi, "';' after _Static_assert")
 }
 
+func (p *parser) isAttributeStart() bool {
+	t := p.cur()
+	if t.Kind != TIdent {
+		return false
+	}
+	switch t.Lit {
+	case "__attribute__", "__attribute", "__declspec":
+		return true
+	}
+	return false
+}
+
+// skipAttributes consumes GCC/Clang __attribute__((...)) and __declspec(...)
+// specifier lists. TinyOS uses them for section/alignment/noreturn hints; the
+// backend currently derives the needed behavior from symbol names and
+// declaration kinds, so accepting the syntax is what matters here.
+func (p *parser) skipAttributes() {
+	for p.isAttributeStart() {
+		t := p.advance()
+		if p.cur().Kind != TLParen {
+			p.errf(t.Line, "expected '(' after %s", t.Lit)
+		}
+		depth := 0
+		for p.cur().Kind != TEOF {
+			k := p.advance().Kind
+			if k == TLParen {
+				depth++
+			} else if k == TRParen {
+				depth--
+				if depth == 0 {
+					break
+				}
+			}
+		}
+	}
+}
+
 func (p *parser) parseDeclSpecs() (Type, declFlags) {
 	var f declFlags
 	line := p.cur().Line
@@ -178,6 +215,10 @@ func (p *parser) parseDeclSpecs() (Type, declFlags) {
 	hasString := false
 	var custom *Type
 	for {
+		if p.isAttributeStart() {
+			p.skipAttributes()
+			continue
+		}
 		switch p.cur().Kind {
 		case KTypedef:
 			f.typedef = true
@@ -866,6 +907,7 @@ func parseProgram(src string) *Program {
 		}
 		for {
 			dr := p.parseDeclarator(base, false)
+			p.skipAttributes()
 			if flags.typedef {
 				p.typedefs[dr.Name] = dr.Type
 				if !p.match(TComma) {
@@ -1071,7 +1113,7 @@ func (p *parser) parseStmt() Stmt {
 		}
 		return &LabelStmt{Line: name.Line, Name: name.Lit, Body: body}
 	}
-	if p.isTypeStart(t.Kind) {
+	if p.isTypeStart(t.Kind) || p.isAttributeStart() {
 		return p.parseLocalDecl()
 	}
 	x := p.parseExpr()
@@ -1088,6 +1130,7 @@ func (p *parser) parseLocalDecl() *DeclStmt {
 	}
 	for {
 		dr := p.parseDeclarator(base, false)
+		p.skipAttributes()
 		if flags.typedef {
 			p.typedefs[dr.Name] = dr.Type
 			if !p.match(TComma) {

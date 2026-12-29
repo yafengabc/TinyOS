@@ -222,9 +222,13 @@ struct note {
     char name[8];
     unsigned value;
 };
-static const struct note tos_stack_note = { 7u, 4u, 1u, "TinyOS", 16384u };
+void die(void) __attribute__((noreturn));
+static const struct note tos_stack_note __attribute__((section(".note.tos"), used, aligned(4))) =
+    { 7u, 4u, 1u, "TinyOS", 16384u };
 int g = 7;
-int main(void) { return g; }
+static unsigned char big[5000];
+static unsigned char big2[5000];
+int main(void) { big[4096] = 3; big2[4096] = 4; return g + big[4096] + big2[4096]; }
 `
 	m, err := CompileForBackendTargetOptions(src, "rv32", false)
 	if err != nil {
@@ -239,6 +243,8 @@ int main(void) { return g; }
 		".note.tos,\"a\",@note",
 		"auipc tp, %pcrel_hi(.Lrv_globals)",
 		"sw tp,",
+		"auipc",
+		"pcrel_hi(big2)",
 	} {
 		if !strings.Contains(asm, want) {
 			t.Fatalf("TinyOSPIE asm missing %q:\n%s", want, asm)

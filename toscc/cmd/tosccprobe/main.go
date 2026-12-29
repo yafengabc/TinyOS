@@ -80,10 +80,7 @@ func main() {
 		defs = append(defs, "__riscv=1")
 	}
 	if *compat {
-		defs = append(defs,
-			"__attribute__(x)=",
-			"__declspec(x)=",
-		)
+		// Reserved for temporary preprocessing compatibility defines.
 	}
 	targetArgs := []string{"--target=riscv32-unknown-elf", "-march=rv32im"}
 	asmArgs := []string{"--target=riscv32-unknown-elf", "-march=rv32imc", "-mabi=ilp32"}

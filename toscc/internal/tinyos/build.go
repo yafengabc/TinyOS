@@ -96,7 +96,7 @@ func Build(o Options) (*Result, error) {
 		filepath.Join(root, "kernel"),
 		filepath.Join(root, "arch", arch),
 	)
-	defs := []string{"__TINYOS__=1", "__riscv=1", "__attribute__(x)=", "__declspec(x)="}
+	defs := []string{"__TINYOS__=1", "__riscv=1"}
 	defs = append(defs, buildConfigDefines(root, "rv32")...)
 	defs = append(defs, o.Defines...)
 

@@ -2016,6 +2016,14 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	}
 }
 
+func (g *rvGen) emitPCAddr(dst, sym string) {
+	g.labelSeq++
+	hi := fmt.Sprintf(".L%s_pca%d", g.labelBase, g.labelSeq)
+	g.L(hi)
+	g.E("auipc %s, %%pcrel_hi(%s)", dst, sym)
+	g.E("addi %s, %s, %%pcrel_lo(%s)", dst, dst, hi)
+}
+
 func (g *rvGen) emitAddrGlobal(in *Instr) {
 	dreg, spilled := g.destTarget(in.Dst)
 	if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
@@ -2028,8 +2036,12 @@ func (g *rvGen) emitAddrGlobal(in *Instr) {
 		g.finishDest(in.Dst, spilled)
 		return
 	}
-	g.E("lui %s, %%hi(%s)", dreg, in.SymName)
-	g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	if g.tinyosPIE {
+		g.emitPCAddr(dreg, in.SymName)
+	} else {
+		g.E("lui %s, %%hi(%s)", dreg, in.SymName)
+		g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	}
 	g.finishDest(in.Dst, spilled)
 }
 
@@ -2188,35 +2200,71 @@ func (g *rvGen) emitMemAbsFused(in *Instr, sym string) {
 	}
 	if in.Op == OpLoad {
 		dreg, spilled := g.destTarget(in.Dst)
-		g.E("lui t3, %%hi(%s)", symExpr)
-		switch in.Width {
-		case 1:
-			if in.Unsigned {
-				g.E("lbu %s, %%lo(%s)(t3)", dreg, symExpr)
-			} else {
-				g.E("lb %s, %%lo(%s)(t3)", dreg, symExpr)
+		if g.tinyosPIE {
+			g.emitPCAddr("t3", symExpr)
+			switch in.Width {
+			case 1:
+				if in.Unsigned {
+					g.E("lbu %s, 0(t3)", dreg)
+				} else {
+					g.E("lb %s, 0(t3)", dreg)
+				}
+			case 2:
+				if in.Unsigned {
+					g.E("lhu %s, 0(t3)", dreg)
+				} else {
+					g.E("lh %s, 0(t3)", dreg)
+				}
+			default:
+				g.E("lw %s, 0(t3)", dreg)
 			}
-		case 2:
-			if in.Unsigned {
-				g.E("lhu %s, %%lo(%s)(t3)", dreg, symExpr)
-			} else {
-				g.E("lh %s, %%lo(%s)(t3)", dreg, symExpr)
+		} else {
+			g.E("lui t3, %%hi(%s)", symExpr)
+			switch in.Width {
+			case 1:
+				if in.Unsigned {
+					g.E("lbu %s, %%lo(%s)(t3)", dreg, symExpr)
+				} else {
+					g.E("lb %s, %%lo(%s)(t3)", dreg, symExpr)
+				}
+			case 2:
+				if in.Unsigned {
+					g.E("lhu %s, %%lo(%s)(t3)", dreg, symExpr)
+				} else {
+					g.E("lh %s, %%lo(%s)(t3)", dreg, symExpr)
+				}
+			default:
+				g.E("lw %s, %%lo(%s)(t3)", dreg, symExpr)
 			}
-		default:
-			g.E("lw %s, %%lo(%s)(t3)", dreg, symExpr)
 		}
 		g.finishDest(in.Dst, spilled)
 		return
 	}
 	ry := g.loadReg(in.Y, "t1")
-	g.E("lui t3, %%hi(%s)", symExpr)
+	if g.tinyosPIE {
+		g.emitPCAddr("t3", symExpr)
+	} else {
+		g.E("lui t3, %%hi(%s)", symExpr)
+	}
 	switch in.Width {
 	case 1:
-		g.E("sb %s, %%lo(%s)(t3)", ry, symExpr)
+		if g.tinyosPIE {
+			g.E("sb %s, 0(t3)", ry)
+		} else {
+			g.E("sb %s, %%lo(%s)(t3)", ry, symExpr)
+		}
 	case 2:
-		g.E("sh %s, %%lo(%s)(t3)", ry, symExpr)
+		if g.tinyosPIE {
+			g.E("sh %s, 0(t3)", ry)
+		} else {
+			g.E("sh %s, %%lo(%s)(t3)", ry, symExpr)
+		}
 	default:
-		g.E("sw %s, %%lo(%s)(t3)", ry, symExpr)
+		if g.tinyosPIE {
+			g.E("sw %s, 0(t3)", ry)
+		} else {
+			g.E("sw %s, %%lo(%s)(t3)", ry, symExpr)
+		}
 	}
 }
 
@@ -2923,8 +2971,12 @@ func (g *rvGen) emitCallIndirect(in *Instr) {
 
 func (g *rvGen) emitAddrFunc(in *Instr) {
 	dreg, spilled := g.destTarget(in.Dst)
-	g.E("lui %s, %%hi(%s)", dreg, in.SymName)
-	g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	if g.tinyosPIE {
+		g.emitPCAddr(dreg, in.SymName)
+	} else {
+		g.E("lui %s, %%hi(%s)", dreg, in.SymName)
+		g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	}
 	g.finishDest(in.Dst, spilled)
 }
 
