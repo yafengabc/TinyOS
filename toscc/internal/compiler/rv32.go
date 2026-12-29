@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"math/bits"
 	"sort"
 	"strings"
 )
@@ -36,6 +37,10 @@ type RV32Options struct {
 	// Zcmp enables the push/pop prologue/epilogue instructions when the
 	// saved-register list and frame fit the encoding. Requires Compressed.
 	Zcmp bool
+	// Zbb enables basic bit-manipulation instructions (zext.h/sext.b/sext.h).
+	Zbb bool
+	// Zbs enables single-bit instructions (bseti/bclri/binvi/bexti/bext).
+	Zbs bool
 }
 
 // RV32MarchHasZba reports whether a RISC-V -march string enables the Zba
@@ -71,6 +76,30 @@ func RV32MarchHasZcmp(march string) bool {
 	}
 	return false
 }
+
+func rv32MarchExt(march string, names ...string) bool {
+	base, ext, hasExt := strings.Cut(march, "_")
+	if strings.IndexByte(base, 'b') >= 0 {
+		return true // the B extension implies Zba, Zbb and Zbs
+	}
+	if !hasExt {
+		return false
+	}
+	for _, e := range strings.Split(ext, "_") {
+		for _, n := range names {
+			if strings.EqualFold(e, n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RV32MarchHasZbb reports whether a RISC-V -march string enables Zbb.
+func RV32MarchHasZbb(march string) bool { return rv32MarchExt(march, "zbb") }
+
+// RV32MarchHasZbs reports whether a RISC-V -march string enables Zbs.
+func RV32MarchHasZbs(march string) bool { return rv32MarchExt(march, "zbs") }
 
 type rematKind int
 
@@ -145,6 +174,9 @@ type rvGen struct {
 	zcmp        bool
 	useZcmp     bool
 	zcmpRegList string
+	// Zbb/Zbs bit manipulation extensions enabled.
+	zbb bool
+	zbs bool
 
 	// TinyOSPIE per-translation-unit data bases (tp/gp).
 	tinyosPIE   bool
@@ -392,6 +424,8 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			speed:       opts.Speed,
 			zba:         opts.Zba,
 			zcmp:        opts.Zcmp,
+			zbb:         opts.Zbb,
+			zbs:         opts.Zbs,
 			setupTPBase: setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
@@ -2183,6 +2217,41 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 	instrs := blk.Instrs
 	for i := 0; i < len(instrs); i++ {
 		in := &instrs[i]
+		// Fuse (x << 16/24) followed by >> 16/24 into Zbb zext.h/sext.h/sext.b.
+		if g.zbb && in.Op == OpShl && in.Dst >= 0 && in.Y.Kind == OpndImm &&
+			(in.Y.Imm == 16 || in.Y.Imm == 24) && g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if (nxt.Op == OpAshr || nxt.Op == OpShr) && nxt.Dst >= 0 &&
+				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
+				nxt.Y.Kind == OpndImm && nxt.Y.Imm == in.Y.Imm {
+				op := ""
+				if nxt.Op == OpAshr {
+					if in.Y.Imm == 24 {
+						op = "sext.b"
+					} else {
+						op = "sext.h"
+					}
+				} else if in.Y.Imm == 16 {
+					op = "zext.h"
+				}
+				if op != "" {
+					g.emitZbbExtend(nxt, op, in.X)
+					i++
+					continue
+				}
+			}
+		}
+		// Fuse (x >> k) & 1 into Zbs bexti/bext.
+		if g.zbs && (in.Op == OpShr || in.Op == OpAshr) && in.Dst >= 0 &&
+			g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if nxt.Op == OpAnd && nxt.Dst >= 0 && nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
+				nxt.Y.Kind == OpndImm && nxt.Y.Imm == 1 {
+				g.emitZbsBext(nxt, in.X, in.Y)
+				i++
+				continue
+			}
+		}
 		// Fuse a single-use scaled index (index << 1/2/3) with the address add
 		// that consumes it: shNadd replaces slli+add when Zba is available.
 		if g.zba && in.Op == OpShl && in.Dst >= 0 && in.Y.Kind == OpndImm &&
@@ -2893,6 +2962,25 @@ func (g *rvGen) emitZbaShiftAdd(in *Instr, shift int, index, base Operand) {
 	g.finishDest(in.Dst, spilled)
 }
 
+func (g *rvGen) emitZbbExtend(in *Instr, op string, src Operand) {
+	dreg, spilled := g.destTarget(in.Dst)
+	rsrc := g.loadReg(src, "t0")
+	g.E("%s %s, %s", op, dreg, rsrc)
+	g.finishDest(in.Dst, spilled)
+}
+
+func (g *rvGen) emitZbsBext(in *Instr, src, shift Operand) {
+	dreg, spilled := g.destTarget(in.Dst)
+	rsrc := g.loadReg(src, "t0")
+	if shift.Kind == OpndImm {
+		g.E("bexti %s, %s, %d", dreg, rsrc, u32(shift.Imm)&31)
+	} else {
+		rsh := g.loadReg(shift, "t1")
+		g.E("bext %s, %s, %s", dreg, rsrc, rsh)
+	}
+	g.finishDest(in.Dst, spilled)
+}
+
 func (g *rvGen) emitBin(in *Instr) {
 	dreg, spilled := g.destTarget(in.Dst)
 	// Immediate forms when the right operand is a constant and the left is a
@@ -2935,21 +3023,34 @@ func (g *rvGen) emitBin(in *Instr) {
 				g.E("rem %s, %s, t5", dreg, rx)
 			}
 		case OpAnd:
-			if fits12(int64(imm)) {
+			v := uint32(imm)
+			clearBit := ^v
+			if g.zbb && imm == 0xffff {
+				g.E("zext.h %s, %s", dreg, rx)
+			} else if g.zbs && clearBit != 0 && clearBit&(clearBit-1) == 0 &&
+				(imm < -32 || imm > 31) {
+				g.E("bclri %s, %s, %d", dreg, rx, bits.TrailingZeros32(clearBit))
+			} else if fits12(int64(imm)) {
 				g.E("andi %s, %s, %d", dreg, rx, imm)
 			} else {
 				g.li("t5", imm)
 				g.E("and %s, %s, t5", dreg, rx)
 			}
 		case OpOr:
-			if fits12(int64(imm)) {
+			v := uint32(imm)
+			if g.zbs && v != 0 && v&(v-1) == 0 {
+				g.E("bseti %s, %s, %d", dreg, rx, bits.TrailingZeros32(v))
+			} else if fits12(int64(imm)) {
 				g.E("ori %s, %s, %d", dreg, rx, imm)
 			} else {
 				g.li("t5", imm)
 				g.E("or %s, %s, t5", dreg, rx)
 			}
 		case OpXor:
-			if fits12(int64(imm)) {
+			v := uint32(imm)
+			if g.zbs && v != 0 && v&(v-1) == 0 {
+				g.E("binvi %s, %s, %d", dreg, rx, bits.TrailingZeros32(v))
+			} else if fits12(int64(imm)) {
 				g.E("xori %s, %s, %d", dreg, rx, imm)
 			} else {
 				g.li("t5", imm)

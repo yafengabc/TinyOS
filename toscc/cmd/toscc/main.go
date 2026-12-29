@@ -29,6 +29,8 @@ func main() {
 	rvcFallback := flag.Bool("rvc-fallback", false, "retry a TinyOS build without RVC when an instruction straddles a 4 KiB PMP page (RP2350RV/ESP32-C6)")
 	zba := flag.Bool("zba", false, "emit Zba address-generation instructions for -target rv32 (requires a Zba assembler target, e.g. rv32imac_zba)")
 	zcmp := flag.Bool("zcmp", false, "emit Zcmp push/pop prologue/epilogue instructions for -target rv32 (requires a Zcmp assembler target)")
+	zbb := flag.Bool("zbb", false, "emit Zbb bit-manipulation instructions for -target rv32 (requires a Zbb assembler target)")
+	zbs := flag.Bool("zbs", false, "emit Zbs single-bit instructions for -target rv32 (requires a Zbs assembler target)")
 	packOnly := flag.Bool("pack", false, "wrap an already linked ELF in LZ4TOS")
 	preOnly := flag.Bool("E", false, "preprocess only")
 	var incDirs, defines []string
@@ -153,7 +155,7 @@ func main() {
 		if err != nil {
 			fail(srcPath, err)
 		}
-		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE, Speed: *optO2, Zba: *zba, Zcmp: *zcmp})
+		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE, Speed: *optO2, Zba: *zba, Zcmp: *zcmp, Zbb: *zbb, Zbs: *zbs})
 		if err != nil {
 			fail(srcPath, err)
 		}

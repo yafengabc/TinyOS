@@ -140,8 +140,8 @@ payload 约 +1.4 KiB）。测试套件用 `TestTinyOSProgramSizeBudgets` 对
   `targets/*.conf` 的 `march`、`board/*/board.conf` 的 `[user] rvc = auto`
   以及 `build/build-config-<target>.txt` 的 `TOS_APP_GRAIN`。
   C3 使用 `rv32imc`，C6 使用 `rv32imac`，RP2350 Hazard3 目标使用
-  `rv32imac_zba_zcb_zcmp`（见下节），无 RVC 回退使用 `rv32ima_zba`；
-  `rpi-pico2-rv32` 自动启用页修复。
+  `rv32imac_zba_zbb_zbs_zcb_zcmp`（见下节），无 RVC 回退使用
+  `rv32ima_zba_zbb_zbs`；`rpi-pico2-rv32` 自动启用页修复。
 - 真板实测（`toscc` 生成的 `.tos`，经 `tos deploy` 上传到 `/tests/`）：
   - **ESP32-C3**（COM4，RV32IMC）：`hello`、`hello_printf`、`ls`、`stk`、
     `floattest`、`csc -> rvm -> rcc -> 原生 .tos` 全链通过；`csc` 1 处页修复，
@@ -170,8 +170,9 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   融合为一条 `shNadd`；Zba 关闭或模式不匹配时仍走 `slli+add`。switch 跳转表
   的 `table + index*4` 和旧数组路径同样使用 `sh2add`。
 - RP2350 的五个 RV32 目标 conf（`rp2350rv-generic`、`rpi-pico2-rv32*`、
-  `atk-dnr2350am-rv32*`）最终为 `march = rv32imac_zba_zcb_zcmp`；ESP32-C3/C6
-  与 QEMU 目标保持原 march，不生成 Zba。Clang 汇编/内核构建也使用同一 march。
+  `atk-dnr2350am-rv32*`）最终为 `march = rv32imac_zba_zbb_zbs_zcb_zcmp`；
+  ESP32-C3/C6 与 QEMU 目标保持原 march，不生成 Zba。Clang 汇编/内核构建也
+  使用同一 march。
 - 内置 RV32 模拟器支持 `sh1add/sh2add/sh3add` 解码。回归：
   `TestRV32ZbaShiftAdd`（size + O2、开关 Zba、switch 跳转表、模拟器执行）、
   `TestRV32MarchHasZba`、`TestTinyOSRP2350UsesZba`。
@@ -185,8 +186,9 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 `-march=..._zcb` 自动选 16 位形式（`lbu/lh/lhu/sb/sh` 在小偏移与压缩
 寄存器子集上、`mul`、`not`、`zext.b` 等）；toscc 的后端无需新选项。
 
-- 五个 RP2350 RV32 目标 conf 的 march 先追加 `_zcb`，随后 Zcmp 阶段再追加
-  `_zcmp`（当前 `rv32imac_zba_zcb_zcmp`）。
+- 五个 RP2350 RV32 目标 conf 的 march 先追加 `_zcb`，随后 Zcmp 阶段追加
+  `_zcmp`，Zbb/Zbs 阶段追加 `_zbb_zbs`（当前
+  `rv32imac_zba_zbb_zbs_zcb_zcmp`）。
   `withoutRVC` / `hasRVC`（toscc 与根 `internal/build`）现将所有 `zc*`
   扩展（Zca/Zcb/Zcmp/Zcmt/Zce/Zcf/Zcd/Zclsd…）视为压缩代码并在 no-RVC
   回退时一并删除，否则 `.option norvc` 只能关 C 而 Zcb 仍会发出 16 位
@@ -241,7 +243,34 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   `csc`/`rvm`/`rcc` 跑通 `/tests/zcmp_csc /tests/state.c ->
   /tests/zcmp_state.rir -> zcmp_rvm -s (turns=8 sum=10 readsum=405) ->
   zcmp_rcc -> run zcmp_out.tos`，输出与上一阶段一致。
-- Zbb/Zbs 仍未接入；Zcmt 在 RP2350 上没有硬件支持。
+- Zbb/Zbs 见下一节；Zcmt 在 RP2350 上没有硬件支持。
+
+## Zbb/Zbs 位操作（RP2350 Hazard3）
+
+按“高命中子集”接入，不做 Zbb 的 `min/max`、`clz/ctz/cpop`、`rol/ror`、
+`rev8/orc.b`、`andn/orn/xnor`，也不做 Zbs 寄存器形式的 `bset/bclr/binv`：
+
+- `RV32Options.Zbb/Zbs` 与 `RV32MarchHasZbb/RV32MarchHasZbs`；解析 `_zbb`/
+  `_zbs`（裸 `b` 也视为启用两者）；`-zbb`/`-zbs` 可单独启用。
+- Zbb：`x & 0xffff` 选 `zext.h`；相邻的 `(x << 16/24)` + `>> 16/24`（单次
+  使用）融合为 `sext.h`/`sext.b`（`<<16` + 逻辑右移为 `zext.h`）。
+- Zbs：单比特立即数掩码 `x | (1<<k)`/`x ^ (1<<k)` 发 `bseti`/`binvi`；
+  `x & ~(1<<k)` 发 `bclri`（仅当掩码不能用可压缩的 `andi` 表示，避免把
+  16 位 `c.andi` 换成 32 位）；`(x >> k) & 1` 融合为 `bexti`（立即数 k）或
+  `bext`（寄存器 k），算术/逻辑右移均可，因抽取的是原 bit k。
+- 内置模拟器补齐上述 Zbb/Zbs 解码。回归：
+  `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、`TestRV32MarchHasZbbZbs`、
+  `TestTinyOSRP2350UsesZbbZbs`（控制组不带 `_zbb_zbs` 时不得出现这些助记符）。
+- 体积（rp2350rv-generic，相对 Zba+Zcb+Zcmp）：`ls` 3104/2494→3104/2483
+  （payload −11），`rvm` 10272/8562→10272/8542（−20），
+  `csc` 38128/30032→38000/29985（−47），`rcc` 32000/25350→32128/25307
+  （raw +128、payload −43；页修复 1 处）；`-O2` `csc`
+  41824/31700→41568/31615（−85），`rcc` 36736/27005→36608/26954（−51），
+  span 均不变。
+- 真板 RP2350 Pico 2 Hazard3（COM10）：`zbb_hw` 输出 `zbb=53`（覆盖
+  zext.h/sext.b/sext.h/bseti/bclri/binvi/bexti/bext）；用完整 march 编译的
+  `csc`/`rvm`/`rcc` 跑通 `csc /tests/state.c -> zbb_state.rir -> rvm
+  (turns=8 sum=10 readsum=405) -> rcc -> run zbb_out.tos` 同结果。
 
 ## RVC 指令跨 4 KiB PMP 页
 

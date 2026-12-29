@@ -139,7 +139,7 @@ func TestTinyOSRP2350UsesZcb(t *testing.T) {
 		return res
 	}
 	withZcb := build("")
-	withoutZcb := build("rv32imac_zba")
+	withoutZcb := build("rv32imac_zba_zbb_zbs_zcmp")
 	if withZcb.CompSize >= withoutZcb.CompSize {
 		t.Fatalf("Zcb did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
 			withZcb.CompSize, withoutZcb.CompSize, withZcb.RawSize, withoutZcb.RawSize,
@@ -252,7 +252,7 @@ func TestTinyOSRP2350UsesZcmp(t *testing.T) {
 		return res, string(asm)
 	}
 	withZcmp, asm := build("")
-	withoutZcmp, _ := build("rv32imac_zba_zcb")
+	withoutZcmp, _ := build("rv32imac_zba_zbb_zbs_zcb")
 	if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
 		t.Fatalf("RP2350 Zcmp build did not emit cm.push/cm.popret:\n%s", asm)
 	}
@@ -260,6 +260,76 @@ func TestTinyOSRP2350UsesZcmp(t *testing.T) {
 		t.Fatalf("Zcmp did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
 			withZcmp.CompSize, withoutZcmp.CompSize, withZcmp.RawSize, withoutZcmp.RawSize,
 			withZcmp.Span, withoutZcmp.Span)
+	}
+}
+
+// TestTinyOSRP2350UsesZbbZbs checks that the RP2350 target's Zbb/Zbs march
+// tokens reach the RV32 backend and produce the expected bit-manipulation
+// instructions; the non-Zbb/Zbs control build must not emit them.
+func TestTinyOSRP2350UsesZbbZbs(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	srcPath := filepath.Join(t.TempDir(), "zbb.c")
+	src := `
+volatile unsigned u = 0x1234abcd;
+volatile int bit = 6;
+volatile int sink;
+int main(void) {
+    unsigned short us = (unsigned short)u;
+    signed char sc = (signed char)u;
+    short sh = (short)u;
+    sink = us;
+    sink = sc;
+    sink = sh;
+    unsigned x = u;
+    x |= (1u << 20);
+    x &= ~(1u << 13);
+    x ^= (1u << 25);
+    unsigned b1 = (u >> 5) & 1;
+    unsigned b2 = (u >> bit) & 1;
+    return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh) & 255);
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	build := func(march string) (*Result, string) {
+		t.Helper()
+		work := t.TempDir()
+		res, err := Build(Options{
+			TOSRoot:      root,
+			Source:       srcPath,
+			Output:       filepath.Join(t.TempDir(), "zbb.tos"),
+			WorkDir:      work,
+			StackDefault: 4096,
+			Target:       "rp2350rv-generic",
+			MArch:        march,
+		})
+		if err != nil {
+			t.Fatalf("Build march=%q: %v", march, err)
+		}
+		if res.NoRVC || res.RVCFallback {
+			t.Fatalf("march=%q unexpected no-RVC fallback: NoRVC=%v RVCFallback=%v", march, res.NoRVC, res.RVCFallback)
+		}
+		asm, err := os.ReadFile(filepath.Join(work, "userprog.s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, string(asm)
+	}
+	withExt, asm := build("")
+	withoutExt, noAsm := build("rv32imac_zba_zcb_zcmp")
+	mnemonics := []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext"}
+	for _, mn := range mnemonics {
+		if !strings.Contains(asm, "\t"+mn+" ") {
+			t.Fatalf("RP2350 Zbb/Zbs build missing %s:\n%s", mn, asm)
+		}
+		if strings.Contains(noAsm, "\t"+mn+" ") {
+			t.Fatalf("control build without Zbb/Zbs unexpectedly emitted %s:\n%s", mn, noAsm)
+		}
+	}
+	if withExt.CompSize > withoutExt.CompSize {
+		t.Fatalf("Zbb/Zbs increased payload: with=%d without=%d (raw %d/%d)",
+			withExt.CompSize, withoutExt.CompSize, withExt.RawSize, withoutExt.RawSize)
 	}
 }
 

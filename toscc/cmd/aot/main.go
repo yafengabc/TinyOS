@@ -119,6 +119,8 @@ func main() {
 		Compressed: strings.Contains(*march, "c"),
 		Zba:        compiler.RV32MarchHasZba(*march),
 		Zcmp:       compiler.RV32MarchHasZcmp(*march),
+		Zbb:        compiler.RV32MarchHasZbb(*march),
+		Zbs:        compiler.RV32MarchHasZbs(*march),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "aot:", err)

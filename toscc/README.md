@@ -87,6 +87,9 @@ go run ./cmd/toscc -target rv32 -zba -o out-zba.s tests/cases/sieve.c
 # Zcmp 序言/尾声（RP2350 Hazard3）：需用支持 zcmp 的 -march 汇编
 go run ./cmd/toscc -target rv32 -zcmp -o out-zcmp.s tests/cases/sieve.c
 
+# Zbb/Zbs 位操作（RP2350 Hazard3）：需用支持 zbb/zbs 的 -march 汇编
+go run ./cmd/toscc -target rv32 -zbb -zbs -o out-bitmanip.s tests/cases/sieve.c
+
 # TinyOS 用户程序直接生成 .tos（默认 size 模式，可加 -O2）
 go run ./cmd/toscc -tos .. -target rv32 -o hello.tos ../user/hello.c
 go run ./cmd/toscc -tos .. -target rv32 -O2 -o hello-o2.tos ../user/hello.c
@@ -747,3 +750,7 @@ go test ./...
 - `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
   `TestTinyOSRP2350ZcmpPageFixup`：解析 `_zcmp/_zce`，比较开/关 Zcmp 的
   `ls` payload，并验证 Zcmp csc 页修复保留 RVC。
+- `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、`TestRV32MarchHasZbbZbs`、
+  `TestTinyOSRP2350UsesZbbZbs`：覆盖 Zbb `zext.h/sext.b/sext.h` 与 Zbs
+  `bseti/bclri/binvi/bexti/bext` 的模拟器解码、完整 C 代码生成/执行，以及
+  RP2350 目标 march 到后端的接线；控制组不应出现这些助记符。

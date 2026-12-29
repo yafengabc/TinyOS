@@ -166,6 +166,8 @@ func runCase(tc *compiler.Toolchain, rvm, src, srcPath, name, dir, march string,
 		Compressed: strings.Contains(march, "c"),
 		Zba:        compiler.RV32MarchHasZba(march),
 		Zcmp:       compiler.RV32MarchHasZcmp(march),
+		Zbb:        compiler.RV32MarchHasZbb(march),
+		Zbs:        compiler.RV32MarchHasZbs(march),
 	})
 	if err != nil {
 		r.err = "rv32: " + err.Error()

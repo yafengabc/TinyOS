@@ -198,6 +198,8 @@ func Build(o Options) (*Result, error) {
 				Compressed: useRVC, TinyOSPIE: true, Speed: o.Speed,
 				Zba:  compiler.RV32MarchHasZba(asmMarch),
 				Zcmp: compiler.RV32MarchHasZcmp(asmMarch),
+				Zbb:  compiler.RV32MarchHasZbb(asmMarch),
+				Zbs:  compiler.RV32MarchHasZbs(asmMarch),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)

@@ -670,39 +670,84 @@ func (m *rv32Machine) run() error {
 		case 0x13: // OP-IMM
 			imm := uint32(sext32(inst>>20, 12))
 			shamt := (inst >> 20) & 31
-			switch f3 {
-			case 0:
-				set(a + imm)
-			case 2:
-				if int32(a) < int32(imm) {
-					set(1)
-				} else {
-					set(0)
+			f7 := (inst >> 25) & 0x7f
+			top12 := (inst >> 20) & 0xfff
+			if f3 == 1 && f7 == 0x30 { // Zbb sext.b / sext.h
+				switch top12 {
+				case 0x604:
+					set(uint32(int32(int8(a))))
+				case 0x605:
+					set(uint32(int32(int16(a))))
+				default:
+					return fmt.Errorf("RV32 emulator: bad Zbb extend 0x%08x at pc=0x%08x", inst, m.pc)
 				}
-			case 3:
-				if a < imm {
-					set(1)
-				} else {
-					set(0)
+			} else if f3 == 1 && (f7 == 0x14 || f7 == 0x24 || f7 == 0x34) { // Zbs bseti/bclri/binvi
+				bit := uint32(1) << shamt
+				switch f7 {
+				case 0x14:
+					set(a | bit)
+				case 0x24:
+					set(a &^ bit)
+				case 0x34:
+					set(a ^ bit)
 				}
-			case 4:
-				set(a ^ imm)
-			case 6:
-				set(a | imm)
-			case 7:
-				set(a & imm)
-			case 1:
-				set(a << shamt)
-			case 5:
-				if (inst>>25)&0x20 != 0 {
-					set(uint32(int32(a) >> shamt))
-				} else {
-					set(a >> shamt)
+			} else if f3 == 5 && f7 == 0x24 { // Zbs bexti
+				set((a >> shamt) & 1)
+			} else {
+				switch f3 {
+				case 0:
+					set(a + imm)
+				case 2:
+					if int32(a) < int32(imm) {
+						set(1)
+					} else {
+						set(0)
+					}
+				case 3:
+					if a < imm {
+						set(1)
+					} else {
+						set(0)
+					}
+				case 4:
+					set(a ^ imm)
+				case 6:
+					set(a | imm)
+				case 7:
+					set(a & imm)
+				case 1:
+					set(a << shamt)
+				case 5:
+					if (inst>>25)&0x20 != 0 {
+						set(uint32(int32(a) >> shamt))
+					} else {
+						set(a >> shamt)
+					}
+				default:
+					return fmt.Errorf("RV32 emulator: bad OP-IMM at pc=0x%08x", m.pc)
 				}
-			default:
-				return fmt.Errorf("RV32 emulator: bad OP-IMM at pc=0x%08x", m.pc)
 			}
 		case 0x33: // OP
+			if f7 == 0x04 && f3 == 4 && rs2 == 0 { // Zbb zext.h
+				set(a & 0xffff)
+				break
+			}
+			if f7 == 0x14 && f3 == 1 { // Zbs bset
+				set(a | (uint32(1) << (b & 31)))
+				break
+			}
+			if f7 == 0x24 && f3 == 1 { // Zbs bclr
+				set(a &^ (uint32(1) << (b & 31)))
+				break
+			}
+			if f7 == 0x34 && f3 == 1 { // Zbs binv
+				set(a ^ (uint32(1) << (b & 31)))
+				break
+			}
+			if f7 == 0x24 && f3 == 5 { // Zbs bext
+				set((a >> (b & 31)) & 1)
+				break
+			}
 			if f7 == 0x10 { // Zba address generation
 				switch f3 {
 				case 2: // SH1ADD
