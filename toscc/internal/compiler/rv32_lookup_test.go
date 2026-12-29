@@ -85,21 +85,31 @@ int main(void) {
 	}
 	want &= 255
 
-	for _, speed := range []bool{false, true} {
-		elf, asm := buildFullCELFTarget(t, src, speed, "rv32imc_zba_zbb_zbs_zcb_zcmp", RV32Options{
+	configs := []struct {
+		name  string
+		march string
+		opts  RV32Options
+	}{
+		{"full-z", "rv32imc_zba_zbb_zbs_zcb_zcmp", RV32Options{
 			Compressed: true, Zba: true, Zcmp: true, Zbb: true, Zbs: true,
-		})
-		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
-		if err != nil || res != want {
-			t.Fatalf("speed=%v res=%d want=%d out=%q err=%v\n%s",
-				speed, res, want, out, err, asm)
-		}
-		if strings.Contains(asm, "_swtbl") {
-			t.Fatalf("speed=%v: constant-return switch still uses a jump table\n%s", speed, asm)
-		}
-		for _, needle := range []string{"_lut", "\t.byte ", "\tlb ", "\t.short ", "\tlhu "} {
-			if !strings.Contains(asm, needle) {
-				t.Fatalf("speed=%v: missing %q in lookup assembly\n%s", speed, needle, asm)
+		}},
+		{"plain-imc", "rv32imc", RV32Options{Compressed: true}},
+	}
+	for _, cfg := range configs {
+		for _, speed := range []bool{false, true} {
+			elf, asm := buildFullCELFTarget(t, src, speed, cfg.march, cfg.opts)
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != want {
+				t.Fatalf("%s speed=%v res=%d want=%d out=%q err=%v\n%s",
+					cfg.name, speed, res, want, out, err, asm)
+			}
+			if strings.Contains(asm, "_swtbl") {
+				t.Fatalf("%s speed=%v: constant-return switch still uses a jump table\n%s", cfg.name, speed, asm)
+			}
+			for _, needle := range []string{"_lut", "\t.byte ", "\tlb ", "\t.short ", "\tlhu "} {
+				if !strings.Contains(asm, needle) {
+					t.Fatalf("%s speed=%v: missing %q in lookup assembly\n%s", cfg.name, speed, needle, asm)
+				}
 			}
 		}
 	}

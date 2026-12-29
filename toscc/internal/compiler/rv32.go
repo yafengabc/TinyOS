@@ -408,17 +408,9 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	var fullOff, fullOff2 map[string]int
 	var fullOrder []*GlobalVar
 	if m.FullC {
-		// Constant-return table lookups shrunk RP2350 raw binaries, but on
-		// plain rv32imc the higher-entropy byte table made the compressed O2
-		// rcc payload grow (+98 B) despite a smaller raw ELF. Keep the
-		// compression-friendly jump tables unless the full RP2350 Z-series
-		// ISA/ABI is active.
-		lookupOK := opts.Compressed && opts.Zba && opts.Zbb && opts.Zbs && opts.Zcmp
 		for _, fn := range m.Funcs {
 			foldSwitchChains(fn)
-			if lookupOK {
-				foldSwitchLookup(fn)
-			}
+			foldSwitchLookup(fn)
 		}
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
 	}
