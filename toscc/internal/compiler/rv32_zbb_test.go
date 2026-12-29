@@ -230,6 +230,75 @@ int main(void) {
 	}
 }
 
+func TestRV32ZbbZbsConstHoistKeepsImmediateForms(t *testing.T) {
+	src := `
+volatile unsigned va = 0x12345678u;
+volatile unsigned vb = 0x9abcdef0u;
+volatile unsigned vc = 0x0f0f0f0fu;
+int main(void) {
+    unsigned a = va, b = vb, c = vc;
+    unsigned x = (a & 0xffffu) + (b & 0xffffu) + (c & 0xffffu);
+    unsigned y = (a | (1u << 20)) ^ (b | (1u << 20)) ^ (c | (1u << 20));
+    unsigned z = (a & ~(1u << 20)) + (b & ~(1u << 20)) + (c & ~(1u << 20));
+    unsigned w = (a ^ (1u << 20)) + (b ^ (1u << 20)) + (c ^ (1u << 20));
+    return (int)((x + y + z + w) & 255u);
+}
+`
+	a, b, c := uint32(0x12345678), uint32(0x9abcdef0), uint32(0x0f0f0f0f)
+	x := (a & 0xffff) + (b & 0xffff) + (c & 0xffff)
+	mask := uint32(1) << 20
+	y := (a | mask) ^ (b | mask) ^ (c | mask)
+	z := (a &^ mask) + (b &^ mask) + (c &^ mask)
+	w := (a ^ mask) + (b ^ mask) + (c ^ mask)
+	want := int32((x + y + z + w) & 255)
+
+	for _, speed := range []bool{false, true} {
+		for _, ext := range []bool{false, true} {
+			march := "rv32imc_zba_zcb_zcmp"
+			if ext {
+				march += "_zbb_zbs"
+			}
+			elf, asm := buildFullCELFTarget(t, src, speed, march, RV32Options{
+				Compressed: true,
+				Zba:        true,
+				Zcmp:       true,
+				Zbb:        ext,
+				Zbs:        ext,
+			})
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != want {
+				t.Fatalf("speed=%v ext=%v res=%d want=%d out=%q err=%v\n%s",
+					speed, ext, res, want, out, err, asm)
+			}
+			counts := map[string]int{
+				"zext.h": strings.Count(asm, "\tzext.h "),
+				"bseti":  strings.Count(asm, "\tbseti "),
+				"bclri":  strings.Count(asm, "\tbclri "),
+				"binvi":  strings.Count(asm, "\tbinvi "),
+			}
+			if ext {
+				for mn, n := range counts {
+					if n < 3 {
+						t.Errorf("speed=%v ext=%v %s count=%d, want >=3\n%s",
+							speed, ext, mn, n, asm)
+					}
+				}
+				if strings.Contains(asm, "65535") {
+					t.Errorf("speed=%v ext=%v hoisted 65535 instead of zext.h\n%s",
+						speed, ext, asm)
+				}
+			} else {
+				for mn, n := range counts {
+					if n != 0 {
+						t.Errorf("speed=%v ext=%v %s count=%d, want 0\n%s",
+							speed, ext, mn, n, asm)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestRV32MarchHasZbbZbs(t *testing.T) {
 	cases := []struct {
 		march   string

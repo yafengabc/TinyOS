@@ -21,18 +21,50 @@ func liMaterializeBytes(imm int32) int {
 	return 8
 }
 
+// constSlotOpts describes the RV32 ISA extensions that can consume an
+// immediate directly instead of materializing it with li.
+type constSlotOpts struct {
+	zbb bool
+	zbs bool
+}
+
 // constSlotCost estimates how many bytes the backend spends materializing an
 // immediate value in this particular operand slot. Several ALU/shift forms
 // consume small immediates directly and emit no li at all.
-func constSlotCost(in *Instr, isY bool, imm int32) int {
+func constSlotCost(in *Instr, isY bool, imm int32, opts constSlotOpts) int {
 	cost := liMaterializeBytes(imm)
 	if cost == 0 {
 		return 0
 	}
 	switch in.Op {
 	case OpAdd, OpAnd, OpOr, OpXor:
-		if isY && in.X.Kind == OpndReg && fits12(int64(imm)) {
-			return 0
+		if isY && in.X.Kind == OpndReg {
+			// Zbb/Zbs immediate forms already consume the constant inside
+			// one instruction. Hoisting it into a register would replace a
+			// 2/4-byte zext.h/bseti/bclri/binvi with a register ALU op and
+			// add an entry li, so treat those slots as zero materialization
+			// cost just like fits12 immediates.
+			if opts.zbb && in.Op == OpAnd && imm == 0xffff {
+				return 0
+			}
+			if opts.zbs {
+				v := uint32(imm)
+				switch in.Op {
+				case OpOr, OpXor:
+					if v != 0 && v&(v-1) == 0 {
+						return 0
+					}
+				case OpAnd:
+					clearBit := ^v
+					if clearBit != 0 && clearBit&(clearBit-1) == 0 &&
+						(imm < -32 || imm > 31) {
+						return 0
+					}
+				}
+			}
+			if fits12(int64(imm)) {
+				return 0
+			}
 		}
 	case OpSub:
 		if isY && in.X.Kind == OpndReg && fits12(-int64(imm)) {
@@ -58,13 +90,13 @@ func constSlotCost(in *Instr, isY bool, imm int32) int {
 // materializes as a value. For each slot it also reports the estimated
 // materialization cost; zero-cost slots are skipped.
 func visitConstSlots(fn *Func, fnop func(op *Operand, cost int)) {
-	visitConstSlotsWeighted(fn, nil, func(op *Operand, cost, _ int) { fnop(op, cost) })
+	visitConstSlotsWeighted(fn, nil, constSlotOpts{}, func(op *Operand, cost, _ int) { fnop(op, cost) })
 }
 
-func visitConstSlotsWeighted(fn *Func, weights []int, fnop func(op *Operand, cost, weight int)) {
+func visitConstSlotsWeighted(fn *Func, weights []int, opts constSlotOpts, fnop func(op *Operand, cost, weight int)) {
 	visit := func(weight int, op *Operand, isY bool, in *Instr) {
 		if op.Kind == OpndImm {
-			if c := constSlotCost(in, isY, op.Imm); c > 0 {
+			if c := constSlotCost(in, isY, op.Imm, opts); c > 0 {
 				fnop(op, c, weight)
 			}
 		}
@@ -123,7 +155,7 @@ func visitConstSlotsWeighted(fn *Func, weights []int, fnop func(op *Operand, cos
 // instead of emitting lui/addi at every use. Only constants whose repeated
 // materialization clearly exceeds the hoisting overhead are chosen.
 func hoistRepeatedConstants(fn *Func) {
-	hoistRepeatedConstantsMode(fn, 8, false)
+	hoistRepeatedConstantsMode(fn, 8, false, constSlotOpts{})
 }
 
 // hoistRepeatedConstantsSpeed additionally weights constant uses by natural
@@ -131,8 +163,8 @@ func hoistRepeatedConstants(fn *Func) {
 // its compressed materialization is only 2 bytes (e.g. a loop bound loaded
 // every iteration), because the hoisted register removes one instruction
 // from every iteration.
-func hoistRepeatedConstantsSpeed(fn *Func, speed bool) {
-	hoistRepeatedConstantsMode(fn, 8, speed)
+func hoistRepeatedConstantsSpeed(fn *Func, speed bool, zbb, zbs bool) {
+	hoistRepeatedConstantsMode(fn, 8, speed, constSlotOpts{zbb: zbb, zbs: zbs})
 }
 
 // hoistRepeatedConstantsARM uses a higher threshold for ARM, where a
@@ -140,13 +172,13 @@ func hoistRepeatedConstantsSpeed(fn *Func, speed bool) {
 // constants are worth occupying a live register or spill slot.
 func hoistRepeatedConstantsARM(fn *Func, thumb1 bool) {
 	if thumb1 {
-		hoistRepeatedConstantsMode(fn, 64, false)
+		hoistRepeatedConstantsMode(fn, 64, false, constSlotOpts{})
 		return
 	}
-	hoistRepeatedConstantsMode(fn, 128, false)
+	hoistRepeatedConstantsMode(fn, 128, false, constSlotOpts{})
 }
 
-func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool) {
+func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool, opts constSlotOpts) {
 	type info struct {
 		count int
 		total int
@@ -156,7 +188,7 @@ func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool) {
 		weights = callFreeLoopBlockWeights(fn)
 	}
 	stats := map[int32]*info{}
-	visitConstSlotsWeighted(fn, weights, func(op *Operand, cost, weight int) {
+	visitConstSlotsWeighted(fn, weights, opts, func(op *Operand, cost, weight int) {
 		if speed {
 			// Only hot constants whose materialization is large enough to
 			// matter (c.li is 2 bytes and hoisting tiny constants tends to
@@ -197,7 +229,7 @@ func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool) {
 	// immediate consumed directly by an ALU/shift instruction stays in that
 	// compact immediate form. In speed mode the weighted visit selected only
 	// hot-enough constants.
-	visitConstSlotsWeighted(fn, nil, func(op *Operand, _ int, _ int) {
+	visitConstSlotsWeighted(fn, nil, opts, func(op *Operand, _ int, _ int) {
 		if v, ok := constReg[op.Imm]; ok {
 			*op = regOp(v)
 		}

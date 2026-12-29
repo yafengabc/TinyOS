@@ -1090,7 +1090,7 @@ func emitDataBytes(sb *strings.Builder, data []byte) {
 }
 
 func (g *rvGen) prepare(globalName map[int]string) {
-	hoistRepeatedConstantsSpeed(g.fn, g.speed)
+	hoistRepeatedConstantsSpeed(g.fn, g.speed, g.zbb, g.zbs)
 	objUses := make([]int, len(g.fn.Objects))
 	for _, blk := range g.fn.Blocks {
 		for i := range blk.Instrs {
