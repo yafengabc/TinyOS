@@ -276,7 +276,12 @@ func TestTinyOSRP2350UsesZbbZbs(t *testing.T) {
 	srcPath := filepath.Join(t.TempDir(), "zbb.c")
 	src := `
 volatile unsigned u = 0x1234abcd;
+volatile unsigned vb4 = 0xf0f0f0f0;
+volatile unsigned vb5 = 0xf0f0f0f0;
+volatile unsigned vb6 = 0xf0f0f0f0;
 volatile int bit = 6;
+volatile int bit2 = 6;
+volatile int bit3 = 6;
 volatile int sink;
 int main(void) {
     unsigned short us = (unsigned short)u;
@@ -291,7 +296,14 @@ int main(void) {
     x ^= (1u << 25);
     unsigned b1 = (u >> 5) & 1;
     unsigned b2 = (u >> bit) & 1;
-    return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh) & 255);
+    unsigned r1 = u | (1u << bit);
+    unsigned r2 = u ^ (1u << bit2);
+    unsigned r3 = u & ~(1u << bit3);
+    unsigned r4 = u & ~vb4;
+    unsigned r5 = u | ~vb5;
+    unsigned r6 = u ^ ~vb6;
+    return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh +
+                  r1 + r2 + r3 + r4 + r5 + r6) & 255);
 }
 `
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
@@ -323,7 +335,8 @@ int main(void) {
 	}
 	withExt, asm := build("")
 	withoutExt, noAsm := build("rv32imac_zba_zcb_zcmp")
-	mnemonics := []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext"}
+	mnemonics := []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext",
+		"bset", "bclr", "binv", "andn", "orn", "xnor"}
 	for _, mn := range mnemonics {
 		if !strings.Contains(asm, "\t"+mn+" ") {
 			t.Fatalf("RP2350 Zbb/Zbs build missing %s:\n%s", mn, asm)

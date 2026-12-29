@@ -768,6 +768,17 @@ func (m *rv32Machine) run() error {
 				set((a >> (b & 31)) & 1)
 				break
 			}
+			if f7 == 0x20 && (f3 == 4 || f3 == 6 || f3 == 7) { // Zbb andn/orn/xnor
+				switch f3 {
+				case 4:
+					set(^(a ^ b))
+				case 6:
+					set(a | ^b)
+				case 7:
+					set(a & ^b)
+				}
+				break
+			}
 			if f7 == 0x10 { // Zba address generation
 				switch f3 {
 				case 2: // SH1ADD

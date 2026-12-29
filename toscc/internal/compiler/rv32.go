@@ -2250,6 +2250,52 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 	instrs := blk.Instrs
 	for i := 0; i < len(instrs); i++ {
 		in := &instrs[i]
+		// Fuse (1 << k) |/^/&~ with Zbs register bit operations.
+		if g.zbs && in.Op == OpShl && in.Dst >= 0 && in.X.Kind == OpndImm && in.X.Imm == 1 &&
+			g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if (nxt.Op == OpOr || nxt.Op == OpXor) && nxt.Dst >= 0 {
+				if other, ok := otherRegOperand(nxt, in.Dst); ok {
+					op := "bset"
+					if nxt.Op == OpXor {
+						op = "binv"
+					}
+					g.emitZbsRegBit(op, nxt, other, in.Y)
+					i++
+					continue
+				}
+			}
+			if i+2 < len(instrs) && nxt.Op == OpXor && nxt.Dst >= 0 &&
+				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
+				nxt.Y.Kind == OpndImm && nxt.Y.Imm == -1 && g.rawUseCount[nxt.Dst] == 1 {
+				nxt2 := &instrs[i+2]
+				if nxt2.Op == OpAnd && nxt2.Dst >= 0 {
+					if other, ok := otherRegOperand(nxt2, nxt.Dst); ok {
+						g.emitZbsRegBit("bclr", nxt2, other, in.Y)
+						i += 2
+						continue
+					}
+				}
+			}
+		}
+		// Fuse ~y consumed by &, | or ^ into Zbb andn/orn/xnor.
+		if g.zbb && in.Op == OpXor && in.Dst >= 0 && in.Y.Kind == OpndImm && in.Y.Imm == -1 &&
+			in.X.Kind == OpndReg && g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if (nxt.Op == OpAnd || nxt.Op == OpOr || nxt.Op == OpXor) && nxt.Dst >= 0 {
+				if other, ok := otherRegOperand(nxt, in.Dst); ok {
+					op := "andn"
+					if nxt.Op == OpOr {
+						op = "orn"
+					} else if nxt.Op == OpXor {
+						op = "xnor"
+					}
+					g.emitZbsRegBit(op, nxt, other, in.X)
+					i++
+					continue
+				}
+			}
+		}
 		// Fuse (x << 16/24) followed by >> 16/24 into Zbb zext.h/sext.h/sext.b.
 		if g.zbb && in.Op == OpShl && in.Dst >= 0 && in.Y.Kind == OpndImm &&
 			(in.Y.Imm == 16 || in.Y.Imm == 24) && g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
@@ -3088,6 +3134,24 @@ func combineZcmpMoves(code string) string {
 		out = append(out, lines[i])
 	}
 	return strings.Join(out, "\n")
+}
+
+func otherRegOperand(in *Instr, target int) (Operand, bool) {
+	if in.X.Kind == OpndReg && in.X.Reg == target && in.Y.Kind == OpndReg {
+		return in.Y, true
+	}
+	if in.Y.Kind == OpndReg && in.Y.Reg == target && in.X.Kind == OpndReg {
+		return in.X, true
+	}
+	return Operand{}, false
+}
+
+func (g *rvGen) emitZbsRegBit(op string, in *Instr, base, shift Operand) {
+	dreg, spilled := g.destTarget(in.Dst)
+	rbase := g.loadReg(base, "t0")
+	rshift := g.loadReg(shift, "t1")
+	g.E("%s %s, %s, %s", op, dreg, rbase, rshift)
+	g.finishDest(in.Dst, spilled)
 }
 
 func (g *rvGen) emitZbbExtend(in *Instr, op string, src Operand) {

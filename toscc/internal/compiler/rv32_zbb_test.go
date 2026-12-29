@@ -40,6 +40,9 @@ func TestRV32EmulatorZbbZbs(t *testing.T) {
 		{"bclr", 0x48c59533, 0xffffffff, 12, ^uint32(1 << 12)},
 		{"binv", 0x68c59533, 0, 12, 1 << 12},
 		{"bext", 0x48c5d533, 1 << 12, 12, 1},
+		{"xnor", 0x40c5c533, 0xf0f0f0f0, 0x0f0f0f0f, 0},
+		{"orn", 0x40c5e533, 0xf0f0f0f0, 0x0f0f0f0f, 0xf0f0f0f0 | ^uint32(0x0f0f0f0f)},
+		{"andn", 0x40c5f533, 0xf0f0f0f0, 0x0f0f0f0f, 0xf0f0f0f0 & ^uint32(0x0f0f0f0f)},
 	}
 	for _, tc := range cases {
 		got := runOneRV32Instruction(t, tc.word, func(m *rv32Machine) {
@@ -55,7 +58,12 @@ func TestRV32EmulatorZbbZbs(t *testing.T) {
 func TestRV32ZbbZbsCodegen(t *testing.T) {
 	src := `
 volatile unsigned u = 0x1234abcd;
+volatile unsigned vb4 = 0xf0f0f0f0;
+volatile unsigned vb5 = 0xf0f0f0f0;
+volatile unsigned vb6 = 0xf0f0f0f0;
 volatile int bit = 6;
+volatile int bit2 = 6;
+volatile int bit3 = 6;
 volatile int sink;
 int main(void) {
     unsigned short us = (unsigned short)u;
@@ -70,10 +78,18 @@ int main(void) {
     x ^= (1u << 25);
     unsigned b1 = (u >> 5) & 1;
     unsigned b2 = (u >> bit) & 1;
-    return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh) & 255);
+    unsigned r1 = u | (1u << bit);
+    unsigned r2 = u ^ (1u << bit2);
+    unsigned r3 = u & ~(1u << bit3);
+    unsigned r4 = u & ~vb4;
+    unsigned r5 = u | ~vb5;
+    unsigned r6 = u ^ ~vb6;
+    return (int)((x + b1 + b2 + us + (unsigned)sc + (unsigned)sh +
+                  r1 + r2 + r3 + r4 + r5 + r6) & 255);
 }
 `
 	vu := uint32(0x1234abcd)
+	vb := uint32(0xf0f0f0f0)
 	us := uint32(uint16(vu))
 	sc := uint32(int32(int8(uint8(vu))))
 	sh := uint32(int32(int16(uint16(vu))))
@@ -81,7 +97,15 @@ int main(void) {
 	x |= uint32(1) << 20
 	x &^= uint32(1) << 13
 	x ^= uint32(1) << 25
-	want := int32((x + ((vu >> 5) & 1) + ((vu >> 6) & 1) + us + sc + sh) & 255)
+	b1 := (vu >> 5) & 1
+	b2 := (vu >> 6) & 1
+	r1 := vu | (uint32(1) << 6)
+	r2 := vu ^ (uint32(1) << 6)
+	r3 := vu &^ (uint32(1) << 6)
+	r4 := vu &^ vb
+	r5 := vu | ^vb
+	r6 := vu ^ ^vb
+	want := int32((x + b1 + b2 + us + sc + sh + r1 + r2 + r3 + r4 + r5 + r6) & 255)
 
 	for _, speed := range []bool{false, true} {
 		for _, ext := range []bool{false, true} {
@@ -101,7 +125,7 @@ int main(void) {
 				t.Fatalf("speed=%v ext=%v res=%d want=%d out=%q err=%v\n%s",
 					speed, ext, res, want, out, err, asm)
 			}
-			for _, mn := range []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext"} {
+			for _, mn := range []string{"zext.h", "sext.b", "sext.h", "bseti", "bclri", "binvi", "bexti", "bext", "bset", "bclr", "binv", "andn", "orn", "xnor"} {
 				has := strings.Contains(asm, "\t"+mn+" ")
 				if has != ext {
 					t.Fatalf("speed=%v ext=%v contains %s=%v, want %v\n%s",
