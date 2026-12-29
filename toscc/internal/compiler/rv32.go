@@ -29,6 +29,29 @@ type RV32Options struct {
 	// absolute shortest layout, skip call-overhead outlining and size-only
 	// compressed-base trampolines.
 	Speed bool
+	// Zba enables Zba address-generation instructions (sh1add/sh2add/sh3add)
+	// for targets that implement the extension. RP2350's Hazard3 cores do;
+	// ESP32-C3/C6 do not.
+	Zba bool
+}
+
+// RV32MarchHasZba reports whether a RISC-V -march string enables the Zba
+// address-generation extension (for example rv32imac_zba).  A bare "b"
+// implies Zba, Zbb and Zbs, so that spelling is accepted as well.
+func RV32MarchHasZba(march string) bool {
+	base, ext, hasExt := strings.Cut(march, "_")
+	if strings.IndexByte(base, 'b') >= 0 {
+		return true
+	}
+	if !hasExt {
+		return false
+	}
+	for _, e := range strings.Split(ext, "_") {
+		if strings.EqualFold(e, "zba") {
+			return true
+		}
+	}
+	return false
 }
 
 type rematKind int
@@ -98,6 +121,8 @@ type rvGen struct {
 	spBias int
 	// -O2 speed mode.
 	speed bool
+	// Zba address-generation instructions (shNadd) enabled.
+	zba bool
 
 	// TinyOSPIE per-translation-unit data bases (tp/gp).
 	tinyosPIE   bool
@@ -343,6 +368,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			compressed:  opts.Compressed,
 			tinyosPIE:   opts.TinyOSPIE,
 			speed:       opts.Speed,
+			zba:         opts.Zba,
 			setupTPBase: setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
@@ -1997,6 +2023,26 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 	instrs := blk.Instrs
 	for i := 0; i < len(instrs); i++ {
 		in := &instrs[i]
+		// Fuse a single-use scaled index (index << 1/2/3) with the address add
+		// that consumes it: shNadd replaces slli+add when Zba is available.
+		if g.zba && in.Op == OpShl && in.Dst >= 0 && in.Y.Kind == OpndImm &&
+			in.Y.Imm >= 1 && in.Y.Imm <= 3 && g.rawUseCount[in.Dst] == 1 && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if nxt.Op == OpAdd {
+				var base Operand
+				ok := false
+				if nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst && nxt.Y.Kind == OpndReg {
+					base, ok = nxt.Y, true
+				} else if nxt.Y.Kind == OpndReg && nxt.Y.Reg == in.Dst && nxt.X.Kind == OpndReg {
+					base, ok = nxt.X, true
+				}
+				if ok {
+					g.emitZbaShiftAdd(nxt, int(in.Y.Imm), in.X, base)
+					i++
+					continue
+				}
+			}
+		}
 		// Fuse a single-use stack-object address with the load/store that
 		// consumes it: lw/sw off(sp) replaces addi+memory op.
 		if in.Op == OpAddrLocal && i+1 < len(instrs) && g.rawUseCount[in.Dst] == 1 {
@@ -2360,12 +2406,18 @@ func (g *rvGen) emitSwitch(in *Instr) {
 	}
 	g.E("li t1, %d", span)
 	g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
-	g.E("slli t0, %s, 2", idxReg)
+	if !g.zba {
+		g.E("slli t0, %s, 2", idxReg)
+	}
 	hiLabel := fmt.Sprintf(".L%s_swhi%d", g.labelBase, g.swSeq)
 	g.L(hiLabel)
 	g.E("auipc t2, %%pcrel_hi(%s)", tlabel)
 	g.E("addi t2, t2, %%pcrel_lo(%s)", hiLabel)
-	g.E("add t3, t2, t0")
+	if g.zba {
+		g.E("sh2add t3, %s, t2", idxReg)
+	} else {
+		g.E("add t3, t2, t0")
+	}
 	g.E("lw t3, 0(t3)")
 	g.E("add t2, t2, t3")
 	g.E("jr t2")
@@ -2668,6 +2720,17 @@ func (g *rvGen) emitMov(in *Instr) {
 	default:
 		g.errf("bad move operands in RV32 backend")
 	}
+}
+
+// emitZbaShiftAdd lowers a fused (index << shift) + base into one Zba
+// instruction. The Zba encoding computes rd = (rs1 << shift) + rs2 with the
+// same low-32-bit wrap as slli+add.
+func (g *rvGen) emitZbaShiftAdd(in *Instr, shift int, index, base Operand) {
+	dreg, spilled := g.destTarget(in.Dst)
+	ridx := g.loadReg(index, "t0")
+	rbase := g.loadReg(base, "t1")
+	g.E("sh%dadd %s, %s, %s", shift, dreg, ridx, rbase)
+	g.finishDest(in.Dst, spilled)
 }
 
 func (g *rvGen) emitBin(in *Instr) {
@@ -3241,14 +3304,12 @@ func (g *rvGen) emitLoadArray(dreg, name string, word int, index Operand) {
 	ridx := g.loadReg(index, "t1")
 	at := g.addrTmp()
 	if fits12(int64(baseOff)) {
-		g.E("slli %s, %s, 2", at, ridx)
-		g.E("add %s, %s, %s", at, at, base)
+		g.emitScaled4Add(at, ridx, base)
 		g.E("lw %s, %d(%s)", dreg, baseOff, at)
 		return
 	}
 	g.li("t3", int32(baseOff))
-	g.E("slli %s, %s, 2", at, ridx)
-	g.E("add %s, %s, %s", at, at, base)
+	g.emitScaled4Add(at, ridx, base)
 	g.E("add %s, %s, t3", at, at)
 	g.E("lw %s, 0(%s)", dreg, at)
 }
@@ -3271,14 +3332,22 @@ func (g *rvGen) emitStoreArray(name string, word int, index, val Operand) {
 	ridx := g.loadReg(index, "t1")
 	at := g.addrTmp()
 	if fits12(int64(baseOff)) {
-		g.E("slli %s, %s, 2", at, ridx)
-		g.E("add %s, %s, %s", at, at, base)
+		g.emitScaled4Add(at, ridx, base)
 		g.E("sw %s, %d(%s)", rval, baseOff, at)
 		return
 	}
 	g.li("t3", int32(baseOff))
-	g.E("slli %s, %s, 2", at, ridx)
-	g.E("add %s, %s, %s", at, at, base)
+	g.emitScaled4Add(at, ridx, base)
 	g.E("add %s, %s, t3", at, at)
 	g.E("sw %s, 0(%s)", rval, at)
+}
+
+// emitScaled4Add computes dst = base + index*4 in at most two instructions.
+func (g *rvGen) emitScaled4Add(dst, index, base string) {
+	if g.zba {
+		g.E("sh2add %s, %s, %s", dst, index, base)
+		return
+	}
+	g.E("slli %s, %s, 2", dst, index)
+	g.E("add %s, %s, %s", dst, dst, base)
 }

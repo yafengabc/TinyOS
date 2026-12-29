@@ -139,7 +139,8 @@ payload 约 +1.4 KiB）。测试套件用 `TestTinyOSProgramSizeBudgets` 对
   `rpi-pico2-rv32`（别名 `esp32c3` / `esp32c6` / `rp2350rv`），自动读取
   `targets/*.conf` 的 `march`、`board/*/board.conf` 的 `[user] rvc = auto`
   以及 `build/build-config-<target>.txt` 的 `TOS_APP_GRAIN`。
-  C3 使用 `rv32imc`，C6/RP2350 使用 `rv32imac`，无 RVC 回退使用 `rv32ima`，
+  C3 使用 `rv32imc`，C6 使用 `rv32imac`，RP2350 Hazard3 目标使用
+  `rv32imac_zba`（见下节），无 RVC 回退使用 `rv32ima_zba`；
   `rpi-pico2-rv32` 自动启用页修复。
 - 真板实测（`toscc` 生成的 `.tos`，经 `tos deploy` 上传到 `/tests/`）：
   - **ESP32-C3**（COM4，RV32IMC）：`hello`、`hello_printf`、`ls`、`stk`、
@@ -157,6 +158,25 @@ payload 约 +1.4 KiB）。测试套件用 `TestTinyOSProgramSizeBudgets` 对
     RP2350 20/144 ms）。最终目标构建保留 RVC，没有整程序回退；页修复回归由
     `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation` 覆盖（本轮最终布局已无跨页
     指令，修复器本身仍通过带松弛场景单测）。
+
+## Zba 地址生成指令（RP2350 Hazard3）
+
+RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba**
+（`sh1add/sh2add/sh3add`），且仅在 `-march` 明确包含 `zba` 时启用：
+
+- `RV32Options.Zba` 控制选指令；`RV32MarchHasZba(march)` 解析
+  `rv32imac_zba` / `_zba_zbb_zbs` / 裸 `b`，不会因 `zbkb` 误判。
+- RV32 后端把单次使用（`rawUseCount == 1`）的 `(index << 1/2/3) + base`
+  融合为一条 `shNadd`；Zba 关闭或模式不匹配时仍走 `slli+add`。switch 跳转表
+  的 `table + index*4` 和旧数组路径同样使用 `sh2add`。
+- RP2350 的五个 RV32 目标 conf（`rp2350rv-generic`、`rpi-pico2-rv32*`、
+  `atk-dnr2350am-rv32*`）改为 `march = rv32imac_zba`；ESP32-C3/C6 与
+  QEMU 目标保持原 march，不生成 Zba。Clang 汇编/内核构建也使用同一 march。
+- 内置 RV32 模拟器支持 `sh1add/sh2add/sh3add` 解码。回归：
+  `TestRV32ZbaShiftAdd`（size + O2、开关 Zba、switch 跳转表、模拟器执行）、
+  `TestRV32MarchHasZba`、`TestTinyOSRP2350UsesZba`。
+- `toscc -target rv32 -zba` 可显式启用；单独汇编/链接时需使用
+  `-march=rv32imc_zba`（或更高）且目标硬件支持 Zba。当前尚未接入 Zbb/Zbs。
 
 ## RVC 指令跨 4 KiB PMP 页
 

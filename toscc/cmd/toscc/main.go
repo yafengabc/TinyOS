@@ -27,6 +27,7 @@ func main() {
 	optO2 := flag.Bool("O2", false, "speed-oriented code generation (default is size-oriented Os/Oz)")
 	noRVC := flag.Bool("no-rvc", false, "assemble TinyOS user code without RVC compressed instructions")
 	rvcFallback := flag.Bool("rvc-fallback", false, "retry a TinyOS build without RVC when an instruction straddles a 4 KiB PMP page (RP2350RV/ESP32-C6)")
+	zba := flag.Bool("zba", false, "emit Zba address-generation instructions for -target rv32 (requires a Zba assembler target, e.g. rv32imac_zba)")
 	packOnly := flag.Bool("pack", false, "wrap an already linked ELF in LZ4TOS")
 	preOnly := flag.Bool("E", false, "preprocess only")
 	var incDirs, defines []string
@@ -151,7 +152,7 @@ func main() {
 		if err != nil {
 			fail(srcPath, err)
 		}
-		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE, Speed: *optO2})
+		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE, Speed: *optO2, Zba: *zba})
 		if err != nil {
 			fail(srcPath, err)
 		}

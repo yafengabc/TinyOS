@@ -1,7 +1,9 @@
 package tinyos
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -77,5 +79,35 @@ func TestTinyOSProgramSizeBudgets(t *testing.T) {
 					sizeRes.NoRVC, sizeRes.RVCFallback, o2Res.NoRVC, o2Res.RVCFallback)
 			}
 		})
+	}
+}
+
+// TestTinyOSRP2350UsesZba checks that the RP2350 Hazard3 target's march string
+// enables Zba in the Toscc backend, and that the emitted assembly actually
+// uses sh2add for scaled indexing.
+func TestTinyOSRP2350UsesZba(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	work := t.TempDir()
+	res, err := Build(Options{
+		TOSRoot:      root,
+		Source:       filepath.Join(root, "user", "ls.c"),
+		Output:       filepath.Join(t.TempDir(), "ls.tos"),
+		WorkDir:      work,
+		StackDefault: 4096,
+		Target:       "rp2350rv-generic",
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if res.NoRVC || res.RVCFallback {
+		t.Fatalf("unexpected no-RVC fallback: NoRVC=%v RVCFallback=%v", res.NoRVC, res.RVCFallback)
+	}
+	asm, err := os.ReadFile(filepath.Join(work, "userprog.s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(asm), "\tsh2add ") {
+		t.Fatalf("RP2350 rv32imac_zba build did not emit sh2add; target march not wired?\n%s",
+			string(asm))
 	}
 }

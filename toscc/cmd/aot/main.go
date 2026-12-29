@@ -115,7 +115,10 @@ func main() {
 	if err != nil {
 		fail(srcPath, err)
 	}
-	asm, _, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: strings.Contains(*march, "c")})
+	asm, _, err := compiler.EmitRV32Opts(m, compiler.RV32Options{
+		Compressed: strings.Contains(*march, "c"),
+		Zba:        compiler.RV32MarchHasZba(*march),
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "aot:", err)
 		os.Exit(1)

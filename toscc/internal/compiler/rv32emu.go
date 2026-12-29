@@ -603,6 +603,19 @@ func (m *rv32Machine) run() error {
 				return fmt.Errorf("RV32 emulator: bad OP-IMM at pc=0x%08x", m.pc)
 			}
 		case 0x33: // OP
+			if f7 == 0x10 { // Zba address generation
+				switch f3 {
+				case 2: // SH1ADD
+					set((a << 1) + b)
+				case 4: // SH2ADD
+					set((a << 2) + b)
+				case 6: // SH3ADD
+					set((a << 3) + b)
+				default:
+					return fmt.Errorf("RV32 emulator: bad Zba instruction 0x%08x at pc=0x%08x", inst, m.pc)
+				}
+				break
+			}
 			if f7 == 0x01 { // M extension
 				switch f3 {
 				case 0: // MUL

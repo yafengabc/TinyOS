@@ -81,6 +81,9 @@ go run ./cmd/toscc -target rv32 -o out.s tests/cases/sieve.c
 # 速度优先 -O2：默认仍是 Os/Oz 体积优先；-O2 用少量代码体积换更少调用/跳转
 go run ./cmd/toscc -target rv32 -O2 -o out-o2.s tests/cases/sieve.c
 
+# Zba 地址生成指令（RP2350 Hazard3）：独立汇编需用支持 zba 的 -march 汇编
+go run ./cmd/toscc -target rv32 -zba -o out-zba.s tests/cases/sieve.c
+
 # TinyOS 用户程序直接生成 .tos（默认 size 模式，可加 -O2）
 go run ./cmd/toscc -tos .. -target rv32 -o hello.tos ../user/hello.c
 go run ./cmd/toscc -tos .. -target rv32 -O2 -o hello-o2.tos ../user/hello.c
@@ -717,3 +720,8 @@ go test ./...
   `floattest`/`rvm` 编译 size 与 `-O2` 两套 TinyOS `.tos`，约束 raw/payload/
   span 上限并检查 O2 span 不高于 size；`csc`/`rcc` 的现有集成测试也带
   payload/span 预算断言。
+- `TestRV32ZbaShiftAdd`：`Zba` 开启时把 `(index << 1/2/3) + base` 选为
+  `sh1add/sh2add/sh3add`，覆盖 size 与 `-O2` 两种模式、switch 跳转表地址
+  计算，并在内置模拟器中执行；关闭时仍走 `slli+add`，结果一致。
+- `TestTinyOSRP2350UsesZba`：RP2350 Hazard3 目标 `rv32imac_zba` 构建
+  `ls` 时确认汇编实际包含 `sh2add`。

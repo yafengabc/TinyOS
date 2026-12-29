@@ -162,7 +162,10 @@ func runCase(tc *compiler.Toolchain, rvm, src, srcPath, name, dir, march string,
 	r.rir8Bytes = stats.ImageBytes
 	r.rir8IR = stats.IRCount
 
-	asm, _, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: strings.Contains(march, "c")})
+	asm, _, err := compiler.EmitRV32Opts(m, compiler.RV32Options{
+		Compressed: strings.Contains(march, "c"),
+		Zba:        compiler.RV32MarchHasZba(march),
+	})
 	if err != nil {
 		r.err = "rv32: " + err.Error()
 		return
