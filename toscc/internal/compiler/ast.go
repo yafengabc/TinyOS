@@ -71,9 +71,11 @@ type Expr interface {
 }
 
 type IntLit struct {
-	Line int
-	Val  int32
-	U    bool
+	Line  int
+	Val   int32
+	U     bool
+	Wide  bool
+	Val64 uint64
 }
 
 func (e *IntLit) exprLine() int { return e.Line }

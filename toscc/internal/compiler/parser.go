@@ -1480,7 +1480,7 @@ func (p *parser) parsePrimaryExpr() Expr {
 	switch t.Kind {
 	case TInt:
 		p.advance()
-		return &IntLit{Line: t.Line, Val: t.IVal, U: t.Unsigned}
+		return &IntLit{Line: t.Line, Val: t.IVal, U: t.Unsigned, Wide: t.Wide, Val64: t.U64}
 	case TChar:
 		p.advance()
 		return &CharLit{Line: t.Line, Val: t.IVal}

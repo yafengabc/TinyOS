@@ -59,6 +59,9 @@ func constIntTypeOf(t Type) Type {
 func constEvalIntTyped(enums map[string]int32, typeOf func(Expr) (Type, bool), e Expr) (uint32, Type, bool) {
 	switch x := e.(type) {
 	case *IntLit:
+		if x.Wide {
+			return uint32(x.Val64), Type{Kind: TypeLongLong, Unsigned: x.U}, true
+		}
 		return uint32(x.Val), Type{Kind: TypeInt, Unsigned: x.U}, true
 	case *CharLit:
 		return uint32(x.Val), Type{Kind: TypeInt}, true

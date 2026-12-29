@@ -284,3 +284,32 @@ func TestFullCVLARejected(t *testing.T) {
 		t.Fatal("variable-length array should be rejected")
 	}
 }
+
+func TestFullCWideIntLiteralStaticAndExpr(t *testing.T) {
+	src := `
+typedef unsigned long long uint64_t;
+uint64_t seed = 0x123456789abcdef0ULL;
+uint64_t fold(uint64_t x) { return (x ^ 0x123456789abcdef0ULL) + seed; }
+int main(int argc, char **argv) {
+    uint64_t r = fold((uint64_t)argc);
+    return (int)(r >> 32);
+}
+`
+	m, err := CompileForBackend(src)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	asm, _, err := EmitRV32(m)
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	for _, want := range []string{
+		".byte 240, 222, 188, 154, 120, 86, 52, 18",
+		"-1698898192", // low half 0x9abcdef0
+		"305419896",   // high half 0x12345678
+	} {
+		if !strings.Contains(asm, want) {
+			t.Fatalf("wide literal asm missing %q:\n%s", want, asm)
+		}
+	}
+}

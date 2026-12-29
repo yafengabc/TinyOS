@@ -1932,6 +1932,14 @@ func (l *fullLowerer) evalFloatLit(x *FloatLit) fvalue {
 func (l *fullLowerer) evalExpr(e Expr) fvalue {
 	switch x := e.(type) {
 	case *IntLit:
+		if x.Wide {
+			u := x.Val64
+			return fvalue{
+				op:  immOp(int32(uint32(u))),
+				hi:  immOp(int32(uint32(u >> 32))),
+				typ: Type{Kind: TypeLongLong, Unsigned: x.U},
+			}
+		}
 		return fvalue{op: immOp(x.Val), typ: Type{Kind: TypeInt, Unsigned: x.U}}
 	case *CharLit:
 		return fvalue{op: immOp(x.Val), typ: Type{Kind: TypeInt}}
@@ -3036,6 +3044,9 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 func (l *fullLowerer) typeOfExpr(e Expr) Type {
 	switch x := e.(type) {
 	case *IntLit:
+		if x.Wide {
+			return Type{Kind: TypeLongLong, Unsigned: x.U}
+		}
 		return Type{Kind: TypeInt, Unsigned: x.U}
 	case *CharLit:
 		return Type{Kind: TypeInt}

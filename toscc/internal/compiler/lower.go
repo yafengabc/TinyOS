@@ -557,6 +557,9 @@ func (l *lowerer) truthy(v value) value {
 func (l *lowerer) evalExpr(e Expr) value {
 	switch x := e.(type) {
 	case *IntLit:
+		if x.Wide {
+			l.errf(x.Line, "64-bit integer literal requires the full C backend")
+		}
 		t := Type{Kind: TypeInt, Unsigned: x.U}
 		return value{op: immOp(x.Val), typ: t}
 	case *CharLit:

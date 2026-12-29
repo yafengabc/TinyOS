@@ -648,6 +648,65 @@ func writeGlobalBitfield(data []byte, off int, bit *fieldLayout, v uint32) {
 	}
 }
 
+// constEvalWideExpr evaluates the subset of 64-bit constant expressions that
+// contain a >32-bit literal, for static initializers. Narrow expressions keep
+// using the 32-bit typed evaluator so their sign extension rules are unchanged.
+func constEvalWideExpr(e Expr) (uint64, bool) {
+	switch x := e.(type) {
+	case *IntLit:
+		if !x.Wide {
+			return 0, false
+		}
+		return x.Val64, true
+	case *UnaryExpr:
+		v, ok := constEvalWideExpr(x.X)
+		if !ok {
+			return 0, false
+		}
+		switch x.Op {
+		case TPlus:
+			return v, true
+		case TMinus:
+			return -v, true
+		case TTilde:
+			return ^v, true
+		}
+	case *CastExpr:
+		if !typeIsInteger(x.Type) {
+			return 0, false
+		}
+		v, ok := constEvalWideExpr(x.X)
+		if !ok {
+			return 0, false
+		}
+		switch x.Type.Kind {
+		case TypeBool:
+			if v != 0 {
+				return 1, true
+			}
+			return 0, true
+		case TypeChar:
+			if x.Type.Unsigned {
+				return uint64(v & 0xff), true
+			}
+			return uint64(int64(int8(v))), true
+		case TypeShort:
+			if x.Type.Unsigned {
+				return uint64(v & 0xffff), true
+			}
+			return uint64(int64(int16(v))), true
+		case TypeInt, TypeLong, TypeEnum:
+			if x.Type.Unsigned {
+				return uint64(uint32(v)), true
+			}
+			return uint64(int64(int32(v))), true
+		case TypeLongLong:
+			return v, true
+		}
+	}
+	return 0, false
+}
+
 func fillGlobalScalarAction(ctx *fullCtx, a initAction, data []byte, relocs *[]GlobalReloc, line int) {
 	typ := a.typ
 	if typ.Kind == TypeFloat || typ.Kind == TypeDouble || typ.Kind == TypeLongDouble {
@@ -688,6 +747,13 @@ func fillGlobalScalarAction(ctx *fullCtx, a initAction, data []byte, relocs *[]G
 			return
 		}
 		panic(&CompileError{Line: exprLine(a.expr), Msg: "initializer element is not a compile-time constant"})
+	}
+	if typ.Kind == TypeLongLong {
+		if w, okw := constEvalWideExpr(a.expr); okw {
+			writeGlobalLE(data, a.off, 4, uint32(w))
+			writeGlobalLE(data, a.off+4, 4, uint32(w>>32))
+			return
+		}
 	}
 	v, ok := constEvalFullCtx(ctx, a.expr)
 	if !ok && ctx.prog.FixedFloat {
@@ -904,6 +970,9 @@ func tryTypeOfGlobalExpr(ctx *fullCtx, e Expr) (Type, bool) {
 	case *FloatLit:
 		return x.Type, true
 	case *IntLit:
+		if x.Wide {
+			return Type{Kind: TypeLongLong, Unsigned: x.U}, true
+		}
 		return Type{Kind: TypeInt, Unsigned: x.U}, true
 	case *CharLit:
 		return Type{Kind: TypeInt}, true

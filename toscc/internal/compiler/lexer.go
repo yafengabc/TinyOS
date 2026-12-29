@@ -154,6 +154,8 @@ type Token struct {
 	Str       string // decoded string literal contents
 	IVal      int32
 	UIval     uint32
+	U64       uint64
+	Wide      bool
 	Unsigned  bool
 	FVal      float64
 	FloatKind byte // 0 = double, 'f' = float, 'l' = long double
@@ -484,14 +486,15 @@ func (l *Lexer) next() Token {
 			}
 			break
 		}
-		u, err := strconv.ParseUint(body, 0, 32)
+		u, err := strconv.ParseUint(body, 0, 64)
 		if err != nil {
 			l.errf(line, "invalid integer literal: %s", lit)
 		}
+		wide := u > 0xffffffff
 		if isHex && u > 0x7fffffff {
 			unsigned = true
 		}
-		return Token{Kind: TInt, Lit: lit, IVal: int32(uint32(u)), UIval: uint32(u), Unsigned: unsigned, Line: line}
+		return Token{Kind: TInt, Lit: lit, IVal: int32(uint32(u)), UIval: uint32(u), U64: u, Wide: wide, Unsigned: unsigned, Line: line}
 	}
 	// two/three character operators first
 	rest := l.src[l.pos:]
