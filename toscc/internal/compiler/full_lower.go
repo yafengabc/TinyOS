@@ -2460,6 +2460,35 @@ func (l *fullLowerer) mul64Const(a fvalue, m uint32, typ Type, line int) fvalue 
 	return res
 }
 
+func (l *fullLowerer) mul64Var(a, b fvalue, rt Type, line int) fvalue {
+	ut := Type{Kind: TypeInt, Unsigned: true}
+	mask := immOp(0xffff)
+	bit := func(op OpKind, x, y Operand) Operand {
+		return l.emitDef(Instr{Op: op, X: x, Y: y, Line: line}, ut)
+	}
+	mul32wide := func(x, y Operand) (Operand, Operand) {
+		xl, xh := bit(OpAnd, x, mask), bit(OpShr, x, immOp(16))
+		yl, yh := bit(OpAnd, y, mask), bit(OpShr, y, immOp(16))
+		ll := bit(OpMul, xl, yl)
+		lh := bit(OpMul, xl, yh)
+		hl := bit(OpMul, xh, yl)
+		hh := bit(OpMul, xh, yh)
+		llh := bit(OpShr, ll, immOp(16))
+		lhl := bit(OpAnd, lh, mask)
+		hll := bit(OpAnd, hl, mask)
+		mid := bit(OpAdd, bit(OpAdd, llh, lhl), hll)
+		lo := bit(OpOr, bit(OpShl, mid, immOp(16)), bit(OpAnd, ll, mask))
+		hi := bit(OpAdd, hh, bit(OpAdd, bit(OpShr, lh, immOp(16)), bit(OpShr, hl, immOp(16))))
+		hi = bit(OpAdd, hi, bit(OpShr, mid, immOp(16)))
+		return lo, hi
+	}
+	p0lo, p0hi := mul32wide(a.op, b.op)
+	p1lo, _ := mul32wide(a.op, b.hi)
+	p2lo, _ := mul32wide(a.hi, b.op)
+	hi := bit(OpAdd, bit(OpAdd, p0hi, p1lo), p2lo)
+	return fvalue{op: p0lo, hi: hi, typ: rt}
+}
+
 func (l *fullLowerer) compare64Values(op TokKind, a, b fvalue, unsigned bool, line int) fvalue {
 	eqHi := l.cmp32(CmpEq, false, a.hi, b.hi, line)
 	eqLo := l.cmp32(CmpEq, false, a.op, b.op, line)
@@ -2495,6 +2524,25 @@ func (l *fullLowerer) callInt64ShiftHelper(name string, value fvalue, shift Oper
 	argAddr := l.emitDef(Instr{Op: OpAddrLocal, Var: argObj, Line: line}, ptrTo(ll))
 	l.storeScalarValue(argAddr, 0, ll, value, line)
 	l.emit(Instr{Op: OpCall, Dst: -1, FuncName: name, Args: []Operand{retAddr, argAddr, shift}, Line: line})
+	ut := Type{Kind: TypeInt, Unsigned: true}
+	lo := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 0, Width: 4, Unsigned: true, Line: line}, ut)
+	hi := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 4, Width: 4, Unsigned: true, Line: line}, ut)
+	return fvalue{op: lo, hi: hi, typ: ll}
+}
+
+func (l *fullLowerer) callInt64BinaryHelper(name string, x, y fvalue, line int) fvalue {
+	ll := Type{Kind: TypeLongLong}
+	retObj := l.newObject("<i64ret>", ll, line)
+	retAddr := l.emitDef(Instr{Op: OpAddrLocal, Var: retObj, Line: line}, ptrTo(ll))
+	x = l.convertToType(x, ll, line)
+	y = l.convertToType(y, ll, line)
+	argA := l.newObject("<i64a>", ll, line)
+	addrA := l.emitDef(Instr{Op: OpAddrLocal, Var: argA, Line: line}, ptrTo(ll))
+	l.storeScalarValue(addrA, 0, ll, x, line)
+	argB := l.newObject("<i64b>", ll, line)
+	addrB := l.emitDef(Instr{Op: OpAddrLocal, Var: argB, Line: line}, ptrTo(ll))
+	l.storeScalarValue(addrB, 0, ll, y, line)
+	l.emit(Instr{Op: OpCall, Dst: -1, FuncName: name, Args: []Operand{retAddr, addrA, addrB}, Line: line})
 	ut := Type{Kind: TypeInt, Unsigned: true}
 	lo := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 0, Width: 4, Unsigned: true, Line: line}, ut)
 	hi := l.emitDef(Instr{Op: OpLoad, X: retAddr, Offset: 4, Width: 4, Unsigned: true, Line: line}, ut)
@@ -2600,7 +2648,19 @@ func (l *fullLowerer) emitBinaryFull(op TokKind, x, y fvalue, line int) fvalue {
 			if a.hi.Kind == OpndImm && a.hi.Imm == 0 && a.op.Kind == OpndImm && a.op.Imm >= 0 {
 				return l.mul64Const(b, uint32(a.op.Imm), rt, line)
 			}
-			l.errf(line, "64-bit multiply requires a non-negative constant operand")
+			return l.mul64Var(a, b, rt, line)
+		case TSlash:
+			helper := "__divdi3"
+			if rt.Unsigned {
+				helper = "__udivdi3"
+			}
+			return l.callInt64BinaryHelper(helper, a, b, line)
+		case TPercent:
+			helper := "__moddi3"
+			if rt.Unsigned {
+				helper = "__umoddi3"
+			}
+			return l.callInt64BinaryHelper(helper, a, b, line)
 		case TAmp, TPipe, TCaret:
 			irOp := OpAnd
 			if op == TPipe {

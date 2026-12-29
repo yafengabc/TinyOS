@@ -185,6 +185,10 @@ func Build(o Options) (*Result, error) {
 	if out, err := runTool(o.LLD, linkArgs...); err != nil {
 		return nil, fmt.Errorf("link: %v\n%s", err, out)
 	}
+	// Drop ELF section headers before packing, like TinyOS's own build does.
+	if _, err := trimELFSections(elf); err != nil {
+		return nil, fmt.Errorf("trim ELF sections: %w", err)
+	}
 	outAbs, err := filepath.Abs(o.Output)
 	if err != nil {
 		return nil, err

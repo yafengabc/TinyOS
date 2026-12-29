@@ -255,3 +255,26 @@ int main(void) { big[4096] = 3; big2[4096] = 4; return g + big[4096] + big2[4096
 		t.Fatalf("allow-no-main library compile: %v", err)
 	}
 }
+
+func TestFullCUint64MulDivModEmit(t *testing.T) {
+	src := `
+typedef unsigned long long uint64_t;
+uint64_t calc(uint64_t a, uint64_t b) {
+    return a * b + a / b + a % b;
+}
+int main(int argc, char **argv) { return (int)calc((uint64_t)argc, (uint64_t)3); }
+`
+	m, err := CompileForBackend(src)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	asm, _, err := EmitRV32(m)
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	for _, want := range []string{"call __udivdi3", "call __umoddi3"} {
+		if !strings.Contains(asm, want) {
+			t.Fatalf("asm missing %q:\n%s", want, asm)
+		}
+	}
+}
