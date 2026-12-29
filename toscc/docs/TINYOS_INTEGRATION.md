@@ -16,35 +16,46 @@ go run ./cmd/tosccprobe -tos .. -target rv32 -out docs/m0/probe-rv32.json
 go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 ```
 
-## TinyOS 用户程序体积
+## TinyOS 用户程序体积与同 march clang 对比
 
-`toscc -tos <TinyOS 根>` 直接生成 `.tos`（LZ4TOS）。下表是当前默认 size 模式
-（`-rvc-fallback` 关闭时；打开后页修复可能使字节数略有变化）的
-raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上取整）：
+`toscc -tos <TinyOS 根> -target rp2350rv-generic` 直接生成 `.tos`（LZ4TOS）。
+同表列出同 target、同 march `rv32imac_zba_zbb_zbs_zcb_zcmp` 的 clang 对照
+（`go run ./cmd/tos deploy ... -target rp2350rv-generic`；双方 ELF 的
+`Tag_RISCV_arch` 一致）。raw 为链接后 ELF，payload 为 LZ4TOS 压缩块（不含
+28 B 头），span 为 task window 跨度（`PT_LOAD` 起止按 4 KiB 向上取整）。
 
-| 程序 | raw ELF / payload / span |
-|---|---:|
-| `hello` | 1,024 / 699 / 4,096 |
-| `hello_printf` | 1,680 / 1,239 / 4,096 |
-| `ls` | 3,232 / 2,551 / 4,096 |
-| `stk`（TOS_STACK=16 KiB） | 832 / 520 / 4,096 |
-| `floattest` | 4,428 / 3,774 / 4,096 |
-| `rvm` | 10,784 / 8,713 / 28,672 |
-| `csc` | 39,024 / 30,700 / 102,400 |
-| `rcc` | 32,768 / 25,918 / 126,976 |
+默认 size 模式（toscc 默认；clang 用 `-Oz`）：
+
+| 程序 | toscc raw / payload / span | 页修复 | clang -Oz raw / payload / span | toscc / clang payload |
+|---|---:|---:|---:|---:|
+| `hello` | 896 / 644 / 4,096 | 0 | 960 / 603 / 4,096 | 1.068× |
+| `hello_printf` | 1,552 / 1,186 / 4,096 | 0 | 1,344 / 991 / 4,096 | 1.197× |
+| `ls` | 2,976 / 2,407 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.120× |
+| `stk`（TOS_STACK=16 KiB） | 832 / 460 / 4,096 | 0 | 704 / 407 / 4,096 | 1.130× |
+| `floattest` | 4,172 / 3,565 / 4,096 | 0 | 3,872 / 3,369 / 4,096 | 1.058× |
+| `rvm` | 10,144 / 8,441 / 28,672 | 0 | 9,040 / 7,776 / 28,672 | 1.086× |
+| `csc` | 37,616 / 29,750 / 102,400 | 1 | 34,864 / 27,992 / 98,304 | 1.063× |
+| `rcc` | 31,616 / 24,998 / 126,976 | 1 | 29,008 / 23,299 / 126,976 | 1.073× |
 
 要点：
 
+- `rvm` / `csc` / `rcc` 的 clang 列是同一 march 的**完整 RVC** 重链结果，仅作
+  纯体积对照。TinyOS 构建器（`[user] rvc = auto`）实际会因 4 KiB 跨页指令把
+  这三个程序重建成无 C/Zc（`rv32ima_zba_zbb_zbs`），实际可部署产物的 payload
+  为 9,669 / 33,715 / 28,039 B，span 为 32,768 / 110,592 / 135,168 B；该产物
+  的最终 march 已与 toscc 不同。toscc 用页修复保留 RVC（`csc`/`rcc` 各 1 处）。
+- 对同 march 完整 RVC 的 clang，size 模式 toscc 的 payload 在小程序上高
+  5.8%~19.7%，大工具上高 8.6%（`rvm`）/ 6.3%（`csc`）/ 7.3%（`rcc`）。
 - `floattest` 经过单调用点内联 `printfloat -> printfloat_n` 和 size-aware 布局后
-  窗口从 8 KiB 降到 4 KiB；`rvm` / `csc` / `rcc` 的窗口与 clang 基线处于同一
-  档位（28 / 102,400 / 126,976 B）。
+  窗口从 8 KiB 降到 4 KiB；`rvm` / `rcc` 窗口与 clang 相同，`csc` 高一档。
 - 之前 `csc` 在真板运行失败暴露出的数据布局问题已修复：负 `tp` 偏移的全局
   原先放在独立 `.rvneg` section，`--gc-sections` 会丢弃它，而且多个 TU 的
   `.rvdata` 会改变以 `.Lrv_globals` 为基准的相对位置。现在每个 TU 的负窗口
   全局、`.Lrv_globals`、正窗口全局都放在同一个 `.rvdata` 输入 section 中，
   `TestFullCNegativeTPWindowStaysInRVVData` 守护这一布局。
-- `csc` 当前的 raw ELF 比 clang 大，但 span 仍为 102,400 B；之后继续做更细
-  的 TinyOSPIE 数据/代码压缩。
+- `csc` 的 raw/payload 仍比同 march 完整 RVC 的 clang 大（37,616/29,750 vs
+  34,864/27,992），span 也高一档（102,400 vs 98,304）；之后继续做更细的
+  TinyOSPIE 数据/代码压缩。
 
 ## `-O2`：加速优先模式
 
@@ -81,28 +92,32 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
    `csc`/`rcc` 各 −1~2 B），边界语义由 `TestRV32ImmediateCompareValues`
    覆盖（含 2047/−2048/−1/0xffffffff 等）。
 
-体积与速度取舍（同一源码、`-target rv32`、默认不开 `-rvc-fallback`）：
+体积与速度取舍（同一源码、同 `rp2350rv-generic`、同 march；clang 用 `-O2`）：
 
-| 程序 | size raw / payload / span | `-O2` raw / payload / span |
-|---|---:|---:|
-| `hello` | 1,024 / 699 / 4,096 | 1,024 / 692 / 4,096 |
-| `hello_printf` | 1,680 / 1,239 / 4,096 | 1,680 / 1,238 / 4,096 |
-| `ls` | 3,232 / 2,551 / 4,096 | 3,232 / 2,518 / 4,096 |
-| `stk` | 832 / 520 / 4,096 | 832 / 522 / 4,096 |
-| `floattest` | 4,428 / 3,774 / 4,096 | 4,428 / 3,759 / 4,096 |
-| `rvm` | 10,784 / 8,713 / 28,672 | 11,040 / 8,755 / 28,672 |
-| `csc` | 39,024 / 30,700 / 102,400 | 43,488 / 32,038 / 106,496 |
-| `rcc` | 32,768 / 25,918 / 126,976 | 38,272 / 27,360 / 135,168 |
+| 程序 | toscc size raw / payload / span | toscc `-O2` raw / payload / span | clang `-O2` raw / payload / span | `-O2` toscc / clang payload |
+|---|---:|---:|---:|---:|
+| `hello` | 896 / 644 / 4,096 | 896 / 634 / 4,096 | 960 / 624 / 4,096 | 1.016× |
+| `hello_printf` | 1,552 / 1,186 / 4,096 | 1,552 / 1,172 / 4,096 | 1,472 / 1,072 / 4,096 | 1.093× |
+| `ls` | 2,976 / 2,407 / 4,096 | 2,976 / 2,375 / 4,096 | 2,880 / 2,313 / 4,096 | 1.027× |
+| `stk` | 832 / 460 / 4,096 | 832 / 467 / 4,096 | 832 / 441 / 4,096 | 1.059× |
+| `floattest` | 4,172 / 3,565 / 4,096 | 4,172 / 3,558 / 4,096 | 4,032 / 3,495 / 4,096 | 1.018× |
+| `rvm` | 10,144 / 8,441 / 28,672 | 10,400 / 8,516 / 28,672 | 10,704 / 8,897 / 28,672 | 0.957× |
+| `csc` | 37,616 / 29,750 / 102,400 | 40,800 / 31,456 / 106,496 | 61,360 / 46,330 / 126,976 | 0.679× |
+| `rcc` | 31,616 / 24,998 / 126,976 | 36,224 / 26,811 / 131,072 | 64,464 / 40,292 / 159,744 | 0.665× |
 
-小程序的 span 不变（`floattest` 仍为 4,096 B），payload 甚至略小；体积代价
-集中在大工具（`csc` 窗口 +4 KiB、payload 约 +1.3 KiB；`rcc` 窗口 +8 KiB、
-payload 约 +1.4 KiB）。测试套件用 `TestTinyOSProgramSizeBudgets` 对
+小程序的 span 不变（`floattest` 仍为 4,096 B），`hello`/`hello_printf`/`ls`/
+`floattest` 的 payload 比 size 略小，`stk` +7 B；大工具 `csc`/`rcc` payload
+分别 +1.7/+1.8 KiB、窗口各 +4 KiB。clang `-O2` 列同样取同 march 的完整 RVC
+重链结果（实际构建器对 `rvm`/`csc`/`rcc` 回退无 RVC，payload 为
+10,602/51,984/45,409 B，更大）；相对该完整 RVC clang，toscc `-O2` 在小程序上
+高 1.6%~9.3%，在 `rvm`/`csc`/`rcc` 上反而小 4.3%/32.1%/33.5%，`csc`/`rcc`
+窗口也分别低 20 KiB/28 KiB。测试套件用 `TestTinyOSProgramSizeBudgets` 对
 `hello`/`hello_printf`/`ls`/`stk`/`floattest`/`rvm` 的 raw/payload/span 设上限
 （并保证 O2 span 不高于 size），`TestTinyOSRVCPageFixupKeepsRVC*` 另行约束
 `csc`/`rcc` 的 payload/span；`TestO2AndSizeSemanticsCases` 用 9 个 C 用例
-在 size/O2 两种模式下核对独立期望值。共享 static 基址、循环加权 spill、热循环常量提升和
-有符号 2 的幂强度削减后，O2 的 `csc` payload 从最初 32,632 降到 32,040、
-`rcc` 从 28,042 降到 27,361，同时去掉了内部调用热路径上的每次基址保存/
+在 size/O2 两种模式下核对独立期望值。共享 static 基址、循环加权 spill、热循环
+常量提升和有符号 2 的幂强度削减后，O2 的 `csc` payload 从最初 32,632 降到 31,456、
+`rcc` 从 28,042 降到 26,811，同时去掉了内部调用热路径上的每次基址保存/
 恢复/重载、循环内大常量物化和慢速硬件 div/rem。
 
 速度验证（O2 对照分别关闭对应优化）：
