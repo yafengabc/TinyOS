@@ -1,0 +1,2891 @@
+package compiler
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// RV32 backend: emits RV32IM assembly in GNU/LLVM assembler syntax. The
+// caller assembles and links it with a small startup object. Register
+// allocation uses s0..s11 (12 callee-saved registers) so values live across
+// calls never need caller-save spilling; t0..t6 are scratch registers.
+type RV32Stats struct {
+	AsmBytes int
+}
+
+type RV32Options struct {
+	// Compressed enables size optimizations that only pay off when the
+	// assembler target supports the C extension (rv32imc): using the
+	// compressible s0/s1 registers as a global-address cache/base in leaf
+	// functions, at the cost of saving them in the frame.
+	Compressed bool
+}
+
+type rematKind int
+
+const (
+	rematImm rematKind = iota + 1
+	rematTP
+	rematGP
+	rematSP
+)
+
+type rematDef struct {
+	kind rematKind
+	imm  int32
+	off  int32
+}
+
+type fusedAddrInfo struct {
+	base string
+	off  int32
+}
+
+type rvGen struct {
+	m        *Module
+	fn       *Func
+	fidx     int
+	alloc    *RegAllocResult
+	useCount map[int]int
+	sb       strings.Builder
+	err      error
+
+	frame       int
+	hasCalls    bool
+	leaf        bool
+	compressed  bool
+	regNames    []string
+	raOff       int
+	savedColors []int
+	colorOff    map[int]int
+	spillBase   int
+	spillCount  int
+	epilogue    string
+	labelBase   string
+	globalOff   map[int]int    // legacy global base word -> byte offset from tp
+	symOff      map[string]int // full-C global symbol -> byte offset from tp
+	symOff2     map[string]int // second hot window (gp-relative) offsets
+	objOff      []int          // stack object -> byte offset from sp
+	remat       map[int]rematDef
+	fusedAddr   map[int]fusedAddrInfo
+	labelSeq    int
+	swSeq       int
+	tables      strings.Builder
+
+	// RV32C: optional compressible data base (s0 = tp) and compressed
+	// variable-array address scratch (s1 instead of t4) for leaf functions.
+	useCompBase bool
+	needAddrTmp bool
+	compS0Off   int
+	compS1Off   int
+
+	// Temporary sp adjustment while staging arguments 8+ at the call site.
+	spBias int
+}
+
+func (g *rvGen) regName(c int) string {
+	if c >= 0 && c < len(g.regNames) {
+		return g.regNames[c]
+	}
+	return fmt.Sprintf("s%d", c)
+}
+
+func (g *rvGen) E(format string, args ...any) {
+	fmt.Fprintf(&g.sb, "\t"+format+"\n", args...)
+}
+
+func (g *rvGen) L(label string) {
+	fmt.Fprintf(&g.sb, "%s:\n", label)
+}
+
+func (g *rvGen) errf(format string, args ...any) {
+	if g.err == nil {
+		g.err = fmt.Errorf(format, args...)
+	}
+}
+
+func (g *rvGen) blockLabel(id int) string {
+	return fmt.Sprintf(".L%s_b%d", g.labelBase, id)
+}
+
+func (g *rvGen) spillOff(slot int) int {
+	return g.spillBase + 4*slot + g.spBias
+}
+
+func (g *rvGen) colorSlotOff(c int) int {
+	return g.colorOff[c]
+}
+
+func (g *rvGen) loadReg(op Operand, scratch string) string {
+	if op.Kind == OpndImm {
+		if op.Imm == 0 {
+			return "zero"
+		}
+		g.E("li %s, %d", scratch, op.Imm)
+		return scratch
+	}
+	if c, ok := g.alloc.Color[op.Reg]; ok {
+		return g.regName(c)
+	}
+	if slot, ok := g.alloc.SpillSlot[op.Reg]; ok {
+		if rd, ok := g.remat[op.Reg]; ok {
+			g.emitRemat(scratch, rd)
+			return scratch
+		}
+		g.E("lw %s, %d(sp)", scratch, g.spillOff(slot))
+		return scratch
+	}
+	g.errf("vreg %d has no register or spill slot", op.Reg)
+	return "zero"
+}
+
+// destTarget returns the register to compute a destination into and whether
+// the value must be stored to its spill slot afterwards.
+func (g *rvGen) destTarget(dst int) (string, bool) {
+	if c, ok := g.alloc.Color[dst]; ok {
+		return g.regName(c), false
+	}
+	if _, ok := g.alloc.SpillSlot[dst]; ok {
+		return "t2", true
+	}
+	g.errf("destination vreg %d has no register or spill slot", dst)
+	return "t2", false
+}
+
+func (g *rvGen) finishDest(dst int, spilled bool) {
+	if spilled {
+		slot := g.alloc.SpillSlot[dst]
+		g.E("sw t2, %d(sp)", g.spillOff(slot))
+	}
+}
+
+func (g *rvGen) li(reg string, imm int32) {
+	g.E("li %s, %d", reg, imm)
+}
+
+func fits12(v int64) bool { return v >= -2048 && v <= 2047 }
+
+// EmitRV32 generates RV32 assembly for the whole module. The default options
+// target RV32IMC (size-first); use EmitRV32Opts with Compressed:false for plain
+// RV32IM.
+func EmitRV32(m *Module) (string, RV32Stats, error) {
+	return EmitRV32Opts(m, RV32Options{Compressed: true})
+}
+
+// EmitRV32Opts is EmitRV32 with explicit target code-size options.
+func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
+	m = cloneModule(m)
+	lowerCSCBuiltinsForRV32(m)
+	// Like GCC's .text.startup + --gc-sections, omit functions that are no
+	// longer reachable from main after constant folding/inlining. This only
+	// affects RV32 output; the shared module used by RIR8 stays untouched.
+	pruneUnreachableFunctions(m)
+	var stats RV32Stats
+	var sb strings.Builder
+	globalName := map[int]string{}
+	globalOff := map[int]int{}
+	for _, gl := range m.Globals {
+		globalName[gl.Base] = gl.Name
+		globalOff[gl.Base] = gl.Base * 4
+	}
+	// Full-C globals are all emitted contiguously in .rvdata (placed at the
+	// start of .data, where tp=__rv_globals points), so addresses and direct
+	// scalar accesses can use tp-relative offsets.
+	var fullOff, fullOff2 map[string]int
+	var fullOrder []*GlobalVar
+	if m.FullC {
+		for _, fn := range m.Funcs {
+			foldSwitchChains(fn)
+		}
+		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
+	}
+	emitFuncs := m.Funcs
+	if m.FullC {
+		emitFuncs = orderFunctionsForShortCalls(m)
+	}
+	sb.WriteString("\t.text\n")
+	for fidx, fn := range emitFuncs {
+		g := &rvGen{
+			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
+			compressed: opts.Compressed,
+			useCount:   map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
+			symOff: fullOff, symOff2: fullOff2,
+		}
+		g.prepare(globalName)
+		if err := g.genFunction(globalName); err != nil {
+			return "", stats, fmt.Errorf("function %s: %w", fn.Name, err)
+		}
+		if g.err != nil {
+			return "", stats, fmt.Errorf("function %s: %w", fn.Name, g.err)
+		}
+		sb.WriteString(g.sb.String())
+	}
+	// Outline repeated prologue/epilogue instruction sequences across
+	// functions before globals/sections are appended.
+	codeText := outlineFunctionSequences(sb.String())
+	codeText = outlineRepeatedStraightLine(codeText)
+	codeText = outlineRepeatedTails(codeText)
+	sb.Reset()
+	sb.WriteString(codeText)
+	if m.FullC {
+		emitFullGlobals(&sb, fullOrder, fullOff, fullOff2)
+	} else if len(m.Globals) > 0 {
+		sb.WriteString("\n\t.bss\n")
+		for _, gl := range m.Globals {
+			bytes := 4
+			if gl.ArrayLen > 0 {
+				bytes = gl.ArrayLen * 4
+			}
+			fmt.Fprintf(&sb, "\t.balign 4\n")
+			fmt.Fprintf(&sb, "\t.type %s, @object\n", gl.Name)
+			fmt.Fprintf(&sb, "\t.size %s, %d\n", gl.Name, bytes)
+			fmt.Fprintf(&sb, "%s:\n", gl.Name)
+			fmt.Fprintf(&sb, "\t.zero %d\n", bytes)
+		}
+	}
+	stats.AsmBytes = sb.Len()
+	return sb.String(), stats, nil
+}
+
+// orderFunctionsForShortCalls reorders functions to cluster call-graph
+// neighbours so the linker can relax more call/jump instructions to 2-byte
+// RVC forms (c.jal/c.j, +/-2 KiB range). Function bodies only reference other
+// functions by symbol, so emission order is free.
+func orderFunctionsForShortCalls(m *Module) []*Func {
+	n := len(m.Funcs)
+	funcs := append([]*Func(nil), m.Funcs...)
+	if n < 32 {
+		return funcs
+	}
+	idx := make(map[string]int, n)
+	for i, fn := range funcs {
+		idx[fn.Name] = i
+	}
+	w := make([][]int, n)
+	for i := range w {
+		w[i] = make([]int, n)
+	}
+	extCalls := make([]int, n)
+	total := make([]int, n)
+	for i, fn := range funcs {
+		for _, blk := range fn.Blocks {
+			for k := range blk.Instrs {
+				in := &blk.Instrs[k]
+				if in.Op != OpCall && in.Op != OpTailCall {
+					continue
+				}
+				j, ok := idx[in.FuncName]
+				if !ok {
+					extCalls[i]++
+					continue
+				}
+				if j == i {
+					continue
+				}
+				w[i][j]++
+				w[j][i]++
+				total[i]++
+				total[j]++
+			}
+		}
+	}
+	// Pick the most strongly connected function (prefer not main: main is
+	// usually huge, clustering helpers around it is less effective).
+	start := 0
+	bestT := -1
+	mainIdx := -1
+	if mi, ok := m.FuncIndex["main"]; ok && mi >= 0 && mi < n {
+		mainIdx = mi
+	}
+	for i := 0; i < n; i++ {
+		if i == mainIdx {
+			continue
+		}
+		if total[i] > bestT {
+			bestT, start = total[i], i
+		}
+	}
+	if bestT <= 0 {
+		return funcs
+	}
+	placed := make([]bool, n)
+	order := []int{start}
+	placed[start] = true
+	for len(order) < n {
+		bestW, bestP, bestU := -1, -1, -1
+		for pos, p := range order {
+			for u := 0; u < n; u++ {
+				if placed[u] || w[p][u] <= bestW {
+					continue
+				}
+				bestW, bestP, bestU = w[p][u], pos, u
+			}
+		}
+		if bestU < 0 {
+			// Disconnected component: start from the highest-weight remaining
+			// function (or original order).
+			bestU = -1
+			bestT = -1
+			for u := 0; u < n; u++ {
+				if !placed[u] && total[u] > bestT {
+					bestT, bestU = total[u], u
+				}
+			}
+			if bestU < 0 {
+				break
+			}
+			order = append(order, bestU)
+			placed[bestU] = true
+			continue
+		}
+		// Insert immediately after its best placed neighbour.
+		pos := bestP + 1
+		order = append(order, 0)
+		copy(order[pos+1:], order[pos:])
+		order[pos] = bestU
+		placed[bestU] = true
+	}
+	// Rotate the linear layout to place runtime-call-heavy functions near the
+	// external runtime block at the end of .text, while scoring approximate
+	// 12-bit call distances with estimated function sizes.
+	if len(order) > 1 {
+		estSize := make([]int, n)
+		for i, fn := range funcs {
+			sz := 0
+			for _, b := range fn.Blocks {
+				sz += 2*len(b.Instrs) + 2
+			}
+			if sz < 8 {
+				sz = 8
+			}
+			estSize[i] = sz
+		}
+		type callEdge struct{ a, b, w int }
+		var edges []callEdge
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				if w[i][j] > 0 {
+					edges = append(edges, callEdge{i, j, w[i][j]})
+				}
+			}
+		}
+		scoreOrder := func(ord []int) int {
+			posOf := make([]int, n)
+			cur := 0
+			for _, fi := range ord {
+				posOf[fi] = cur
+				cur += estSize[fi]
+			}
+			totalSize := cur
+			score := 0
+			for i := 0; i < n; i++ {
+				if extCalls[i] > 0 {
+					center := posOf[i] + estSize[i]/2
+					if totalSize-center <= 2048 {
+						score += 2 * extCalls[i]
+					}
+				}
+			}
+			for _, e := range edges {
+				d := posOf[e.a] - posOf[e.b]
+				if d < 0 {
+					d = -d
+				}
+				if d <= 2048 {
+					score += 2 * e.w
+				}
+			}
+			return score
+		}
+		bestR := 0
+		bestScore := -1 << 60
+		var posOrder []int
+		for r := 0; r < len(order); r++ {
+			ord := make([]int, len(order))
+			for k := range order {
+				ord[k] = order[(r+k)%len(order)]
+			}
+			score := scoreOrder(ord)
+			if score > bestScore {
+				bestScore = score
+				bestR = r
+				posOrder = ord
+			}
+		}
+		if posOrder != nil {
+			order = posOrder
+		}
+		for pass := 0; pass < 40; pass++ {
+			improved := false
+			for i := 0; i+1 < len(order); i++ {
+				order[i], order[i+1] = order[i+1], order[i]
+				sc := scoreOrder(order)
+				if sc > bestScore+8 {
+					bestScore = sc
+					improved = true
+				} else {
+					order[i], order[i+1] = order[i+1], order[i]
+				}
+			}
+			if !improved {
+				break
+			}
+		}
+		_ = bestR
+	}
+	out := make([]*Func, 0, n)
+	for _, i := range order {
+		out = append(out, funcs[i])
+	}
+	return out
+}
+
+// layoutFullGlobals orders full-C globals for .rvdata and assigns tp-relative
+// offsets. Globals whose addresses are used frequently are greedily packed
+// into the first 2 KiB addressable by a 12-bit tp-relative immediate; large
+// globals are pushed behind them because each access site only cares about
+// the base address, not the object's size.
+func layoutFullGlobals(m *Module) ([]*GlobalVar, map[string]int, map[string]int) {
+	counts := map[string]int{}
+	for _, fn := range m.Funcs {
+		for _, blk := range fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				if in.Op == OpAddrGlobal {
+					counts[in.SymName]++
+				}
+			}
+		}
+	}
+	var all []*GlobalVar
+	var cand []*GlobalVar
+	for _, gl := range m.Globals {
+		if gl.Extern {
+			continue
+		}
+		all = append(all, gl)
+		if counts[gl.Name] > 0 && gl.Size > 0 {
+			cand = append(cand, gl)
+		}
+	}
+	selected := map[string]bool{}
+	packWindow := func(limit, bias int, eligible func(*GlobalVar) bool, closingEligible func(*GlobalVar) bool) (map[string]int, []*GlobalVar) {
+		offs := map[string]int{}
+		var small []*GlobalVar
+		for _, gl := range cand {
+			if selected[gl.Name] || !eligible(gl) {
+				continue
+			}
+			if gl.Size <= limit-8 {
+				small = append(small, gl)
+			}
+		}
+		// 0/1 knapsack: every retained symbol saves the same per reference,
+		// so maximize the total reference count under the window capacity.
+		capBytes := limit - 8
+		n := len(small)
+		dp := make([][]int, n+1)
+		take := make([][]bool, n+1)
+		for i := range dp {
+			dp[i] = make([]int, capBytes+1)
+			take[i] = make([]bool, capBytes+1)
+		}
+		for i := 0; i < n; i++ {
+			for j := 0; j <= capBytes; j++ {
+				dp[i+1][j] = dp[i][j]
+			}
+			sz := small[i].Size
+			val := counts[small[i].Name]
+			for j := sz; j <= capBytes; j++ {
+				if cand := dp[i][j-sz] + val; cand > dp[i+1][j] {
+					dp[i+1][j] = cand
+					take[i+1][j] = true
+				}
+			}
+		}
+		bestCap := 0
+		for j := 0; j <= capBytes; j++ {
+			if dp[n][j] > dp[n][bestCap] {
+				bestCap = j
+			}
+		}
+		var chosen []*GlobalVar
+		for i, j := n, bestCap; i > 0; i-- {
+			if take[i][j] {
+				chosen = append(chosen, small[i-1])
+				j -= small[i-1].Size
+			}
+		}
+		// Pack larger alignments first so aligned sizes add without padding.
+		sort.SliceStable(chosen, func(i, j int) bool {
+			ai, aj := maxInt(chosen[i].Align, 1), maxInt(chosen[j].Align, 1)
+			if ai != aj {
+				return ai > aj
+			}
+			return chosen[i].Name < chosen[j].Name
+		})
+		off := 0
+		var order []*GlobalVar
+		aligned := func(off int, gl *GlobalVar) (int, bool) {
+			al := gl.Align
+			if al < 1 {
+				al = 1
+			}
+			noff := (off + al - 1) &^ (al - 1)
+			return noff, noff <= limit-1
+		}
+		for _, gl := range chosen {
+			noff, ok := aligned(off, gl)
+			if !ok || noff+gl.Size > limit-8 {
+				continue
+			}
+			offs[gl.Name] = noff - bias
+			off = noff + gl.Size
+			order = append(order, gl)
+			selected[gl.Name] = true
+		}
+		// Leave a few bytes for a hot closing object whose base address fits
+		// the window even if the object itself extends beyond the window.
+		var closing *GlobalVar
+		closingCount := -1
+		for _, gl := range cand {
+			if selected[gl.Name] || !closingEligible(gl) {
+				continue
+			}
+			if _, ok := aligned(off, gl); !ok {
+				continue
+			}
+			if counts[gl.Name] > closingCount {
+				closing = gl
+				closingCount = counts[gl.Name]
+			}
+		}
+		if closing != nil {
+			noff, _ := aligned(off, closing)
+			offs[closing.Name] = noff - bias
+			order = append(order, closing)
+			selected[closing.Name] = true
+		}
+		return offs, order
+	}
+	// Zero-initialized globals prefer the NOBITS gp window; initialized and
+	// read-only globals can only use the tp window at the start of .data.
+	// gp points 2 KiB into .rvbss2, so signed 12-bit offsets address a 4 KiB
+	// zero-initialized window from [gp-2048, gp+2047].
+	gpOff, gpOrder := packWindow(4096, 2048,
+		func(gl *GlobalVar) bool { return len(gl.Init) == 0 && gl.Align <= 4 },
+		func(gl *GlobalVar) bool { return len(gl.Init) == 0 && gl.Align <= 4 },
+	)
+	// Initialized data uses the tp window centered on __rv_globals: positive
+	// offsets live in .rvdata after the symbol, negative offsets in .rvneg
+	// before it, giving another 4 KiB signed-12-bit window.
+	tpOff := map[string]int{}
+	var initCand []*GlobalVar
+	for _, gl := range cand {
+		if !selected[gl.Name] && len(gl.Init) != 0 && gl.Align <= 4 {
+			initCand = append(initCand, gl)
+		}
+	}
+	sort.SliceStable(initCand, func(i, j int) bool {
+		a, b := initCand[i], initCand[j]
+		ca, cb := counts[a.Name], counts[b.Name]
+		sa, sb := maxInt(a.Size, 1), maxInt(b.Size, 1)
+		return ca*sb > cb*sa
+	})
+	alignUpI := func(off, al int) int {
+		if al < 1 {
+			al = 1
+		}
+		return (off + al - 1) &^ (al - 1)
+	}
+	offPos, offNeg := 0, 0
+	var posItems, negItems []*GlobalVar
+	negInternal := map[string]int{}
+	for _, gl := range initCand {
+		noffP := alignUpI(offPos, gl.Align)
+		if noffP+gl.Size <= 2040 {
+			tpOff[gl.Name] = noffP
+			offPos = noffP + gl.Size
+			posItems = append(posItems, gl)
+			selected[gl.Name] = true
+			continue
+		}
+		noffN := alignUpI(offNeg, gl.Align)
+		if noffN+gl.Size <= 2048 {
+			negInternal[gl.Name] = noffN
+			offNeg = noffN + gl.Size
+			negItems = append(negItems, gl)
+			selected[gl.Name] = true
+		}
+	}
+	negSize := alignUpI(offNeg, 4)
+	for _, gl := range negItems {
+		tpOff[gl.Name] = negInternal[gl.Name] - negSize
+	}
+	var closingInit *GlobalVar
+	closingCount := -1
+	for _, gl := range initCand {
+		if selected[gl.Name] {
+			continue
+		}
+		if alignUpI(offPos, gl.Align) > 2047 {
+			continue
+		}
+		if counts[gl.Name] > closingCount {
+			closingInit = gl
+			closingCount = counts[gl.Name]
+		}
+	}
+	if closingInit != nil {
+		noff := alignUpI(offPos, closingInit.Align)
+		tpOff[closingInit.Name] = noff
+		posItems = append(posItems, closingInit)
+		selected[closingInit.Name] = true
+	}
+	tpOrder := make([]*GlobalVar, 0, len(negItems)+len(posItems))
+	tpOrder = append(tpOrder, negItems...)
+	tpOrder = append(tpOrder, posItems...)
+	order := make([]*GlobalVar, 0, len(all))
+	for _, gl := range tpOrder {
+		order = append(order, gl)
+	}
+	for _, gl := range gpOrder {
+		order = append(order, gl)
+	}
+	for _, gl := range all {
+		if !selected[gl.Name] {
+			order = append(order, gl)
+		}
+	}
+	return order, tpOff, gpOff
+}
+
+func emitOneGlobal(sb *strings.Builder, gl *GlobalVar) {
+	align := gl.Align
+	if align < 1 {
+		align = 1
+	}
+	fmt.Fprintf(sb, "\t.balign %d\n", align)
+	fmt.Fprintf(sb, "\t.type %s, @object\n", gl.Name)
+	fmt.Fprintf(sb, "\t.size %s, %d\n", gl.Name, gl.Size)
+	fmt.Fprintf(sb, "%s:\n", gl.Name)
+	if len(gl.Init) == 0 {
+		fmt.Fprintf(sb, "\t.zero %d\n", gl.Size)
+	} else if len(gl.Relocs) == 0 {
+		for i := 0; i < len(gl.Init); i += 16 {
+			emitDataBytes(sb, gl.Init[i:minInt(i+16, len(gl.Init))])
+		}
+	} else {
+		rels := append([]GlobalReloc(nil), gl.Relocs...)
+		sort.Slice(rels, func(i, j int) bool { return rels[i].Offset < rels[j].Offset })
+		pos := 0
+		for _, rel := range rels {
+			if rel.Offset > pos && rel.Offset <= len(gl.Init) {
+				for p := pos; p < rel.Offset; p += 16 {
+					end := minInt(p+16, rel.Offset)
+					emitDataBytes(sb, gl.Init[p:end])
+				}
+			}
+			if rel.Addend > 0 {
+				fmt.Fprintf(sb, "\t.word %s+%d\n", rel.Sym, rel.Addend)
+			} else if rel.Addend < 0 {
+				fmt.Fprintf(sb, "\t.word %s%d\n", rel.Sym, rel.Addend)
+			} else {
+				fmt.Fprintf(sb, "\t.word %s\n", rel.Sym)
+			}
+			pos = rel.Offset + 4
+		}
+		if pos < len(gl.Init) {
+			for p := pos; p < len(gl.Init); p += 16 {
+				end := minInt(p+16, len(gl.Init))
+				emitDataBytes(sb, gl.Init[p:end])
+			}
+		}
+	}
+}
+
+func emitFullGlobals(sb *strings.Builder, list []*GlobalVar, tpOff, gpOff map[string]int) {
+	if len(list) == 0 {
+		return
+	}
+	// Hot tp-window globals live contiguously in .rvdata at the start of
+	// .data (tp=__rv_globals); zero-initialized hot globals live in .rvbss2
+	// at the start of .bss (gp=__rv_globals2), also within a 2 KiB window.
+	var negWindow, window, gpWindow, rodata, data, bss []*GlobalVar
+	for _, gl := range list {
+		if off, ok := tpOff[gl.Name]; ok {
+			if off < 0 {
+				negWindow = append(negWindow, gl)
+			} else {
+				window = append(window, gl)
+			}
+			continue
+		}
+		if _, ok := gpOff[gl.Name]; ok {
+			gpWindow = append(gpWindow, gl)
+			continue
+		}
+		switch {
+		case gl.ReadOnly:
+			rodata = append(rodata, gl)
+		case len(gl.Init) != 0:
+			data = append(data, gl)
+		default:
+			bss = append(bss, gl)
+		}
+	}
+	emitSec := func(name, flags, kind string, gs []*GlobalVar) {
+		if len(gs) == 0 {
+			return
+		}
+		fmt.Fprintf(sb, "\n\t.pushsection %s,\"%s\",@%s\n", name, flags, kind)
+		for _, gl := range gs {
+			emitOneGlobal(sb, gl)
+		}
+		sb.WriteString("\t.popsection\n")
+	}
+	if len(negWindow) > 0 {
+		sb.WriteString("\n\t.pushsection .rvneg,\"aw\",@progbits\n")
+		for _, gl := range negWindow {
+			emitOneGlobal(sb, gl)
+		}
+		sb.WriteString("\t.balign 4\n")
+		sb.WriteString("\t.popsection\n")
+	}
+	emitSec(".rvdata", "aw", "progbits", window)
+	emitSec(".rvbss2", "aw", "nobits", gpWindow)
+	emitSec(".rodata", "a", "progbits", rodata)
+	emitSec(".data", "aw", "progbits", data)
+	emitSec(".bss", "aw", "nobits", bss)
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func emitDataBytes(sb *strings.Builder, data []byte) {
+	sb.WriteString("\t.byte ")
+	for i, b := range data {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		fmt.Fprintf(sb, "%d", b)
+	}
+	sb.WriteString("\n")
+}
+
+func (g *rvGen) prepare(globalName map[int]string) {
+	hoistRepeatedConstants(g.fn)
+	objUses := make([]int, len(g.fn.Objects))
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			in.eachUseRO(func(op Operand) {
+				if op.Kind == OpndReg {
+					g.useCount[op.Reg]++
+				}
+			})
+			if in.Op == OpCall || in.Op == OpCallIndirect {
+				g.hasCalls = true
+			}
+			if in.Op == OpAddrLocal && in.Var >= 0 && in.Var < len(objUses) {
+				objUses[in.Var]++
+			}
+		}
+	}
+	g.leaf = !g.hasCalls
+	// Leaf functions have no calls, so they can allocate caller-saved
+	// registers (a0..a7, t6) and need no prologue/epilogue saves. t0..t5 are
+	// permanently reserved as codegen scratch. A chosen return value is
+	// precolored to a0 so the final result often needs no move.
+	// Non-leaf functions use callee-saved s0..s11, which survive calls.
+	palette := make([]int, 0, 21)
+	fixed := map[int]int{}
+	reserveFixed := false
+	calleeColors := 0
+	if g.leaf {
+		g.regNames = []string{"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6"}
+		for i := range g.regNames {
+			palette = append(palette, i)
+		}
+		// Keep incoming parameters in their ABI argument registers. Other
+		// values may reuse those registers as soon as the interfering
+		// parameter dies (ReserveFixed is false).
+		for i, p := range g.fn.Params {
+			if i < 8 {
+				fixed[p] = i
+			}
+		}
+	} else if g.m.FullC {
+		// Mixed palette: values live across a call are restricted to the
+		// callee-saved s0..s11; everything else prefers caller-saved
+		// a0..a7/t6, so small non-leaf functions avoid saving s registers.
+		g.regNames = []string{
+			"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+			"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6",
+		}
+		for i := range g.regNames {
+			palette = append(palette, i)
+		}
+		calleeColors = 12
+	} else {
+		g.regNames = []string{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"}
+		for i := range g.regNames {
+			palette = append(palette, i)
+		}
+	}
+	// Prefer ABI argument/return registers for call arguments, call results
+	// and return values so argument setup and result moves disappear.
+	pref := map[int]int{}
+	argBase := -1
+	if g.leaf {
+		argBase = 0 // a0..a7 are colors 0..7 in the leaf palette
+	} else if g.m.FullC {
+		argBase = 12 // a0..a7 are colors 12..19 in the mixed palette
+	}
+	if argBase >= 0 {
+		for _, blk := range g.fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				switch in.Op {
+				case OpCall, OpCallIndirect:
+					if in.Dst >= 0 {
+						if _, ok := pref[in.Dst]; !ok {
+							pref[in.Dst] = argBase
+						}
+					}
+					for ai, a := range in.Args {
+						if ai >= 8 {
+							break
+						}
+						if a.Kind == OpndReg {
+							if _, ok := pref[a.Reg]; !ok {
+								pref[a.Reg] = argBase + ai
+							}
+						}
+					}
+				case OpRet:
+					if in.HasVal && in.X.Kind == OpndReg {
+						if _, ok := pref[in.X.Reg]; !ok {
+							pref[in.X.Reg] = argBase
+						}
+					}
+				}
+			}
+		}
+	}
+	// Score vregs that benefit from a compressed base/operand register:
+	// word loads/stores whose immediate fits c.lw/c.sw and whose other
+	// operand is compressible. The allocator uses this to place hot
+	// cross-call pointers in s0/s1 instead of s2..s11.
+	compressBenefit := map[int]int{}
+	if calleeColors >= 2 {
+		addCand := func(op Operand) {
+			if op.Kind == OpndReg {
+				compressBenefit[op.Reg]++
+			}
+		}
+		for _, blk := range g.fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				if (in.Op == OpLoad || in.Op == OpStore) && in.Width == 4 &&
+					in.Offset >= 0 && in.Offset <= 124 && in.Offset%4 == 0 {
+					addCand(in.X)
+					if in.Dst >= 0 {
+						compressBenefit[in.Dst]++
+					}
+					if in.Op == OpStore {
+						addCand(in.Y)
+					}
+				}
+			}
+		}
+	}
+	g.alloc = allocRegisters(g.fn, RegAllocConfig{
+		Palette: palette, Fixed: fixed, ReserveFixed: reserveFixed, CoalesceMoves: true,
+		CalleeColors: calleeColors, Pref: pref, CompressBenefit: compressBenefit,
+	})
+	pruneNoopMoves(g.fn, g.alloc)
+	simplifyCFGPostSSA(g.fn)
+	// Recompute use counts after copy/CFG cleanup for the branch-fusion
+	// peephole and refresh the leaf/call property (calls are never removed,
+	// but this keeps the state tied to the final instruction stream).
+	g.useCount = map[int]int{}
+	g.hasCalls = false
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			in.eachUseRO(func(op Operand) {
+				if op.Kind == OpndReg {
+					g.useCount[op.Reg]++
+				}
+			})
+			if in.Op == OpCall || in.Op == OpCallIndirect {
+				g.hasCalls = true
+			}
+		}
+	}
+	g.leaf = !g.hasCalls
+	g.buildFusedGlobals()
+	g.savedColors = make([]int, 0, 12)
+	if !g.leaf {
+		limit := len(g.regNames)
+		if g.m.FullC {
+			limit = 12 // only s0..s11 are callee-saved in the mixed palette
+		}
+		for c := 0; c < limit; c++ {
+			if g.alloc.UsedColor[c] {
+				g.savedColors = append(g.savedColors, c)
+			}
+		}
+	}
+	if g.leaf && g.compressed {
+		g.decideCompressedBase()
+	}
+	// Frame layout: [ra] [saved s regs] [compressed-base saves] [spill slots],
+	// 16-byte aligned.
+	off := 0
+	if g.hasCalls {
+		g.raOff = off
+		off += 4
+	}
+	for _, c := range g.savedColors {
+		g.colorOff[c] = off
+		off += 4
+	}
+	if g.useCompBase {
+		g.compS0Off = off
+		off += 4
+	}
+	if g.needAddrTmp {
+		g.compS1Off = off
+		off += 4
+	}
+	g.spillBase = off
+	g.spillCount = g.alloc.NumSpills
+	off += 4 * g.spillCount
+	// Full-C stack objects (local arrays/structs and address-taken scalars)
+	// follow the spill area. Keep hot, compact objects within the first 2 KiB
+	// so their addresses use a single sp-relative addi and can fuse with field
+	// loads/stores; large cold objects go behind them.
+	g.objOff = make([]int, len(g.fn.Objects))
+	type objCand struct {
+		idx        int
+		count, sz  int
+		align, key int64
+	}
+	cands := make([]objCand, len(g.fn.Objects))
+	for i, obj := range g.fn.Objects {
+		al := obj.Align
+		if al < 1 {
+			al = 1
+		}
+		sz := obj.Size
+		if sz < 1 {
+			sz = 1
+		}
+		c := objCand{idx: i, count: objUses[i], sz: obj.Size, align: int64(al)}
+		// Prefer frequently addressed compact objects; ties keep declaration order.
+		c.key = int64(objUses[i]) * 1_000_000 / int64((sz+3)&^3)
+		cands[i] = c
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].count == 0 && cands[j].count == 0 {
+			return cands[i].sz < cands[j].sz
+		}
+		if cands[i].count == 0 {
+			return false
+		}
+		if cands[j].count == 0 {
+			return true
+		}
+		if cands[i].key != cands[j].key {
+			return cands[i].key > cands[j].key
+		}
+		if cands[i].count != cands[j].count {
+			return cands[i].count > cands[j].count
+		}
+		return cands[i].idx < cands[j].idx
+	})
+	placedObj := make([]bool, len(g.fn.Objects))
+	var deferred []int
+	for _, c := range cands {
+		if c.count > 0 {
+			noff := (off + int(c.align) - 1) &^ (int(c.align) - 1)
+			if noff+c.sz <= 2040 {
+				g.objOff[c.idx] = noff
+				off = noff + c.sz
+				placedObj[c.idx] = true
+				continue
+			}
+		}
+		deferred = append(deferred, c.idx)
+	}
+	// One remaining hot object can start inside the 2 KiB window even if it
+	// extends beyond it; place it at the end of the compact area and shift
+	// later cold objects past its full size.
+	closePos := -1
+	closeCount := -1
+	closeOff := 0
+	for di, idx := range deferred {
+		cnt := objUses[idx]
+		if cnt <= 0 {
+			continue
+		}
+		al := g.fn.Objects[idx].Align
+		if al < 1 {
+			al = 1
+		}
+		noff := (off + al - 1) &^ (al - 1)
+		if noff > 2047 {
+			continue
+		}
+		if cnt > closeCount {
+			closePos = di
+			closeCount = cnt
+			closeOff = noff
+		}
+	}
+	if closePos >= 0 {
+		idx := deferred[closePos]
+		g.objOff[idx] = closeOff
+		placedObj[idx] = true
+		off = closeOff + g.fn.Objects[idx].Size
+		deferred = append(deferred[:closePos], deferred[closePos+1:]...)
+	}
+	for _, idx := range deferred {
+		obj := g.fn.Objects[idx]
+		al := obj.Align
+		if al < 1 {
+			al = 1
+		}
+		off = (off + al - 1) &^ (al - 1)
+		g.objOff[idx] = off
+		off += obj.Size
+	}
+	frame := (off + 15) &^ 15
+	g.frame = frame
+	g.epilogue = fmt.Sprintf(".L%s_ret", g.labelBase)
+	g.buildRematTable()
+}
+
+func (g *rvGen) emitRemat(dst string, rd rematDef) {
+	switch rd.kind {
+	case rematImm:
+		g.li(dst, rd.imm)
+	case rematTP:
+		g.E("addi %s, tp, %d", dst, rd.off)
+	case rematGP:
+		g.E("addi %s, gp, %d", dst, rd.off)
+	case rematSP:
+		g.E("addi %s, sp, %d", dst, int64(rd.off)+int64(g.spBias))
+	}
+}
+
+// buildRematTable picks spilled constants and addresses with at most one use
+// whose defining instruction can be recomputed in a single addi/li at the use
+// site, instead of storing to the stack frame and reloading.
+func (g *rvGen) buildFusedGlobals() {
+	g.fusedAddr = map[int]fusedAddrInfo{}
+	if !g.m.FullC || g.symOff == nil {
+		return
+	}
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if in.Op != OpAddrGlobal || in.Dst < 0 {
+				continue
+			}
+			base := ""
+			var baseOff int64
+			if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
+				base, baseOff = "tp", int64(off)
+			} else if off, ok := g.symOff2[in.SymName]; ok && fits12(int64(off)) {
+				base, baseOff = "gp", int64(off)
+			}
+			if base == "" {
+				continue
+			}
+			allowed := true
+			uses := 0
+			compressedUses := 0
+			for _, b2 := range g.fn.Blocks {
+				for j := range b2.Instrs {
+					in2 := &b2.Instrs[j]
+					if (in2.Op == OpLoad || in2.Op == OpStore) &&
+						in2.X.Kind == OpndReg && in2.X.Reg == in.Dst {
+						if in2.Op == OpStore && in2.Y.Kind == OpndReg && in2.Y.Reg == in.Dst {
+							allowed = false
+							break
+						}
+						if !fits12(baseOff + int64(in2.Offset)) {
+							allowed = false
+							break
+						}
+						uses++
+						if in2.Width == 4 && in2.Offset >= 0 && in2.Offset <= 124 && in2.Offset%4 == 0 {
+							if c, ok := g.alloc.Color[in.Dst]; ok && g.colorNameCompressed(c) {
+								valReg := -1
+								if in2.Op == OpLoad {
+									valReg = in2.Dst
+								} else if in2.Y.Kind == OpndReg {
+									valReg = in2.Y.Reg
+								}
+								if valReg >= 0 {
+									if vc, ok := g.alloc.Color[valReg]; ok && g.colorNameCompressed(vc) {
+										compressedUses++
+									}
+								}
+							}
+						}
+						continue
+					}
+					usesReg := false
+					in2.eachUseRO(func(op Operand) {
+						if op.Kind == OpndReg && op.Reg == in.Dst {
+							usesReg = true
+						}
+					})
+					if usesReg {
+						allowed = false
+						break
+					}
+				}
+				if !allowed {
+					break
+				}
+			}
+			if allowed && uses > 0 && compressedUses <= 2 {
+				g.fusedAddr[in.Dst] = fusedAddrInfo{base: base, off: int32(baseOff)}
+			}
+		}
+	}
+}
+
+func (g *rvGen) buildRematTable() {
+	g.remat = map[int]rematDef{}
+	if !g.m.FullC || g.alloc == nil {
+		return
+	}
+	uses := map[int]int{}
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			blk.Instrs[i].eachUseRO(func(op Operand) {
+				if op.Kind == OpndReg {
+					uses[op.Reg]++
+				}
+			})
+		}
+	}
+	defs := map[int]rematDef{}
+	defCount := map[int]int{}
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if d, ok := in.writesVReg(); ok && d >= 0 {
+				defCount[d]++
+			}
+			if in.Dst < 0 {
+				continue
+			}
+			switch in.Op {
+			case OpMov:
+				if in.X.Kind == OpndImm && fits12(int64(in.X.Imm)) {
+					defs[in.Dst] = rematDef{kind: rematImm, imm: in.X.Imm}
+				}
+			case OpAddrGlobal:
+				if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
+					defs[in.Dst] = rematDef{kind: rematTP, off: int32(off)}
+				} else if off, ok := g.symOff2[in.SymName]; ok && fits12(int64(off)) {
+					defs[in.Dst] = rematDef{kind: rematGP, off: int32(off)}
+				}
+			case OpAddrLocal:
+				if in.Var >= 0 && in.Var < len(g.objOff) && fits12(int64(g.objOff[in.Var])) {
+					defs[in.Dst] = rematDef{kind: rematSP, off: int32(g.objOff[in.Var])}
+				}
+			}
+		}
+	}
+	for v, rd := range defs {
+		if _, fused := g.fusedAddr[v]; fused {
+			continue
+		}
+		if _, spilled := g.alloc.SpillSlot[v]; spilled && uses[v] <= 4 && defCount[v] == 1 {
+			g.remat[v] = rd
+		}
+	}
+}
+
+func (g *rvGen) colorNameCompressed(c int) bool {
+	name := g.regName(c)
+	if name == "s0" || name == "s1" {
+		return true
+	}
+	return len(name) == 2 && name[0] == 'a' && name[1] >= '0' && name[1] <= '5'
+}
+
+func (g *rvGen) vregCompressed(v int) bool {
+	if v < 0 {
+		return false
+	}
+	c, ok := g.alloc.Color[v]
+	return ok && g.colorNameCompressed(c)
+}
+
+func (g *rvGen) opCompressed(op Operand) bool {
+	return op.Kind == OpndReg && g.vregCompressed(op.Reg)
+}
+
+// decideCompressedBase estimates whether using the compressible registers
+// s0/s1 (saved in the frame) as the global data base and variable-array
+// address scratch saves more compressed bytes than the prologue/epilogue
+// save/restore costs. It only applies to leaf functions under RV32IMC.
+func (g *rvGen) decideCompressedBase() {
+	clwRange := func(off int) bool { return off >= 0 && off <= 124 && off%4 == 0 }
+	scalarSavings := 0 // needs s0 as compressed data base
+	varSavings := 0    // needs s1 as compressed address scratch
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			switch in.Op {
+			case OpLoadGlobal:
+				off := g.globalOff[in.Word]
+				if g.vregCompressed(in.Dst) && clwRange(off) {
+					scalarSavings += 2
+				}
+			case OpStoreGlobal:
+				off := g.globalOff[in.Word]
+				if g.opCompressed(in.X) && clwRange(off) {
+					scalarSavings += 2
+				}
+			case OpArrayLoad, OpArrayStore:
+				baseOff := g.globalOff[in.Word]
+				var valCompressed bool
+				if in.Op == OpArrayLoad {
+					valCompressed = g.vregCompressed(in.Dst)
+				} else {
+					valCompressed = g.opCompressed(in.Y)
+				}
+				if in.X.Kind == OpndImm {
+					total := baseOff + int(in.X.Imm)*4
+					if valCompressed && clwRange(total) {
+						scalarSavings += 2
+					}
+				} else if valCompressed && clwRange(baseOff) {
+					// Variable-index access compresses only its lw/sw; the
+					// preceding add is already compressed for any registers
+					// by the assembler (C.ADD takes full 5-bit fields).
+					varSavings += 2
+				}
+			}
+		}
+	}
+	// Frame/save overhead in bytes when starting from a frameless leaf:
+	//   s0 only: addi16sp + sw s0 + mv s0,tp + lw s0 + addi16sp = 10
+	//   s1 only: addi16sp + sw s1 + lw s1 + addi16sp         = 8
+	//   both:    frame setup/save/mv/restore                 = 14
+	gainS0 := scalarSavings - 10
+	gainS1 := varSavings - 8
+	gainBoth := scalarSavings + varSavings - 14
+	best := 0
+	switch {
+	case gainBoth > best:
+		best = gainBoth
+		g.useCompBase = true
+		g.needAddrTmp = true
+	case gainS0 > best:
+		best = gainS0
+		g.useCompBase = true
+		g.needAddrTmp = false
+	case gainS1 > best:
+		best = gainS1
+		g.useCompBase = false
+		g.needAddrTmp = true
+	}
+}
+
+func (g *rvGen) baseReg() string {
+	if g.useCompBase {
+		return "s0"
+	}
+	return "tp"
+}
+
+func (g *rvGen) addrTmp() string {
+	if g.needAddrTmp {
+		return "s1"
+	}
+	return "t4"
+}
+
+func (g *rvGen) genFunction(globalName map[int]string) error {
+	fnl := g.fn.Name
+	g.E("")
+	if g.compressed {
+		// With the C extension instruction alignment is 2 bytes.
+		g.E(".p2align 1")
+	} else {
+		g.E(".p2align 2")
+	}
+	if fnl == "main" {
+		g.E(".globl main")
+	}
+	g.E(".type %s, @function", fnl)
+	g.L(fnl)
+	// Prologue (possibly outlined into a shared helper after emission).
+	g.E("# __RV_PRO_BEGIN")
+	if g.frame > 0 {
+		g.emitSpAdjust(-g.frame)
+	}
+	if g.hasCalls {
+		g.E("sw ra, %d(sp)", g.raOff)
+	}
+	for _, c := range g.savedColors {
+		g.E("sw %s, %d(sp)", g.regName(c), g.colorOff[c])
+	}
+	if g.useCompBase {
+		g.E("sw s0, %d(sp)", g.compS0Off)
+	}
+	if g.needAddrTmp {
+		g.E("sw s1, %d(sp)", g.compS1Off)
+	}
+	if g.useCompBase {
+		g.E("mv s0, tp")
+	}
+	if g.fn.VaSaveVar >= 0 && g.fn.VaSaveVar < len(g.objOff) {
+		off := g.objOff[g.fn.VaSaveVar]
+		for i := 0; i < 8; i++ {
+			offi := off + 4*i
+			if fits12(int64(offi)) {
+				g.E("sw a%d, %d(sp)", i, offi)
+			} else {
+				g.E("li t0, %d", offi)
+				g.E("add t0, sp, t0")
+				g.E("sw a%d, 0(t0)", i)
+			}
+		}
+	}
+	g.E("# __RV_PRO_END")
+	// Copy incoming arguments (a0..a7) to their allocated locations.
+	// Stores are emitted first (the stack cannot clobber an argument source);
+	// register copies are resolved as a parallel copy because a leaf function
+	// may allocate parameter destinations over other incoming argument regs.
+	g.emitParamCopies()
+	// Body blocks in fallthrough-friendly layout order. Several greedy layout
+	// heuristics win on different CFG shapes (diamond joins, loop exits, switch
+	// arms), so generate each candidate into a scratch buffer and keep the one
+	// with the shortest assembly. Each layout is also tried with a return block
+	// moved last so it can fall through into the shared epilogue.
+	prefix := g.sb.String()
+	modes := []int{0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12}
+	if len(g.fn.Blocks) <= 2 {
+		modes = []int{1}
+	}
+	bestMode := -1
+	bestCost := 0
+	var bestBody, bestTables string
+	var bestErr error
+	var bestLabelSeq, bestSwSeq int
+	var firstErr error
+	for _, mode := range modes {
+		baseLayout := layoutBlocksMode(g.fn, mode)
+		for variant := 0; variant < 3; variant++ {
+			layout := baseLayout
+			if variant > 0 {
+				layout = returnBlockLastLayout(g.fn, baseLayout, variant == 2)
+				if layout == nil {
+					continue
+				}
+			}
+			trial := *g
+			trial.sb = strings.Builder{}
+			trial.tables = strings.Builder{}
+			trial.labelSeq = 0
+			trial.swSeq = 0
+			trial.err = nil
+			if err := trial.emitBodyLayout(layout, globalName); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if trial.err != nil {
+				if firstErr == nil {
+					firstErr = trial.err
+				}
+				continue
+			}
+			cost := estimateBodyBytes(trial.sb.String())
+			if bestMode < 0 || cost < bestCost {
+				bestMode = mode
+				bestCost = cost
+				bestBody = trial.sb.String()
+				bestTables = trial.tables.String()
+				bestLabelSeq = trial.labelSeq
+				bestSwSeq = trial.swSeq
+				bestErr = trial.err
+			}
+		}
+	}
+	if bestMode < 0 {
+		if firstErr != nil {
+			return firstErr
+		}
+		return fmt.Errorf("no block layout emitted")
+	}
+	g.sb.Reset()
+	g.sb.WriteString(prefix)
+	g.sb.WriteString(bestBody)
+	g.tables.Reset()
+	g.tables.WriteString(bestTables)
+	g.labelSeq = bestLabelSeq
+	g.swSeq = bestSwSeq
+	g.err = bestErr
+	// Shared epilogue, only when some block actually returns normally. A
+	// function whose only exits are tail calls restores its frame inline
+	// before jumping and needs no trailing ret.
+	hasRet := false
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			if blk.Instrs[i].Op == OpRet {
+				hasRet = true
+				break
+			}
+		}
+		if hasRet {
+			break
+		}
+	}
+	if hasRet && !(g.leaf && g.frame == 0) {
+		g.L(g.epilogue)
+		g.E("# __RV_EPI_BEGIN")
+		g.emitFrameRestore()
+		g.E("ret")
+		g.E("# __RV_EPI_END")
+	}
+	g.E(".size %s, .-%s", fnl, fnl)
+	if g.tables.Len() > 0 {
+		g.sb.WriteString(g.tables.String())
+	}
+	return g.err
+}
+
+func (g *rvGen) emitSpAdjust(delta int) {
+	if fits12(int64(delta)) {
+		g.E("addi sp, sp, %d", delta)
+		return
+	}
+	g.E("li t0, %d", delta)
+	g.E("add sp, sp, t0")
+}
+
+func (g *rvGen) emitFrameRestore() {
+	if g.frame == 0 {
+		return
+	}
+	for _, c := range g.savedColors {
+		g.E("lw %s, %d(sp)", g.regName(c), g.colorOff[c])
+	}
+	if g.needAddrTmp {
+		g.E("lw s1, %d(sp)", g.compS1Off)
+	}
+	if g.useCompBase {
+		g.E("lw s0, %d(sp)", g.compS0Off)
+	}
+	if g.hasCalls {
+		g.E("lw ra, %d(sp)", g.raOff)
+	}
+	g.emitSpAdjust(g.frame)
+}
+
+// emitParamCopies moves incoming a0..a7 parameters into their allocated
+// registers/slots using a parallel-copy schedule (cycle broken by t0, which
+// is reserved from allocation in leaf mode and unused here otherwise).
+func (g *rvGen) emitParamCopies() {
+	type copyPair struct{ dst, src string }
+	var pending []copyPair
+	for i, p := range g.fn.Params {
+		src := fmt.Sprintf("a%d", i)
+		if c, ok := g.alloc.Color[p]; ok {
+			dst := g.regName(c)
+			if dst != src {
+				pending = append(pending, copyPair{dst: dst, src: src})
+			}
+		} else if slot, ok := g.alloc.SpillSlot[p]; ok {
+			g.E("sw %s, %d(sp)", src, g.spillOff(slot))
+		}
+	}
+	const tmp = "t0"
+	for len(pending) > 0 {
+		progress := false
+		for i := 0; i < len(pending); i++ {
+			c := pending[i]
+			needed := false
+			for j := range pending {
+				if j != i && pending[j].src == c.dst {
+					needed = true
+					break
+				}
+			}
+			if !needed {
+				g.E("mv %s, %s", c.dst, c.src)
+				pending = append(pending[:i], pending[i+1:]...)
+				progress = true
+				break
+			}
+		}
+		if progress {
+			continue
+		}
+		// cycle: save the old destination value of the first pending copy
+		c := pending[0]
+		g.E("mv %s, %s", tmp, c.dst)
+		for j := range pending {
+			if pending[j].src == c.dst {
+				pending[j].src = tmp
+			}
+		}
+	}
+}
+
+// estimateBodyBytes approximates the assembled RV32C size of a generated
+// function body. It is used only to choose between block layouts, where the
+// differences are jump/branch count and whether short branches stay within
+// compressed RVC ranges. Ordinary instructions use an average 3-byte weight
+// (layout-invariant lines cancel out), while jumps/conditional branches get
+// their compressed or expanded size from the estimated label offsets.
+func estimateBodyBytes(body string) int {
+	lines := strings.Split(body, "\n")
+	labels := map[string]int{}
+	compReg := func(r string) bool {
+		switch r {
+		case "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5":
+			return true
+		}
+		return false
+	}
+	const byteUnits = 10
+	const normalUnits = 30 // ~3 bytes average per ordinary instruction
+	lineSize := func(s string, pos int) int {
+		f := strings.Fields(s)
+		if len(f) == 0 {
+			return 0
+		}
+		op := f[0]
+		if op == "j" && len(f) >= 2 {
+			if l, ok := labels[f[1]]; ok {
+				off := l - pos
+				if off >= -2048*byteUnits && off <= 2046*byteUnits {
+					return 2 * byteUnits
+				}
+				return 4 * byteUnits
+			}
+			return 2 * byteUnits
+		}
+		switch op {
+		case "beq", "bne":
+			if len(f) >= 4 {
+				r1 := strings.TrimSuffix(f[1], ",")
+				r2 := strings.TrimSuffix(f[2], ",")
+				if (r1 == "zero" && compReg(r2)) || (r2 == "zero" && compReg(r1)) {
+					if l, ok := labels[f[3]]; ok {
+						off := l - pos
+						if off >= -256*byteUnits && off <= 254*byteUnits {
+							return 2 * byteUnits
+						}
+					}
+				}
+			}
+			return 4 * byteUnits
+		case "blt", "bge", "bltu", "bgeu":
+			return 4 * byteUnits
+		case "beqz", "bnez", "bltz", "bgez", "blez", "bgtz":
+			if len(f) >= 3 {
+				r1 := strings.TrimSuffix(f[1], ",")
+				if compReg(r1) {
+					if l, ok := labels[f[2]]; ok {
+						off := l - pos
+						if off >= -256*byteUnits && off <= 254*byteUnits {
+							return 2 * byteUnits
+						}
+					}
+				}
+			}
+			return 4 * byteUnits
+		case "ret", "jr", "nop":
+			return 2 * byteUnits
+		}
+		return normalUnits
+	}
+	for pass := 0; pass < 3; pass++ {
+		newLabels := map[string]int{}
+		pos := 0
+		for _, line := range lines {
+			s := strings.TrimSpace(line)
+			if s == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, "\t") && strings.HasSuffix(s, ":") {
+				newLabels[strings.TrimSuffix(s, ":")] = pos
+				continue
+			}
+			if !strings.HasPrefix(line, "\t") {
+				continue
+			}
+			pos += lineSize(s, pos)
+		}
+		labels = newLabels
+	}
+	// One final pass with converged label offsets gives the total estimate.
+	pos := 0
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if s == "" || (!strings.HasPrefix(line, "\t") && strings.HasSuffix(s, ":")) {
+			continue
+		}
+		if !strings.HasPrefix(line, "\t") {
+			continue
+		}
+		pos += lineSize(s, pos)
+	}
+	return pos
+}
+
+// returnBlockLastLayout returns a copy of layout with one OpRet block moved to
+// the end, letting it fall through into the shared epilogue and save its jump.
+func returnBlockLastLayout(fn *Func, layout []*Block, fromEnd bool) []*Block {
+	if len(layout) < 2 {
+		return nil
+	}
+	last := layout[len(layout)-1]
+	if len(last.Instrs) > 0 && last.Instrs[len(last.Instrs)-1].Op == OpRet {
+		return nil
+	}
+	moveIdx := -1
+	if fromEnd {
+		for i := len(layout) - 2; i >= 0; i-- {
+			blk := layout[i]
+			if len(blk.Instrs) > 0 && blk.Instrs[len(blk.Instrs)-1].Op == OpRet {
+				moveIdx = i
+				break
+			}
+		}
+	} else {
+		for i, blk := range layout {
+			if i == len(layout)-1 || len(blk.Instrs) == 0 {
+				continue
+			}
+			if blk.Instrs[len(blk.Instrs)-1].Op == OpRet {
+				moveIdx = i
+				break
+			}
+		}
+	}
+	if moveIdx < 0 {
+		return nil
+	}
+	out := make([]*Block, 0, len(layout))
+	out = append(out, layout[:moveIdx]...)
+	out = append(out, layout[moveIdx+1:]...)
+	out = append(out, layout[moveIdx])
+	return out
+}
+func (g *rvGen) emitBodyLayout(layout []*Block, globalName map[int]string) error {
+	for bi, blk := range layout {
+		g.L(g.blockLabel(blk.ID))
+		nextBlk := -1
+		if bi+1 < len(layout) {
+			nextBlk = layout[bi+1].ID
+		}
+		if err := g.genBlock(blk, nextBlk, bi == len(layout)-1, globalName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map[int]string) error {
+	instrs := blk.Instrs
+	for i := 0; i < len(instrs); i++ {
+		in := &instrs[i]
+		// Fuse a single-use stack-object address with the load/store that
+		// consumes it: lw/sw off(sp) replaces addi+memory op.
+		if in.Op == OpAddrLocal && i+1 < len(instrs) && g.useCount[in.Dst] == 1 {
+			nxt := &instrs[i+1]
+			if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
+				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
+				in.Var >= 0 && in.Var < len(g.objOff) {
+				total := int64(g.objOff[in.Var]) + int64(nxt.Offset)
+				if fits12(total) {
+					g.emitMemAtBase(nxt, "sp", int32(total))
+					i++
+					continue
+				}
+			}
+		}
+		// Fuse a single-use tp-relative global address with the load/store
+		// that consumes it: lw/sw off(tp) replaces addr + memory op.
+		if in.Op == OpAddrGlobal && i+1 < len(instrs) && g.symOff != nil {
+			nxt := &instrs[i+1]
+			if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
+				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
+				g.useCount[in.Dst] == 1 {
+				if base, ok := g.symOff[in.SymName]; ok {
+					total := int64(base) + int64(nxt.Offset)
+					if fits12(total) {
+						g.emitMemAtTp(nxt, int32(total))
+						i++
+						continue
+					}
+					g.emitMemAbsFused(nxt, in.SymName)
+					i++
+					continue
+				}
+				if base, ok := g.symOff2[in.SymName]; ok {
+					total := int64(base) + int64(nxt.Offset)
+					if fits12(total) {
+						g.emitMemAtBase(nxt, "gp", int32(total))
+						i++
+						continue
+					}
+				}
+			}
+		}
+		// Fuse a single-use Cmp immediately followed by BrCond.
+		if in.Op == OpCmp && i+1 < len(instrs) {
+			nxt := &instrs[i+1]
+			if nxt.Op == OpBrCond && nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst && g.useCount[in.Dst] == 1 {
+				g.emitFusedCmpBranch(in.Cond, in.Unsigned, in.X, in.Y, nxt.Then, nxt.Else, nextBlk)
+				i++
+				continue
+			}
+		}
+		lastInstr := lastBlock && i == len(instrs)-1
+		g.genInstr(in, nextBlk, lastInstr, globalName)
+	}
+	return g.err
+}
+
+func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[int]string) {
+	if _, ok := g.fusedAddr[in.Dst]; ok && in.Op == OpAddrGlobal {
+		return
+	}
+	if rd, ok := g.remat[in.Dst]; ok {
+		switch {
+		case rd.kind == rematImm && in.Op == OpMov && in.X.Kind == OpndImm:
+			return
+		case (rd.kind == rematTP || rd.kind == rematGP) && in.Op == OpAddrGlobal:
+			return
+		case rd.kind == rematSP && in.Op == OpAddrLocal:
+			return
+		}
+	}
+	switch in.Op {
+	case OpMov:
+		g.emitMov(in)
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpAnd, OpOr, OpXor, OpShl, OpShr, OpAshr:
+		g.emitBin(in)
+	case OpCmp:
+		dreg, spilled := g.destTarget(in.Dst)
+		g.emitCmpValue(dreg, in.Cond, in.Unsigned, in.X, in.Y)
+		g.finishDest(in.Dst, spilled)
+	case OpLoadGlobal:
+		name := globalName[in.Word]
+		if name == "" {
+			g.errf("unknown global word %d", in.Word)
+			return
+		}
+		dreg, spilled := g.destTarget(in.Dst)
+		off := int64(g.globalOff[in.Word])
+		base := g.baseReg()
+		if fits12(off) {
+			g.E("lw %s, %d(%s)", dreg, off, base)
+		} else {
+			g.li("t3", int32(off))
+			g.E("add t3, %s, t3", base)
+			g.E("lw %s, 0(t3)", dreg)
+		}
+		g.finishDest(in.Dst, spilled)
+	case OpStoreGlobal:
+		name := globalName[in.Word]
+		if name == "" {
+			g.errf("unknown global word %d", in.Word)
+			return
+		}
+		rx := g.loadReg(in.X, "t0")
+		off := int64(g.globalOff[in.Word])
+		base := g.baseReg()
+		if fits12(off) {
+			g.E("sw %s, %d(%s)", rx, off, base)
+		} else {
+			g.li("t3", int32(off))
+			g.E("add t3, %s, t3", base)
+			g.E("sw %s, 0(t3)", rx)
+		}
+	case OpArrayLoad:
+		name := globalName[in.Word]
+		if name == "" {
+			g.errf("unknown global array word %d", in.Word)
+			return
+		}
+		dreg, spilled := g.destTarget(in.Dst)
+		g.emitLoadArray(dreg, name, in.Word, in.X)
+		g.finishDest(in.Dst, spilled)
+	case OpArrayStore:
+		name := globalName[in.Word]
+		if name == "" {
+			g.errf("unknown global array word %d", in.Word)
+			return
+		}
+		g.emitStoreArray(name, in.Word, in.X, in.Y)
+	case OpCall:
+		g.emitCall(in)
+	case OpCallIndirect:
+		g.emitCallIndirect(in)
+	case OpTailCall:
+		g.emitArgs(in.Args)
+		if !in.NoReturn {
+			g.emitFrameRestore()
+			g.E("j %s", in.FuncName)
+		} else {
+			// Noreturn callee never returns: keep the caller frame (and any
+			// pointers into it) alive and jump directly without restoring.
+			g.E("j %s", in.FuncName)
+		}
+	case OpRet:
+		if in.HasVal {
+			if in.X.Kind == OpndImm {
+				if in.X.Imm == 0 {
+					g.E("li a0, 0")
+				} else {
+					g.li("a0", in.X.Imm)
+				}
+			} else if c, ok := g.alloc.Color[in.X.Reg]; ok {
+				if g.regName(c) != "a0" {
+					g.E("mv a0, %s", g.regName(c))
+				}
+			} else if slot, ok := g.alloc.SpillSlot[in.X.Reg]; ok {
+				if rd, rem := g.remat[in.X.Reg]; rem {
+					g.emitRemat("a0", rd)
+				} else {
+					g.E("lw a0, %d(sp)", g.spillOff(slot))
+				}
+			} else {
+				g.errf("return operand vreg %d unallocated", in.X.Reg)
+			}
+		}
+		if g.leaf && g.frame == 0 {
+			g.E("ret")
+		} else if !lastInstr {
+			g.E("j %s", g.epilogue)
+		}
+	case OpJmp:
+		if in.Then != nextBlk {
+			g.E("j %s", g.blockLabel(in.Then))
+		}
+	case OpBrCond:
+		g.emitValueBranch(in.X, in.Then, in.Else, nextBlk)
+	case OpAddrGlobal:
+		g.emitAddrGlobal(in)
+	case OpAddrFunc:
+		g.emitAddrFunc(in)
+	case OpAddrLocal:
+		g.emitAddrLocal(in)
+	case OpLoad:
+		g.emitLoad(in)
+	case OpStore:
+		g.emitStore(in)
+	case OpMemcpy:
+		g.emitMemcpy(in)
+	case OpMemset:
+		g.emitMemset(in)
+	case OpSwitch:
+		g.emitSwitch(in)
+	case OpPhi, OpVarGet, OpVarSet:
+		g.errf("frontend pseudo instruction survived into RV32 backend")
+	default:
+		g.errf("unsupported RV32 instruction %d", in.Op)
+	}
+}
+
+func (g *rvGen) emitAddrGlobal(in *Instr) {
+	dreg, spilled := g.destTarget(in.Dst)
+	if off, ok := g.symOff[in.SymName]; ok && fits12(int64(off)) {
+		g.E("addi %s, tp, %d", dreg, off)
+		g.finishDest(in.Dst, spilled)
+		return
+	}
+	if off, ok := g.symOff2[in.SymName]; ok && fits12(int64(off)) {
+		g.E("addi %s, gp, %d", dreg, off)
+		g.finishDest(in.Dst, spilled)
+		return
+	}
+	g.E("lui %s, %%hi(%s)", dreg, in.SymName)
+	g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	g.finishDest(in.Dst, spilled)
+}
+
+// emitMemAbsFused emits an absolute-symbol load/store without materializing
+// the symbol address in a separate instruction: lui t3,%hi; lw/sw %lo(t3).
+// foldSwitchChains converts dense chains of "cmp.eq x, const; br" blocks
+// (produced by switch lowering) into OpSwitch jump tables before codegen.
+func foldSwitchChains(fn *Func) {
+	for iter := 0; iter < 200; iter++ {
+		preds, _ := buildCFG(fn)
+		found := false
+		for bi := range fn.Blocks {
+			blk := fn.Blocks[bi]
+			n := len(blk.Instrs)
+			if n < 2 {
+				continue
+			}
+			br := &blk.Instrs[n-1]
+			cmp := &blk.Instrs[n-2]
+			if br.Op != OpBrCond || cmp.Op != OpCmp || cmp.Cond != CmpEq ||
+				cmp.Y.Kind != OpndImm || cmp.X.Kind != OpndReg ||
+				br.X.Kind != OpndReg || br.X.Reg != cmp.Dst {
+				continue
+			}
+			valOp := cmp.X
+			vals := []int32{cmp.Y.Imm}
+			targets := []int{br.Then}
+			seen := map[int32]bool{cmp.Y.Imm: true}
+			cur := blk
+			curBr := br
+			valid := true
+			for steps := 0; steps < 300; steps++ {
+				nxt := curBr.Else
+				if nxt < 0 || nxt >= len(fn.Blocks) {
+					break
+				}
+				nb := fn.Blocks[nxt]
+				if len(preds[nxt]) != 1 || preds[nxt][0] != cur.ID {
+					break
+				}
+				nn := len(nb.Instrs)
+				if nn < 2 {
+					break
+				}
+				nbr := &nb.Instrs[nn-1]
+				ncmp := &nb.Instrs[nn-2]
+				if nbr.Op != OpBrCond || ncmp.Op != OpCmp || ncmp.Cond != CmpEq ||
+					ncmp.Y.Kind != OpndImm || ncmp.X != valOp ||
+					nbr.X.Kind != OpndReg || nbr.X.Reg != ncmp.Dst {
+					break
+				}
+				if seen[ncmp.Y.Imm] {
+					valid = false
+					break
+				}
+				seen[ncmp.Y.Imm] = true
+				vals = append(vals, ncmp.Y.Imm)
+				targets = append(targets, nbr.Then)
+				cur = nb
+				curBr = nbr
+			}
+			if !valid || len(vals) < 6 {
+				continue
+			}
+			minV, maxV := vals[0], vals[0]
+			for _, v := range vals[1:] {
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+			}
+			span := int64(maxV) - int64(minV) + 1
+			if span < int64(len(vals)) || span > int64(len(vals))*4 || span > 512 {
+				continue
+			}
+			sw := Instr{Op: OpSwitch, X: valOp, SwitchVals: vals, SwitchTargets: targets,
+				Else: curBr.Else, Line: br.Line}
+			blk.Instrs = append(blk.Instrs[:n-2], sw)
+			found = true
+			break
+		}
+		if !found {
+			return
+		}
+		removeUnreachable(fn)
+	}
+}
+
+func (g *rvGen) emitSwitch(in *Instr) {
+	minV, maxV := in.SwitchVals[0], in.SwitchVals[0]
+	for _, v := range in.SwitchVals[1:] {
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	span := int(maxV) - int(minV) + 1
+	table := make([]int, span)
+	for i := range table {
+		table[i] = in.Else
+	}
+	for i, v := range in.SwitchVals {
+		table[int(v-minV)] = in.SwitchTargets[i]
+	}
+	g.swSeq++
+	tlabel := fmt.Sprintf(".L%s_swtbl%d", g.labelBase, g.swSeq)
+	rx := g.loadReg(in.X, "t0")
+	idxReg := rx
+	if minV != 0 {
+		neg := -int64(minV)
+		if rx == "t0" {
+			if fits12(neg) {
+				g.E("addi t0, t0, %d", neg)
+			} else {
+				g.E("li t1, %d", minV)
+				g.E("sub t0, t0, t1")
+			}
+		} else if fits12(neg) {
+			g.E("addi t0, %s, %d", rx, neg)
+			idxReg = "t0"
+		} else {
+			g.E("li t1, %d", minV)
+			g.E("sub t0, %s, t1", rx)
+			idxReg = "t0"
+		}
+	}
+	g.E("li t1, %d", span)
+	g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
+	g.E("lui t2, %%hi(%s)", tlabel)
+	g.E("addi t2, t2, %%lo(%s)", tlabel)
+	g.E("slli t0, %s, 2", idxReg)
+	g.E("add t2, t2, t0")
+	g.E("lw t2, 0(t2)")
+	g.E("jr t2")
+	g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n\t.balign 4\n")
+	g.tables.WriteString(tlabel + ":\n")
+	for _, tg := range table {
+		fmt.Fprintf(&g.tables, "\t.word %s\n", g.blockLabel(tg))
+	}
+	g.tables.WriteString("\t.popsection\n")
+}
+
+func (g *rvGen) emitMemAbsFused(in *Instr, sym string) {
+	symExpr := sym
+	if in.Offset > 0 {
+		symExpr = fmt.Sprintf("%s+%d", sym, in.Offset)
+	} else if in.Offset < 0 {
+		symExpr = fmt.Sprintf("%s%d", sym, in.Offset)
+	}
+	if in.Op == OpLoad {
+		dreg, spilled := g.destTarget(in.Dst)
+		g.E("lui t3, %%hi(%s)", symExpr)
+		switch in.Width {
+		case 1:
+			if in.Unsigned {
+				g.E("lbu %s, %%lo(%s)(t3)", dreg, symExpr)
+			} else {
+				g.E("lb %s, %%lo(%s)(t3)", dreg, symExpr)
+			}
+		case 2:
+			if in.Unsigned {
+				g.E("lhu %s, %%lo(%s)(t3)", dreg, symExpr)
+			} else {
+				g.E("lh %s, %%lo(%s)(t3)", dreg, symExpr)
+			}
+		default:
+			g.E("lw %s, %%lo(%s)(t3)", dreg, symExpr)
+		}
+		g.finishDest(in.Dst, spilled)
+		return
+	}
+	ry := g.loadReg(in.Y, "t1")
+	g.E("lui t3, %%hi(%s)", symExpr)
+	switch in.Width {
+	case 1:
+		g.E("sb %s, %%lo(%s)(t3)", ry, symExpr)
+	case 2:
+		g.E("sh %s, %%lo(%s)(t3)", ry, symExpr)
+	default:
+		g.E("sw %s, %%lo(%s)(t3)", ry, symExpr)
+	}
+}
+
+func (g *rvGen) emitMemAtTp(in *Instr, off int32) {
+	g.emitMemAtBase(in, "tp", off)
+}
+
+func (g *rvGen) emitMemAtBase(in *Instr, base string, off int32) {
+	if in.Op == OpLoad {
+		dreg, spilled := g.destTarget(in.Dst)
+		switch in.Width {
+		case 1:
+			if in.Unsigned {
+				g.E("lbu %s, %d(%s)", dreg, off, base)
+			} else {
+				g.E("lb %s, %d(%s)", dreg, off, base)
+			}
+		case 2:
+			if in.Unsigned {
+				g.E("lhu %s, %d(%s)", dreg, off, base)
+			} else {
+				g.E("lh %s, %d(%s)", dreg, off, base)
+			}
+		default:
+			g.E("lw %s, %d(%s)", dreg, off, base)
+		}
+		g.finishDest(in.Dst, spilled)
+		return
+	}
+	ry := g.loadReg(in.Y, "t1")
+	switch in.Width {
+	case 1:
+		g.E("sb %s, %d(%s)", ry, off, base)
+	case 2:
+		g.E("sh %s, %d(%s)", ry, off, base)
+	default:
+		g.E("sw %s, %d(%s)", ry, off, base)
+	}
+}
+
+func (g *rvGen) emitAddrLocal(in *Instr) {
+	dreg, spilled := g.destTarget(in.Dst)
+	if in.Var < 0 || in.Var >= len(g.objOff) {
+		g.errf("OpAddrLocal: unknown stack object %d", in.Var)
+		return
+	}
+	off := g.objOff[in.Var]
+	if fits12(int64(off)) {
+		g.E("addi %s, sp, %d", dreg, off)
+	} else {
+		g.E("li t3, %d", off)
+		g.E("add %s, sp, t3", dreg)
+	}
+	g.finishDest(in.Dst, spilled)
+}
+
+func (g *rvGen) loadInto(reg string, op Operand) {
+	r := g.loadReg(op, reg)
+	if r != reg {
+		g.E("mv %s, %s", reg, r)
+	}
+}
+
+func (g *rvGen) memBase(addr Operand, off int32, scratch string) string {
+	r := g.loadReg(addr, scratch)
+	if off == 0 {
+		return r
+	}
+	if fits12(int64(off)) {
+		return r
+	}
+	g.E("li t3, %d", off)
+	g.E("add t3, %s, t3", r)
+	return "t3"
+}
+
+func (g *rvGen) emitLoad(in *Instr) {
+	if in.X.Kind == OpndReg {
+		if fa, ok := g.fusedAddr[in.X.Reg]; ok {
+			g.emitMemAtBase(in, fa.base, fa.off+in.Offset)
+			return
+		}
+	}
+	dreg, spilled := g.destTarget(in.Dst)
+	rx := g.loadReg(in.X, "t0")
+	base := rx
+	off := int64(in.Offset)
+	if off != 0 {
+		if fits12(off) {
+			// use offset in the load itself
+		} else {
+			g.E("li t3, %d", off)
+			g.E("add t3, %s, t3", rx)
+			base = "t3"
+			off = 0
+		}
+	}
+	switch in.Width {
+	case 1:
+		if in.Unsigned {
+			g.E("lbu %s, %d(%s)", dreg, off, base)
+		} else {
+			g.E("lb %s, %d(%s)", dreg, off, base)
+		}
+	case 2:
+		if in.Unsigned {
+			g.E("lhu %s, %d(%s)", dreg, off, base)
+		} else {
+			g.E("lh %s, %d(%s)", dreg, off, base)
+		}
+	default:
+		g.E("lw %s, %d(%s)", dreg, off, base)
+	}
+	g.finishDest(in.Dst, spilled)
+}
+
+func (g *rvGen) emitStore(in *Instr) {
+	if in.X.Kind == OpndReg {
+		if fa, ok := g.fusedAddr[in.X.Reg]; ok {
+			g.emitMemAtBase(in, fa.base, fa.off+in.Offset)
+			return
+		}
+	}
+	ry := g.loadReg(in.Y, "t1")
+	rx := g.loadReg(in.X, "t0")
+	base := rx
+	off := int64(in.Offset)
+	if off != 0 && !fits12(off) {
+		g.E("li t3, %d", off)
+		g.E("add t3, %s, t3", rx)
+		base = "t3"
+		off = 0
+	}
+	switch in.Width {
+	case 1:
+		g.E("sb %s, %d(%s)", ry, off, base)
+	case 2:
+		g.E("sh %s, %d(%s)", ry, off, base)
+	default:
+		g.E("sw %s, %d(%s)", ry, off, base)
+	}
+}
+
+func (g *rvGen) emitMemcpy(in *Instr) {
+	g.loadInto("t0", in.X)
+	g.loadInto("t1", in.Y)
+	g.E("li t2, %d", in.Len)
+	g.labelSeq++
+	loop := fmt.Sprintf(".L%s_cp%d", g.labelBase, g.labelSeq)
+	done := fmt.Sprintf(".L%s_cpd%d", g.labelBase, g.labelSeq)
+	g.L(loop)
+	g.E("beq t2, zero, %s", done)
+	g.E("lbu t3, 0(t1)")
+	g.E("sb t3, 0(t0)")
+	g.E("addi t0, t0, 1")
+	g.E("addi t1, t1, 1")
+	g.E("addi t2, t2, -1")
+	g.E("j %s", loop)
+	g.L(done)
+}
+
+func (g *rvGen) emitMemset(in *Instr) {
+	g.loadInto("t0", in.X)
+	g.loadInto("t1", in.Y)
+	g.E("li t2, %d", in.Len)
+	g.labelSeq++
+	loop := fmt.Sprintf(".L%s_ms%d", g.labelBase, g.labelSeq)
+	done := fmt.Sprintf(".L%s_msd%d", g.labelBase, g.labelSeq)
+	g.L(loop)
+	g.E("beq t2, zero, %s", done)
+	g.E("sb t1, 0(t0)")
+	g.E("addi t0, t0, 1")
+	g.E("addi t2, t2, -1")
+	g.E("j %s", loop)
+	g.L(done)
+}
+
+func (g *rvGen) emitMov(in *Instr) {
+	if in.X.Kind == OpndImm {
+		dreg, spilled := g.destTarget(in.Dst)
+		g.li(dreg, in.X.Imm)
+		g.finishDest(in.Dst, spilled)
+		return
+	}
+	if in.X.Reg == in.Dst {
+		return
+	}
+	dc, dok := g.alloc.Color[in.Dst]
+	ds, sok := g.alloc.SpillSlot[in.Dst]
+	sc, cok := g.alloc.Color[in.X.Reg]
+	ss, rok := g.alloc.SpillSlot[in.X.Reg]
+	if rd, rem := g.remat[in.X.Reg]; rem {
+		if dok {
+			g.emitRemat(g.regName(dc), rd)
+		} else if sok {
+			g.emitRemat("t0", rd)
+			g.E("sw t0, %d(sp)", g.spillOff(ds))
+		} else {
+			g.errf("bad move operands in RV32 backend")
+		}
+		return
+	}
+	switch {
+	case dok && cok:
+		if dc != sc {
+			g.E("mv %s, %s", g.regName(dc), g.regName(sc))
+		}
+	case dok && rok:
+		g.E("lw %s, %d(sp)", g.regName(dc), g.spillOff(ss))
+	case sok && cok:
+		g.E("sw %s, %d(sp)", g.regName(sc), g.spillOff(ds))
+	case sok && rok:
+		g.E("lw t0, %d(sp)", g.spillOff(ss))
+		g.E("sw t0, %d(sp)", g.spillOff(ds))
+	default:
+		g.errf("bad move operands in RV32 backend")
+	}
+}
+
+func (g *rvGen) emitBin(in *Instr) {
+	dreg, spilled := g.destTarget(in.Dst)
+	// Immediate forms when the right operand is a constant and the left is a
+	// register (the optimizer canonicalizes commutative ops to this form).
+	if in.Y.Kind == OpndImm && in.X.Kind == OpndReg {
+		rx := g.loadReg(in.X, "t0")
+		imm := in.Y.Imm
+		handled := true
+		switch in.Op {
+		case OpAdd:
+			if fits12(int64(imm)) {
+				g.E("addi %s, %s, %d", dreg, rx, imm)
+			} else {
+				g.li("t5", imm)
+				g.E("add %s, %s, t5", dreg, rx)
+			}
+		case OpSub:
+			neg := -int64(imm)
+			if fits12(neg) {
+				g.E("addi %s, %s, %d", dreg, rx, neg)
+			} else {
+				g.li("t5", imm)
+				g.E("sub %s, %s, t5", dreg, rx)
+			}
+		case OpMul:
+			g.li("t5", imm)
+			g.E("mul %s, %s, t5", dreg, rx)
+		case OpDiv:
+			g.li("t5", imm)
+			if in.Unsigned {
+				g.E("divu %s, %s, t5", dreg, rx)
+			} else {
+				g.E("div %s, %s, t5", dreg, rx)
+			}
+		case OpMod:
+			g.li("t5", imm)
+			if in.Unsigned {
+				g.E("remu %s, %s, t5", dreg, rx)
+			} else {
+				g.E("rem %s, %s, t5", dreg, rx)
+			}
+		case OpAnd:
+			if fits12(int64(imm)) {
+				g.E("andi %s, %s, %d", dreg, rx, imm)
+			} else {
+				g.li("t5", imm)
+				g.E("and %s, %s, t5", dreg, rx)
+			}
+		case OpOr:
+			if fits12(int64(imm)) {
+				g.E("ori %s, %s, %d", dreg, rx, imm)
+			} else {
+				g.li("t5", imm)
+				g.E("or %s, %s, t5", dreg, rx)
+			}
+		case OpXor:
+			if fits12(int64(imm)) {
+				g.E("xori %s, %s, %d", dreg, rx, imm)
+			} else {
+				g.li("t5", imm)
+				g.E("xor %s, %s, t5", dreg, rx)
+			}
+		case OpShl:
+			g.E("slli %s, %s, %d", dreg, rx, u32(imm)&31)
+		case OpShr:
+			g.E("srli %s, %s, %d", dreg, rx, u32(imm)&31)
+		case OpAshr:
+			g.E("srai %s, %s, %d", dreg, rx, u32(imm)&31)
+		default:
+			handled = false
+		}
+		if handled {
+			g.finishDest(in.Dst, spilled)
+			return
+		}
+	}
+	rx := g.loadReg(in.X, "t0")
+	ry := g.loadReg(in.Y, "t1")
+	switch in.Op {
+	case OpAdd:
+		g.E("add %s, %s, %s", dreg, rx, ry)
+	case OpSub:
+		g.E("sub %s, %s, %s", dreg, rx, ry)
+	case OpMul:
+		g.E("mul %s, %s, %s", dreg, rx, ry)
+	case OpDiv:
+		if in.Unsigned {
+			g.E("divu %s, %s, %s", dreg, rx, ry)
+		} else {
+			g.E("div %s, %s, %s", dreg, rx, ry)
+		}
+	case OpMod:
+		if in.Unsigned {
+			g.E("remu %s, %s, %s", dreg, rx, ry)
+		} else {
+			g.E("rem %s, %s, %s", dreg, rx, ry)
+		}
+	case OpAnd:
+		g.E("and %s, %s, %s", dreg, rx, ry)
+	case OpOr:
+		g.E("or %s, %s, %s", dreg, rx, ry)
+	case OpXor:
+		g.E("xor %s, %s, %s", dreg, rx, ry)
+	case OpShl:
+		g.E("sll %s, %s, %s", dreg, rx, ry)
+	case OpShr:
+		g.E("srl %s, %s, %s", dreg, rx, ry)
+	case OpAshr:
+		g.E("sra %s, %s, %s", dreg, rx, ry)
+	}
+	g.finishDest(in.Dst, spilled)
+}
+
+func (g *rvGen) immediateCmpTarget(cond CmpCond, x, y Operand, needCompressed bool) (string, int32, bool) {
+	if (cond != CmpEq && cond != CmpNe) || x.Kind != OpndReg || y.Kind != OpndImm || y.Imm == 0 {
+		return "", 0, false
+	}
+	if g.useCount[x.Reg] != 1 {
+		return "", 0, false
+	}
+	if needCompressed && !g.vregCompressed(x.Reg) {
+		return "", 0, false
+	}
+	neg := -int64(y.Imm)
+	if !fits12(neg) {
+		return "", 0, false
+	}
+	c, ok := g.alloc.Color[x.Reg]
+	if !ok {
+		return "", 0, false
+	}
+	return g.regName(c), int32(neg), true
+}
+
+func (g *rvGen) emitCmpValue(dreg string, cond CmpCond, unsigned bool, x, y Operand) {
+	if x.Kind == OpndImm && y.Kind == OpndImm {
+		v := int32(0)
+		if foldCmpIR(cond, x.Imm, y.Imm, unsigned) {
+			v = 1
+		}
+		g.li(dreg, v)
+		return
+	}
+	if x.Kind == OpndImm && y.Kind != OpndImm {
+		x, y = y, x
+		cond = flipCmp(cond)
+	}
+	// x == imm / x != imm where x is dead: fold the constant subtraction
+	// into x and test against zero (avoids li+xor when imm is large).
+	if rx, neg, ok := g.immediateCmpTarget(cond, x, y, false); ok {
+		g.E("addi %s, %s, %d", rx, rx, neg)
+		if cond == CmpEq {
+			g.E("seqz %s, %s", dreg, rx)
+		} else {
+			g.E("snez %s, %s", dreg, rx)
+		}
+		return
+	}
+	if y.Kind == OpndImm && y.Imm == 0 {
+		rx := g.loadReg(x, "t0")
+		switch cond {
+		case CmpEq:
+			g.E("seqz %s, %s", dreg, rx)
+		case CmpNe:
+			g.E("snez %s, %s", dreg, rx)
+		default:
+			if unsigned {
+				switch cond {
+				case CmpLt:
+					g.li(dreg, 0)
+				case CmpGe:
+					g.li(dreg, 1)
+				case CmpGt:
+					g.E("snez %s, %s", dreg, rx)
+				case CmpLe:
+					g.E("seqz %s, %s", dreg, rx)
+				}
+			} else {
+				switch cond {
+				case CmpLt:
+					g.E("slti %s, %s, 0", dreg, rx)
+				case CmpGe:
+					g.E("slti %s, %s, 0", dreg, rx)
+					g.E("xori %s, %s, 1", dreg, dreg)
+				case CmpGt:
+					g.E("slt %s, zero, %s", dreg, rx)
+				case CmpLe:
+					g.E("slt %s, zero, %s", dreg, rx)
+					g.E("xori %s, %s, 1", dreg, dreg)
+				}
+			}
+		}
+		return
+	}
+	rx := g.loadReg(x, "t0")
+	ry := g.loadReg(y, "t1")
+	slt := "slt"
+	if unsigned {
+		slt = "sltu"
+	}
+	switch cond {
+	case CmpEq:
+		g.E("xor %s, %s, %s", dreg, rx, ry)
+		g.E("seqz %s, %s", dreg, dreg)
+	case CmpNe:
+		g.E("xor %s, %s, %s", dreg, rx, ry)
+		g.E("snez %s, %s", dreg, dreg)
+	case CmpLt:
+		g.E("%s %s, %s, %s", slt, dreg, rx, ry)
+	case CmpGt:
+		g.E("%s %s, %s, %s", slt, dreg, ry, rx)
+	case CmpLe:
+		g.E("%s %s, %s, %s", slt, dreg, ry, rx)
+		g.E("xori %s, %s, 1", dreg, dreg)
+	case CmpGe:
+		g.E("%s %s, %s, %s", slt, dreg, rx, ry)
+		g.E("xori %s, %s, 1", dreg, dreg)
+	}
+}
+
+func (g *rvGen) emitFusedCmpBranch(cond CmpCond, unsigned bool, x, y Operand, thenBlk, elseBlk, nextBlk int) {
+	thenL := g.blockLabel(thenBlk)
+	elseL := g.blockLabel(elseBlk)
+	if x.Kind == OpndImm && y.Kind == OpndImm {
+		v := foldCmpIR(cond, x.Imm, y.Imm, unsigned)
+		dst := elseBlk
+		if v {
+			dst = thenBlk
+		}
+		if dst != nextBlk {
+			g.E("j %s", g.blockLabel(dst))
+		}
+		return
+	}
+	if x.Kind == OpndImm && y.Kind != OpndImm {
+		x, y = y, x
+		cond = flipCmp(cond)
+	}
+	if thenBlk == elseBlk {
+		if thenBlk != nextBlk {
+			g.E("j %s", thenL)
+		}
+		return
+	}
+	if thenBlk == nextBlk {
+		g.branchIf(negateCmp(cond), unsigned, x, y, elseL)
+		return
+	}
+	if elseBlk == nextBlk {
+		g.branchIf(cond, unsigned, x, y, thenL)
+		return
+	}
+	g.branchIf(cond, unsigned, x, y, thenL)
+	g.E("j %s", elseL)
+}
+
+func (g *rvGen) branchIf(cond CmpCond, unsigned bool, x, y Operand, target string) {
+	if rx, neg, ok := g.immediateCmpTarget(cond, x, y, true); ok {
+		g.E("addi %s, %s, %d", rx, rx, neg)
+		if cond == CmpEq {
+			g.E("beq %s, zero, %s", rx, target)
+		} else {
+			g.E("bne %s, zero, %s", rx, target)
+		}
+		return
+	}
+	rx := g.loadReg(x, "t0")
+	ry := g.loadReg(y, "t1")
+	slt := "blt"
+	ge := "bge"
+	if unsigned {
+		slt = "bltu"
+		ge = "bgeu"
+	}
+	switch cond {
+	case CmpEq:
+		g.E("beq %s, %s, %s", rx, ry, target)
+	case CmpNe:
+		g.E("bne %s, %s, %s", rx, ry, target)
+	case CmpLt:
+		g.E("%s %s, %s, %s", slt, rx, ry, target)
+	case CmpGe:
+		g.E("%s %s, %s, %s", ge, rx, ry, target)
+	case CmpGt:
+		g.E("%s %s, %s, %s", slt, ry, rx, target)
+	case CmpLe:
+		g.E("%s %s, %s, %s", ge, ry, rx, target)
+	}
+}
+
+func (g *rvGen) emitValueBranch(cond Operand, thenBlk, elseBlk, nextBlk int) {
+	thenL := g.blockLabel(thenBlk)
+	elseL := g.blockLabel(elseBlk)
+	if cond.Kind == OpndImm {
+		dst := elseBlk
+		if cond.Imm != 0 {
+			dst = thenBlk
+		}
+		if dst != nextBlk {
+			g.E("j %s", g.blockLabel(dst))
+		}
+		return
+	}
+	if thenBlk == elseBlk {
+		if thenBlk != nextBlk {
+			g.E("j %s", thenL)
+		}
+		return
+	}
+	rc := g.loadReg(cond, "t0")
+	if thenBlk == nextBlk {
+		g.E("beq %s, zero, %s", rc, elseL)
+		return
+	}
+	if elseBlk == nextBlk {
+		g.E("bne %s, zero, %s", rc, thenL)
+		return
+	}
+	g.E("beq %s, zero, %s", rc, elseL)
+	g.E("j %s", thenL)
+}
+
+func isArgRegName(name string) bool {
+	return len(name) == 2 && name[0] == 'a' && name[1] >= '0' && name[1] <= '7'
+}
+
+// emitArgs loads call arguments into a0..a7. Direct moves from non-argument
+// registers, immediates and spill slots cannot clobber an argument register
+// source, so they are emitted in a deferred phase after all argument-register
+// shifts are resolved as a parallel copy (using t0 to break cycles).
+func (g *rvGen) emitArgs(args []Operand) {
+	type copyPair struct{ dst, src string }
+	var pending []copyPair
+	type deferredArg struct {
+		dst string
+		op  Operand
+	}
+	var deferred []deferredArg
+	for i, a := range args {
+		if i >= 8 {
+			g.errf("more than 8 call arguments")
+			return
+		}
+		target := fmt.Sprintf("a%d", i)
+		if a.Kind == OpndImm {
+			deferred = append(deferred, deferredArg{dst: target, op: a})
+			continue
+		}
+		if c, ok := g.alloc.Color[a.Reg]; ok {
+			reg := g.regName(c)
+			if isArgRegName(reg) {
+				if reg != target {
+					pending = append(pending, copyPair{dst: target, src: reg})
+				}
+				continue
+			}
+			deferred = append(deferred, deferredArg{dst: target, op: a})
+			continue
+		}
+		if _, ok := g.alloc.SpillSlot[a.Reg]; ok {
+			deferred = append(deferred, deferredArg{dst: target, op: a})
+			continue
+		}
+		g.errf("call argument vreg %d unallocated", a.Reg)
+		return
+	}
+	const tmp = "t0"
+	for len(pending) > 0 {
+		progress := false
+		for i := 0; i < len(pending); i++ {
+			c := pending[i]
+			needed := false
+			for j := range pending {
+				if j != i && pending[j].src == c.dst {
+					needed = true
+					break
+				}
+			}
+			if !needed {
+				g.E("mv %s, %s", c.dst, c.src)
+				pending = append(pending[:i], pending[i+1:]...)
+				progress = true
+				break
+			}
+		}
+		if progress {
+			continue
+		}
+		c := pending[0]
+		g.E("mv %s, %s", tmp, c.dst)
+		for j := range pending {
+			if pending[j].src == c.dst {
+				pending[j].src = tmp
+			}
+		}
+	}
+	for _, d := range deferred {
+		if d.op.Kind == OpndImm {
+			g.li(d.dst, d.op.Imm)
+			continue
+		}
+		if c, ok := g.alloc.Color[d.op.Reg]; ok {
+			reg := g.regName(c)
+			if reg != d.dst {
+				g.E("mv %s, %s", d.dst, reg)
+			}
+		} else if slot, ok := g.alloc.SpillSlot[d.op.Reg]; ok {
+			if rd, rem := g.remat[d.op.Reg]; rem {
+				g.emitRemat(d.dst, rd)
+			} else {
+				g.E("lw %s, %d(sp)", d.dst, g.spillOff(slot))
+			}
+		}
+	}
+}
+
+// emitCallArgs stages up to 16 arguments: a0..a7 in registers, any remaining
+// arguments in the standard RV32 outgoing stack area. It returns the temporary
+// stack allocation that the caller must release after the call.
+func (g *rvGen) emitCallArgs(args []Operand) int {
+	if len(args) <= 8 {
+		g.emitArgs(args)
+		return 0
+	}
+	extra := len(args) - 8
+	alloc := (extra*4 + 15) &^ 15
+	g.E("addi sp, sp, -%d", alloc)
+	g.spBias = alloc
+	for i := 8; i < len(args); i++ {
+		r := g.loadReg(args[i], "t0")
+		g.E("sw %s, %d(sp)", r, (i-8)*4)
+	}
+	g.emitArgs(args[:8])
+	return alloc
+}
+
+func (g *rvGen) emitCall(in *Instr) {
+	alloc := g.emitCallArgs(in.Args)
+	if g.err != nil {
+		return
+	}
+	g.E("call %s", in.FuncName)
+	if alloc != 0 {
+		g.E("addi sp, sp, %d", alloc)
+		g.spBias = 0
+	}
+	if in.Dst >= 0 {
+		if c, ok := g.alloc.Color[in.Dst]; ok {
+			if g.regName(c) != "a0" {
+				g.E("mv %s, a0", g.regName(c))
+			}
+		} else if slot, ok := g.alloc.SpillSlot[in.Dst]; ok {
+			g.E("sw a0, %d(sp)", g.spillOff(slot))
+		} else {
+			g.errf("call result vreg %d unallocated", in.Dst)
+		}
+	}
+}
+
+func (g *rvGen) emitCallIndirect(in *Instr) {
+	// Keep the callee in t3: emitArgs only uses t0 and argument registers,
+	// so t3 survives argument setup even if the callee was in an arg reg.
+	g.loadInto("t3", in.X)
+	alloc := g.emitCallArgs(in.Args)
+	if g.err != nil {
+		return
+	}
+	g.E("jalr ra, 0(t3)")
+	if alloc != 0 {
+		g.E("addi sp, sp, %d", alloc)
+		g.spBias = 0
+	}
+	if in.Dst >= 0 {
+		if c, ok := g.alloc.Color[in.Dst]; ok {
+			if g.regName(c) != "a0" {
+				g.E("mv %s, a0", g.regName(c))
+			}
+		} else if slot, ok := g.alloc.SpillSlot[in.Dst]; ok {
+			g.E("sw a0, %d(sp)", g.spillOff(slot))
+		} else {
+			g.errf("call result vreg %d unallocated", in.Dst)
+		}
+	}
+}
+
+func (g *rvGen) emitAddrFunc(in *Instr) {
+	dreg, spilled := g.destTarget(in.Dst)
+	g.E("lui %s, %%hi(%s)", dreg, in.SymName)
+	g.E("addi %s, %s, %%lo(%s)", dreg, dreg, in.SymName)
+	g.finishDest(in.Dst, spilled)
+}
+
+func symOff(name string, off int64) string {
+	if off == 0 {
+		return name
+	}
+	if off > 0 {
+		return fmt.Sprintf("%s+%d", name, off)
+	}
+	return fmt.Sprintf("%s%d", name, off)
+}
+
+func (g *rvGen) emitLoadArray(dreg, name string, word int, index Operand) {
+	baseOff := g.globalOff[word]
+	base := g.baseReg()
+	if index.Kind == OpndImm {
+		total := int64(baseOff) + int64(index.Imm)*4
+		if fits12(total) {
+			g.E("lw %s, %d(%s)", dreg, total, base)
+		} else {
+			g.li("t3", int32(total))
+			g.E("add t3, %s, t3", base)
+			g.E("lw %s, 0(t3)", dreg)
+		}
+		return
+	}
+	ridx := g.loadReg(index, "t1")
+	at := g.addrTmp()
+	if fits12(int64(baseOff)) {
+		g.E("slli %s, %s, 2", at, ridx)
+		g.E("add %s, %s, %s", at, at, base)
+		g.E("lw %s, %d(%s)", dreg, baseOff, at)
+		return
+	}
+	g.li("t3", int32(baseOff))
+	g.E("slli %s, %s, 2", at, ridx)
+	g.E("add %s, %s, %s", at, at, base)
+	g.E("add %s, %s, t3", at, at)
+	g.E("lw %s, 0(%s)", dreg, at)
+}
+
+func (g *rvGen) emitStoreArray(name string, word int, index, val Operand) {
+	rval := g.loadReg(val, "t0")
+	baseOff := g.globalOff[word]
+	base := g.baseReg()
+	if index.Kind == OpndImm {
+		total := int64(baseOff) + int64(index.Imm)*4
+		if fits12(total) {
+			g.E("sw %s, %d(%s)", rval, total, base)
+		} else {
+			g.li("t3", int32(total))
+			g.E("add t3, %s, t3", base)
+			g.E("sw %s, 0(t3)", rval)
+		}
+		return
+	}
+	ridx := g.loadReg(index, "t1")
+	at := g.addrTmp()
+	if fits12(int64(baseOff)) {
+		g.E("slli %s, %s, 2", at, ridx)
+		g.E("add %s, %s, %s", at, at, base)
+		g.E("sw %s, %d(%s)", rval, baseOff, at)
+		return
+	}
+	g.li("t3", int32(baseOff))
+	g.E("slli %s, %s, 2", at, ridx)
+	g.E("add %s, %s, %s", at, at, base)
+	g.E("add %s, %s, t3", at, at)
+	g.E("sw %s, 0(%s)", rval, at)
+}

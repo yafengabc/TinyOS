@@ -1,0 +1,505 @@
+{
+  "compat_defines": true,
+  "results": [
+    {
+      "file": "adc.c",
+      "status": "ok",
+      "asm_bytes": 3463,
+      "toscc_text": 368,
+      "clang_text": 412,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "aeabi.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "bench.c",
+      "status": "ok",
+      "asm_bytes": 5577,
+      "toscc_text": 754,
+      "clang_text": 858,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "crash.c",
+      "status": "compile-error",
+      "error": "line 386: expected ';' after expression, got \"volatile\""
+    },
+    {
+      "file": "deep.c",
+      "status": "compile-error",
+      "error": "line 387: expected ';' after expression, got \"__volatile__\""
+    },
+    {
+      "file": "dhcp.c",
+      "status": "ok",
+      "asm_bytes": 1872,
+      "toscc_text": 150,
+      "clang_text": 164,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "dma.c",
+      "status": "ok",
+      "asm_bytes": 2192,
+      "toscc_text": 194,
+      "clang_text": 204,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "edit.c",
+      "status": "ok",
+      "asm_bytes": 21778,
+      "toscc_text": 2826,
+      "clang_text": 2710,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "faeabi.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "fb.c",
+      "status": "ok",
+      "asm_bytes": 14008,
+      "toscc_text": 1624,
+      "clang_text": 1600,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "fix16.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "floatprint.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "floattest.c",
+      "status": "ok",
+      "asm_bytes": 14343,
+      "toscc_text": 1982,
+      "clang_text": 742,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "fsbench.c",
+      "status": "ok",
+      "asm_bytes": 2592,
+      "toscc_text": 294,
+      "clang_text": 312,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "gpio.c",
+      "status": "ok",
+      "asm_bytes": 15569,
+      "toscc_text": 1496,
+      "clang_text": 1450,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "heap.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "hello.c",
+      "status": "ok",
+      "asm_bytes": 1682,
+      "toscc_text": 198,
+      "clang_text": 262,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "hello_printf.c",
+      "status": "ok",
+      "asm_bytes": 1220,
+      "toscc_text": 108,
+      "clang_text": 136,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "help.c",
+      "status": "ok",
+      "asm_bytes": 16471,
+      "toscc_text": 682,
+      "clang_text": 908,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "hold.c",
+      "status": "ok",
+      "asm_bytes": 512,
+      "toscc_text": 70,
+      "clang_text": 64,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "host.c",
+      "status": "ok",
+      "asm_bytes": 1877,
+      "toscc_text": 190,
+      "clang_text": 208,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "http.c",
+      "status": "ok",
+      "asm_bytes": 2272,
+      "toscc_text": 244,
+      "clang_text": 256,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "i2c.c",
+      "status": "ok",
+      "asm_bytes": 8163,
+      "toscc_text": 892,
+      "clang_text": 912,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "kthreadtest.c",
+      "status": "ok",
+      "asm_bytes": 522,
+      "toscc_text": 22,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "lcdconsole.c",
+      "status": "ok",
+      "asm_bytes": 3047,
+      "toscc_text": 298,
+      "clang_text": 332,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "lib.c",
+      "status": "compile-error",
+      "error": "line 688: expected an expression, got \"int\""
+    },
+    {
+      "file": "ls.c",
+      "status": "ok",
+      "asm_bytes": 10720,
+      "toscc_text": 1062,
+      "clang_text": 1146,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "mailtest.c",
+      "status": "ok",
+      "asm_bytes": 567,
+      "toscc_text": 22,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "mbench.c",
+      "status": "ok",
+      "asm_bytes": 13999,
+      "toscc_text": 1896,
+      "clang_text": 1836,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "mem.c",
+      "status": "ok",
+      "asm_bytes": 2507,
+      "toscc_text": 276,
+      "clang_text": 312,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "net.c",
+      "status": "ok",
+      "asm_bytes": 1180,
+      "toscc_text": 122,
+      "clang_text": 130,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "ping.c",
+      "status": "ok",
+      "asm_bytes": 2278,
+      "toscc_text": 250,
+      "clang_text": 276,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "pio.c",
+      "status": "ok",
+      "asm_bytes": 512,
+      "toscc_text": 22,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "piperace.c",
+      "status": "ok",
+      "asm_bytes": 8872,
+      "toscc_text": 1138,
+      "clang_text": 1148,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "prodcons.c",
+      "status": "ok",
+      "asm_bytes": 507,
+      "toscc_text": 22,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "prot.c",
+      "status": "ok",
+      "asm_bytes": 4352,
+      "toscc_text": 380,
+      "clang_text": 354,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "pwm.c",
+      "status": "ok",
+      "asm_bytes": 4292,
+      "toscc_text": 362,
+      "clang_text": 392,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "rawsink.c",
+      "status": "ok",
+      "asm_bytes": 2540,
+      "toscc_text": 338,
+      "clang_text": 364,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "reboot.c",
+      "status": "ok",
+      "asm_bytes": 500,
+      "toscc_text": 30,
+      "clang_text": 36,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "reloc.c",
+      "status": "ok",
+      "asm_bytes": 3058,
+      "toscc_text": 280,
+      "clang_text": 312,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "rgb.c",
+      "status": "ok",
+      "asm_bytes": 6105,
+      "toscc_text": 530,
+      "clang_text": 608,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "rselftest.c",
+      "status": "ok",
+      "asm_bytes": 835,
+      "toscc_text": 48,
+      "clang_text": 56,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "samp.c",
+      "status": "ok",
+      "asm_bytes": 1584,
+      "toscc_text": 182,
+      "clang_text": 210,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "screen.c",
+      "status": "compile-error",
+      "error": "line 388: undefined identifier \"__builtin_va_end\""
+    },
+    {
+      "file": "sleep.c",
+      "status": "ok",
+      "asm_bytes": 2330,
+      "toscc_text": 226,
+      "clang_text": 168,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "smp.c",
+      "status": "ok",
+      "asm_bytes": 8858,
+      "toscc_text": 1034,
+      "clang_text": 1048,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "smpbench.c",
+      "status": "ok",
+      "asm_bytes": 7204,
+      "toscc_text": 1012,
+      "clang_text": 950,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "softfloat32.c",
+      "status": "compile-error",
+      "error": "line 438: expected ';' after expression, got \"volatile\""
+    },
+    {
+      "file": "spi.c",
+      "status": "ok",
+      "asm_bytes": 8591,
+      "toscc_text": 1002,
+      "clang_text": 948,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "spin.c",
+      "status": "ok",
+      "asm_bytes": 1022,
+      "toscc_text": 116,
+      "clang_text": 132,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "splash.c",
+      "status": "ok",
+      "asm_bytes": 5430,
+      "toscc_text": 342,
+      "clang_text": 362,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "stk.c",
+      "status": "compile-error",
+      "error": "line 392: expected ';' after expression, got \"__volatile__\""
+    },
+    {
+      "file": "swcost.c",
+      "status": "ok",
+      "asm_bytes": 1998,
+      "toscc_text": 220,
+      "clang_text": 208,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "syscall.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "thread.c",
+      "status": "runtime(no-main)"
+    },
+    {
+      "file": "threadbench.c",
+      "status": "ok",
+      "asm_bytes": 692,
+      "toscc_text": 22,
+      "clang_text": 28,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "top.c",
+      "status": "ok",
+      "asm_bytes": 3646,
+      "toscc_text": 446,
+      "clang_text": 478,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "uart.c",
+      "status": "ok",
+      "asm_bytes": 3687,
+      "toscc_text": 370,
+      "clang_text": 394,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "wheap.c",
+      "status": "ok",
+      "asm_bytes": 2139,
+      "toscc_text": 182,
+      "clang_text": 188,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "wificonn.c",
+      "status": "ok",
+      "asm_bytes": 2339,
+      "toscc_text": 250,
+      "clang_text": 258,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "wifiscan.c",
+      "status": "ok",
+      "asm_bytes": 1304,
+      "toscc_text": 112,
+      "clang_text": 126,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    },
+    {
+      "file": "xfer.c",
+      "status": "ok",
+      "asm_bytes": 16927,
+      "toscc_text": 2304,
+      "clang_text": 2088,
+      "toscc_assemble_ok": true,
+      "clang_assemble_ok": true
+    }
+  ],
+  "target": "rv32"
+}
