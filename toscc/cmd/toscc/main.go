@@ -24,6 +24,7 @@ func main() {
 	keep := flag.Bool("keep", false, "keep temporary build directory")
 	workDir := flag.String("work", "", "explicit work directory for TinyOS build")
 	stackDefault := flag.Int("stack-default", 4096, "stack bytes assumed when a TinyOS program declares no TOS_STACK")
+	optO2 := flag.Bool("O2", false, "speed-oriented code generation (default is size-oriented Os/Oz)")
 	noRVC := flag.Bool("no-rvc", false, "assemble TinyOS user code without RVC compressed instructions")
 	rvcFallback := flag.Bool("rvc-fallback", false, "retry a TinyOS build without RVC when an instruction straddles a 4 KiB PMP page (RP2350RV/ESP32-C6)")
 	packOnly := flag.Bool("pack", false, "wrap an already linked ELF in LZ4TOS")
@@ -60,7 +61,7 @@ func main() {
 	if *preOnly && *tosRoot != "" {
 		text, err := tinyos.Preprocess(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Clang: *clangPath,
-			Target: *target, IncludeDirs: incDirs, Defines: defines,
+			Target: *target, Speed: *optO2, IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
@@ -81,7 +82,7 @@ func main() {
 			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
 			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
 			StackDefault: *stackDefault, NoRVC: *noRVC, RVCFallback: *rvcFallback,
-			Target: *target, IncludeDirs: incDirs, Defines: defines,
+			Target: *target, Speed: *optO2, IncludeDirs: incDirs, Defines: defines,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "toscc: %v\n", err)
@@ -146,11 +147,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "toscc: RIR8 %d bytes, %d IR, %d funcs, %d spills\n",
 			stats.ImageBytes, stats.IRCount, stats.FuncCount, stats.Spills)
 	case "rv32":
-		m, err := compiler.CompileForBackendTargetOptions(string(data), "rv32", *allowNoMain)
+		m, err := compiler.CompileForBackendTargetOptionsSpeed(string(data), "rv32", *allowNoMain, *optO2)
 		if err != nil {
 			fail(srcPath, err)
 		}
-		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE})
+		asm, stats, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: true, TinyOSPIE: *tinyosPIE, Speed: *optO2})
 		if err != nil {
 			fail(srcPath, err)
 		}

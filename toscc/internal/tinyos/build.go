@@ -34,6 +34,7 @@ type Options struct {
 	// Aliases esp32c3, esp32c6 and rp2350rv are accepted.
 	Target      string
 	MArch       string
+	Speed       bool
 	IncludeDirs []string
 	Defines     []string
 }
@@ -189,11 +190,11 @@ func Build(o Options) (*Result, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}
-			m, err := compiler.CompileForBackendTargetOptions(text, "rv32", !needMain)
+			m, err := compiler.CompileForBackendTargetOptionsSpeed(text, "rv32", !needMain, o.Speed)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}
-			asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: useRVC, TinyOSPIE: true})
+			asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{Compressed: useRVC, TinyOSPIE: true, Speed: o.Speed})
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}

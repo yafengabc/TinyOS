@@ -145,12 +145,24 @@ func findInlineTarget(m *Module, caller *Func, rec map[string]bool, sites map[st
 				// and for small branchy helpers called with several constant
 				// arguments (constant folding collapses their control flow).
 				straightTiny := false
-				if len(cf.Blocks) == 1 && inlineInstrCount(cf) <= 10 {
+				straightLimit := 10
+				if m.SpeedMode {
+					straightLimit = 14
+				}
+				if len(cf.Blocks) == 1 && inlineInstrCount(cf) <= straightLimit {
 					hasCtrl := false
 					for j := range cf.Blocks[0].Instrs {
 						switch cf.Blocks[0].Instrs[j].Op {
-						case OpCall, OpTailCall, OpJmp, OpBrCond, OpSwitch:
+						case OpTailCall, OpJmp, OpBrCond, OpSwitch:
 							hasCtrl = true
+						case OpCall:
+							// -O2 removes the call/return overhead of tiny
+							// single-call helpers such as rcc's ir_a/ir_op
+							// accessors; the default size mode keeps them out
+							// of line.
+							if !m.SpeedMode {
+								hasCtrl = true
+							}
 						}
 					}
 					straightTiny = !hasCtrl

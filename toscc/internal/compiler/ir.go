@@ -239,6 +239,7 @@ type Module struct {
 	SigParams   map[string][]Type
 	// Full-C front end metadata.
 	FullC       bool
+	SpeedMode   bool     // -O2: trade some code size for faster code
 	TopAsm      []string // raw file-scope asm blocks appended to .text
 	FixedFloat  bool     // Q16.16 fixed-point value semantics (RIR8/csc mode)
 	ARMCodeSize bool     // ARM/Thumb target: allow more aggressive size inlining

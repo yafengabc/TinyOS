@@ -25,6 +25,10 @@ type RV32Options struct {
 	// translation unit loads its own tp/gp data base from its local
 	// .rvdata/.rvbss2 symbols and saves/restores the previous bases.
 	TinyOSPIE bool
+	// Speed enables -O2 tradeoffs: prefer fallthrough/fewer jumps over the
+	// absolute shortest layout, skip call-overhead outlining and size-only
+	// compressed-base trampolines.
+	Speed bool
 }
 
 type rematKind int
@@ -53,8 +57,13 @@ type rvGen struct {
 	fidx     int
 	alloc    *RegAllocResult
 	useCount map[int]int
-	sb       strings.Builder
-	err      error
+	// rawUseCount is the use count before coalesced no-op moves are pruned.
+	// A pruned move may be the only edge carrying a value to a shared-color
+	// vreg (e.g. a phi copy), so destructive single-use peepholes must check
+	// this count rather than the post-prune one.
+	rawUseCount map[int]int
+	sb          strings.Builder
+	err         error
 
 	frame       int
 	hasCalls    bool
@@ -87,6 +96,9 @@ type rvGen struct {
 
 	// Temporary sp adjustment while staging arguments 8+ at the call site.
 	spBias int
+	// -O2 speed mode.
+	speed bool
+
 	// TinyOSPIE per-translation-unit data bases (tp/gp).
 	tinyosPIE  bool
 	needTPBase bool
@@ -219,6 +231,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
 			compressed: opts.Compressed,
 			tinyosPIE:  opts.TinyOSPIE,
+			speed:      opts.Speed,
 			tpSaveOff:  -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
@@ -255,7 +268,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	// sites and helper sections cost more (and can disturb page-sized
 	// layouts) than the repeated sequences they replace.
 	codeText := sb.String()
-	if !opts.TinyOSPIE || len(codeText) > 100000 {
+	if !opts.Speed && (!opts.TinyOSPIE || len(codeText) > 100000) {
 		codeText = outlineFunctionSequences(codeText)
 		codeText = outlineRepeatedStraightLine(codeText)
 		codeText = outlineRepeatedTails(codeText)
@@ -890,6 +903,10 @@ func (g *rvGen) prepare(globalName map[int]string) {
 		}
 	}
 	g.leaf = !g.hasCalls
+	g.rawUseCount = make(map[int]int, len(g.useCount))
+	for v, n := range g.useCount {
+		g.rawUseCount[v] = n
+	}
 	// Leaf functions have no calls, so they can allocate caller-saved
 	// registers (a0..a7, t6) and need no prologue/epilogue saves. t0..t5 are
 	// permanently reserved as codegen scratch. A chosen return value is
@@ -1035,7 +1052,7 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			}
 		}
 	}
-	if g.leaf && g.compressed {
+	if g.leaf && g.compressed && !g.speed {
 		g.decideCompressedBase()
 	}
 	// Frame layout: [ra] [saved s regs] [compressed-base saves] [spill slots],
@@ -1226,6 +1243,12 @@ func (g *rvGen) buildFusedGlobals() {
 			if base == "" {
 				continue
 			}
+			// A coalesced no-op move removed by pruneNoopMoves still carries
+			// this address to its destination vreg; skipping the definition
+			// would leave that shared register without the address.
+			if g.rawUseCount[in.Dst] != g.useCount[in.Dst] {
+				continue
+			}
 			allowed := true
 			uses := 0
 			compressedUses := 0
@@ -1328,6 +1351,9 @@ func (g *rvGen) buildRematTable() {
 	}
 	for v, rd := range defs {
 		if _, fused := g.fusedAddr[v]; fused {
+			continue
+		}
+		if g.rawUseCount[v] != uses[v] {
 			continue
 		}
 		if _, spilled := g.alloc.SpillSlot[v]; spilled && uses[v] <= 4 && defCount[v] == 1 {
@@ -1556,7 +1582,20 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 				}
 				continue
 			}
-			cost := estimateBodyBytes(trial.sb.String())
+			bodyText := trial.sb.String()
+			cost := estimateBodyBytes(bodyText)
+			if g.speed {
+				// Penalize unconditional jumps so -O2 prefers fallthrough
+				// layouts even when they are a few bytes larger.
+				jumps := 0
+				for _, line := range strings.Split(bodyText, "\n") {
+					f := strings.Fields(strings.TrimSpace(line))
+					if len(f) > 0 && f[0] == "j" {
+						jumps++
+					}
+				}
+				cost += jumps * 60 // byteUnits: 6 bytes penalty per j
+			}
 			if bestMode < 0 || cost < bestCost {
 				bestMode = mode
 				bestCost = cost
@@ -1857,7 +1896,7 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 		in := &instrs[i]
 		// Fuse a single-use stack-object address with the load/store that
 		// consumes it: lw/sw off(sp) replaces addi+memory op.
-		if in.Op == OpAddrLocal && i+1 < len(instrs) && g.useCount[in.Dst] == 1 {
+		if in.Op == OpAddrLocal && i+1 < len(instrs) && g.rawUseCount[in.Dst] == 1 {
 			nxt := &instrs[i+1]
 			if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
 				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
@@ -1876,7 +1915,7 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 			nxt := &instrs[i+1]
 			if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
 				nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst &&
-				g.useCount[in.Dst] == 1 {
+				g.rawUseCount[in.Dst] == 1 {
 				if base, ok := g.symOff[in.SymName]; ok {
 					total := int64(base) + int64(nxt.Offset)
 					if fits12(total) {
@@ -1901,7 +1940,7 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 		// Fuse a single-use Cmp immediately followed by BrCond.
 		if in.Op == OpCmp && i+1 < len(instrs) {
 			nxt := &instrs[i+1]
-			if nxt.Op == OpBrCond && nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst && g.useCount[in.Dst] == 1 {
+			if nxt.Op == OpBrCond && nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst && g.rawUseCount[in.Dst] == 1 {
 				g.emitFusedCmpBranch(in.Cond, in.Unsigned, in.X, in.Y, nxt.Then, nxt.Else, nextBlk)
 				i++
 				continue
@@ -2645,7 +2684,7 @@ func (g *rvGen) immediateCmpTarget(cond CmpCond, x, y Operand, needCompressed bo
 	if (cond != CmpEq && cond != CmpNe) || x.Kind != OpndReg || y.Kind != OpndImm || y.Imm == 0 {
 		return "", 0, false
 	}
-	if g.useCount[x.Reg] != 1 {
+	if g.rawUseCount[x.Reg] != 1 {
 		return "", 0, false
 	}
 	if needCompressed && !g.vregCompressed(x.Reg) {

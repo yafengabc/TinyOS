@@ -50,13 +50,20 @@ func CompileForBackendTarget(src, target string) (*Module, error) {
 // translation-unit options. allowNoMain is used for TinyOS runtime/library
 // sources that intentionally have no main().
 func CompileForBackendTargetOptions(src, target string, allowNoMain bool) (*Module, error) {
+	return CompileForBackendTargetOptionsSpeed(src, target, allowNoMain, false)
+}
+
+// CompileForBackendTargetOptionsSpeed is CompileForBackendTargetOptions with
+// an optional speed-oriented (-O2) optimization mode.  The default remains
+// the size-oriented pipeline used by TinyOS.
+func CompileForBackendTargetOptionsSpeed(src, target string, allowNoMain, speed bool) (*Module, error) {
 	switch target {
 	case "rir8":
-		return compileForBackendWithOptions(src, true, false, allowNoMain)
+		return compileForBackendWithOptionsSpeed(src, true, false, allowNoMain, speed)
 	case "arm", "thumb1":
-		return compileForBackendWithOptions(src, false, true, allowNoMain)
+		return compileForBackendWithOptionsSpeed(src, false, true, allowNoMain, speed)
 	default:
-		return compileForBackendWithOptions(src, false, false, allowNoMain)
+		return compileForBackendWithOptionsSpeed(src, false, false, allowNoMain, speed)
 	}
 }
 
@@ -65,7 +72,11 @@ func compileForBackendWithMode(src string, rir8 bool) (*Module, error) {
 }
 
 func compileForBackendWithOptions(src string, rir8, armOpt, allowNoMain bool) (*Module, error) {
-	m, err := compileWithOptionsMode(src, rir8, armOpt, allowNoMain)
+	return compileForBackendWithOptionsSpeed(src, rir8, armOpt, allowNoMain, false)
+}
+
+func compileForBackendWithOptionsSpeed(src string, rir8, armOpt, allowNoMain, speed bool) (*Module, error) {
+	m, err := compileWithOptionsModeSpeed(src, rir8, armOpt, allowNoMain, speed)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +93,10 @@ func compileWithOptions(src string, rir8, armOpt bool) (mod *Module, err error) 
 }
 
 func compileWithOptionsMode(src string, rir8, armOpt, allowNoMain bool) (mod *Module, err error) {
+	return compileWithOptionsModeSpeed(src, rir8, armOpt, allowNoMain, false)
+}
+
+func compileWithOptionsModeSpeed(src string, rir8, armOpt, allowNoMain, speed bool) (mod *Module, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if ce, ok := r.(*CompileError); ok {
@@ -102,6 +117,7 @@ func compileWithOptionsMode(src string, rir8, armOpt, allowNoMain bool) (mod *Mo
 		mod = buildModule(prog)
 	}
 	mod.ARMCodeSize = armOpt
+	mod.SpeedMode = speed
 	optimizeModule(mod)
 	return mod, nil
 }

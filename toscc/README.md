@@ -78,6 +78,13 @@ go run ./cmd/toscc -target ir tests/cases/sieve.c
 # 生成 RV32IM 汇编（再用 clang + ld.lld 汇编链接）
 go run ./cmd/toscc -target rv32 -o out.s tests/cases/sieve.c
 
+# 速度优先 -O2：默认仍是 Os/Oz 体积优先；-O2 用少量代码体积换更少调用/跳转
+go run ./cmd/toscc -target rv32 -O2 -o out-o2.s tests/cases/sieve.c
+
+# TinyOS 用户程序直接生成 .tos（默认 size 模式，可加 -O2）
+go run ./cmd/toscc -tos .. -target rv32 -o hello.tos ../user/hello.c
+go run ./cmd/toscc -tos .. -target rv32 -O2 -o hello-o2.tos ../user/hello.c
+
 # 生成 RIR8 镜像并交给参考解释器运行
 go run ./cmd/toscc -target rir8 -o out.rir tests/cases/sieve.c
 ../tinyos-script/build/rvm.exe -s out.rir
@@ -691,3 +698,5 @@ go test ./...
   （没有 rvm 时自动跳过）；
 - `TestRV32EndToEnd`：生成 RV32 汇编（默认 `rv32imc`，覆盖 RVC 解码路径）、`clang` 汇编、
   `ld.lld` 链接、内置模拟器执行并核对结果（没有 clang/ld.lld 时自动跳过）。
+- `TestRV32CoalescedPhiCopyNotClobberedByCmpFold`：phi 边 copy 被合并删除后，`x == imm`
+  的原地 `addi` 折叠不能改写仍需沿边传递的原值；size 与 `-O2` 两种模式都覆盖。
