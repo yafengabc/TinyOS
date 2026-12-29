@@ -51,3 +51,59 @@ int main(void) { return (int)(mix(5) & 255u); }
 		}
 	}
 }
+
+// TestO2SignedPow2DivMod checks -O2 signed constant division/remainder
+// strength reduction for positive powers of two, including negative values.
+func TestO2SignedPow2DivMod(t *testing.T) {
+	src := `
+volatile int vin;
+int main(void) {
+    vin = 1;
+    unsigned sum = 0;
+    for (int i = -50; i <= 50; i += 7) {
+        int x = i * 13 + vin;
+        sum += (unsigned)(x / 2) + (unsigned)(x / 4) + (unsigned)(x / 8) +
+               (unsigned)(x / 16) + (unsigned)(x / 32) + (unsigned)(x / 64) +
+               (unsigned)(x / 128) + (unsigned)(x / 256) + (unsigned)(x / 512) +
+               (unsigned)(x / 1024) + (unsigned)(x / 2048) + (unsigned)(x / 4096) +
+               (unsigned)(x % 2) + (unsigned)(x % 4) + (unsigned)(x % 8) +
+               (unsigned)(x % 16) + (unsigned)(x % 32) + (unsigned)(x % 64) +
+               (unsigned)(x % 128) + (unsigned)(x % 256) + (unsigned)(x % 512) +
+               (unsigned)(x % 1024) + (unsigned)(x % 2048) + (unsigned)(x % 4096);
+    }
+    int edge = (-2147483647 - 1) + (vin - 1);
+    sum += (unsigned)(edge / 2) + (unsigned)(edge / 8) + (unsigned)(edge % 16);
+    return (int)(sum & 255u);
+}
+`
+	var want uint32
+	check := func(x int32) {
+		for _, k := range []uint{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+			want += uint32(x / int32(1<<k))
+		}
+		for _, k := range []uint{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+			want += uint32(x % int32(1<<k))
+		}
+	}
+	for i := int32(-50); i <= 50; i += 7 {
+		check(i*13 + 1)
+	}
+	check(-2147483648)
+	want &= 255
+
+	elf, asm := buildFullCELFSpeed(t, src, true)
+	res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+	if err != nil || res != int32(want) {
+		t.Fatalf("res=%d want=%d out=%q err=%v\n%s", res, want, out, err, asm)
+	}
+	for _, line := range strings.Split(asm, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		switch f[0] {
+		case "div", "divu", "rem", "remu":
+			t.Fatalf("O2 still emits %s:\n%s", f[0], asm)
+		}
+	}
+}

@@ -71,6 +71,10 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
    或循环前统一物化：`li` 需要 ≥4 字节的循环边界/算术常量（含乘法、LCG
    常数、比较边界）不再每轮执行 `li/lui+addi`。带调用的循环不提升，避免
    为跨调用保存而额外占用 callee-saved 寄存器/增大帧。
+8. 有符号除以/模正 2 的幂常量在 `-O2` 下强度削减为偏置+移位序列
+   （`x/2^k = (x + ((x>>31)>>> (32-k))) >> k`，`x%2^k = x - q<<k`），
+   不再使用多周期硬件 `div/rem`；覆盖 k=1..30 与负数/INT_MIN 截断语义。
+   无符号形式此前已分别折成 `srl`/`and`。
 
 体积与速度取舍（同一源码、`-target rv32`、默认不开 `-rvc-fallback`）：
 
@@ -81,26 +85,29 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
 | `ls` | 3,232 / 2,561 / 4,096 | 3,232 / 2,522 / 4,096 |
 | `stk` | 832 / 520 / 4,096 | 832 / 522 / 4,096 |
 | `floattest` | 4,428 / 3,774 / 4,096 | 4,428 / 3,759 / 4,096 |
-| `rvm` | 10,784 / 8,713 / 28,672 | 10,912 / 8,743 / 28,672 |
-| `csc` | 39,024 / 30,696 / 102,400 | 43,488 / 32,031 / 106,496 |
+| `rvm` | 10,784 / 8,713 / 28,672 | 11,040 / 8,755 / 28,672 |
+| `csc` | 39,024 / 30,696 / 102,400 | 43,488 / 32,040 / 106,496 |
 | `rcc` | 32,768 / 25,927 / 126,976 | 38,272 / 27,361 / 135,168 |
 
 小程序的 span 不变（`floattest` 仍为 4,096 B），payload 甚至略小；体积代价
 集中在大工具（`csc` 窗口 +4 KiB、payload 约 +1.3 KiB；`rcc` 窗口 +8 KiB、
-payload 约 +1.4 KiB）。共享 static 基址、循环加权 spill 和热循环常量提升
-后，O2 的 `csc` payload 从最初 32,632 降到 32,031、`rcc` 从 28,042 降到
-27,361，同时去掉了内部调用热路径上的每次基址保存/恢复/重载和循环内大常量
-物化。
+payload 约 +1.4 KiB）。共享 static 基址、循环加权 spill、热循环常量提升和
+有符号 2 的幂强度削减后，O2 的 `csc` payload 从最初 32,632 降到 32,040、
+`rcc` 从 28,042 降到 27,361，同时去掉了内部调用热路径上的每次基址保存/
+恢复/重载、循环内大常量物化和慢速硬件 div/rem。
 
-速度验证（O2 关闭常量提升的对照 `nohot` vs 当前 O2 `hot`）：
+速度验证（O2 对照分别关闭对应优化）：
 
-- QEMU `-icount shift=0,align=off,sleep=off` 虚拟指令时间：紧求和循环
+- 循环常量提升（`nohot` vs 当前 O2 `hot`）：QEMU `-icount` 紧求和循环
   26 → 19 ticks（约 -27%），LCG 乘法循环（`x = x*1103515245 + 12345`）
-  29 → 16 ticks（约 -45%）。
-- 真板 `uptime` 同一循环（16×200,000 次内层迭代）：C3 207 → 144 ticks
-  （约 -30%），C6 186 → 124 ticks（约 -33%），RP2350 226 → 158 ticks
-  （约 -30%）。`floattest` 的 fix16/float 基准在三块板上与 size 版基本持平
-  或略快（C3 20/153→19/152 ms，C6 19/145→19/145 ms，RP2350 20/144→20/144 ms）。
+  29 → 16 ticks（约 -45%）。真板 `uptime` 同一循环（16×200,000 次）：
+  C3 207 → 144 ticks（约 -30%），C6 186 → 124 ticks（约 -33%），
+  RP2350 226 → 158 ticks（约 -30%）。
+- 有符号 2 的幂 div/mod 强度削减（`nodiv` vs 当前 O2，16×200,000 次
+  `x = x/8 + x%16 + 12345`）：C3 1422 → **309 ticks**（约 -78%），
+  C6 560 → **290 ticks**（约 -48%），RP2350 1037 → **338 ticks**（约 -67%）；
+  三块板输出 `x & 255 = 29` 一致；对真实程序体积影响仅数十字节
+  （`csc` payload +9 B、`rcc` 不变、`rvm` +12 B）。
 
 ### `-O2` 内联暴露并修复的掩码/比较折叠 bug
 
@@ -133,13 +140,14 @@ payload 约 +1.4 KiB）。共享 static 基址、循环加权 spill 和热循环
   - **RP2350 Pico 2 Hazard3 RV32**（COM10，RV32IMAC）：刷入
     `build/tinyos-rpi-pico2-rv32.uf2` 后同一组程序全部通过，页修复生效，
     原生 `out_state.tos` 输出一致。
-  - **`-O2` 真板版本**：用最终共享基址 + 循环加权 spill + 热循环常量提升
-    版本重新编译并上传 `hello`/`floattest`/`rvm`/`csc`/`rcc`，在上述三块板上
-    全部通过；`csc -> rvm -> rcc -> 原生 .tos` 输出
-    `turns=8 sum=10 readsum=405`，`floattest` 结果与计时正确（fix16/float：
-    C3 19/152 ms、C6 19/145 ms、RP2350 20/144 ms）。最终目标构建保留 RVC，
-    没有整程序回退；页修复回归由 `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation`
-    覆盖（本轮最终布局已无跨页指令，修复器本身仍通过带松弛场景单测）。
+  - **`-O2` 真板版本**：用最终共享基址 + 循环加权 spill + 热循环常量提升 +
+    有符号 2 的幂 div/mod 强度削减版本重新编译并上传
+    `hello`/`floattest`/`rvm`/`csc`/`rcc`，在上述三块板上全部通过；
+    `csc -> rvm -> rcc -> 原生 .tos` 输出 `turns=8 sum=10 readsum=405`，
+    `floattest` 结果与计时正确（fix16/float：C3 20/153 ms、C6 19/146 ms、
+    RP2350 20/144 ms）。最终目标构建保留 RVC，没有整程序回退；页修复回归由
+    `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation` 覆盖（本轮最终布局已无跨页
+    指令，修复器本身仍通过带松弛场景单测）。
 
 ## RVC 指令跨 4 KiB PMP 页
 

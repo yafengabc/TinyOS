@@ -2294,6 +2294,13 @@ func optimizeModule(m *Module) {
 				break
 			}
 		}
+		if m.SpeedMode {
+			for _, fn := range m.Funcs {
+				if foldSignedPow2DivMod(fn) {
+					optimize(fn)
+				}
+			}
+		}
 		// Repeated base addresses of global arrays/structs (nodes, ir, frames,
 		// ...) are hoisted into entry-block values instead.
 		for _, fn := range m.Funcs {
@@ -2345,6 +2352,13 @@ func optimizeModule(m *Module) {
 	// Inlining can turn a loop that called a tiny helper into a pure loop;
 	// evaluate those as well.
 	foldPureLoops(m)
+	if m.SpeedMode {
+		for _, fn := range m.Funcs {
+			if foldSignedPow2DivMod(fn) {
+				optimize(fn)
+			}
+		}
+	}
 	for _, fn := range m.Funcs {
 		tailCallOpt(fn)
 	}
