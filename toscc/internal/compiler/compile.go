@@ -113,11 +113,12 @@ func compileWithOptionsModeSpeed(src string, rir8, armOpt, allowNoMain, speed bo
 			panic(r)
 		}
 	}()
-	prog := parseProgram(src)
+	rv32 := !rir8 && !armOpt
+	prog := parseProgramTarget(src, rv32)
 	prog.AllowNoMain = allowNoMain
 	prog.FixedFloat = rir8
 	prog.RIR8Mode = rir8
-	prog.RV32 = !rir8 && !armOpt
+	prog.RV32 = rv32
 	if needsFullC(prog) {
 		mod = buildFullModule(prog)
 	} else {

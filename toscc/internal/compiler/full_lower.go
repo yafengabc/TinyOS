@@ -1947,8 +1947,9 @@ func (l *fullLowerer) evalExpr(e Expr) fvalue {
 		return l.evalFloatLit(x)
 	case *StringLit:
 		name := l.internString(x.Val)
-		addr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: x.Line}, ptrTo(Type{Kind: TypeChar}))
-		return fvalue{op: addr, typ: ptrTo(Type{Kind: TypeChar})}
+		ct := plainCharType(l.prog)
+		addr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: x.Line}, ptrTo(ct))
+		return fvalue{op: addr, typ: ptrTo(ct)}
 	case *Ident:
 		if loc := l.lookupLocal(x.Name); loc != nil {
 			switch loc.kind {
@@ -2887,10 +2888,11 @@ func (l *fullLowerer) evalCallFull(x *CallExpr) fvalue {
 			l.errf(x.Line, "va_start expects 2 arguments")
 		}
 		lv := l.lowerLValue(x.Args[0])
-		base := l.emitDef(Instr{Op: OpAddrLocal, Var: l.vaSaveVar, Line: x.Line}, ptrTo(Type{Kind: TypeChar}))
+		ct := plainCharType(l.prog)
+		base := l.emitDef(Instr{Op: OpAddrLocal, Var: l.vaSaveVar, Line: x.Line}, ptrTo(ct))
 		off := int32(len(l.fn.Params) * 4)
-		ptr := l.addImm(base, off, ptrTo(Type{Kind: TypeChar}), x.Line)
-		l.writeLValue(lv, fvalue{op: ptr, typ: ptrTo(Type{Kind: TypeChar})}, x.Line)
+		ptr := l.addImm(base, off, ptrTo(ct), x.Line)
+		l.writeLValue(lv, fvalue{op: ptr, typ: ptrTo(ct)}, x.Line)
 		return fvalue{void: true, typ: Type{Kind: TypeVoid}}
 	}
 	if builtin == "__builtin_va_end" {
@@ -3080,7 +3082,7 @@ func (l *fullLowerer) typeOfExpr(e Expr) Type {
 	case *FloatLit:
 		return x.Type
 	case *StringLit:
-		elem := Type{Kind: TypeChar}
+		elem := plainCharType(l.prog)
 		n := len(x.Val) + 1
 		return Type{Kind: TypeArray, Elem: &elem, Dims: []int{n}, ArrayLen: n}
 	case *Ident:

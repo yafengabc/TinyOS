@@ -415,5 +415,6 @@ type Program struct {
 	FixedFloat   bool // RIR8 target: Q16.16 fixed point like csc
 	RIR8Mode     bool
 	RV32         bool // RV32 target: use 32-bit M-extension operations where possible
+	CharUnsigned bool // target ABI: plain char is unsigned (RISC-V __CHAR_UNSIGNED__)
 	AllowNoMain  bool // compile a library/runtime translation unit without main
 }

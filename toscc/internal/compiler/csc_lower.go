@@ -70,7 +70,7 @@ func cscBuiltinReturnType(name string, l *fullLowerer) (Type, bool) {
 			return Type{Kind: TypeVoid}, true
 		}
 		if d.id == NAT_ARGV {
-			return ptrTo(Type{Kind: TypeChar}), true
+			return ptrTo(plainCharType(l.prog)), true
 		}
 		return Type{Kind: TypeInt}, true
 	}
@@ -122,7 +122,7 @@ func (l *fullLowerer) emitPrintLiteral(s string, line int) {
 		return
 	}
 	name := l.internString(s)
-	addr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: line}, ptrTo(Type{Kind: TypeChar}))
+	addr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: line}, ptrTo(plainCharType(l.prog)))
 	l.emit(Instr{Op: OpPrintStr, X: addr, Line: line})
 }
 
@@ -317,7 +317,7 @@ func (l *fullLowerer) emitNativeCall(desc nativeDesc, args []Operand, line int) 
 		return fvalue{void: true, typ: Type{Kind: TypeVoid}}, true
 	}
 	if desc.id == NAT_ARGV {
-		return fvalue{op: regOp(dst), typ: ptrTo(Type{Kind: TypeChar})}, true
+		return fvalue{op: regOp(dst), typ: ptrTo(plainCharType(l.prog))}, true
 	}
 	return fvalue{op: regOp(dst), typ: Type{Kind: TypeInt}}, true
 }
@@ -364,9 +364,10 @@ func (l *fullLowerer) lowerCSCNativeCall(desc nativeDesc, x *CallExpr, line int)
 			base := readLocal(argvLoc)
 			idx := l.convertToType(fvalue{op: args[0], typ: Type{Kind: TypeInt}}, Type{Kind: TypeInt}, line)
 			scaled := l.scaleIndex(idx, 4, line)
-			addr := l.emitDef(Instr{Op: OpAdd, X: base.op, Y: scaled, Line: line}, ptrTo(ptrTo(Type{Kind: TypeChar})))
-			val := l.emitLoadAt(addr, 0, ptrTo(Type{Kind: TypeChar}), line)
-			return fvalue{op: val, typ: ptrTo(Type{Kind: TypeChar})}
+			ct := ptrTo(plainCharType(l.prog))
+			addr := l.emitDef(Instr{Op: OpAdd, X: base.op, Y: scaled, Line: line}, ptrTo(ct))
+			val := l.emitLoadAt(addr, 0, ct, line)
+			return fvalue{op: val, typ: ct}
 		}
 	}
 	fv, _ := l.emitNativeCall(desc, args, line)

@@ -977,7 +977,7 @@ func tryTypeOfGlobalExpr(ctx *fullCtx, e Expr) (Type, bool) {
 	case *CharLit:
 		return Type{Kind: TypeInt}, true
 	case *StringLit:
-		t := Type{Kind: TypeChar}
+		t := plainCharType(ctx.prog)
 		n := len(x.Val) + 1
 		return Type{Kind: TypeArray, Elem: &t, Dims: []int{n}, ArrayLen: n}, true
 	case *Ident:
@@ -1299,7 +1299,7 @@ func (l *fullLowerer) emitInitPlan(addr Operand, typ Type, init Expr, line int) 
 		case initString:
 			s := a.expr.(*StringLit)
 			name := l.internString(s.Val)
-			strAddr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: line}, ptrTo(Type{Kind: TypeChar}))
+			strAddr := l.emitDef(Instr{Op: OpAddrGlobal, SymName: name, Line: line}, ptrTo(plainCharType(l.prog)))
 			n := typeSize(a.typ)
 			if len(s.Val)+1 < n {
 				n = len(s.Val) + 1

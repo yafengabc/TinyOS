@@ -6,6 +6,15 @@ import "fmt"
 // 32-bit integers; the helpers below give the full path uniform ILP32 layout
 // and conversion rules for pointers, arrays, structs/unions and small ints.
 
+// plainCharType returns the target's plain char type. RISC-V follows the
+// clang/GCC bare-metal default where plain char is unsigned.
+func plainCharType(prog *Program) Type {
+	if prog == nil {
+		return Type{Kind: TypeChar}
+	}
+	return Type{Kind: TypeChar, Unsigned: prog.CharUnsigned}
+}
+
 func typeIsUnsignedInt(t Type) bool {
 	if t.Kind == TypeArray {
 		if t.Elem != nil {

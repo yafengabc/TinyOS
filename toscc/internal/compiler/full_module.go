@@ -399,7 +399,7 @@ func funcDeclParams(fd *FuncDecl) []Type {
 
 func buildFullModule(prog *Program) *Module {
 	if prog.UsesFloat && !prog.FixedFloat && !hasFuncDecl(prog, "__rvc_sf_add") {
-		hp := parseProgram(softFloatHelperSource)
+		hp := parseProgramTarget(softFloatHelperSource, prog.CharUnsigned)
 		prog.Funcs = append(prog.Funcs, hp.Funcs...)
 	}
 	m := &Module{
@@ -546,7 +546,7 @@ func buildFullModule(prog *Program) *Module {
 		if !prog.FixedFloat && prog.UsesArgcArgv && len(mainFD.Params) == 0 {
 			// The RV32 startup stub passes argc/argv in a0/a1 even for main().
 			// Capture them in hidden params so argc()/argv(i) work like csc.
-			argvTy := ptrTo(ptrTo(Type{Kind: TypeChar}))
+			argvTy := ptrTo(ptrTo(plainCharType(prog)))
 			mainFD.Params = append(mainFD.Params,
 				Param{Name: "__csc_argc", Type: Type{Kind: TypeInt}, Line: mainFD.Line},
 				Param{Name: "__csc_argv", Type: argvTy, Line: mainFD.Line},
@@ -1012,7 +1012,7 @@ func (ctx *fullCtx) internString(s string) string {
 	ctx.strSeq++
 	data := make([]byte, len(s)+1)
 	copy(data, s)
-	elem := Type{Kind: TypeChar}
+	elem := plainCharType(ctx.prog)
 	n := len(data)
 	typ := Type{Kind: TypeArray, Elem: &elem, Dims: []int{n}, ArrayLen: n}
 	gv := &GlobalVar{Name: name, Rich: true, Type: typ, Size: n, Align: 1, Init: data, ReadOnly: true}

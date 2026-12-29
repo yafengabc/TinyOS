@@ -11,17 +11,21 @@ type parser struct {
 	usesFloat    bool
 	usesCSC      bool
 	usesArgcArgv bool
+	// charUnsigned is the target ABI's plain-char signedness. RISC-V defines
+	// __CHAR_UNSIGNED__; explicit signed/unsigned char still override it.
+	charUnsigned bool
 }
 
-func newParser(src string) *parser {
-	charTy := Type{Kind: TypeChar}
+func newParser(src string, charUnsigned bool) *parser {
+	charTy := Type{Kind: TypeChar, Unsigned: charUnsigned}
 	return &parser{
 		toks: lexAll(src),
 		typedefs: map[string]Type{
 			"__builtin_va_list": {Kind: TypePtr, Elem: &charTy},
 		},
-		tags:  map[string]Type{},
-		enums: map[string]int32{},
+		tags:         map[string]Type{},
+		enums:        map[string]int32{},
+		charUnsigned: charUnsigned,
 	}
 }
 
@@ -318,7 +322,7 @@ func (p *parser) parseDeclSpecs() (Type, declFlags) {
 		if custom != nil || hasInt || hasChar || hasBool || hasVoid || hasFloat || hasDouble || longCount > 0 || shortCount > 0 {
 			p.errf(line, "invalid type specifier combination with string")
 		}
-		return ptrTo(Type{Kind: TypeChar}), f
+		return ptrTo(Type{Kind: TypeChar, Unsigned: p.charUnsigned}), f
 	}
 	if custom != nil {
 		return *custom, f
@@ -345,7 +349,7 @@ func (p *parser) parseDeclSpecs() (Type, declFlags) {
 		return Type{Kind: TypeBool}, f
 	}
 	if hasChar {
-		return Type{Kind: TypeChar, Unsigned: unsigned}, f
+		return Type{Kind: TypeChar, Unsigned: unsigned || (!signed && p.charUnsigned)}, f
 	}
 	if shortCount > 0 {
 		return Type{Kind: TypeShort, Unsigned: unsigned}, f
@@ -881,8 +885,12 @@ func (p *parser) parseAsmStatement() (template string, extended bool, line int, 
 }
 
 func parseProgram(src string) *Program {
-	p := newParser(src)
-	prog := &Program{Enums: map[string]int32{}}
+	return parseProgramTarget(src, false)
+}
+
+func parseProgramTarget(src string, charUnsigned bool) *Program {
+	p := newParser(src, charUnsigned)
+	prog := &Program{Enums: map[string]int32{}, CharUnsigned: charUnsigned}
 	defer func() { prog.UsesFloat = p.usesFloat }()
 	for p.cur().Kind != TEOF {
 		if p.cur().Kind == TSemi {
