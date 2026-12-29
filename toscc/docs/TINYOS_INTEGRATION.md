@@ -23,6 +23,9 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 （`go run ./cmd/tos deploy ... -target rp2350rv-generic`；双方 ELF 的
 `Tag_RISCV_arch` 一致）。raw 为链接后 ELF，payload 为 LZ4TOS 压缩块（不含
 28 B 头），span 为 task window 跨度（`PT_LOAD` 起止按 4 KiB 向上取整）。
+**内存主指标是 raw 与 span；LZ4TOS payload 只是传输体积，压缩是顺带的，不作为
+是否保留体积优化的门槛**（测试预算也按 raw/span 判定，payload 仅用于诊断；
+若追求镜像文件大小应换 zlib 等压缩率更高的格式，但会引入解压器与缓冲开销）。
 
 默认 size 模式（toscc 默认；clang 用 `-Oz`）：
 
