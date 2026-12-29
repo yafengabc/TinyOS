@@ -211,12 +211,10 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		}
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
 	}
-	emitFuncs := m.Funcs
-	if m.FullC {
-		emitFuncs = orderFunctionsForShortCalls(m)
-	}
 	sb.WriteString("\t.text\n")
-	for fidx, fn := range emitFuncs {
+	funcCodes := make([]string, len(m.Funcs))
+	funcSizes := make([]int, len(m.Funcs))
+	for fidx, fn := range m.Funcs {
 		g := &rvGen{
 			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
 			compressed: opts.Compressed,
@@ -235,12 +233,29 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		if g.frame > stats.MaxFrame {
 			stats.MaxFrame = g.frame
 		}
-		sb.WriteString(g.sb.String())
+		funcCodes[fidx] = g.sb.String()
+		funcSizes[fidx] = estimateBodyBytes(funcCodes[fidx])
+		if funcSizes[fidx] < 8 {
+			funcSizes[fidx] = 8
+		}
 	}
-	// Outline repeated prologue/epilogue instruction sequences across
-	// functions before globals/sections are appended.
+	funcOrder := make([]int, len(m.Funcs))
+	for i := range funcOrder {
+		funcOrder[i] = i
+	}
+	if m.FullC {
+		funcOrder = orderFunctionsForShortCalls(m, funcSizes)
+	}
+	for _, fi := range funcOrder {
+		sb.WriteString(funcCodes[fi])
+	}
+	// Outline repeated prologue/epilogue and straight-line sequences across
+	// functions before globals/sections are appended. For TinyOS PIE, only
+	// large translation units benefit: in small programs the outlined call
+	// sites and helper sections cost more (and can disturb page-sized
+	// layouts) than the repeated sequences they replace.
 	codeText := sb.String()
-	if !opts.TinyOSPIE {
+	if !opts.TinyOSPIE || len(codeText) > 100000 {
 		codeText = outlineFunctionSequences(codeText)
 		codeText = outlineRepeatedStraightLine(codeText)
 		codeText = outlineRepeatedTails(codeText)
@@ -278,11 +293,15 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 // neighbours so the linker can relax more call/jump instructions to 2-byte
 // RVC forms (c.jal/c.j, +/-2 KiB range). Function bodies only reference other
 // functions by symbol, so emission order is free.
-func orderFunctionsForShortCalls(m *Module) []*Func {
+func orderFunctionsForShortCalls(m *Module, sizes []int) []int {
 	n := len(m.Funcs)
-	funcs := append([]*Func(nil), m.Funcs...)
-	if n < 32 {
-		return funcs
+	funcs := m.Funcs
+	identity := make([]int, n)
+	for i := range identity {
+		identity[i] = i
+	}
+	if n < 30 {
+		return identity
 	}
 	idx := make(map[string]int, n)
 	for i, fn := range funcs {
@@ -316,8 +335,7 @@ func orderFunctionsForShortCalls(m *Module) []*Func {
 			}
 		}
 	}
-	// Pick the most strongly connected function (prefer not main: main is
-	// usually huge, clustering helpers around it is less effective).
+	// Greedy insertion starting from the most strongly connected function.
 	start := 0
 	bestT := -1
 	mainIdx := -1
@@ -333,7 +351,7 @@ func orderFunctionsForShortCalls(m *Module) []*Func {
 		}
 	}
 	if bestT <= 0 {
-		return funcs
+		return identity
 	}
 	placed := make([]bool, n)
 	order := []int{start}
@@ -349,8 +367,6 @@ func orderFunctionsForShortCalls(m *Module) []*Func {
 			}
 		}
 		if bestU < 0 {
-			// Disconnected component: start from the highest-weight remaining
-			// function (or original order).
 			bestU = -1
 			bestT = -1
 			for u := 0; u < n; u++ {
@@ -365,106 +381,127 @@ func orderFunctionsForShortCalls(m *Module) []*Func {
 			placed[bestU] = true
 			continue
 		}
-		// Insert immediately after its best placed neighbour.
 		pos := bestP + 1
 		order = append(order, 0)
 		copy(order[pos+1:], order[pos:])
 		order[pos] = bestU
 		placed[bestU] = true
 	}
-	// Rotate the linear layout to place runtime-call-heavy functions near the
-	// external runtime block at the end of .text, while scoring approximate
-	// 12-bit call distances with estimated function sizes.
-	if len(order) > 1 {
-		estSize := make([]int, n)
-		for i, fn := range funcs {
-			sz := 0
-			for _, b := range fn.Blocks {
-				sz += 2*len(b.Instrs) + 2
-			}
-			if sz < 8 {
-				sz = 8
-			}
-			estSize[i] = sz
+	// Score approximate 12-bit call/jump relaxation: a call within +/-2 KiB
+	// becomes c.jal (2 bytes instead of 4). Call-site sizes come from the
+	// already-emitted function text so the estimated distances track real
+	// compressed code rather than raw TIR instruction counts. External runtime
+	// objects are linked before the user object, so external-call-heavy
+	// functions want the start of the user block.
+	estSize := make([]int, n)
+	for i := range funcs {
+		sz := 4
+		if i < len(sizes) {
+			sz = sizes[i]
 		}
-		type callEdge struct{ a, b, w int }
-		var edges []callEdge
+		if sz < 8 {
+			sz = 8
+		}
+		estSize[i] = sz
+	}
+	type callEdge struct{ a, b, w int }
+	var edges []callEdge
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if w[i][j] > 0 {
+				edges = append(edges, callEdge{i, j, w[i][j]})
+			}
+		}
+	}
+	posOf := make([]int, n)
+	scoreOrder := func(ord []int) int {
+		cur := 0
+		for _, fi := range ord {
+			posOf[fi] = cur
+			cur += estSize[fi]
+		}
+		score := 0
 		for i := 0; i < n; i++ {
-			for j := i + 1; j < n; j++ {
-				if w[i][j] > 0 {
-					edges = append(edges, callEdge{i, j, w[i][j]})
+			if extCalls[i] > 0 {
+				center := posOf[i] + estSize[i]/2
+				if center <= 2048 {
+					score += 2 * extCalls[i]
 				}
 			}
 		}
-		scoreOrder := func(ord []int) int {
-			posOf := make([]int, n)
-			cur := 0
-			for _, fi := range ord {
-				posOf[fi] = cur
-				cur += estSize[fi]
+		for _, e := range edges {
+			d := posOf[e.a] - posOf[e.b]
+			if d < 0 {
+				d = -d
 			}
-			totalSize := cur
-			score := 0
-			for i := 0; i < n; i++ {
-				if extCalls[i] > 0 {
-					center := posOf[i] + estSize[i]/2
-					if totalSize-center <= 2048 {
-						score += 2 * extCalls[i]
-					}
-				}
-			}
-			for _, e := range edges {
-				d := posOf[e.a] - posOf[e.b]
-				if d < 0 {
-					d = -d
-				}
-				if d <= 2048 {
-					score += 2 * e.w
-				}
-			}
-			return score
-		}
-		bestR := 0
-		bestScore := -1 << 60
-		var posOrder []int
-		for r := 0; r < len(order); r++ {
-			ord := make([]int, len(order))
-			for k := range order {
-				ord[k] = order[(r+k)%len(order)]
-			}
-			score := scoreOrder(ord)
-			if score > bestScore {
-				bestScore = score
-				bestR = r
-				posOrder = ord
+			if d <= 2048 {
+				score += 2 * e.w
 			}
 		}
-		if posOrder != nil {
-			order = posOrder
+		return score
+	}
+	// Best rotation.
+	bestScore := -1 << 60
+	var bestOrd []int
+	for r := 0; r < len(order); r++ {
+		ord := make([]int, len(order))
+		for k := range order {
+			ord[k] = order[(r+k)%len(order)]
 		}
-		for pass := 0; pass < 40; pass++ {
-			improved := false
-			for i := 0; i+1 < len(order); i++ {
+		if sc := scoreOrder(ord); sc > bestScore {
+			bestScore = sc
+			bestOrd = ord
+		}
+	}
+	if bestOrd == nil {
+		bestOrd = append([]int(nil), order...)
+		bestScore = scoreOrder(bestOrd)
+	}
+	order = bestOrd
+	// Adjacent-swap hill climbing.
+	for pass := 0; pass < 200; pass++ {
+		improved := false
+		for i := 0; i+1 < len(order); i++ {
+			order[i], order[i+1] = order[i+1], order[i]
+			if sc := scoreOrder(order); sc > bestScore {
+				bestScore = sc
+				improved = true
+			} else {
 				order[i], order[i+1] = order[i+1], order[i]
-				sc := scoreOrder(order)
-				if sc > bestScore+8 {
-					bestScore = sc
-					improved = true
-				} else {
-					order[i], order[i+1] = order[i+1], order[i]
-				}
-			}
-			if !improved {
-				break
 			}
 		}
-		_ = bestR
+		if !improved {
+			break
+		}
 	}
-	out := make([]*Func, 0, n)
-	for _, i := range order {
-		out = append(out, funcs[i])
+	// Relocation hill climbing with deterministic PRNG.
+	state := uint32(0x9e3779b9)
+	rnd := func() uint32 {
+		state = state*1664525 + 1013904223
+		return state
 	}
-	return out
+	trial := make([]int, n)
+	for iter := 0; iter < n*n*4; iter++ {
+		a := int(rnd() % uint32(n))
+		b := int(rnd() % uint32(n))
+		if a == b {
+			continue
+		}
+		copy(trial, order)
+		v := trial[a]
+		if a < b {
+			copy(trial[a:b], trial[a+1:b+1])
+		} else {
+			copy(trial[b+1:a+1], trial[b:a])
+		}
+		trial[b] = v
+		if sc := scoreOrder(trial); sc > bestScore {
+			bestScore = sc
+			copy(order, trial)
+			iter = 0
+		}
+	}
+	return order
 }
 
 // layoutFullGlobals orders full-C globals for .rvdata and assigns tp-relative

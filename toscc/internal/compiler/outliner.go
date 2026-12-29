@@ -103,6 +103,7 @@ func outlineFunctionSequences(code string) string {
 		label := fmt.Sprintf(".Lrvout_%s%d", g.kind, helperSeq)
 		helperSeq++
 		labelFor[key] = label
+		fmt.Fprintf(&helpers, "\t.section .text.rvout.pro%d,\"ax\",@progbits\n", helperSeq-1)
 		helpers.WriteString("\t.p2align 1\n")
 		helpers.WriteString(label + ":\n")
 		helpers.WriteString(g.content)
@@ -360,6 +361,7 @@ func outlineRepeatedStraightLine(code string) string {
 		}
 		label := fmt.Sprintf(".Loutseq%d", seqNo)
 		seqNo++
+		fmt.Fprintf(&helpers, "\t.section .text.rvout.seq%d,\"ax\",@progbits\n", seqNo-1)
 		helpers.WriteString("\t.p2align 1\n")
 		helpers.WriteString(label + ":\n")
 		helpers.WriteString(c.key + "\n")
@@ -530,6 +532,7 @@ func outlineRepeatedTails(code string) string {
 		}
 		label := fmt.Sprintf(".Louttail%d", seq)
 		seq++
+		fmt.Fprintf(&helpers, "\t.section .text.rvout.tail%d,\"ax\",@progbits\n", seq-1)
 		helpers.WriteString("\t.p2align 1\n")
 		helpers.WriteString(label + ":\n")
 		helpers.WriteString(c.key + "\n")

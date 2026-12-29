@@ -109,7 +109,7 @@ func findInlineTarget(m *Module, caller *Func, rec map[string]bool, sites map[st
 		// pruned, leaving the call-sequence/prologue savings as pure profit).
 		callerLimit = 4000
 		calleeLimit = 500
-		blockLimit = 120
+		blockLimit = 2000
 	}
 	if m.ARMCodeSize {
 		callerLimit = 8000
@@ -201,6 +201,14 @@ func findInlineTarget(m *Module, caller *Func, rec map[string]bool, sites map[st
 				continue
 			}
 			if m.FullC && !m.ARMCodeSize && len(cf.Blocks) > 68 && inlineInstrCount(cf) < 260 {
+				continue
+			}
+			// A large single-site callee is only a win when the caller is a
+			// thin wrapper: inlining replaces the wrapper body and lets the
+			// linker drop the callee (e.g. printfloat -> printfloat_n).  Into
+			// an already large function it raises register pressure and grows
+			// total code size.
+			if m.FullC && !multiSite && len(cf.Blocks) > 120 && inlineInstrCount(caller) > 64 {
 				continue
 			}
 			if m.FullC && !multiSite && !m.ARMCodeSize {
