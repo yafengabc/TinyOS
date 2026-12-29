@@ -59,6 +59,11 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
 3. 关闭叶函数的压缩基址/地址暂存 trampoline（减少额外保存/恢复与搬运）。
 4. 基本块布局评分在纯字节成本之外惩罚无条件 `j`，即使多几个字节也优先
    选择 fallthrough 更少的布局。
+5. TinyOSPIE 的 `tp`/`gp` 数据基址在 TU 内共享：非导出且地址未被取用的
+   `static` 函数直接从调用者继承本 TU 的 `tp`/`gp`，不再每次调用都保存/恢复
+   旧基址并执行 `auipc` 重载。导出函数、`main` 和地址被取用（`OpAddrFunc`、
+   全局 pointer relocation、内联/文件级原始 asm）的入口仍自行安装并在需要时
+   保存/恢复基址；入口只在自身或可达内部 helper 需要基址时才安装。
 
 体积与速度取舍（同一源码、`-target rv32`、默认不开 `-rvc-fallback`）：
 
@@ -69,17 +74,20 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
 | `ls` | 3,232 / 2,561 / 4,096 | 3,232 / 2,550 / 4,096 |
 | `stk` | 832 / 520 / 4,096 | 832 / 519 / 4,096 |
 | `floattest` | 4,428 / 3,774 / 4,096 | 4,428 / 3,757 / 4,096 |
-| `rvm` | 10,784 / 8,713 / 28,672 | 11,040 / 8,749 / 28,672 |
-| `csc` | 39,024 / 30,696 / 102,400 | 44,512 / 32,632 / 110,592 |
-| `rcc` | 32,768 / 25,927 / 126,976 | 38,784 / 28,042 / 135,168 |
+| `rvm` | 10,784 / 8,713 / 28,672 | 11,040 / 8,741 / 28,672 |
+| `csc` | 39,024 / 30,696 / 102,400 | 43,488 / 32,035 / 106,496 |
+| `rcc` | 32,768 / 25,927 / 126,976 | 38,144 / 27,497 / 135,168 |
 
-小程序的 span 不变，payload 甚至略小；体积代价集中在大工具（`csc` / `rcc`
-约 +2 KiB payload、窗口 +8 KiB），换来的调用/跳转减少在热路径上更明显。
+小程序的 span 不变，payload 甚至略小；体积代价集中在大工具（`csc` 窗口
++4 KiB、payload 约 +1.3 KiB；`rcc` 窗口 +8 KiB、payload 约 +1.5 KiB）。
+共享 static 基址后 O2 的 `csc` payload 从 32,632 降到 32,035、`rcc` 从
+28,042 降到 27,497，同时去掉了内部调用热路径上的每次基址保存/恢复/重载。
 用 QEMU `-icount shift=0,align=off,sleep=off`（1 条指令 = 1 ns 虚拟时间）
-在同一 boot 对比 `csc`/`rcc` 编译 `/tests/state.c`：`csc` 平均每次约
-5.17 → 5.05 ms（约 -2.3%），`rcc` 约 6.00 → 5.63 ms（约 -6.2%）；`rvm -r 500`
-解释同一 `state.rir` 约 25 → 24 ms。该数据是虚拟指令时间，不代表真板
-时钟，只用于确认 O2 没有走反方向。
+在同一 boot 对比 `csc`/`rcc` 编译 `/tests/state.c`（15 次平均）：`csc` 约
+5.20 → 5.07 ms（约 -2.6%）；`rcc` 约 5.80 → 5.87 ms（总差约 1 ms，处于
+计时粒度内，基本持平）；`rvm -r 500` 解释同一 `state.rir` 约 25 → 24 ms。
+该数据是虚拟指令时间，不代表真板时钟；O2 的主要收益还包括内部
+prologue/epilogue 指令数下降与镜像体积/span 改善。
 
 ### `-O2` 内联暴露并修复的掩码/比较折叠 bug
 
@@ -112,6 +120,12 @@ raw ELF / LZ4TOS payload / task window span（`PT_LOAD` 起止按 4 KiB 向上�
   - **RP2350 Pico 2 Hazard3 RV32**（COM10，RV32IMAC）：刷入
     `build/tinyos-rpi-pico2-rv32.uf2` 后同一组程序全部通过，页修复生效，
     原生 `out_state.tos` 输出一致。
+  - **`-O2` 真板版本**：用最终共享基址 + 页修复版本重新编译并上传
+    `hello`/`floattest`/`rvm`/`csc`/`rcc`，在上述三块板上全部通过；
+    `csc -> rvm -> rcc -> 原生 .tos` 输出 `turns=8 sum=10 readsum=405`，
+    `floattest` 结果正确（fix16/float 耗时：C3 19/153 ms、C6 19/146 ms、
+    RP2350 20/144 ms）。三块板上 O2 的 `csc`（3 处页修复）
+    与 `rcc`（4 处页修复）均保留 RVC，没有整程序回退。
 
 ## RVC 指令跨 4 KiB PMP 页
 
@@ -131,6 +145,10 @@ Hazard3（RP2350 RV32）与 ESP32-C6 的 PMP 粒度是 4 KiB；32 位指令不�
 - 真板上 `csc` 的 1 处、`rcc` 的 2 处页修复均保留了 RVC；`floattest`、`hello`
   等小程序的 span 不因回退而扩大。QEMU 上的 `csc -> rvm (result=42) -> rcc`
   链也通过。
+- 页修复循环现在按指令边界判断“前一条是否真的是 16 位指令”（`st.Addr-2`
+  可能落在前一条 32 位指令中间），并识别链接器分支松弛造成的同地址换指令
+  进展：O2 `rcc` 的页修复因此保留 RVC（4 处修复；此前会误判无进展并整程序
+  回退 no-RVC）。回归测试 `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation`。
 
 ## M1 剩余工作
 

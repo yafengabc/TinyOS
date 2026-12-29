@@ -78,6 +78,105 @@ func instructionStraddle(code []byte, base uint32) (addr uint32, size int, ok bo
 	return 0, 0, false
 }
 
+// prevCodeInstruction walks the executable segment containing addr and
+// returns the start and size of the instruction immediately before it.
+func prevCodeInstruction(image []byte, addr uint32) (uint32, int, bool) {
+	if len(image) < 52 || string(image[:4]) != "\x7fELF" || image[4] != 1 || image[5] != 1 {
+		return 0, 0, false
+	}
+	phoff := uint64(binary.LittleEndian.Uint32(image[28:]))
+	phentsize := uint64(binary.LittleEndian.Uint16(image[42:]))
+	phnum := uint64(binary.LittleEndian.Uint16(image[44:]))
+	if phentsize < 32 || phnum == 0 {
+		return 0, 0, false
+	}
+	for i := uint64(0); i < phnum; i++ {
+		off := phoff + i*phentsize
+		if off+32 > uint64(len(image)) {
+			break
+		}
+		h := image[off:]
+		if binary.LittleEndian.Uint32(h[0:]) != 1 {
+			continue
+		}
+		poff := uint64(binary.LittleEndian.Uint32(h[4:]))
+		va := binary.LittleEndian.Uint32(h[8:])
+		filesz := uint64(binary.LittleEndian.Uint32(h[16:]))
+		flags := binary.LittleEndian.Uint32(h[24:])
+		if flags&1 == 0 || filesz == 0 || poff+filesz > uint64(len(image)) {
+			continue
+		}
+		if addr <= va || uint64(addr-va) >= filesz {
+			continue
+		}
+		code := image[poff : poff+filesz]
+		prevAddr, prevSize := uint32(0), 0
+		have := false
+		for off := 0; off+2 <= len(code); {
+			hw := uint32(code[off]) | uint32(code[off+1])<<8
+			sz := 2
+			if hw&3 == 3 {
+				sz = 4
+			}
+			if off+sz > len(code) {
+				break
+			}
+			vaAt := va + uint32(off)
+			if vaAt == addr {
+				if have {
+					return prevAddr, prevSize, true
+				}
+				return 0, 0, false
+			}
+			if vaAt > addr {
+				break
+			}
+			prevAddr, prevSize, have = vaAt, sz, true
+			off += sz
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
+}
+
+func readCodeWord(image []byte, addr uint32) (uint32, bool) {
+	if len(image) < 52 || string(image[:4]) != "\x7fELF" || image[4] != 1 || image[5] != 1 {
+		return 0, false
+	}
+	phoff := uint64(binary.LittleEndian.Uint32(image[28:]))
+	phentsize := uint64(binary.LittleEndian.Uint16(image[42:]))
+	phnum := uint64(binary.LittleEndian.Uint16(image[44:]))
+	if phentsize < 32 || phnum == 0 {
+		return 0, false
+	}
+	for i := uint64(0); i < phnum; i++ {
+		off := phoff + i*phentsize
+		if off+32 > uint64(len(image)) {
+			break
+		}
+		h := image[off:]
+		if binary.LittleEndian.Uint32(h[0:]) != 1 {
+			continue
+		}
+		poff := uint64(binary.LittleEndian.Uint32(h[4:]))
+		va := binary.LittleEndian.Uint32(h[8:])
+		filesz := uint64(binary.LittleEndian.Uint32(h[16:]))
+		flags := binary.LittleEndian.Uint32(h[24:])
+		if flags&1 == 0 || filesz == 0 || poff+filesz > uint64(len(image)) {
+			continue
+		}
+		if addr < va || uint64(addr-va)+4 > filesz {
+			continue
+		}
+		start := poff + uint64(addr-va)
+		if start+4 > uint64(len(image)) {
+			continue
+		}
+		return binary.LittleEndian.Uint32(image[start : start+4]), true
+	}
+	return 0, false
+}
+
 // sourceLineForAddress resolves a linked code address to the assembly source
 // line recorded by the clang integrated assembler with -g.  TinyOS PIE emits
 // one input .s/.S file per translation unit/shim; debug line tables let us
@@ -209,31 +308,54 @@ func repairCodePageStraddles(elfPath, workDir, clang, march string, relink func(
 			return pads, false
 		}
 		curName, curLine, curOK := sourceLineForAddress(elfPath, st.Addr)
-		prevName, prevLine, prevOK := sourceLineForAddress(elfPath, st.Addr-2)
+		origWord, haveOrigWord := readCodeWord(data, st.Addr)
+		// True if the edit moved/fixed the crossing instruction or replaced
+		// the instruction at the same address with a different one (linker
+		// branch relaxation can keep an address while a neighbouring JAL/J
+		// shrinks or grows, exposing another instruction at the boundary).
+		progressed := func() bool {
+			afterData, err := os.ReadFile(elfPath)
+			if err != nil {
+				return false
+			}
+			after := findCodePageStraddle(afterData)
+			if !after.Hit || after.Addr != st.Addr || after.Size != st.Size {
+				return true
+			}
+			if !haveOrigWord {
+				return false
+			}
+			word, ok := readCodeWord(afterData, after.Addr)
+			return ok && word != origWord
+		}
 		// Prefer replacing the preceding compressed instruction with its NC
 		// encoding: same size delta as c.nop, no extra instruction executed.
-		if prevOK {
-			if prevPath, ok := resolveTinyOSAsmPath(workDir, prevName); ok {
-				backup, changed, perr := expandAsmLineToNC(prevPath, prevLine)
-				if perr == nil && changed {
-					relinked := false
-					if rerr := reassembleTinyOSAsm(clang, prevPath, workDir, march); rerr == nil {
-						if rerr = relink(); rerr == nil {
-							relinked = true
-							if afterData, rerr := os.ReadFile(elfPath); rerr == nil {
-								after := findCodePageStraddle(afterData)
-								if !after.Hit || after.Addr != st.Addr || after.Size != st.Size {
+		// Only do this when the immediately preceding instruction really is
+		// 16-bit; st.Addr-2 can also fall inside a preceding 32-bit
+		// instruction, in which case there is nothing to expand.
+		prevAddr, prevSize, hasPrev := prevCodeInstruction(data, st.Addr)
+		if hasPrev && prevSize == 2 {
+			prevName, prevLine, prevOK := sourceLineForAddress(elfPath, prevAddr)
+			if prevOK {
+				if prevPath, ok := resolveTinyOSAsmPath(workDir, prevName); ok {
+					backup, changed, perr := expandAsmLineToNC(prevPath, prevLine)
+					if perr == nil && changed {
+						relinked := false
+						if rerr := reassembleTinyOSAsm(clang, prevPath, workDir, march); rerr == nil {
+							if rerr = relink(); rerr == nil {
+								relinked = true
+								if progressed() {
 									pads++
 									continue
 								}
 							}
 						}
-					}
-					// Restore and try the c.nop fallback below.
-					_ = os.WriteFile(prevPath, backup, 0o644)
-					_ = reassembleTinyOSAsm(clang, prevPath, workDir, march)
-					if relinked {
-						_ = relink()
+						// Restore and try the c.nop fallback below.
+						_ = os.WriteFile(prevPath, backup, 0o644)
+						_ = reassembleTinyOSAsm(clang, prevPath, workDir, march)
+						if relinked {
+							_ = relink()
+						}
 					}
 				}
 			}
@@ -261,12 +383,7 @@ func repairCodePageStraddles(elfPath, workDir, clang, march string, relink func(
 			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
 			return pads, false
 		}
-		afterData, err := os.ReadFile(elfPath)
-		if err != nil {
-			return pads, false
-		}
-		after := findCodePageStraddle(afterData)
-		if after.Hit && after.Addr == st.Addr && after.Size == st.Size {
+		if !progressed() {
 			_ = os.WriteFile(curPath, backup, 0o644)
 			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
 			_ = relink()

@@ -127,6 +127,43 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 	}
 }
 
+// TestTinyOSRVCPageFixupKeepsRVCWithRelaxation covers the -O2 rcc layout
+// where expanding one crossing instruction changes linker branch relaxation
+// and exposes a different instruction at the same page boundary address.
+// The repair loop must keep making progress (and keep RVC) instead of
+// treating same-address/same-size as a no-op and falling back to no-RVC.
+func TestTinyOSRVCPageFixupKeepsRVCWithRelaxation(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	res, err := Build(Options{
+		TOSRoot:      root,
+		Source:       filepath.Join(root, "user", "rcc", "rcc.c"),
+		Output:       filepath.Join(t.TempDir(), "rcc.tos"),
+		WorkDir:      t.TempDir(),
+		StackDefault: 4096,
+		Speed:        true,
+		RVCFallback:  true,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if res.NoRVC || res.RVCFallback {
+		t.Fatalf("expected RVC kept via local page fixups, got NoRVC=%v RVCFallback=%v", res.NoRVC, res.RVCFallback)
+	}
+	if res.PagePads < 2 {
+		t.Fatalf("expected multiple page fixups for O2 rcc, got %d", res.PagePads)
+	}
+	data, err := os.ReadFile(res.ELFPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 40 || binary.LittleEndian.Uint32(data[36:])&1 == 0 {
+		t.Fatal("final ELF lost EF_RISCV_RVC")
+	}
+	if st := findCodePageStraddle(data); st.Hit {
+		t.Fatalf("straddle remains after fixup: %+v", st)
+	}
+}
+
 func TestTinyOSNoRVCOption(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{

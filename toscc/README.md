@@ -700,3 +700,7 @@ go test ./...
   `ld.lld` 链接、内置模拟器执行并核对结果（没有 clang/ld.lld 时自动跳过）。
 - `TestRV32CoalescedPhiCopyNotClobberedByCmpFold`：phi 边 copy 被合并删除后，`x == imm`
   的原地 `addi` 折叠不能改写仍需沿边传递的原值；size 与 `-O2` 两种模式都覆盖。
+- `TestTinyOSSharedStaticBaseO2`：`-O2` TinyOSPIE 中静态内部函数继承本 TU 的
+  `tp`/`gp` 基址，而 `main`/导出/地址被取用函数仍自行安装并保存恢复基址。
+- `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation`：`-O2` `rcc` 在链接器分支
+  松弛改变指令位置后仍能继续页修复并保留 RVC。

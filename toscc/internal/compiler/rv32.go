@@ -100,11 +100,13 @@ type rvGen struct {
 	speed bool
 
 	// TinyOSPIE per-translation-unit data bases (tp/gp).
-	tinyosPIE  bool
-	needTPBase bool
-	needGPBase bool
-	tpSaveOff  int
-	gpSaveOff  int
+	tinyosPIE   bool
+	setupTPBase bool // this function must load/save the TU's tp base
+	setupGPBase bool // this function must load/save the TU's gp base
+	needTPBase  bool
+	needGPBase  bool
+	tpSaveOff   int
+	gpSaveOff   int
 }
 
 func (g *rvGen) regName(c int) string {
@@ -196,6 +198,102 @@ func EmitRV32(m *Module) (string, RV32Stats, error) {
 	return EmitRV32Opts(m, RV32Options{Compressed: true})
 }
 
+// tinyosBaseSetup decides which functions install and save/restore the
+// TinyOSPIE per-TU tp/gp bases.  Without shared (size mode), every function
+// that uses a base sets it up itself.  With shared (-O2), a non-exported
+// function whose address is never taken is only called from within the same
+// TU, so it inherits the base from its caller; entry functions (exported,
+// main, or address-taken) install the base if they themselves or any
+// reachable internal callee need it.
+func tinyosBaseSetup(m *Module, tpOff, gpOff map[string]int, shared bool) (setupTP, setupGP []bool) {
+	n := len(m.Funcs)
+	directTP := make([]bool, n)
+	directGP := make([]bool, n)
+	rawRefs := len(m.TopAsm) > 0
+	addrTaken := map[string]bool{}
+	for _, gl := range m.Globals {
+		for _, rel := range gl.Relocs {
+			addrTaken[rel.Sym] = true
+		}
+	}
+	for fi, fn := range m.Funcs {
+		for _, blk := range fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				switch in.Op {
+				case OpAddrGlobal:
+					if _, ok := tpOff[in.SymName]; ok {
+						directTP[fi] = true
+					}
+					if _, ok := gpOff[in.SymName]; ok {
+						directGP[fi] = true
+					}
+				case OpLoadGlobal, OpStoreGlobal, OpArrayLoad, OpArrayStore:
+					if shared {
+						directTP[fi] = true
+					}
+				case OpAddrFunc:
+					addrTaken[in.SymName] = true
+				case OpInlineAsm:
+					if in.InlineAsm != "" {
+						rawRefs = true
+					}
+				}
+			}
+		}
+	}
+	if shared && !rawRefs {
+		entry := make([]bool, n)
+		for fi, fn := range m.Funcs {
+			if fn.Export || fi == m.Entry || addrTaken[fn.Name] {
+				entry[fi] = true
+			}
+		}
+		setupTP = make([]bool, n)
+		setupGP = make([]bool, n)
+		for start := 0; start < n; start++ {
+			if !entry[start] {
+				continue
+			}
+			seen := make([]bool, n)
+			stack := []int{start}
+			needTP, needGP := false, false
+			for len(stack) > 0 {
+				fi := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if seen[fi] {
+					continue
+				}
+				seen[fi] = true
+				if directTP[fi] {
+					needTP = true
+				}
+				if directGP[fi] {
+					needGP = true
+				}
+				fn := m.Funcs[fi]
+				for _, blk := range fn.Blocks {
+					for i := range blk.Instrs {
+						in := &blk.Instrs[i]
+						if in.Op != OpCall && in.Op != OpTailCall {
+							continue
+						}
+						ci, ok := m.FuncIndex[in.FuncName]
+						if !ok || ci < 0 || ci >= n || entry[ci] || seen[ci] {
+							continue
+						}
+						stack = append(stack, ci)
+					}
+				}
+			}
+			setupTP[start] = needTP
+			setupGP[start] = needGP
+		}
+		return setupTP, setupGP
+	}
+	return directTP, directGP
+}
+
 // EmitRV32Opts is EmitRV32 with explicit target code-size options.
 func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	m = cloneModule(m)
@@ -224,15 +322,29 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
 	}
 	sb.WriteString("\t.text\n")
+	// In -O2 TinyOSPIE builds, static internal functions share their TU's
+	// tp/gp bases with the caller: only entry functions (exported, main, or
+	// address-taken) load/save the bases, and only if their reachable static
+	// helpers need them.  This removes per-call base loads and frame saves on
+	// the hot internal call graph.
+	var setupTP, setupGP []bool
+	if m.FullC && opts.TinyOSPIE {
+		setupTP, setupGP = tinyosBaseSetup(m, fullOff, fullOff2, opts.Speed)
+	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
 	for fidx, fn := range m.Funcs {
+		setTP, setGP := false, false
+		if setupTP != nil {
+			setTP, setGP = setupTP[fidx], setupGP[fidx]
+		}
 		g := &rvGen{
 			m: m, fn: fn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
-			compressed: opts.Compressed,
-			tinyosPIE:  opts.TinyOSPIE,
-			speed:      opts.Speed,
-			tpSaveOff:  -1, gpSaveOff: -1,
+			compressed:  opts.Compressed,
+			tinyosPIE:   opts.TinyOSPIE,
+			speed:       opts.Speed,
+			setupTPBase: setTP, setupGPBase: setGP,
+			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
 		}
@@ -1074,22 +1186,8 @@ func (g *rvGen) prepare(globalName map[int]string) {
 		g.compS1Off = off
 		off += 4
 	}
-	if g.tinyosPIE && g.m.FullC {
-		for _, blk := range g.fn.Blocks {
-			for i := range blk.Instrs {
-				in := &blk.Instrs[i]
-				if in.Op != OpAddrGlobal {
-					continue
-				}
-				if _, ok := g.symOff[in.SymName]; ok {
-					g.needTPBase = true
-				}
-				if _, ok := g.symOff2[in.SymName]; ok {
-					g.needGPBase = true
-				}
-			}
-		}
-	}
+	g.needTPBase = g.setupTPBase
+	g.needGPBase = g.setupGPBase
 	if g.needTPBase {
 		g.tpSaveOff = off
 		off += 4
