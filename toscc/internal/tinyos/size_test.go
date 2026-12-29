@@ -147,10 +147,11 @@ func TestTinyOSRP2350UsesZcb(t *testing.T) {
 	}
 }
 
-// TestTinyOSRP2350ZcbPageFixup builds csc with the RP2350 Zba+Zcb target. Zcb
-// changes which instructions straddle a 4 KiB page and can force the c.nop
-// fallback onto an instruction adjacent to %pcrel_lo; the repair loop must
-// move the insertion point instead of falling back to no-RVC or breaking the
+// TestTinyOSRP2350ZcbPageFixup builds csc with the RP2350 Zba+Zcb target
+// (pinning MArch to isolate Zcb from later Zcmp layout changes). Zcb changes
+// which instructions straddle a 4 KiB page and can force the c.nop fallback
+// onto an instruction adjacent to %pcrel_lo; the repair loop must move the
+// insertion point instead of falling back to no-RVC or breaking the
 // auipc/addi pair.
 func TestTinyOSRP2350ZcbPageFixup(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
@@ -161,6 +162,7 @@ func TestTinyOSRP2350ZcbPageFixup(t *testing.T) {
 		WorkDir:      t.TempDir(),
 		StackDefault: 4096,
 		Target:       "rp2350rv-generic",
+		MArch:        "rv32imac_zba_zcb",
 		RVCFallback:  true,
 	})
 	if err != nil {
@@ -256,6 +258,9 @@ func TestTinyOSRP2350UsesZcmp(t *testing.T) {
 	if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
 		t.Fatalf("RP2350 Zcmp build did not emit cm.push/cm.popret:\n%s", asm)
 	}
+	if !strings.Contains(asm, "\tcm.mvsa01 ") || !strings.Contains(asm, "\tcm.mva01s ") {
+		t.Fatalf("RP2350 Zcmp build did not emit cm.mvsa01/cm.mva01s:\n%s", asm)
+	}
 	if withZcmp.CompSize >= withoutZcmp.CompSize {
 		t.Fatalf("Zcmp did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
 			withZcmp.CompSize, withoutZcmp.CompSize, withZcmp.RawSize, withoutZcmp.RawSize,
@@ -333,14 +338,14 @@ int main(void) {
 	}
 }
 
-// TestTinyOSRP2350ZcmpPageFixup verifies that csc built with Zba+Zcb+Zcmp
+// TestTinyOSRP2350ZcmpPageFixup verifies that rcc built with Zba+Zcb+Zcmp
 // keeps RVC through the page straddle fixup while using cm.push/cm.popret.
 func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{
 		TOSRoot:      root,
-		Source:       filepath.Join(root, "user", "csc", "csc.c"),
-		Output:       filepath.Join(t.TempDir(), "csc.tos"),
+		Source:       filepath.Join(root, "user", "rcc", "rcc.c"),
+		Output:       filepath.Join(t.TempDir(), "rcc.tos"),
 		WorkDir:      t.TempDir(),
 		StackDefault: 4096,
 		Target:       "rp2350rv-generic",
@@ -354,10 +359,10 @@ func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
 			res.NoRVC, res.RVCFallback, res.PagePads, res.StraddleAddr, res.StraddleSize)
 	}
 	if res.PagePads == 0 {
-		t.Fatal("expected at least one page fixup for Zcmp csc")
+		t.Fatal("expected at least one page fixup for Zcmp rcc")
 	}
-	if res.Span > 102400 || res.CompSize > 30100 || res.RawSize > 38200 {
-		t.Fatalf("Zcmp csc size budget exceeded: raw=%d payload=%d span=%d",
+	if res.Span > 126976 || res.CompSize > 25100 || res.RawSize > 32000 {
+		t.Fatalf("Zcmp rcc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
 	data, err := os.ReadFile(res.ELFPath)

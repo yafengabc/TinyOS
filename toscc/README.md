@@ -748,9 +748,12 @@ go test ./...
   覆盖内置模拟器对 Zcmp `cm.push/cm.pop/cm.popret/cm.popretz` 的解码与保存区
   布局，验证本地对象、调用间寄存器、超过 112 B 的大帧（额外 sp 调整）和
   叶子函数帧下的 `cm.push/cm.popret` 结果。
+- `TestRV32ZcmpMovePairCodegen`：相邻 `mv sX,a0/a1` 对折成 `cm.mvsa01`、
+  相邻 `mv a0/a1,sX` 对折成 `cm.mva01s`，size/O2 执行结果一致且关闭 Zcmp
+  时不得出现。
 - `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
   `TestTinyOSRP2350ZcmpPageFixup`：解析 `_zcmp/_zce`，比较开/关 Zcmp 的
-  `ls` payload，并验证 Zcmp csc 页修复保留 RVC。
+  `ls` payload，并验证 Zcmp rcc 页修复保留 RVC 与体积预算。
 - `TestRV32EmulatorZbbZbs`、`TestRV32ZbbZbsCodegen`、`TestRV32MarchHasZbbZbs`、
   `TestTinyOSRP2350UsesZbbZbs`：覆盖 Zbb `zext.h/sext.b/sext.h` 与 Zbs
   `bseti/bclri/binvi/bexti/bext` 的模拟器解码、完整 C 代码生成/执行，以及

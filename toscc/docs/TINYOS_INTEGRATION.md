@@ -233,19 +233,23 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   再调整 extra 后 `cm.popret`；尾调用用 `cm.pop` 后 `j` 目标。
 - 内置模拟器补齐 `cm.push/cm.pop/cm.popret/cm.popretz` 解码与保存/恢复布局
   （含 `rlist=15`）。回归：`TestRV32EmulatorZcmp`、`TestRV32ZcmpWithLocalObjects`、
-  `TestRV32ZcmpLargeFrameAndLeaf`、`TestRV32ZcmpPrologueAndExecution`、
-  `TestRV32MarchHasZcmp`、`TestTinyOSRP2350UsesZcmp`、
-  `TestTinyOSRP2350ZcmpPageFixup`（csc 保留 RVC）。
+  `TestRV32ZcmpLargeFrameAndLeaf`、`TestRV32ZcmpMovePairCodegen`、
+  `TestRV32ZcmpPrologueAndExecution`、`TestRV32MarchHasZcmp`、
+  `TestTinyOSRP2350UsesZcmp`、`TestTinyOSRP2350ZcmpPageFixup`（rcc 保留 RVC）。
+- 指令选择：相邻的 `mv sX, a0/a1` 两对折叠为 `cm.mvsa01`，相邻的
+  `mv a0/a1, sX` 两对折叠为 `cm.mva01s`（s 寄存器为 s0-s7 且互不相同），
+  覆盖参数拷贝/调用实参搬运；模拟器同步解码，`TestRV32ZcmpMovePairCodegen`
+  验证 mva/mvsa 成对出现且结果一致。
 - 首次接入时（当时 march 为 Zba+Zcb+Zcmp，相对 Zba+Zcb）：size `ls`
   3104/2494/4096（raw/payload/span，payload −33 B），`rvm` 10272/8562/28672
   （−47 B），`csc` 38128/30032/102400（−515 B，页修复 4 处），
   `rcc` 32000/25350/126976（−373 B，页修复 1 处）；`-O2` `csc`
   41824/31700/106496（payload −108 B，页修复 2 处），`rcc`
   36736/27005/131072（payload −180 B，span 135168→131072，页修复 2 处）。
-- 大帧/叶子扩展后，当前全部启用时（size，raw/payload/span）：`ls`
-  2976/2420/4096，`rvm` 10144/8479/28672，`csc` 37744/29790/102400，
-  `rcc` 32000/25222/126976；`-O2` `csc` 40928/31490/106496，`rcc`
-  36224/26835/131072。
+- 大帧/叶子扩展及 `cm.mvsa01/cm.mva01s` 移动对折叠后，当前全部启用时
+  （size，raw/payload/span）：`ls` 2976/2411/4096，`rvm` 10144/8478/28672，
+  `csc` 37616/29747/102400，`rcc` 31872/25080/126976；`-O2` `csc`
+  40800/31455/106496，`rcc` 36224/26852/131072。
 - 真板 RP2350 Pico 2 Hazard3（COM10，现有镜像）：Zba+Zcb+Zcmp 编译的
   `csc`/`rvm`/`rcc` 跑通 `/tests/zcmp_csc /tests/state.c ->
   /tests/zcmp_state.rir -> zcmp_rvm -s (turns=8 sum=10 readsum=405) ->

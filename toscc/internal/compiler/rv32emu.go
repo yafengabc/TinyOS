@@ -499,7 +499,27 @@ func (m *rv32Machine) stepCompressed(inst uint32) (uint32, error) {
 			uimm := ((inst >> 9) & 0xf) << 2
 			uimm |= ((inst >> 7) & 3) << 6
 			m.write32(reg(2)+uimm, reg(rs2))
-		case 5: // Zcmp cm.push/cm.pop/cm.popret/cm.popretz
+		case 5: // Zcmp cm.push/cm.pop/cm.popret/cm.popretz, cm.mvsa01/cm.mva01s
+			if inst&0xfc03 == 0xac02 {
+				variant := (inst >> 5) & 3
+				s1i := (inst >> 7) & 7
+				s2i := (inst >> 2) & 7
+				if s1i == s2i {
+					return 0, fmt.Errorf("Zcmp: mvsa01/mva01s duplicate s register at pc=0x%08x", m.pc)
+				}
+				sregs := [8]uint32{8, 9, 18, 19, 20, 21, 22, 23}
+				switch variant {
+				case 1: // cm.mvsa01 sD0, sD1: sD0=a0, sD1=a1
+					setReg(sregs[s1i], reg(10))
+					setReg(sregs[s2i], reg(11))
+				case 3: // cm.mva01s sA0, sA1: a0=sA0, a1=sA1
+					setReg(10, reg(sregs[s1i]))
+					setReg(11, reg(sregs[s2i]))
+				default:
+					return 0, fmt.Errorf("Zcmp: bad s-register move 0x%04x at pc=0x%08x", inst, m.pc)
+				}
+				break
+			}
 			top := inst & 0xff00
 			switch top {
 			case 0xb800, 0xba00, 0xbc00, 0xbe00:

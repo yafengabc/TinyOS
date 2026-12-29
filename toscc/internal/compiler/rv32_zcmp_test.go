@@ -56,6 +56,29 @@ func TestRV32EmulatorZcmp(t *testing.T) {
 		t.Fatalf("cm.popretz sp=%#x a0=%d next=%#x", m.regs[2], m.regs[10], next)
 	}
 
+	// cm.mvsa01 s0,s1: s0=a0, s1=a1; cm.mva01s s0,s1: a0=s0, a1=s1.
+	m.regs[10], m.regs[11] = 0x11, 0x22
+	exec16(0xac26)
+	if m.regs[8] != 0x11 || m.regs[9] != 0x22 {
+		t.Fatalf("cm.mvsa01 s0,s1 = %#x/%#x", m.regs[8], m.regs[9])
+	}
+	m.regs[8], m.regs[9] = 0x33, 0x44
+	exec16(0xac66)
+	if m.regs[10] != 0x33 || m.regs[11] != 0x44 {
+		t.Fatalf("cm.mva01s s0,s1 = %#x/%#x", m.regs[10], m.regs[11])
+	}
+	// s2=x18, s7=x23 mapping and reversed order.
+	m.regs[10], m.regs[11] = 0x55, 0x66
+	exec16(0xad3e) // cm.mvsa01 s2,s7
+	if m.regs[18] != 0x55 || m.regs[23] != 0x66 {
+		t.Fatalf("cm.mvsa01 s2,s7 = %#x/%#x", m.regs[18], m.regs[23])
+	}
+	m.regs[18], m.regs[23] = 0x77, 0x88
+	exec16(0xad7e) // cm.mva01s s2,s7
+	if m.regs[10] != 0x77 || m.regs[11] != 0x88 {
+		t.Fatalf("cm.mva01s s2,s7 = %#x/%#x", m.regs[10], m.regs[11])
+	}
+
 	// rlist=15 includes s0..s11 (nreg=13); verify the s10/s11 slots and
 	// cm.pop without return.
 	for i := 0; i < 13; i++ {
@@ -160,6 +183,42 @@ int main(int argc, char **argv) { return fp(argc + 1) & 255; }
 		}
 		if !strings.Contains(asm, "\tcm.push ") || !strings.Contains(asm, "\tcm.popret ") {
 			t.Fatalf("leaf speed=%v: expected cm.push/cm.popret for leaf frame\n%s", speed, asm)
+		}
+	}
+}
+
+func TestRV32ZcmpMovePairCodegen(t *testing.T) {
+	src := `
+volatile int sink;
+int g(int a, int b) { sink = a; return a * 3 + b; }
+int (* volatile fp)(int, int) = g;
+int f(int a, int b) {
+    int x = a * 7 + b;
+    int y = fp(b, a);
+    return x + y + a + b;
+}
+int (* volatile ffp)(int, int) = f;
+int main(int argc, char **argv) { return ffp(argc + 4, argc + 9) & 255; }
+`
+	for _, speed := range []bool{false, true} {
+		for _, zcmp := range []bool{false, true} {
+			march := "rv32imc_zba_zcb"
+			if zcmp {
+				march += "_zcmp"
+			}
+			elf, asm := buildFullCELFTarget(t, src, speed, march, RV32Options{
+				Compressed: true, Zba: true, Zcmp: zcmp,
+			})
+			res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+			if err != nil || res != 95 {
+				t.Fatalf("speed=%v zcmp=%v res=%d out=%q err=%v\n%s", speed, zcmp, res, out, err, asm)
+			}
+			hasMv := strings.Contains(asm, "\tcm.mvsa01 ")
+			hasVa := strings.Contains(asm, "\tcm.mva01s ")
+			if hasMv != zcmp || hasVa != zcmp {
+				t.Fatalf("speed=%v zcmp=%v cm.mvsa01=%v cm.mva01s=%v\n%s",
+					speed, zcmp, hasMv, hasVa, asm)
+			}
 		}
 	}
 }

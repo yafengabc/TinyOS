@@ -444,6 +444,9 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			stats.MaxFrame = g.frame
 		}
 		funcCodes[fidx] = g.sb.String()
+		if opts.Zcmp && opts.Compressed {
+			funcCodes[fidx] = combineZcmpMoves(funcCodes[fidx])
+		}
 		funcSizes[fidx] = estimateBodyBytes(funcCodes[fidx])
 		if funcSizes[fidx] < 8 {
 			funcSizes[fidx] = 8
@@ -2990,6 +2993,101 @@ func (g *rvGen) emitZbaShiftAdd(in *Instr, shift int, index, base Operand) {
 	rbase := g.loadReg(base, "t1")
 	g.E("sh%dadd %s, %s, %s", shift, dreg, ridx, rbase)
 	g.finishDest(in.Dst, spilled)
+}
+
+func zcmpSIdx(reg string) (int, bool) {
+	switch reg {
+	case "s0":
+		return 0, true
+	case "s1":
+		return 1, true
+	case "s2":
+		return 2, true
+	case "s3":
+		return 3, true
+	case "s4":
+		return 4, true
+	case "s5":
+		return 5, true
+	case "s6":
+		return 6, true
+	case "s7":
+		return 7, true
+	}
+	return 0, false
+}
+
+func parseMVLine(line string) (dst, src string, ok bool) {
+	if !strings.HasPrefix(line, "\t") {
+		return "", "", false
+	}
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "mv") || len(t) < 4 || (t[2] != ' ' && t[2] != '\t') {
+		return "", "", false
+	}
+	left, right, found := strings.Cut(t[3:], ",")
+	if !found {
+		return "", "", false
+	}
+	lf := strings.Fields(left)
+	rf := strings.Fields(right)
+	if len(lf) != 1 || len(rf) != 1 {
+		return "", "", false
+	}
+	return lf[0], rf[0], true
+}
+
+func zcmpMovePair(d1, s1, d2, s2 string) (string, bool) {
+	// cm.mva01s sA0, sA1: a0 = sA0, a1 = sA1
+	if (d1 == "a0" || d1 == "a1") && (d2 == "a0" || d2 == "a1") && d1 != d2 {
+		sA0, sA1 := s1, s2
+		if d1 == "a1" {
+			sA0, sA1 = s2, s1
+		}
+		_, ok0 := zcmpSIdx(sA0)
+		_, ok1 := zcmpSIdx(sA1)
+		if ok0 && ok1 && sA0 != sA1 {
+			return fmt.Sprintf("cm.mva01s %s, %s", sA0, sA1), true
+		}
+	}
+	// cm.mvsa01 sD0, sD1: sD0 = a0, sD1 = a1
+	if (s1 == "a0" || s1 == "a1") && (s2 == "a0" || s2 == "a1") && s1 != s2 {
+		dA0, dA1 := d1, d2
+		if s1 == "a1" {
+			dA0, dA1 = d2, d1
+		}
+		_, ok0 := zcmpSIdx(dA0)
+		_, ok1 := zcmpSIdx(dA1)
+		if ok0 && ok1 && dA0 != dA1 {
+			return fmt.Sprintf("cm.mvsa01 %s, %s", dA0, dA1), true
+		}
+	}
+	return "", false
+}
+
+// combineZcmpMoves folds adjacent a0/a1 <-> s0-s7 move pairs into Zcmp's
+// two-register move instructions.
+func combineZcmpMoves(code string) string {
+	if !strings.Contains(code, "mv") {
+		return code
+	}
+	lines := strings.Split(code, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if i+1 < len(lines) {
+			if d1, s1, ok1 := parseMVLine(lines[i]); ok1 {
+				if d2, s2, ok2 := parseMVLine(lines[i+1]); ok2 {
+					if merged, ok := zcmpMovePair(d1, s1, d2, s2); ok {
+						out = append(out, "\t"+merged)
+						i++
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, lines[i])
+	}
+	return strings.Join(out, "\n")
 }
 
 func (g *rvGen) emitZbbExtend(in *Instr, op string, src Operand) {
