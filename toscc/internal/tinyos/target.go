@@ -128,26 +128,61 @@ func resolveTinyOSTarget(root, target string) (tinyOSTarget, error) {
 	return t, nil
 }
 
-// withoutRVC removes the C extension from a target march string, preserving
-// other extensions (e.g. rv32imac -> rv32ima).  If there is no C extension it
+// isCodeSizeExtension reports whether an underscore-separated -march
+// extension token belongs to the compressed Zc* family (Zca/Zcb/Zcmp/Zcmt/
+// Zce/Zcf/Zcd/Zclsd...). These extensions can emit 16-bit instructions even
+// when the single-letter C extension is not in the base ISA string.
+func isCodeSizeExtension(ext string) bool {
+	return strings.HasPrefix(strings.ToLower(ext), "zc")
+}
+
+// withoutRVC removes the C extension and every Zc* compressed extension from
+// a target march string, preserving other extensions (e.g.
+// rv32imac_zba_zcb -> rv32ima_zba). If there is no compressed extension it
 // returns march unchanged.
 func withoutRVC(march string) string {
 	if march == "" {
 		return "rv32im"
 	}
 	base, ext, hasExt := strings.Cut(march, "_")
-	i := strings.IndexByte(base, 'c')
-	if i < 0 {
+	changed := false
+	if i := strings.IndexByte(base, 'c'); i >= 0 {
+		base = base[:i] + base[i+1:]
+		changed = true
+	}
+	var kept []string
+	if hasExt {
+		for _, e := range strings.Split(ext, "_") {
+			if e == "" {
+				continue
+			}
+			if isCodeSizeExtension(e) {
+				changed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+	}
+	if !changed {
 		return march
 	}
-	base = base[:i] + base[i+1:]
-	if hasExt {
-		return base + "_" + ext
+	if len(kept) > 0 {
+		return base + "_" + strings.Join(kept, "_")
 	}
 	return base
 }
 
 func hasRVC(march string) bool {
-	base, _, _ := strings.Cut(march, "_")
-	return strings.IndexByte(base, 'c') >= 0
+	base, ext, hasExt := strings.Cut(march, "_")
+	if strings.IndexByte(base, 'c') >= 0 {
+		return true
+	}
+	if hasExt {
+		for _, e := range strings.Split(ext, "_") {
+			if isCodeSizeExtension(e) {
+				return true
+			}
+		}
+	}
+	return false
 }

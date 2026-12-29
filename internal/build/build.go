@@ -681,18 +681,38 @@ func linkViaDriver(ld []string) bool {
 		strings.HasPrefix(base, "clang") || strings.HasSuffix(base, "-gcc")
 }
 
-// withoutRVC drops the C extension from an ISA string ("rv32imac" ->
-// "rv32ima"), keeping any underscore-separated extension list.  Returns ""
-// when the string does not name RVC.
+// withoutRVC drops the C extension and all compressed Zc* extensions (Zca/
+// Zcb/Zcmp/Zcmt/Zce/Zcf/Zcd/Zclsd...) from an ISA string ("rv32imac_zba_zcb"
+// -> "rv32ima_zba"), keeping other underscore-separated extensions.  Returns
+// "" when the string has no compressed extension to remove.
 func withoutRVC(march string) string {
-	base, ext, hasExt := strings.Cut(march, "_")
-	i := strings.IndexByte(base, 'c')
-	if i < 0 {
+	if march == "" {
 		return ""
 	}
-	base = base[:i] + base[i+1:]
+	base, ext, hasExt := strings.Cut(march, "_")
+	changed := false
+	if i := strings.IndexByte(base, 'c'); i >= 0 {
+		base = base[:i] + base[i+1:]
+		changed = true
+	}
+	var kept []string
 	if hasExt {
-		return base + "_" + ext
+		for _, e := range strings.Split(ext, "_") {
+			if e == "" {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(e), "zc") {
+				changed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+	}
+	if !changed {
+		return ""
+	}
+	if len(kept) > 0 {
+		return base + "_" + strings.Join(kept, "_")
 	}
 	return base
 }

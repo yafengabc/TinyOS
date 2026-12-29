@@ -325,6 +325,27 @@ func (m *rv32Machine) stepCompressed(inst uint32) (uint32, error) {
 			uimm |= ((inst >> 6) & 1) << 2
 			uimm |= ((inst >> 5) & 1) << 6
 			m.write32(reg(rs1p)+uimm, reg(rs2p))
+		case 4: // Zcb byte/halfword loads and stores
+			switch (inst >> 10) & 3 {
+			case 0: // C.LBU rd', uimm(rs1')
+				uimm := ((inst >> 5) & 1) << 1
+				uimm |= (inst >> 6) & 1
+				setReg(rdp, uint32(m.read8(reg(rs1p)+uimm)))
+			case 1: // C.LHU / C.LH rd', uimm(rs1')
+				uimm := ((inst >> 5) & 1) << 1
+				if (inst>>6)&1 != 0 {
+					setReg(rdp, uint32(int32(int16(m.read16(reg(rs1p)+uimm)))))
+				} else {
+					setReg(rdp, uint32(m.read16(reg(rs1p)+uimm)))
+				}
+			case 2: // C.SB rs2', uimm(rs1')
+				uimm := ((inst >> 5) & 1) << 1
+				uimm |= (inst >> 6) & 1
+				m.write8(reg(rs1p)+uimm, byte(reg(rs2p)))
+			case 3: // C.SH rs2', uimm(rs1')
+				uimm := ((inst >> 5) & 1) << 1
+				m.write16(reg(rs1p)+uimm, uint16(reg(rs2p)))
+			}
 		default:
 			return 0, fmt.Errorf("RV32C: unsupported quadrant-0 instruction 0x%04x at pc=0x%08x", inst, m.pc)
 		}
@@ -380,7 +401,31 @@ func (m *rv32Machine) stepCompressed(inst uint32) (uint32, error) {
 				setReg(rs1p, reg(rs1p)&imm)
 			case 3:
 				if (inst>>12)&1 != 0 {
-					return 0, fmt.Errorf("RV32C: unsupported word arithmetic 0x%04x at pc=0x%08x", inst, m.pc)
+					if (inst>>10)&3 != 3 {
+						return 0, fmt.Errorf("RV32C: unsupported word arithmetic 0x%04x at pc=0x%08x", inst, m.pc)
+					}
+					switch (inst >> 5) & 3 {
+					case 2: // C.MUL rd', rs2'
+						setReg(rs1p, reg(rs1p)*reg(rs2p))
+					case 3: // Zcb unary: C.ZEXT.B/C.SEXT.B/C.ZEXT.H/C.SEXT.H/C.NOT
+						switch (inst >> 2) & 7 {
+						case 0: // C.ZEXT.B
+							setReg(rs1p, reg(rs1p)&0xff)
+						case 1: // C.SEXT.B
+							setReg(rs1p, uint32(int32(int8(reg(rs1p)))))
+						case 2: // C.ZEXT.H
+							setReg(rs1p, reg(rs1p)&0xffff)
+						case 3: // C.SEXT.H
+							setReg(rs1p, uint32(int32(int16(reg(rs1p)))))
+						case 5: // C.NOT
+							setReg(rs1p, ^reg(rs1p))
+						default:
+							return 0, fmt.Errorf("RV32C: unsupported Zcb unary 0x%04x at pc=0x%08x", inst, m.pc)
+						}
+					default:
+						return 0, fmt.Errorf("RV32C: unsupported Zcb arithmetic 0x%04x at pc=0x%08x", inst, m.pc)
+					}
+					break
 				}
 				switch (inst >> 5) & 3 {
 				case 0: // C.SUB

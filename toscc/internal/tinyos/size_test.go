@@ -1,6 +1,7 @@
 package tinyos
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,5 +110,112 @@ func TestTinyOSRP2350UsesZba(t *testing.T) {
 	if !strings.Contains(string(asm), "\tsh2add ") {
 		t.Fatalf("RP2350 rv32imac_zba build did not emit sh2add; target march not wired?\n%s",
 			string(asm))
+	}
+}
+
+// TestTinyOSRP2350UsesZcb compares the RP2350 target's march (which enables
+// Zcb) with the same target overriding MArch to Zba-only. Clang's assembler
+// auto-compresses lbu/lh/lhu/sb/sh/mul/not/zext.b into 16-bit Zcb forms, so
+// the Zcb payload must be smaller.
+func TestTinyOSRP2350UsesZcb(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	build := func(march string) *Result {
+		t.Helper()
+		res, err := Build(Options{
+			TOSRoot:      root,
+			Source:       filepath.Join(root, "user", "ls.c"),
+			Output:       filepath.Join(t.TempDir(), "ls.tos"),
+			WorkDir:      t.TempDir(),
+			StackDefault: 4096,
+			Target:       "rp2350rv-generic",
+			MArch:        march,
+		})
+		if err != nil {
+			t.Fatalf("Build march=%q: %v", march, err)
+		}
+		if res.NoRVC || res.RVCFallback {
+			t.Fatalf("march=%q unexpected no-RVC fallback: NoRVC=%v RVCFallback=%v", march, res.NoRVC, res.RVCFallback)
+		}
+		return res
+	}
+	withZcb := build("")
+	withoutZcb := build("rv32imac_zba")
+	if withZcb.CompSize >= withoutZcb.CompSize {
+		t.Fatalf("Zcb did not shrink payload: with=%d without=%d (raw %d/%d, span %d/%d)",
+			withZcb.CompSize, withoutZcb.CompSize, withZcb.RawSize, withoutZcb.RawSize,
+			withZcb.Span, withoutZcb.Span)
+	}
+}
+
+// TestTinyOSRP2350ZcbPageFixup builds csc with the RP2350 Zba+Zcb target. Zcb
+// changes which instructions straddle a 4 KiB page and can force the c.nop
+// fallback onto an instruction adjacent to %pcrel_lo; the repair loop must
+// move the insertion point instead of falling back to no-RVC or breaking the
+// auipc/addi pair.
+func TestTinyOSRP2350ZcbPageFixup(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	res, err := Build(Options{
+		TOSRoot:      root,
+		Source:       filepath.Join(root, "user", "csc", "csc.c"),
+		Output:       filepath.Join(t.TempDir(), "csc.tos"),
+		WorkDir:      t.TempDir(),
+		StackDefault: 4096,
+		Target:       "rp2350rv-generic",
+		RVCFallback:  true,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if res.NoRVC || res.RVCFallback {
+		t.Fatalf("expected RVC kept via local page fixup, got NoRVC=%v RVCFallback=%v (pads=%d straddle=%#x/%d)",
+			res.NoRVC, res.RVCFallback, res.PagePads, res.StraddleAddr, res.StraddleSize)
+	}
+	if res.PagePads == 0 {
+		t.Fatal("expected at least one page fixup for Zcb csc")
+	}
+	if res.Span > 102400 || res.CompSize > 30620 {
+		t.Fatalf("Zcb csc size budget exceeded: raw=%d payload=%d span=%d",
+			res.RawSize, res.CompSize, res.Span)
+	}
+	data, err := os.ReadFile(res.ELFPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 40 || binary.LittleEndian.Uint32(data[36:])&1 == 0 {
+		t.Fatal("final ELF lost EF_RISCV_RVC")
+	}
+	if st := findCodePageStraddle(data); st.Hit {
+		t.Fatalf("straddle remains after fixup: %+v", st)
+	}
+}
+
+// TestTinyOSRP2350NoRVCStripsZcb checks that NoRVC on a Zcb target also drops
+// the underscore Zcb extension, not just the single-letter C in the base ISA.
+func TestTinyOSRP2350NoRVCStripsZcb(t *testing.T) {
+	root := requireTinyOSBuildTools(t)
+	res, err := Build(Options{
+		TOSRoot:      root,
+		Source:       filepath.Join(root, "user", "ls.c"),
+		Output:       filepath.Join(t.TempDir(), "ls-norvc.tos"),
+		WorkDir:      t.TempDir(),
+		StackDefault: 4096,
+		Target:       "rp2350rv-generic",
+		NoRVC:        true,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !res.NoRVC {
+		t.Fatal("NoRVC build did not mark Result.NoRVC")
+	}
+	data, err := os.ReadFile(res.ELFPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 40 || binary.LittleEndian.Uint32(data[36:])&1 != 0 {
+		t.Fatal("NoRVC ELF still has EF_RISCV_RVC (Zcb not stripped from march?)")
+	}
+	if st := findCodePageStraddle(data); st.Hit {
+		t.Fatalf("NoRVC ELF still has compressed instructions/straddle: %+v", st)
 	}
 }

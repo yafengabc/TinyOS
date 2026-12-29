@@ -723,5 +723,17 @@ go test ./...
 - `TestRV32ZbaShiftAdd`：`Zba` 开启时把 `(index << 1/2/3) + base` 选为
   `sh1add/sh2add/sh3add`，覆盖 size 与 `-O2` 两种模式、switch 跳转表地址
   计算，并在内置模拟器中执行；关闭时仍走 `slli+add`，结果一致。
-- `TestTinyOSRP2350UsesZba`：RP2350 Hazard3 目标 `rv32imac_zba` 构建
-  `ls` 时确认汇编实际包含 `sh2add`。
+- `TestTinyOSRP2350UsesZba`：RP2350 Hazard3 目标构建 `ls` 时确认汇编
+  实际包含 `sh2add`。
+- `TestTinyOSRP2350UsesZcb`：比较 RP2350 目标启用/关闭 Zcb 的 `ls`
+  payload，确认 clang 汇编器自动生成 16 位 Zcb 指令后体积变小。
+- `TestRV32EmulatorZcb`、`TestRV32ZcbCompressedExecution`：覆盖内置模拟器
+  对 Zcb `c.lbu/c.lhu/c.lh/c.sb/c.sh/c.mul/c.not/c.zext.b/c.sext.b/
+  c.zext.h/c.sext.h` 的解码，并用完整 C 程序验证 clang 确实发出 Zcb 编码且
+  size/O2 结果正确。
+- `TestWithoutRVCStripsCodeSizeExtensions`（toscc 与根 `internal/build`）：
+  no-RVC 回退会从 `-march` 同时删掉 `C` 和所有 `zc*` 压缩扩展，避免
+  `rv32imac_zba_zcb` 回退后残留 Zcb 指令。
+- `TestTinyOSRP2350ZcbPageFixup`、`TestTinyOSRP2350NoRVCStripsZcb`：验证
+  Zcb 下页修复保留 RVC（含 `%pcrel_lo` 相邻行安全插入）及 NoRVC 构建的
+  ELF 不再带压缩标记/跨页指令。

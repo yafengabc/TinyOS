@@ -371,25 +371,74 @@ func repairCodePageStraddles(elfPath, workDir, clang, march string, relink func(
 		if err != nil {
 			return pads, false
 		}
-		if err := insertAsmNopBefore(curPath, curLine); err != nil {
-			return pads, false
-		}
-		if err := reassembleTinyOSAsm(clang, curPath, workDir, march); err != nil {
-			_ = os.WriteFile(curPath, backup, 0o644)
-			return pads, false
-		}
-		if err := relink(); err != nil {
-			_ = os.WriteFile(curPath, backup, 0o644)
-			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
-			return pads, false
-		}
-		if !progressed() {
+		// Insert c.nop at the crossing instruction's source line, or at an
+		// earlier safe line in the same text section. A line carrying
+		// %pcrel_lo must stay adjacent to its %pcrel_hi (to toscc's TinyOSPIE
+		// gp base, for example), so inserting immediately before it can make
+		// the assembler reject the file. Walking backwards finds the matching
+		// %pcrel_hi line or another safe insertion point while keeping the
+		// two-byte shift before the straddling instruction.
+		lines := strings.Split(string(backup), "\n")
+		minLine := textInsertFloor(lines, curLine)
+		fixed := false
+		maxTries := 32
+		for pos, tries := curLine, 0; pos >= minLine && tries < maxTries; pos, tries = pos-1, tries+1 {
+			next, ok := asmWithNopBefore(backup, pos)
+			if !ok {
+				continue
+			}
+			if err := os.WriteFile(curPath, next, 0o644); err != nil {
+				break
+			}
+			reassembleErr := reassembleTinyOSAsm(clang, curPath, workDir, march)
+			if reassembleErr == nil {
+				if linkErr := relink(); linkErr == nil {
+					if progressed() {
+						pads++
+						fixed = true
+						break
+					}
+				}
+			}
+			// Restore the file and ELF before trying an earlier line.
 			_ = os.WriteFile(curPath, backup, 0o644)
 			_ = reassembleTinyOSAsm(clang, curPath, workDir, march)
 			_ = relink()
+		}
+		if !fixed {
 			return pads, false
 		}
-		pads++
 	}
 	return pads, false
+}
+
+// textInsertFloor returns the first 1-based line in the same section as line
+// that can receive an inserted c.nop without landing before a section switch.
+func textInsertFloor(lines []string, line int) int {
+	if line < 1 {
+		return 1
+	}
+	floor := 1
+	for i := line - 2; i >= 0; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "//") {
+			continue
+		}
+		if t == ".text" || t == ".data" || t == ".rodata" || t == ".bss" ||
+			strings.HasPrefix(t, ".section ") || strings.HasPrefix(t, ".pushsection ") ||
+			strings.HasPrefix(t, ".popsection") {
+			floor = i + 2 // 1-based line after the section directive
+			break
+		}
+	}
+	return floor
+}
+
+func asmWithNopBefore(data []byte, line int) ([]byte, bool) {
+	lines := strings.Split(string(data), "\n")
+	if line < 1 || line > len(lines) {
+		return nil, false
+	}
+	lines = append(lines[:line-1], append([]string{"\t.2byte 0x0001"}, lines[line-1:]...)...)
+	return []byte(strings.Join(lines, "\n")), true
 }
