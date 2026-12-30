@@ -290,13 +290,13 @@ func EmitRV32(m *Module) (string, RV32Stats, error) {
 }
 
 // tinyosBaseSetup decides which functions install and save/restore the
-// TinyOSPIE per-TU tp/gp bases.  Without shared (size mode), every function
-// that uses a base sets it up itself.  With shared (-O2), a non-exported
-// function whose address is never taken is only called from within the same
-// TU, so it inherits the base from its caller; entry functions (exported,
-// main, or address-taken) install the base if they themselves or any
-// reachable internal callee need it.
-func tinyosBaseSetup(m *Module, tpOff, gpOff map[string]int, shared bool) (setupTP, setupGP []bool) {
+// TinyOSPIE per-TU tp/gp bases. A non-exported function whose address is never
+// taken is only called from within the same TU, so it inherits the base from
+// its caller; entry functions (exported, main, or address-taken) install the
+// base if they themselves or any reachable internal callee need it. If the TU
+// has raw top-level assembler, every function keeps its own base setup so the
+// opaque asm cannot rely on an inherited value.
+func tinyosBaseSetup(m *Module, tpOff, gpOff map[string]int) (setupTP, setupGP []bool) {
 	n := len(m.Funcs)
 	directTP := make([]bool, n)
 	directGP := make([]bool, n)
@@ -320,9 +320,7 @@ func tinyosBaseSetup(m *Module, tpOff, gpOff map[string]int, shared bool) (setup
 						directGP[fi] = true
 					}
 				case OpLoadGlobal, OpStoreGlobal, OpArrayLoad, OpArrayStore:
-					if shared {
-						directTP[fi] = true
-					}
+					directTP[fi] = true
 				case OpAddrFunc:
 					addrTaken[in.SymName] = true
 				case OpInlineAsm:
@@ -333,7 +331,7 @@ func tinyosBaseSetup(m *Module, tpOff, gpOff map[string]int, shared bool) (setup
 			}
 		}
 	}
-	if shared && !rawRefs {
+	if !rawRefs {
 		entry := make([]bool, n)
 		for fi, fn := range m.Funcs {
 			if fn.Export || fi == m.Entry || addrTaken[fn.Name] {
@@ -423,14 +421,14 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
 	}
 	sb.WriteString("\t.text\n")
-	// In -O2 TinyOSPIE builds, static internal functions share their TU's
-	// tp/gp bases with the caller: only entry functions (exported, main, or
+	// In TinyOSPIE builds, static internal functions share their TU's tp/gp
+	// bases with the caller: only entry functions (exported, main, or
 	// address-taken) load/save the bases, and only if their reachable static
-	// helpers need them.  This removes per-call base loads and frame saves on
-	// the hot internal call graph.
+	// helpers need them. This removes duplicate base setup/save/restore from
+	// internal helpers in both size and -O2 modes.
 	var setupTP, setupGP []bool
 	if m.FullC && opts.TinyOSPIE {
-		setupTP, setupGP = tinyosBaseSetup(m, fullOff, fullOff2, opts.Speed)
+		setupTP, setupGP = tinyosBaseSetup(m, fullOff, fullOff2)
 	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
