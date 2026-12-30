@@ -416,15 +416,44 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   Zcmp 叶子调色板选择、常量返回 switch 查表、64 位 `mulhu`、少全局访问直连、
   RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址、
   压缩全局基址、16 位 switch 跳转表、压缩基址分配、多文件构建及掩码/递归结构修复后，
-  当前全部启用时（size，raw/payload/span）：`ls` 2848/2261/4096，
-  `hello_printf` 1424/1063/4096，`rvm` 9632/8091/28672，`csc`
-  34672/28509/98304，`rcc` 29184/24198/126976，`floattest`
-  4044/3472/4096，`coremark` 9440/7813/12288；`-O2` `ls`
-  2848/2315/4096，`hello_printf` 1424/1110/4096，`rvm` 10144/8469/28672，
-  `csc` 39520/31139/106496，`rcc` 34944/26746/131072，`coremark`
-  9568/8002/12288。min/max 折叠在部分函数中生成 min/minu/max/maxu，
-  带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
-  程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
+  当前全部启用时（size，raw/payload/span）：`ls` 2848/2258/4096，
+  `hello_printf` 1424/1079/4096，`rvm` 9504/8009/28672，`csc`
+  34800/28854/98304，`rcc` 29056/24378/126976，`floattest`
+  4044/3449/4096，`coremark` 9312/7700/12288；`-O2` `ls` 2848/2296/4096，
+  `hello_printf` 1424/1114/4096，`rvm` 10144/8472/28672，
+  `csc` 39776/31456/106496，`rcc` 34560/26999/131072，`coremark`
+  9568/7876/12288；`hello` size 896/636/4096、O2 896/626/4096。
+  min/max 折叠在部分函数中生成 min/minu/max/maxu，带来体积收益；
+  Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS 程序未使用
+  clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
+- RV32 循环/代码生成速度优化（`49c0b743`；fixture 单测 `cf2c9db8`）：
+  LICM（`licm.go`）把纯 ALU/比较/移位/乘加提升到唯一 preheader，不提升
+  地址物化以免大函数 spill；LSR 支持运行期步长 `iv*N`（矩阵
+  `B[k*N+j]`）、带寄存器初值的偏移归纳、多地址共享派生索引，并把不变
+  偏移折进归纳指针初值；`foldAddressOffsets` 把同一字段地址的多个
+  load/store（读改写）都折进访存偏移；`(x>=lo)&(x<=hi)` 折为无符号范围
+  测试、`cond?1:0` 菱形折为条件值、布尔值掩码化简（ASCII digit 检查变
+  `addi+sltiu`）；DCE 改为从有副作用/终止指令反向标记，清掉 phi 自循环
+  死归纳；零/一比较用压缩零寄存器分支；s 寄存器中间接调用目标直接
+  `jalr` 不再复制到 t3；掩码约束下省略多余窄化扩展；线性化 `a-b` 直接
+  `sub`。布局成本加入循环嵌套加权动态控制转移代价（size 以精确字节为
+  主、平局看动态代价；O2 用 3 B/权重动态分支代价），并对最佳布局尝试
+  整体与贪心单循环旋转（header 移到 latch 后、exit 紧随 header）。O2
+  额外启用：高压力 Zcmp 叶子在基线有 spill 时可选混合 s 寄存器变体；
+  小函数（<=64 块且<=256 指令）中静态重复>=2 次的 `c.li` 小常量按循环
+  权重提升，大解释器/编译器函数保持 rematerialize。新增
+  `TestLoopRuntimeStrideStrengthReduction`、
+  `TestDigitRangeSelectAndAddressOffsets`。
+  `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation` 的 fixture 因 O2 rcc 现
+  只需 1 处页修复，改为 `rp2350rv-generic` O2 csc（仍需 2 处），仍断言
+  PagePads>=2、保留 RVC、无跨页（单独测试提交 `cf2c9db8`）。
+  rp2350rv-generic 全部 9 程序 span 均不变；size raw 除 `csc` +128
+  （0.37%，对齐桶；总汇编字符数约 -10）外均不变或 -128，O2 raw `rcc`
+  -384、`csc` +256（0.65%）、其余不变；coremark size
+  9440/7813→9312/7700，O2 9568/8002→9568/7876。真板 COM10 coremark
+  固定 2000 次：size 198→244 iter/s（ticks 10090→8172），O2 203→253
+  iter/s（ticks 9817→7895）；O2 3000 次 ticks 11842、`Correct operation
+  validated.`（crcfinal 0xcc42）；2000 次 CRCs 全一致。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
   `zbbfull=192`，汇编包含 `clz/ctz/cpop/rev8/orc.b/rol/ror/rori` 全部八种；
   含 Zba+Zbb+Zbs+Zcb+Zcmp 的 `zbb4_csc -> zbb4_rvm(405) -> zbb4_rcc ->
