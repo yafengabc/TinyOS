@@ -373,6 +373,20 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   （−128/−183，页修复 2→1），`csc` 35184/28713→34800/28560
   （−384/−153，页修复 1→4，span 不变），`rcc` 29824/24384→29312/24173
   （−512/−211，页修复 0→1）；其余程序不变；raw/span 均非增，`-O2` 全部不变。
+- RV32 压缩基址分配与体积估算：`compressBenefit` 后处理现在遵守调色板，
+  不再把 reserve-s0 候选保留的 s0 赋给普通值；需要腾出 s0/s1 时，被顶替的
+  低收益邻居可改分配到任意允许的空闲调色板颜色（不限于候选旧寄存器），
+  使多个热指针基址能同时落到 s0/s1。reserve-s0 候选仅在确实启用压缩全局
+  基址时参与比较，避免只损失 s0 的伪候选。`estimateBodyBytes` 增加精确
+  RVC/Zcb 指令宽度模式（`lw/sw/lbu/sb`、`li/mv/addi/add/and/or/xor/sub`、
+  `slli/srli/srai/andi` 等），size 模式的布局和候选选择使用该模式；`-O2`
+  布局与 outliner 继续使用旧的 3 字节均值模型，避免 O2 布局回退。回归
+  `TestRV32NonLeafReservedCompressedGlobalBase`（非叶函数 `addi s0, gp, -2048`、
+  `sw s1, 0..60(s0)` + 模拟运行）和 `TestRV32EstimateBodyBytesPrecise`。
+  结果 size `rvm` payload 8103→8091（−12，页修复 1→0），`csc` raw/payload
+  34800/28560→34672/28509（−128/−51），`rcc` 29312/24173→29056/24144
+  （−256/−29），`hello`/`floattest` payload 各 −2/−4；其余不变，span 均不变，
+  `-O2` raw 非增（`csc` −128），`floattest`/`csc`/`rcc` payload +6/+7/+15。
 - RV32 64 位乘法改用 M 扩展 `mul`/`mulhu`（`OpMulHigh` + `mul64Wide32`）：
   低位 `a.lo*b.lo`，高位 `mulhu(a.lo,b.lo) + a.lo*b.hi + a.hi*b.lo`，替代原先
   的 16-bit 分块乘法；仅 RV32 目标走该路径，RIR8/ARM 保持旧 lowering。回归
@@ -382,12 +396,12 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
   Zcmp 叶子调色板选择、常量返回 switch 查表、64 位 `mulhu`、少全局访问直连、
   RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址、
-  压缩全局基址及 16 位 switch 跳转表后，当前全部启用时（size，raw/payload/
-  span）：`ls` 2848/2261/4096，`hello_printf` 1424/1063/4096，`rvm`
-  9632/8103/28672，`csc` 34800/28560/98304，`rcc` 29312/24173/126976，
-  `floattest` 4044/3476/4096；`-O2` `ls` 2848/2315/4096，`hello_printf`
-  1424/1110/4096，`rvm` 10144/8469/28672，`csc` 39648/31132/106496，
-  `rcc` 34944/26696/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
+  压缩全局基址、16 位 switch 跳转表和压缩基址分配后，当前全部启用时（size，
+  raw/payload/span）：`ls` 2848/2261/4096，`hello_printf` 1424/1063/4096，
+  `rvm` 9632/8091/28672，`csc` 34672/28509/98304，`rcc`
+  29056/24144/126976，`floattest` 4044/3472/4096；`-O2` `ls`
+  2848/2315/4096，`hello_printf` 1424/1110/4096，`rvm` 10144/8469/28672，
+  `csc` 39520/31139/106496，`rcc` 34944/26711/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
   带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
   程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
