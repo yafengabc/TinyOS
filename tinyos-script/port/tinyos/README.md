@@ -52,9 +52,10 @@ python tinyos-script/tools/check_target_build.py --cc clang
 - `rcc` implements the RIR8+ ALU completion opcodes (69–83: `AND/OR/XOR/NOT`,
   `SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) and the
   RIR8 v2 byte-memory opcodes (84–97: `LD*/ST*`, `ENTER/LOCAL`, `CALLR`,
-  `MEMCPY/MEMSET*`) on RV32, Thumb-2 and Thumb-1.  Native v2 output maps the
-  unified arena into a 64 KiB data+BSS region (matching the host `rvm` default
-  `AMAX`); `rvm` remains the golden interpreter.
+  `MEMCPY/MEMSET*`) on RV32, Thumb-2 and Thumb-1.  Native v2 output sizes the
+  unified arena from the image's data/BSS/argument area plus the call-stack
+  frame need computed from the IR (no fixed 64 KiB reservation); `rvm` remains
+  the golden interpreter.
 
 ### Board numbers (ESP32-C3, `esp32c3-rir.conf`)
 

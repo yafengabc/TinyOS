@@ -91,7 +91,8 @@ static int dsize;
 static int dsize_img;
 #define RCC_ARG_MAX  16
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
-#define RCC_V2_ARENA (64 * 1024)
+#define RCC_V2_MEM_MAX (64 * 1024 * 1024)
+#define RCC_V2_NFRAME 44
 static int v2_mode;
 static int img_data_off;
 static int arena_span;
@@ -102,7 +103,15 @@ static int arg_table_off, arg_area_end;
 /* Offsets are packed into 24 bits so 12,288 labels cost 36 KiB instead of
  * 48 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
 #define LABEL_OFF_NONE 0xFFFFFFu
-static uint8_t label_off[LABEL_MAX * 3];
+/* label_off is not written until emission starts; the v2 stack analysis
+ * reuses its storage for its two DP layers before that. */
+static union {
+    uint8_t bytes[LABEL_MAX * 3];
+    int ints[(LABEL_MAX * 3) / 4];
+} label_mem;
+#define label_off label_mem.bytes
+#define v2_dp label_mem.ints
+#define v2_ndp (label_mem.ints + FUNC_MAX)
 static int label_off_get(int l)
 {
     const uint8_t *p = label_off + (unsigned)l * 3;
@@ -818,13 +827,11 @@ static void parse_rir(void)
         int64_t static_end = bss_start + gsize;
         int64_t ab = (static_end + 15) & ~15;
         int64_t sb = (ab + RCC_ARG_AREA + 15) & ~15;
-        if (dsize > RCC_V2_ARENA || static_end > RCC_V2_ARENA ||
-            sb > RCC_V2_ARENA)
+        if (dsize > RCC_V2_MEM_MAX || static_end > RCC_V2_MEM_MAX ||
+            sb > RCC_V2_MEM_MAX)
             die("RIR8 v2 memory too large");
         v2_arg_base = (int)ab;
         v2_stack_base = (int)sb;
-        arena_span = RCC_V2_ARENA;
-        mem_size = RCC_V2_ARENA;
         arg_table_off = v2_arg_base;
         arg_area_end = v2_stack_base;
     }
@@ -861,6 +868,68 @@ static void write_zeros(int fd, int n)
     }
 }
 
+static int v2_clamp_add(int a, int b)
+{
+    if (a >= RCC_V2_MEM_MAX || b >= RCC_V2_MEM_MAX - a)
+        return RCC_V2_MEM_MAX;
+    return a + b;
+}
+
+/* Bound the v2 arena stack area from the IR: each function's R_ENTER frame
+ * sizes plus the deepest call chain (up to max(44, nfunc) activations, so
+ * rvm's 44-frame limit and any acyclic chain in the image are covered).
+ * Indirect calls conservatively may target any function except main. */
+static int v2_stack_need(void)
+{
+    int depth = nfunc > RCC_V2_NFRAME ? nfunc : RCC_V2_NFRAME;
+    int f, pc, d, changed;
+
+    for (f = 0; f < nfunc; f++)
+        v2_dp[f] = 0;
+    for (d = 0; d < depth; d++) {
+        int top1 = 0, top2 = 0, top1_id = -1;
+        for (f = 0; f < nfunc; f++) {
+            int v = v2_dp[f];
+            if (v > top1) {
+                top2 = top1;
+                top1 = v;
+                top1_id = f;
+            } else if (v > top2) {
+                top2 = v;
+            }
+        }
+        changed = 0;
+        for (f = 0; f < nfunc; f++) {
+            int frame = 0, best = 0, has_callr = 0;
+            for (pc = func_start[f]; pc < func_end[f]; pc++) {
+                int op = ir_op(pc);
+                if (op == R_ENTER && ir_a(pc) > 0)
+                    frame = v2_clamp_add(frame, ir_a(pc));
+                else if (op == R_CALL) {
+                    int tf = ir_a(pc);
+                    if (tf >= 0 && tf < nfunc && v2_dp[tf] > best)
+                        best = v2_dp[tf];
+                } else if (op == R_CALLR) {
+                    has_callr = 1;
+                }
+            }
+            if (has_callr) {
+                int v = (top1_id == main_fid) ? top2 : top1;
+                if (v > best)
+                    best = v;
+            }
+            v2_ndp[f] = v2_clamp_add(frame, best);
+            if (v2_ndp[f] != v2_dp[f])
+                changed = 1;
+        }
+        for (f = 0; f < nfunc; f++)
+            v2_dp[f] = v2_ndp[f];
+        if (!changed)
+            break;
+    }
+    return v2_dp[main_fid];
+}
+
 static void generate(void)
 {
     int data_off, data_filesz, bss, g_bytes, arena_bytes, argbuf_off, pwm_off;
@@ -877,6 +946,15 @@ static void generate(void)
     data_v2_fb = new_label();
     data_callr_target = new_label();
     analyze();
+    if (v2_mode) {
+        int need = v2_stack_need();
+        if (v2_stack_base > RCC_V2_MEM_MAX - need)
+            die("RIR8 v2 memory too large");
+        arena_span = v2_stack_base + need;
+        if (arena_span < 16)
+            arena_span = 16;
+        mem_size = arena_span;
+    }
     rcc_reg_args = v2_mode ? 0 : scan_reg_arg_groups();
     rcc_main_argc = main_entry_argc_live();
     scan_needs();
@@ -915,7 +993,6 @@ static void generate(void)
         data_off = (TEXT_OFF + text_final + da - 1) & ~(da - 1);
     }
     if (v2_mode) {
-        arena_span = RCC_V2_ARENA;
         arena_bytes = (dsize_img + 3) & ~3;
     } else {
         arena_bytes = (dsize + 3) & ~3;

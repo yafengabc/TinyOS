@@ -213,9 +213,9 @@ Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程
 `pc_label` 与标签引用是有符号 16 位索引，函数 PC/顺序/argc 表是 16 位；`label_off` 把每个偏移压进
 24 位（3 字节，12,288 个标签共 36 KiB，而不是 64 KiB；16 位装不下 128 KiB 板上 text）。
 板上 `rcc.o` 的 `.bss` 现为 79,104 B，配合 `PC_MAX=8192`/`LABEL_MAX=12288`。加上 RIR8+ ALU
-与 RIR8 v2 支持后，C3/RV32 ELF 跨度为 112,404 B（112 KiB 窗口）、Thumb-2 109,132 B
-（108 KiB 窗口）、Thumb-1 107,572 B（108 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距下一个
-116 KiB 档还剩 2,284 B。`LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，
+与 RIR8 v2 支持后，C3/RV32 ELF 跨度为 112,916 B（112 KiB 窗口）、Thumb-2 109,516 B
+（108 KiB 窗口）、Thumb-1 107,956 B（108 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距下一个
+116 KiB 档还剩 1,772 B。`LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，
 理论上界 11,271，留 9% 余量。
 
 容量说明：标签成本约为每条 IR 指令 1.45 个，因为 `%` 与 `/` 需要符号修正。超出上限的程序会带具名诊断
@@ -229,7 +229,8 @@ Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程
 `SHL/SHRU/SHR/LSRI`、`LTU/LEU/GTU/GEU`、`DIVU/MODU`、`PUTC`）在 RV32、Thumb-2、Thumb-1
 三个后端上均已实现。RIR8 v2（84–97，字节内存模型：`LD*/ST*`、`ENTER/LOCAL`、`CALLR`、
 `MEMCPY/MEMSET*`）也在三个后端上实现：初始化数据放在 arena 0 起，BSS/参数/栈帧位于同一块
-64 KiB arena（与宿主 `rvm` 默认 `AMAX` 相同），`CALL`/`CALLR` 在原生调用点保存/恢复 v2 帧基址与
+按镜像大小计算出的 arena（静态数据、BSS、参数区，加上按 IR 的 `R_ENTER` 帧大小和调用图估算的
+栈帧需求，最多 `max(44, nfunc)` 层），`CALL`/`CALLR` 在原生调用点保存/恢复 v2 帧基址与
 栈指针，间接调用经共享分派辅助函数查函数表。不支持的未来操作码会以
 `rcc: thumb2: NN not implemented yet` 停止，而不是发出错误代码。
 
@@ -550,8 +551,8 @@ instead of 16 KiB bytes), `pc_label` and label references are signed 16-bit indi
 PC/order/argc tables are 16-bit; `label_off` packs each offset into 24 bits (36 KiB for 12,288 labels
 instead of 64 KiB, since 16 bits cannot cover 128 KiB of board text). The board `rcc.o` now has
 79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`. With RIR8+ ALU and RIR8 v2 support the
-C3/RV32 ELF span is 112,404 B (112 KiB window), Thumb-2 is 109,132 B (108 KiB) and Thumb-1 is
-107,572 B (108 KiB), all under the 128 KiB budget; C3/RV32 is 2,284 B below the next 116 KiB
+C3/RV32 ELF span is 112,916 B (112 KiB window), Thumb-2 is 109,516 B (108 KiB) and Thumb-1 is
+107,956 B (108 KiB), all under the 128 KiB budget; C3/RV32 is 1,772 B below the next 116 KiB
 bucket. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
 ceiling is 11,271 — 9% of headroom.
 
@@ -568,11 +569,12 @@ bounds, `LOADD/STORED`, byte strings, Q16.16 float, print family, native syscall
 `SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) are implemented on RV32, Thumb-2 and
 Thumb-1. RIR8 v2 (84–97, byte-addressed memory model: `LD*/ST*`, `ENTER/LOCAL`, `CALLR`,
 `MEMCPY/MEMSET*`) is implemented on all three backends too: initialized data starts at arena
-offset 0, BSS/args/stack frames share the same arena, and the generated native program reserves a
-64 KiB arena matching the host `rvm` default `AMAX`. `CALL`/`CALLR` save and restore the v2 frame
-base and stack pointer around native calls, and indirect calls dispatch through a shared function
-table helper. Unsupported future opcodes stop with `rcc: thumb2: NN not implemented yet` rather
-than emitting wrong code.
+offset 0, BSS/args/stack frames share the same arena, and the generated native program sizes that
+arena from the image's data/BSS/argument area plus the stack-frame need computed from the IR's
+`R_ENTER` frames and call graph (up to `max(44, nfunc)` activations; no fixed 64 KiB reservation).
+`CALL`/`CALLR` save and restore the v2 frame base and stack pointer around native calls, and
+indirect calls dispatch through a shared function table helper. Unsupported future opcodes stop
+with `rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
 
 ### Runtime helpers
 
