@@ -50,10 +50,11 @@ python tinyos-script/tools/check_target_build.py --cc clang
   ARMv6-M.  TinyOS `configs/arm-rir.conf` and `configs/rpi-pico2-rir.conf` are
   the image configurations that carry the native backends.
 - `rcc` implements the RIR8+ ALU completion opcodes (69–83: `AND/OR/XOR/NOT`,
-  `SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) on RV32,
-  Thumb-2 and Thumb-1.  Full-C RIR8 v2 images (`version=2`) are executed by
-  `rvm`; `rcc` rejects version 2 with an explicit diagnostic until its native
-  backends support it.
+  `SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) and the
+  RIR8 v2 byte-memory opcodes (84–97: `LD*/ST*`, `ENTER/LOCAL`, `CALLR`,
+  `MEMCPY/MEMSET*`) on RV32, Thumb-2 and Thumb-1.  Native v2 output maps the
+  unified arena into a 64 KiB data+BSS region (matching the host `rvm` default
+  `AMAX`); `rvm` remains the golden interpreter.
 
 ### Board numbers (ESP32-C3, `esp32c3-rir.conf`)
 
@@ -61,7 +62,7 @@ python tinyos-script/tools/check_target_build.py --cc clang
 |---|---:|---:|
 | `csc` | ~36.1 KiB | 96 KiB |
 | `rvm` | ~10.8 KiB | 28 KiB |
-| `rcc` | ~31.0 KiB | 108 KiB |
+| `rcc` | ~32.8 KiB | 112 KiB |
 
 `rvm` limits: 1024 global words, 2 KiB strings, 1 KiB arena on board (64 KiB
 arena on the host), 32 spill slots, 44 frames; instructions are paged from the

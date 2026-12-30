@@ -213,9 +213,10 @@ Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程
 `pc_label` 与标签引用是有符号 16 位索引，函数 PC/顺序/argc 表是 16 位；`label_off` 把每个偏移压进
 24 位（3 字节，12,288 个标签共 36 KiB，而不是 64 KiB；16 位装不下 128 KiB 板上 text）。
 板上 `rcc.o` 的 `.bss` 现为 79,104 B，配合 `PC_MAX=8192`/`LABEL_MAX=12288`。加上 RIR8+ ALU
-后 C3/RV32 ELF 跨度为 110,440 B、Thumb-2 107,424 B（按 4 KiB 粒度取整都是 108 KiB 窗口）、
-Thumb-1 105,608 B（104 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距下一个 112 KiB 档只剩 152 B。
-`LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，理论上界 11,271，留 9% 余量。
+与 RIR8 v2 支持后，C3/RV32 ELF 跨度为 112,404 B（112 KiB 窗口）、Thumb-2 109,132 B
+（108 KiB 窗口）、Thumb-1 107,572 B（108 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距下一个
+116 KiB 档还剩 2,284 B。`LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，
+理论上界 11,271，留 9% 余量。
 
 容量说明：标签成本约为每条 IR 指令 1.45 个，因为 `%` 与 `/` 需要符号修正。超出上限的程序会带具名诊断
 停止（`pc out of range`、`too many labels`、`text overflow`、`cannot read input`）。
@@ -226,8 +227,11 @@ Thumb-1 105,608 B（104 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距�
 调用/递归、全局、带边界的数组、`LOADD/STORED`、字节字符串、Q16.16 浮点、打印族、原生 syscall，
 以及所有后端上的 `argc`/`argv` 原生）。RIR8+ 追加的 ALU 操作码（69–83：`AND/OR/XOR/NOT`、
 `SHL/SHRU/SHR/LSRI`、`LTU/LEU/GTU/GEU`、`DIVU/MODU`、`PUTC`）在 RV32、Thumb-2、Thumb-1
-三个后端上均已实现。RIR8 v2（84–97，字节内存模型）仍由 `rvm` 执行，`rcc` 明确拒绝 version=2。
-不支持的未来操作码会以 `rcc: thumb2: NN not implemented yet` 停止，而不是发出错误代码。
+三个后端上均已实现。RIR8 v2（84–97，字节内存模型：`LD*/ST*`、`ENTER/LOCAL`、`CALLR`、
+`MEMCPY/MEMSET*`）也在三个后端上实现：初始化数据放在 arena 0 起，BSS/参数/栈帧位于同一块
+64 KiB arena（与宿主 `rvm` 默认 `AMAX` 相同），`CALL`/`CALLR` 在原生调用点保存/恢复 v2 帧基址与
+栈指针，间接调用经共享分派辅助函数查函数表。不支持的未来操作码会以
+`rcc: thumb2: NN not implemented yet` 停止，而不是发出错误代码。
 
 ### 运行时辅助函数
 
@@ -545,10 +549,10 @@ board label/PC tables are kept narrow: pass-2 `label_seen`/`label_used` are bits
 instead of 16 KiB bytes), `pc_label` and label references are signed 16-bit indices, and function
 PC/order/argc tables are 16-bit; `label_off` packs each offset into 24 bits (36 KiB for 12,288 labels
 instead of 64 KiB, since 16 bits cannot cover 128 KiB of board text). The board `rcc.o` now has
-79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`. With RIR8+ ALU support the C3/RV32 ELF
-span is 110,440 B, Thumb-2 is 107,424 B (both rounding to a 108 KiB window at the 4 KiB grain) and
-Thumb-1 is 105,608 B (104 KiB), all under the 128 KiB budget; C3/RV32 is 152 B below the next
-112 KiB bucket. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
+79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`. With RIR8+ ALU and RIR8 v2 support the
+C3/RV32 ELF span is 112,404 B (112 KiB window), Thumb-2 is 109,132 B (108 KiB) and Thumb-1 is
+107,572 B (108 KiB), all under the 128 KiB budget; C3/RV32 is 2,284 B below the next 116 KiB
+bucket. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
 ceiling is 11,271 — 9% of headroom.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and `/` need sign fixups. A
@@ -562,9 +566,13 @@ backends (constants, arithmetic, comparisons, branches, calls/recursion, globals
 bounds, `LOADD/STORED`, byte strings, Q16.16 float, print family, native syscalls, and the
 `argc`/`argv` natives on all backends). The appended RIR8+ ALU opcodes (69–83: `AND/OR/XOR/NOT`,
 `SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) are implemented on RV32, Thumb-2 and
-Thumb-1. RIR8 v2 (84–97, byte-addressed memory model) is still executed by `rvm`; `rcc` rejects
-version 2 with an explicit diagnostic. Unsupported future opcodes stop with
-`rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
+Thumb-1. RIR8 v2 (84–97, byte-addressed memory model: `LD*/ST*`, `ENTER/LOCAL`, `CALLR`,
+`MEMCPY/MEMSET*`) is implemented on all three backends too: initialized data starts at arena
+offset 0, BSS/args/stack frames share the same arena, and the generated native program reserves a
+64 KiB arena matching the host `rvm` default `AMAX`. `CALL`/`CALLR` save and restore the v2 frame
+base and stack pointer around native calls, and indirect calls dispatch through a shared function
+table helper. Unsupported future opcodes stop with `rcc: thumb2: NN not implemented yet` rather
+than emitting wrong code.
 
 ### Runtime helpers
 

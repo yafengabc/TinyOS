@@ -182,34 +182,40 @@ def main() -> int:
         else:
             print(f"PASS {name} (+native, ELF OK)")
 
-    # RIR8+ ALU opcodes (69..83).  csc does not emit them, so keep a fixed
-    # hand-assembled image as the regression fixture; rvm supplies the golden
-    # output and all three rcc backends must compile it.
-    name = "rir8plus"
-    image = BUILD / name
-    image.write_bytes((ROOT / "tests" / (name + ".rir")).read_bytes())
-    want_out = (ROOT / "tests" / (name + ".expected")).read_text(encoding="utf-8")
-    r = run([str(rvm), str(image)])
-    got_out = r.stdout.replace("\r\n", "\n")
-    if r.returncode != 0 or got_out.strip() != want_out.strip():
-        print(f"FAIL {name}: rvm rc={r.returncode}\n{r.stdout}")
-        failed += 1
-    else:
-        print(f"PASS {name} (RIR8+ ALU golden)")
-    tos = BUILD / (name + ".tos")
-    if tos.exists():
-        tos.unlink()
-    r = run([str(rcc), str(image), str(tos)])
-    errors = check(tos, "rv32") if tos.exists() else ["no output"]
-    if r.returncode != 0 or errors:
-        print(f"FAIL {name}: rcc rc={r.returncode} {errors}\n{r.stdout}")
-        failed += 1
-    else:
-        print(f"PASS {name} (+native, ELF OK)")
+    # RIR8+ ALU opcodes (69..83) and RIR8 v2 (full-C byte memory model).
+    # csc does not emit RIR8+ or v2 images, so keep fixed fixtures: rvm supplies
+    # the golden output and all three rcc backends must compile them.
+    rir_fixtures = [
+        ("rir8plus", "RIR8+ ALU golden"),
+        ("rir8v2", "RIR8 v2 full-C golden"),
+        ("rir8v2mem", "RIR8 v2 memory golden"),
+    ]
+    for name, label in rir_fixtures:
+        image = BUILD / name
+        image.write_bytes((ROOT / "tests" / (name + ".rir")).read_bytes())
+        want_out = (ROOT / "tests" / (name + ".expected")).read_text(encoding="utf-8")
+        r = run([str(rvm), str(image)])
+        got_out = r.stdout.replace("\r\n", "\n")
+        if r.returncode != 0 or got_out.strip() != want_out.strip():
+            print(f"FAIL {name}: rvm rc={r.returncode}\n{r.stdout}")
+            failed += 1
+        else:
+            print(f"PASS {name} ({label})")
+        tos = BUILD / (name + ".tos")
+        if tos.exists():
+            tos.unlink()
+        r = run([str(rcc), str(image), str(tos)])
+        errors = check(tos, "rv32") if tos.exists() else ["no output"]
+        if r.returncode != 0 or errors:
+            print(f"FAIL {name}: rcc rc={r.returncode} {errors}\n{r.stdout}")
+            failed += 1
+        else:
+            print(f"PASS {name} (+native, ELF OK)")
 
     # Compile every image through the ARM backends too: build + ARM ELF
     # validation only, because the host harness does not execute ARM code.
-    arm_names = [name for name, _ in cases] + ["args", "args2", "rir8plus"]
+    arm_names = ([name for name, _ in cases] + ["args", "args2"] +
+                 [name for name, _ in rir_fixtures])
     for tag, flag in (("thumb2", "-DRCC_ARCH_THUMB2"),
                       ("thumb1", "-DRCC_ARCH_THUMB1")):
         print(f"building rcc ({tag}) ...")

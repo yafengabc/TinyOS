@@ -91,6 +91,13 @@ static int dsize;
 static int dsize_img;
 #define RCC_ARG_MAX  16
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
+#define RCC_V2_ARENA (64 * 1024)
+static int v2_mode;
+static int img_data_off;
+static int arena_span;
+static int mem_size;
+static int v2_arg_base, v2_stack_base;
+static int arg_table_off, arg_area_end;
 
 /* Offsets are packed into 24 bits so 12,288 labels cost 36 KiB instead of
  * 48 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
@@ -318,6 +325,7 @@ static void bind_label(int l)
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
 static int data_statbuf, data_rir_argc;
+static int data_v2_sp, data_v2_fb, data_callr_target;
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -345,6 +353,7 @@ static int ir_clobbers_lr(int op)
     case R_STRLEN: case R_STRCMP: case R_STRCPY: case R_STRCAT:
     case R_ATOI: case R_FMUL: case R_FDIV:
     case R_DIV: case R_MOD: case R_DIVU: case R_MODU:
+    case R_CALLR:
         return 1;
     default:
         return 0;
@@ -380,7 +389,7 @@ static struct {
     unsigned capture : 1, bounds : 1, pint : 1, pin : 1, print_str : 1;
     unsigned slen : 1, scmp : 1, scpy : 1, scat : 1, atoi : 1;
     unsigned fmul : 1, fdiv : 1, fix : 1, fixn0 : 1, fixn : 1;
-    unsigned div : 1, argv : 1;
+    unsigned div : 1, argv : 1, callr : 1;
 } needs;
 
 /* NAT_CAPTURE / NAT_ARGC / NAT_ARGV come from rir8.h, which also pins every
@@ -409,6 +418,7 @@ static void scan_needs(void)
         case R_MOD:
         case R_DIVU:
         case R_MODU:       needs.div = 1; break;
+        case R_CALLR:      needs.callr = needs.bounds = 1; break;
         case R_STRCMP:     needs.scmp = 1; break;
         case R_STRCPY:     needs.scpy = needs.slen = 1; break;
         case R_STRCAT:     needs.scat = needs.slen = 1; break;
@@ -468,13 +478,24 @@ static void analyze(void)
         }
         func_order[j + 1] = x;
     }
-    for (i = 0; i < nir; i++) {
-        if (ir_op(i) == R_CALL) {
-            int fid = ir_a(i), argc = ir_c(i);
-            if (fid < 0 || fid >= nfunc)
-                die("bad CALL target");
-            if (argc > max_argc[fid])
-                max_argc[fid] = argc;
+    {
+        int max_cr = 0;
+        for (i = 0; i < nir; i++) {
+            if (ir_op(i) == R_CALL) {
+                int fid = ir_a(i), argc = ir_c(i);
+                if (fid < 0 || fid >= nfunc)
+                    die("bad CALL target");
+                if (argc > max_argc[fid])
+                    max_argc[fid] = argc;
+            } else if (ir_op(i) == R_CALLR) {
+                if (ir_c(i) > max_cr)
+                    max_cr = ir_c(i);
+            }
+        }
+        if (max_cr > 0) {
+            for (i = 0; i < nfunc; i++)
+                if (i != main_fid && max_argc[i] < max_cr)
+                    max_argc[i] = max_cr;
         }
     }
     for (i = 0; i < PC_MAX; i++)
@@ -541,6 +562,12 @@ static int ir_used_fields(int op, int *f)
     case R_STORED: f[0] = 0; f[1] = 2; return 2;
     case R_SHLI: case R_SHRI: f[0] = 0; return 1;
     case R_NOT: case R_LSRI: case R_PUTC: f[0] = 0; return 1;
+    case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32:
+    case R_MEMSET0: f[0] = 0; return 1;
+    case R_ST8: case R_ST16: case R_ST32: f[0] = 0; f[1] = 2; return 2;
+    case R_CALLR: case R_MEMCPY: case R_MEMSET:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_ENTER: case R_LOCAL: return 0;
     case R_FMUL: case R_FDIV: f[0] = 0; f[1] = 1; return 2;
     case R_PRINTFIX: case R_PRINTFIXV: f[0] = 0; return 1;
     case R_BOUNDS: case R_PRINTFIXN: f[0] = 0; return 1;
@@ -582,7 +609,11 @@ static int ir_dest_field(int op)
     case R_SHL: case R_SHRU: case R_SHR: case R_LSRI:
     case R_LTU: case R_LEU: case R_GTU: case R_GEU:
     case R_DIVU: case R_MODU:
+    case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32:
+    case R_LOCAL:
         return 3;   /* d */
+    case R_CALLR:
+        return 1;   /* b */
     default:
         return -1;
     }
@@ -770,8 +801,7 @@ static void parse_rir(void)
     rir_read(h, 0, RIR8_HDR);
     if (rir8_parse_hdr(h, &hd) != 0)
         die("not a RIR8 image");
-    if (hd.version > 1)
-        die("RIR8 v2 images are not supported by rcc");
+    v2_mode = (hd.version >= 2);
     nir = hd.nir;
     gsize = hd.gsize;
     entry_pc = hd.entry;
@@ -781,20 +811,36 @@ static void parse_rir(void)
     dsize_img = dsize;
     if (nfunc > FUNC_MAX ||
         strsize > (int)sizeof str_buf ||
-        dsize > (int)sizeof arena_buf)
+        (!v2_mode && dsize > (int)sizeof arena_buf))
         die("bad RIR8 header");
+    if (v2_mode) {
+        int64_t bss_start = ((int64_t)dsize + 3) & ~3;
+        int64_t static_end = bss_start + gsize;
+        int64_t ab = (static_end + 15) & ~15;
+        int64_t sb = (ab + RCC_ARG_AREA + 15) & ~15;
+        if (dsize > RCC_V2_ARENA || static_end > RCC_V2_ARENA ||
+            sb > RCC_V2_ARENA)
+            die("RIR8 v2 memory too large");
+        v2_arg_base = (int)ab;
+        v2_stack_base = (int)sb;
+        arena_span = RCC_V2_ARENA;
+        mem_size = RCC_V2_ARENA;
+        arg_table_off = v2_arg_base;
+        arg_area_end = v2_stack_base;
+    }
     if (nir > PC_MAX)
         die("pc out of range");
     code_off = RIR8_HDR;
     func_off = code_off + nir * 8;
     str_off = func_off + nfunc * 2;
     arena_off = str_off + strsize;
+    img_data_off = arena_off;
     if ((int64_t)arena_off + dsize > (int64_t)rir_len)
         die("truncated RIR8 image");
     rir_read(func_tab, func_off, nfunc * 2);
     if (strsize > 0)
         rir_read(str_buf, str_off, strsize);
-    if (dsize > 0)
+    if (!v2_mode && dsize > 0)
         rir_read(arena_buf, arena_off, dsize);
     strpool = str_buf;
     arena = arena_buf;
@@ -827,14 +873,22 @@ static void generate(void)
     data_pwmreq = new_label();
     data_statbuf = new_label();
     data_rir_argc = new_label();
+    data_v2_sp = new_label();
+    data_v2_fb = new_label();
+    data_callr_target = new_label();
     analyze();
-    rcc_reg_args = scan_reg_arg_groups();
+    rcc_reg_args = v2_mode ? 0 : scan_reg_arg_groups();
     rcc_main_argc = main_entry_argc_live();
     scan_needs();
-    if (needs.argv) {
-        if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)
-            die("arena too large for command-line arguments");
-        dsize = dsize_img + RCC_ARG_AREA;
+    if (!v2_mode) {
+        if (needs.argv) {
+            if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)
+                die("arena too large for command-line arguments");
+            dsize = dsize_img + RCC_ARG_AREA;
+        }
+        mem_size = dsize;
+        arg_table_off = dsize_img;
+        arg_area_end = dsize;
     }
 
     rcc_arch_init_labels();
@@ -860,21 +914,34 @@ static void generate(void)
         data_va = (text_final + da - 1) & ~(da - 1);
         data_off = (TEXT_OFF + text_final + da - 1) & ~(da - 1);
     }
-    arena_bytes = (dsize + 3) & ~3;
+    if (v2_mode) {
+        arena_span = RCC_V2_ARENA;
+        arena_bytes = (dsize_img + 3) & ~3;
+    } else {
+        arena_bytes = (dsize + 3) & ~3;
+        arena_span = arena_bytes;
+    }
     data_filesz = arena_bytes;
-    g_bytes = gsize * 4;
+    g_bytes = v2_mode ? 4 : gsize * 4;
     if (g_bytes <= 0)
         g_bytes = 4;
     argbuf_off = (g_bytes + 3) & ~3;
     pwm_off = argbuf_off + 64;
     bss = pwm_off + 12 + 8 + 4;
+    if (v2_mode)
+        bss += 12;
 
     label_off_set(data_arena, data_va);
-    label_off_set(data_g, data_va + arena_bytes);
-    label_off_set(data_argbuf, data_va + arena_bytes + argbuf_off);
-    label_off_set(data_pwmreq, data_va + arena_bytes + pwm_off);
-    label_off_set(data_statbuf, data_va + arena_bytes + pwm_off + 12);
-    label_off_set(data_rir_argc, data_va + arena_bytes + pwm_off + 20);
+    label_off_set(data_g, data_va + arena_span);
+    label_off_set(data_argbuf, data_va + arena_span + argbuf_off);
+    label_off_set(data_pwmreq, data_va + arena_span + pwm_off);
+    label_off_set(data_statbuf, data_va + arena_span + pwm_off + 12);
+    label_off_set(data_rir_argc, data_va + arena_span + pwm_off + 20);
+    if (v2_mode) {
+        label_off_set(data_v2_sp, data_va + arena_span + pwm_off + 24);
+        label_off_set(data_v2_fb, data_va + arena_span + pwm_off + 28);
+        label_off_set(data_callr_target, data_va + arena_span + pwm_off + 32);
+    }
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;
@@ -882,7 +949,7 @@ static void generate(void)
      * image is a bug rather than a useful outcome. */
     if (out_len > 64 * 1024 * 1024)
         die("output too large (over 64 MiB)");
-    span = align4k(data_va + data_filesz + bss);
+    span = align4k(data_va + arena_span + bss);
     blen = lz4_size(out_len);
 
     fd = create(out_path);
@@ -905,7 +972,7 @@ static void generate(void)
     if (lz4_token(fd, out_len) < 0)
         die("write failed");
     text_len = text_final;
-    write_elf_header(data_off, data_filesz, data_filesz + bss);
+    write_elf_header(data_off, data_filesz, arena_span + bss);
 
     emit_pass = 2;
     label_next = label_base;
@@ -928,9 +995,23 @@ static void generate(void)
             }
     }
     write_zeros(fd, data_off - (TEXT_OFF + text_final));
-    if (dsize > 0 && write_all_fd(fd, arena, dsize) < 0)
-        die("write failed");
-    write_zeros(fd, arena_bytes - dsize);
+    if (v2_mode) {
+        int off = 0;
+        while (off < dsize_img) {
+            int k = dsize_img - off;
+            if (k > (int)sizeof arena_buf)
+                k = (int)sizeof arena_buf;
+            rir_read(arena_buf, img_data_off + off, k);
+            if (write_all_fd(fd, arena_buf, k) < 0)
+                die("write failed");
+            off += k;
+        }
+        write_zeros(fd, data_filesz - dsize_img);
+    } else {
+        if (dsize > 0 && write_all_fd(fd, arena, dsize) < 0)
+            die("write failed");
+        write_zeros(fd, arena_bytes - dsize);
+    }
     close(fd);
 
     puts("rcc: ");

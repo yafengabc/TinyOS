@@ -546,8 +546,9 @@ Linux 用户态 ABI；与 clang 基准对比时，clang 目标码不使用 `tp`�
 ### RIR8 与 TinyOS Script `rcc` 的兼容性
 
 当前 RIR8 镜像由参考 `rvm` 验证，也能交给 TinyOS `rcc`（RIR8 → 原生）：`rcc` 已在
-RV32/Thumb-2/Thumb-1 三个后端补齐 RIR8+ 追加的位运算/无符号操作码（69–83），标量用例
-（如 `globals`/`unsigned`/`crc32`）可编译为原生 .tos；完整 C 的 RIR8 v2 仍由 `rvm` 执行。
+RV32/Thumb-2/Thumb-1 三个后端补齐 RIR8+ 追加的位运算/无符号操作码（69–83）以及完整 C 的
+RIR8 v2 字节内存模型（84–97），标量用例（如 `globals`/`unsigned`/`crc32`）和完整 C v2 镜像
+都可编译为原生 .tos 并运行；`rvm` 仍作为黄金解释器。
 
 ## 编译器设计
 
@@ -659,9 +660,10 @@ SSA 构造与优化（`ssa.go`/`opt.go`）：
 
 ### 完整 C 路径的当前边界
 
-- 完整 C 的 RIR8 v2 目前由 `rvm` 执行（`rcc` 明确拒绝 version=2 镜像）；`rvm` 的
-  统一 byte arena 在宿主默认 64 KiB，板级保持原默认 1024 B（完整 C 可按需用
-  `-DAMAX=...` 覆盖，代价是 rvm 静态 BSS 相应增加）。简单标量程序仍走 RIR8 v1，保持原来的极小镜像；
+- 完整 C 的 RIR8 v2 由 `rvm` 执行，也可由 `rcc` 原生三后端编译运行；`rvm` 的统一 byte arena
+  在宿主默认 64 KiB，板级保持原默认 1024 B（完整 C 可按需用 `-DAMAX=...` 覆盖，代价是 rvm
+  静态 BSS 相应增加）；`rcc` 原生 v2 输出固定使用 64 KiB arena（与宿主 `rvm` 默认值一致）。
+  简单标量程序仍走 RIR8 v1，保持原来的极小镜像；
 - 结构体按值传参/返回与函数指针均已支持（RV32 与 RIR8 v2），其中结构体按值采用项目内
   自定义约定（隐藏返回指针 + 参数副本指针），仅保证同编译器生成代码之间一致；
   可变参数函数定义尚未实现；64 位整数目前覆盖局部变量、转换、加减、常数乘和比较，
@@ -680,8 +682,8 @@ SSA 构造与优化（`ssa.go`/`opt.go`）：
    循环内地址强度削减/指针递增也能同时减少 RV32IM 与 RV32IMC 的体积（`matmul`/`sort`）。
 3. **更多基础 C**：`switch/case`（跳转表 vs 判定树）、指针与 `char`/字符串、局部数组与栈槽、
    结构体/联合、强制类型转换、`volatile`、`long long`、全局初始化器、预处理器。
-4. **RIR8 生态**：RIR8+ 无符号/位运算已由 `rvm` 与 `rcc` 原生三后端支持；v2 字节内存模型
-   仍由 `rvm` 实现（`rcc` 对 version=2 明确拒绝），后续可补齐并加 RIR8 verifier 交叉校验。
+4. **RIR8 生态**：RIR8+ 无符号/位运算与 RIR8 v2 字节内存模型已由 `rvm` 及 `rcc` 原生三后端
+   支持；后续可加 RIR8 verifier 交叉校验。
 5. **RIR8 约束**：分支偏移 ±2048 条记录；legacy 路径 `rvm` 32 spill / 1024 全局字 / 1024 B arena；
    完整 C v2 的字节内存 `AMAX` 宿主默认 64 KiB、板级默认 1024 B，可编译期用 `-DAMAX=` 覆盖。
 6. **ABI**：RV32 后端使用 `tp` 作为 `__rv_globals` 基址，不适用于需要 TLS 的标准用户态环境。
