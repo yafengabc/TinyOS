@@ -79,11 +79,21 @@ func TestTinyOSProgramSizeBudgets(t *testing.T) {
 // uses sh2add for scaled indexing.
 func TestTinyOSRP2350UsesZba(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "zba_probe.c")
+	writeTestFile(t, src, `int main(int argc, char **argv) {
+    (void)argv;
+    int a[16];
+    for (int i = 0; i < 16; i++) a[i] = i * 3;
+    a[argc + 2] = 42;
+    return a[argc + 1] + a[2];
+}
+`)
 	work := t.TempDir()
 	res, err := Build(Options{
 		TOSRoot:      root,
-		Source:       filepath.Join(root, "user", "ls.c"),
-		Output:       filepath.Join(t.TempDir(), "ls.tos"),
+		Source:       src,
+		Output:       filepath.Join(t.TempDir(), "zba_probe.tos"),
 		WorkDir:      work,
 		StackDefault: 4096,
 		Target:       "rp2350rv-generic",

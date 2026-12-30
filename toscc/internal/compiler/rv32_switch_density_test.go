@@ -18,14 +18,19 @@ int dense(int x) {
     case 3: sink += 4; break;
     case 4: sink += 5; break;
     case 5: sink += 6; break;
-    default: sink += 9; break;
+    case 6: sink += 7; break;
+    case 7: sink += 8; break;
+    case 8: sink += 9; break;
+    case 9: sink += 10; break;
+    default: sink += 11; break;
     }
     return sink;
 }
 int main(void) {
     sink = 0;
-    dense(0); dense(1); dense(2); dense(3); dense(4); dense(5); dense(9);
-    return sink == 30 ? 0 : 1;
+    dense(0); dense(1); dense(2); dense(3); dense(4);
+    dense(5); dense(6); dense(7); dense(8); dense(9); dense(10);
+    return sink == 66 ? 0 : 1;
 }
 `
 	for _, speed := range []bool{false, true} {
@@ -72,15 +77,20 @@ void dense(int x) {
     case 3: sink += 4; break;
     case 4: sink += 5; break;
     case 5: sink += 6; break;
-    default: sink += 9; break;
+    case 6: sink += 7; break;
+    case 7: sink += 8; break;
+    case 8: sink += 9; break;
+    case 9: sink += 10; break;
+    default: sink += 11; break;
     }
 }
 `
 	const src = bodySrc + `
 int main(void) {
     int a = sparse(0) + sparse(4) + sparse(8) + sparse(12) + sparse(16) + sparse(20) + sparse(1);
-    dense(0); dense(1); dense(2); dense(3); dense(4); dense(5); dense(9);
-    return a + sink == 371 ? 0 : 1;
+    dense(0); dense(1); dense(2); dense(3); dense(4);
+    dense(5); dense(6); dense(7); dense(8); dense(9); dense(10);
+    return a + sink == 407 ? 0 : 1;
 }
 `
 	for _, speed := range []bool{false, true} {

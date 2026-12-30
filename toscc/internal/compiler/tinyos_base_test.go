@@ -119,6 +119,7 @@ static int helper(int x) {
     int s = g;
     s = s + x;
     if (x & 1) s = s + 3;
+    if (x > 5) s = s + x;
     g = s;
     return s;
 }

@@ -70,6 +70,8 @@ int sw(int x) {
     case 5: return 29;
     case 6: return 31;
     case 7: return 37;
+    case 8: return 41;
+    case 9: return 43;
     default: return 23;
     }
 }
