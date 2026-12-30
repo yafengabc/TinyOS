@@ -35,6 +35,8 @@ jobs:
         run: cd goc32 && go test ./... -count=1
       - name: rv32emu tests
         run: cd rv32emu && go test ./internal/... -count=1
+      - name: tinyos-script golden tests
+        run: make -C tinyos-script test
       - name: Vet
         run: go vet ./...
 

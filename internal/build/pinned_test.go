@@ -1,48 +1,44 @@
 package build
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// TestPinnedToolchainSources fails when the board-side copy of the toolchain
-// drifts from the sibling tinyos-script checkout.
-//
-// TinyOS carries a pinned copy of csc/rvm/rcc so an image builds without the
-// other repository.  Nothing generates that copy: it is a manual `cp`, which
-// means a change made on one side silently ships stale code on the other.  The
-// RP2040 Thumb-1 work is exactly the kind of change that spans both trees, so
-// the mapping from port/tinyos/README.md is checked here.
-//
-// Skipped when ../tinyos-script is not checked out (CI builds TinyOS alone).
-func TestPinnedToolchainSources(t *testing.T) {
+// TestToolchainSingleSource guards the post-merge layout: the toolchain
+// sources live once in user/, and the old per-tool rir8.h copies are gone.
+func TestToolchainSingleSource(t *testing.T) {
 	root := filepath.Join("..", "..")
-	src := filepath.Join(root, "..", "tinyos-script", "src")
-	if _, err := os.Stat(src); err != nil {
-		t.Skip("tinyos-script checkout not present")
-	}
-	pairs := [][2]string{
-		{"csc.c", "user/csc/csc.c"},
-		{"rvm.c", "user/rvm/rvm.c"},
-		{filepath.Join("rcc", "rcc.c"), filepath.Join("user", "rcc", "rcc.c")},
-		{filepath.Join("rcc", "rv32.inc"), filepath.Join("user", "rcc", "rv32.inc")},
-		{filepath.Join("rcc", "thumb2.inc"), filepath.Join("user", "rcc", "thumb2.inc")},
-		{filepath.Join("rcc", "thumb1.inc"), filepath.Join("user", "rcc", "thumb1.inc")},
-	}
-	for _, p := range pairs {
-		a, err := os.ReadFile(filepath.Join(src, p[0]))
-		if err != nil {
-			t.Fatalf("pinned source missing: %v", err)
+	for _, name := range []string{
+		"user/csc/csc.c",
+		"user/rvm/rvm.c",
+		"user/rcc/rcc.c",
+		"user/rcc/rv32.inc",
+		"user/rcc/thumb2.inc",
+		"user/rcc/thumb1.inc",
+		"user/rir8.h",
+	} {
+		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+			t.Errorf("canonical toolchain source missing: %s: %v", name, err)
 		}
-		b, err := os.ReadFile(filepath.Join(root, p[1]))
-		if err != nil {
-			t.Fatalf("pinned copy missing: %v", err)
+	}
+	for _, dup := range []string{"user/csc/rir8.h", "user/rvm/rir8.h"} {
+		if _, err := os.Stat(filepath.Join(root, dup)); err == nil {
+			t.Errorf("duplicate toolchain header still present: %s", dup)
 		}
-		if !bytes.Equal(a, b) {
-			t.Errorf("%s differs from tinyos-script/src/%s; copy it across and commit both",
-				p[1], p[0])
+	}
+	if _, err := os.Stat(filepath.Join(root, "tinyos-script", "src")); err == nil {
+		t.Error("tinyos-script/src duplicate source tree still present")
+	}
+	hdr, err := os.ReadFile(filepath.Join(root, "user", "rir8.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"R_AND = 69", "R_PUTC = 83", "R_LD8 = 84", "R_MEMSET = 97", "R_LAST = 97"} {
+		if !strings.Contains(string(hdr), want) {
+			t.Errorf("user/rir8.h missing %q", want)
 		}
 	}
 }

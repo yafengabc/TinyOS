@@ -414,6 +414,37 @@ func (b *Builder) userOptFlag() string {
 	return b.Target.UserOpt
 }
 
+// mcpuValue spells an -mcpu value for the active compiler driver.  clang takes
+// ARM core names dashed (cortex-m33), zig's target query takes them
+// underscored (cortex_m33); chip.go states the silicon once, in clang's form.
+func (b *Builder) mcpuValue(machine string) string {
+	if b.TC.UsesZig {
+		return zigMachine(machine)
+	}
+	return machine
+}
+
+// optArgs spells an -O level for the active driver.  zig cc maps -O levels to
+// its own four optimization modes, and that mapping is coarser than clang's:
+// -Oz is accepted but lands on the same mode as -Os, while clang's -Oz also
+// turns off inlining and sizes differently.  Measured on user/rcc/rcc.c
+// (thumb2, clang 23.1.4 vs zig 0.17.1's clang 22.1.8):
+//
+//	-Oz   zig 43,414 B   clang 24,436 B
+//	-Os   zig 43,414 B   clang 43,424 B
+//	-O2   zig 72,014 B   clang 71,076 B
+//
+// so -Oz is the only level that silently degrades, and rcc/csc/sh/tools are
+// pinned to it.  -Os plus a frontend -Oz reproduces clang's -Oz through zig
+// (24,448 B, i.e. the 12-byte gap between the two clang versions).  -O1 and
+// -O2 also collapse to one mode under zig; nothing in the tree asks for -O1.
+func (b *Builder) optArgs(opt string) []string {
+	if b.TC.UsesZig && opt == "-Oz" {
+		return []string{"-Os", "-Xclang", "-Oz"}
+	}
+	return []string{opt}
+}
+
 func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 	opt := os.Getenv("TOS_OPT")
 	if opt == "" {
@@ -464,7 +495,7 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 		// state save code and matches the reference M3 core.
 		archFlags = []string{"-mthumb", "-mfloat-abi=soft"}
 		if b.Target.Machine != "" {
-			archFlags = append(archFlags, "-mcpu="+b.Target.Machine)
+			archFlags = append(archFlags, "-mcpu="+b.mcpuValue(b.Target.Machine))
 		}
 		// rcc's code generator is chosen here, not by the chip: an M33 can
 		// run Thumb-1, and several SoCs share a core.  The image says which
@@ -644,12 +675,12 @@ func (b *Builder) ccFlags(includes []string, extra ...string) []string {
 		//
 		// Use TOS_OPT=-Oz when building for real hardware (it is fine there)
 		// or -Og when debugging.
-		opt,
 		"-Wall",
 		"-Wextra",
 		"-Wno-unused-parameter",
 		"-Wno-unused-function",
 	)
+	flags = append(flags, b.optArgs(opt)...)
 	for _, inc := range includes {
 		flags = append(flags, "-I", inc)
 	}
@@ -754,8 +785,16 @@ func (b *Builder) link(objs []string, script, out string, extra ...string) error
 	driver := false
 	switch {
 	case b.TC.UsesZig:
+		// "zig ld.lld" is the bundled linker reached without the compiler
+		// driver, so it takes raw linker flags and adds no runtime library.
+		// The ELF machine comes from the target arch, as it would from the
+		// triple if a driver were used.
 		tool = b.TC.CC[0]
-		args = []string{"ld.lld", "-m", "elf32lriscv"}
+		m := lldMachine(b.Target.Arch)
+		if m == "" {
+			m = "elf32lriscv"
+		}
+		args = []string{"ld.lld", "-m", m}
 	case !linkViaDriver(b.TC.LD):
 		// a bare ld.lld takes linker flags directly
 		tool = b.TC.LD[0]
@@ -812,11 +851,15 @@ func (b *Builder) linkPIE(objs []string, script, out string) error {
 
 	switch {
 	case b.TC.UsesZig:
-		// zig cc parses -Wl arguments itself and rejects -pie, while a
-		// plain clang driver only forwards -pie through the -Wl form.
-		tool = b.TC.LD[0]
-		args = append([]string{}, b.TC.LD[1:]...)
-		args = append(args, "-pie")
+		// "zig ld.lld" instead of "zig cc": the driver parses its own -Wl
+		// arguments, rejects -pie, and would add a compiler_rt built for a
+		// different float ABI.  The bundled linker takes -pie as-is.
+		tool = b.TC.CC[0]
+		m := lldMachine(b.Target.Arch)
+		if m == "" {
+			m = "elf32lriscv"
+		}
+		args = []string{"ld.lld", "-m", m, "-pie"}
 	case linkViaDriver(b.TC.LD):
 		tool = b.TC.LD[0]
 		args = append([]string{}, b.TC.LD[1:]...)
@@ -2228,7 +2271,7 @@ func (b *Builder) compileUserTree(udir string, incs, base []string, sub string,
 			// still matters, or clang expands `j` to `c.j`.
 			flags = isaFrom(base)
 		} else if sizeOpt[name] {
-			flags = append(flags, "-Oz")
+			flags = append(flags, b.optArgs("-Oz")...)
 		}
 		srcCopy, objCopy, flagsCopy := filepath.Join(udir, name), o, flags
 		tasks = append(tasks, task{fn: func() error {
@@ -2260,7 +2303,11 @@ func (b *Builder) compileUserTree(udir string, incs, base []string, sub string,
 		}
 		flags := append(append([]string{}, base...), isaFrom(base)...)
 		if extra := optFlags[dir]; extra != "" {
-			flags = append(flags, extra)
+			// The directory's opt file is the last word on -O; spell it for
+			// the driver one token at a time (see optArgs).
+			for _, f := range strings.Fields(extra) {
+				flags = append(flags, b.optArgs(f)...)
+			}
 		}
 		for _, src := range srcs {
 			baseName := strings.TrimSuffix(filepath.Base(src), ".c")

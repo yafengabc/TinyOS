@@ -4,13 +4,26 @@
 #include <string.h>
 #include <stdint.h>
 
+/* O3: names are interned once into name_pool; a NameId is either an offset
+ * into name_pool (< 0x8000) or TEXT_ID|offset into the per-function text pool. */
+typedef uint16_t NameId;
+#define TEXT_ID 0x8000u
+
 TOS_STACK(16 * 1024);
 
+#ifndef SRC_MAX
 #define SRC_MAX 8192
+#endif
+#ifndef NODE_MAX
 #define NODE_MAX 4096
+#endif
 #define SYM_MAX 128
+#ifndef IR_MAX
 #define IR_MAX 1024
+#endif
+#ifndef VREG_MAX
 #define VREG_MAX 256
+#endif
 
 #if defined(__riscv) || defined(__arm__)
 #undef SRC_MAX
@@ -33,38 +46,38 @@ TOS_STACK(16 * 1024);
 #endif
 
 typedef struct Node Node;
-/* 40 bytes on the 32-bit targets.  The child pointers are overlaid by node
+/* 24 bytes on the 32-bit targets (O3-B: 16-bit child indices + NameId).  The child pointers are overlaid by node
  * kind (IF uses cond/then/els; FOR uses lhs/cond/rhs/body; calls use args;
- * blocks/loops use body), and val/field_off are never live together.  That
- * keeps the pointer payload to five words plus the 64-bit hash and lets a
- * board compile hold 512 nodes in ~6 KiB more BSS than the old 256x56 B. */
+ * blocks/loops use body), and val/field_off are never live together.  Children
+ * are indices rather than pointers, and the 16-bit name id rides in the same
+ * word as alen/line, so 512 nodes fit in 12 KiB instead of 20 KiB. */
 struct Node {
-    uint64_t hash;      /* identifier hash; N_DECL: text-pool offset */
     union {
-        Node *lhs;
-        Node *els;      /* N_IF */
-        Node *args;     /* calls / printf */
+        uint16_t lhs;
+        uint16_t els;   /* N_IF */
+        uint16_t args;  /* calls / printf */
     };
-    Node *rhs;
-    Node *cond;         /* if / while / do / for */
+    uint16_t rhs;
+    uint16_t cond;      /* if / while / do / for */
     union {
-        Node *body;     /* blocks / loops / switch cases */
-        Node *then;     /* N_IF */
+        uint16_t body;  /* blocks / loops / switch cases */
+        uint16_t then;  /* N_IF */
     };
-    Node *next;
+    uint16_t next;
     union {
         int val;
         uint32_t field_off; /* dotted field path in text_pool */
     };
+    NameId hash;        /* interned name id; N_DECL uses the same id space */
     uint16_t alen;
     uint16_t line;
     uint16_t kind : 6;
     uint16_t stype : 5;
-    uint16_t ftype : 1; /* 1 = Q16.16 float literal/value */
-    uint16_t ctype : 2; /* 1 = char, 2 = char array, 3 = string */
+    uint16_t ftype : 1;
+    uint16_t ctype : 2;
 };
-_Static_assert(sizeof(void *) != 4 || sizeof(Node) == 40,
-               "Node layout must stay 40 bytes on 32-bit targets");
+_Static_assert(sizeof(void *) != 4 || sizeof(Node) == 24,
+               "Node layout must stay 24 bytes on 32-bit targets");
 
 enum {
     N_NUM, N_VAR, N_ADD, N_SUB, N_MUL, N_DIV, N_MOD,
@@ -81,8 +94,7 @@ enum {
 _Static_assert(N_ASSIGN_MEMBER_INDEX < 64, "Node.kind bitfield too narrow");
 
 typedef struct {
-    char name[32];
-    uint64_t hash;
+    NameId hash;
     int16_t reg;
     uint16_t offset;
     uint16_t alen;
@@ -97,18 +109,18 @@ typedef struct {
     uint16_t is_string : 1;   /* word holding a string-arena offset */
     uint16_t is_argv : 1;     /* `char **argv` parameter: argv[i] is a native */
 } Sym;
-_Static_assert(sizeof(void *) != 4 || sizeof(Sym) == 48,
-               "Sym layout must stay 48 bytes on 32-bit targets");
+_Static_assert(sizeof(void *) != 4 || sizeof(Sym) == 10,
+               "Sym layout must stay 10 bytes on 32-bit targets");
 
 typedef struct {
-    char name[32];
-    char fields[8][32];
+    NameId name;
+    NameId fields[8];
     uint8_t nfields;
     uint8_t ftype[8];   /* 0 = int, >0 = nested struct type id */
     uint8_t foff[8];    /* word offset inside the struct (size <= 64) */
     uint8_t size;       /* total words (checked <= 64) */
 } StructType;
-_Static_assert(sizeof(StructType) == 306, "StructType layout changed");
+_Static_assert(sizeof(StructType) == 36, "StructType layout changed");
 
 #if defined(__riscv) || defined(__arm__)
 #define STRUCT_MAX 8
@@ -147,10 +159,13 @@ _Static_assert(sizeof(Sig) == 16, "Sig layout must stay 16 bytes");
  * toolchain at 32 functions, which UFCS-style code reaches immediately. */
 #if defined(__riscv) || defined(__arm__)
 #define FUNC_MAX 256
-#define NAME_POOL 6144
+/* Every interned name is a source substring, so the pool can never need more
+ * than SRC_MAX; keep 512 B of slack and let the existing "name pool full"
+ * guard be the backstop.  Measured peak over the suite: 241 B. */
+#define NAME_POOL (SRC_MAX + 512)
 #else
 #define FUNC_MAX 1024
-#define NAME_POOL 24576
+#define NAME_POOL (SRC_MAX + 512)
 #endif
 static Sig sigs[FUNC_MAX];
 static char name_pool[NAME_POOL];
@@ -191,14 +206,20 @@ static uint8_t arena[ARENA_MAX];
 static int arena_next;
 
 static Node nodes[NODE_MAX];
+
+/* 子节点存的是 nodes[] 下标：0 == 空，0 号节点永久保留为哑元，从不分配。
+ * 这层间接把 Node 从 32 B 压到 24 B，代价是每次访问多一次乘加。 */
+static inline Node *NODE_AT(uint16_t i) { return i ? &nodes[i] : (Node *)0; }
+static inline uint16_t NODE_IDX(Node *p) { return p ? (uint16_t)(p - nodes) : 0; }
 static int nnode;
 static Sym syms[SYM_MAX];
 static int nsyms;
 #define CONST_MAX 64
 typedef struct {
-    char name[32];
+    NameId name;
     int val;
 } Const;
+_Static_assert(sizeof(Const) == 8, "Const layout changed");
 static Const consts[CONST_MAX];
 static int nconsts;
 static int nlocals;
@@ -415,29 +436,38 @@ static void expect(const char *s)
 
 static int is_kw(const char *s) { return tok_kind == 1 && !strcmp(tok, s); }
 
-/* 64-bit FNV-1a.  Nodes carry only this hash; the symbol, function, struct and
- * constant tables keep the real names, so a collision between two names is
- * detected where they are inserted rather than silently merging two symbols.
- * With the tables bounded by FUNC_MAX/SYM_MAX/STRUCT_MAX the chance is ~1e-14
- * for a whole program, and it is a compile error, never wrong code. */
-static uint64_t str_hash(const char *s)
+/* Intern a name and return its NameId (a byte offset into name_pool).  Names are
+ * deduplicated by full strcmp, so every table that keys on a NameId compares
+ * exact strings with one integer compare -- there is no hash and therefore no
+ * collision that could merge two different identifiers.  The pool cannot grow
+ * past SRC_MAX (every name is a source substring) plus 512 B of slack. */
+static NameId str_hash(const char *s)
 {
-    uint64_t h = 1469598103934665603ULL;
-    while (*s) {
-        h ^= (unsigned char)*s++;
-        h *= 1099511628211ULL;
+    int off = 0;
+    while (off < name_used) {
+        if (!strcmp(name_pool + off, s)) return (NameId)off;
+        off += (int)strlen(name_pool + off) + 1;
     }
-    return h;
+    {
+        int n = (int)strlen(s) + 1;
+        NameId id;
+        if (name_used + n > NAME_POOL || name_used + n > (int)TEXT_ID)
+            die("name pool full");
+        id = (NameId)name_used;
+        memcpy(name_pool + name_used, s, (size_t)n);
+        name_used += n;
+        return id;
+    }
 }
 
-static int hash_is(uint64_t h, const char *s)
+static int hash_is(NameId h, const char *s)
 {
     return h == str_hash(s);
 }
 
-/* Per-function scratch text.  Identifier *references* are hashes, but two
+/* Per-function scratch text.  Identifier *references* are NameIds, but two
  * things still need the bytes: N_DECL (declare_locals and gen_stmt bind the
- * symbol by name) and struct field paths ("in.y" cannot be split from a hash).
+ * symbol by name) and struct field paths ("in.y" cannot be split from an id).
  * Both are parsed into this pool and dropped when the function is done. */
 #define TEXT_POOL 3072
 static char text_pool[TEXT_POOL];
@@ -449,7 +479,7 @@ static uint32_t text_add(const char *name)
     uint32_t off;
     if (text_used + n > TEXT_POOL)
         die("function text pool full");
-    off = (uint32_t)text_used;
+    off = TEXT_ID | (uint32_t)text_used;
     memcpy(text_pool + text_used, name, (size_t)n);
     text_used += n;
     return off;
@@ -457,7 +487,8 @@ static uint32_t text_add(const char *name)
 
 static const char *text_at(uint32_t off)
 {
-    return text_pool + off;
+    if (off & TEXT_ID) return text_pool + (off & ~TEXT_ID);
+    return name_pool + off;   /* interned name id */
 }
 
 static Node *node(int kind)
@@ -472,13 +503,15 @@ static Node *node(int kind)
 
 static Sym *sym_find(const char *name)
 {
-    /* Search newest first so locals shadow globals. */
+    /* Search newest first so locals shadow globals.  The stored key is the
+     * interned name id, so a hit is exact: no strcmp, no truncation at 31. */
+    NameId h = str_hash(name);
     for (int i = nsyms - 1; i >= 0; i--)
-        if (!strcmp(syms[i].name, name)) return &syms[i];
+        if (syms[i].hash == h) return &syms[i];
     return NULL;
 }
 
-static Sym *sym_find_hash(uint64_t h)
+static Sym *sym_find_hash(NameId h)
 {
     for (int i = nsyms - 1; i >= 0; i--)
         if (syms[i].hash == h) return &syms[i];
@@ -487,23 +520,23 @@ static Sym *sym_find_hash(uint64_t h)
 
 static Sym *sym_add(const char *name, int global)
 {
-    uint64_t h;
+    NameId h;
     int i;
     if (nsyms >= SYM_MAX) die("symbol table full");
     h = str_hash(name);
     for (i = 0; i < nsyms; i++) {
-        if (syms[i].hash == h && strcmp(syms[i].name, name))
-            die("identifier hash collision");
-        /* No block scope yet (issue #3): a second local of the same name
-         * would silently capture every earlier reference.  Reject it
-         * instead of computing with the wrong variable. */
-        if (!global && !syms[i].global && syms[i].hash == h &&
-            !strcmp(syms[i].name, name))
-            die("duplicate local variable (block scope not supported)");
+        /* The key is the interned id itself, so equal ids *are* equal names:
+         * the old 64-bit "hash collision" branch cannot be reached any more. */
+        if (syms[i].hash == h) {
+            /* No block scope yet (issue #3): a second local of the same name
+             * would silently capture every earlier reference.  Reject it
+             * instead of computing with the wrong variable. */
+            if (!global && !syms[i].global)
+                die("duplicate local variable (block scope not supported)");
+        }
     }
     Sym *s = &syms[nsyms++];
     memset(s, 0, sizeof *s);
-    strncpy(s->name, name, sizeof(s->name) - 1);
     s->hash = h;
     s->global = global;
     s->reg = global ? -1 : nlocals++;
@@ -539,8 +572,9 @@ static Sym *sym_add_array(const char *name, int len, int is_global)
 
 static int struct_lookup(const char *name)
 {
+    NameId h = str_hash(name);
     for (int i = 0; i < nstructs; i++)
-        if (!strcmp(structs[i].name, name)) return i + 1;
+        if (structs[i].name == h) return i + 1;
     return 0;
 }
 
@@ -548,8 +582,11 @@ static int struct_field(int stype, const char *name)
 {
     if (stype <= 0 || stype > nstructs) return -1;
     stype--;
-    for (int i = 0; i < structs[stype].nfields; i++)
-        if (!strcmp(structs[stype].fields[i], name)) return i;
+    {
+        NameId h = str_hash(name);
+        for (int i = 0; i < structs[stype].nfields; i++)
+            if (structs[stype].fields[i] == h) return i;
+    }
     return -1;
 }
 
@@ -690,18 +727,19 @@ static int arena_literal(int spoff)
 
 static int const_lookup(const char *name, int *out)
 {
+    NameId h = str_hash(name);
     for (int i = nconsts - 1; i >= 0; i--)
-        if (!strcmp(consts[i].name, name)) {
+        if (consts[i].name == h) {
             *out = consts[i].val;
             return 1;
         }
     return 0;
 }
 
-static int const_lookup_hash(uint64_t h, int *out)
+static int const_lookup_hash(NameId h, int *out)
 {
     for (int i = nconsts - 1; i >= 0; i--)
-        if (str_hash(consts[i].name) == h) {
+        if (consts[i].name == h) {
             *out = consts[i].val;
             return 1;
         }
@@ -712,7 +750,7 @@ static void const_add(const char *name, int val)
 {
     if (nconsts >= CONST_MAX) die("too many enum constants");
     memset(&consts[nconsts], 0, sizeof consts[nconsts]);
-    strncpy(consts[nconsts].name, name, sizeof(consts[nconsts].name) - 1);
+    consts[nconsts].name = str_hash(name);
     consts[nconsts].val = val;
     nconsts++;
 }
@@ -769,10 +807,10 @@ static Node *parse_primary(void)
             Node *n = node(N_CALL);
             n->hash = str_hash(name);
             if (!accept(")")) {
-                Node **p = &n->args;
+                uint16_t *p = &n->args;
                 for (;;) {
-                    *p = parse_expr();
-                    p = &(*p)->next;
+                    *p = NODE_IDX(parse_expr());
+                    p = &nodes[*p].next;
                     if (accept(")")) break;
                     expect(",");
                 }
@@ -789,13 +827,13 @@ static Node *parse_primary(void)
                 n = node(N_MEMBER_INDEX);
                 n->hash = str_hash(name);
                 n->field_off = text_add(member);
-                n->lhs = idx;
+                n->lhs =NODE_IDX( idx);
                 return n;
             }
             {
                 Node *n = node(N_INDEX);
                 n->hash = str_hash(name);
-                n->lhs = idx;
+                n->lhs =NODE_IDX( idx);
                 return n;
             }
         }
@@ -807,14 +845,14 @@ static Node *parse_primary(void)
                     die("method name cannot be dotted");
                 Node *call = node(N_CALL);
                 Node *base = node(N_VAR);
-                Node **p = &base->next;
+                uint16_t *p = &base->next;
                 call->hash = str_hash(member);
                 base->hash = str_hash(name);
-                call->args = base;
+                call->args =NODE_IDX( base);
                 if (!accept(")")) {
                     for (;;) {
-                        *p = parse_expr();
-                        p = &(*p)->next;
+                        *p = NODE_IDX(parse_expr());
+                        p = &nodes[*p].next;
                         if (accept(")")) break;
                         expect(",");
                     }
@@ -845,8 +883,8 @@ static Node *parse_unary(void)
         Node *z = node(N_NUM);
         Node *x = node(N_SUB);
         z->val = 0;
-        x->lhs = z;
-        x->rhs = parse_unary();
+        x->lhs =NODE_IDX( z);
+        x->rhs =NODE_IDX( parse_unary());
         return x;
     }
     if (accept("+"))
@@ -855,8 +893,8 @@ static Node *parse_unary(void)
         Node *z = node(N_NUM);
         Node *x = node(N_EQ);
         z->val = 0;
-        x->lhs = parse_unary();
-        x->rhs = z;
+        x->lhs =NODE_IDX( parse_unary());
+        x->rhs =NODE_IDX( z);
         return x;
     }
     return parse_primary();
@@ -866,9 +904,9 @@ static Node *parse_mul(void)
 {
     Node *n = parse_unary();
     for (;;) {
-        if (accept("*")) { Node *x = node(N_MUL); x->lhs = n; x->rhs = parse_unary(); n = x; }
-        else if (accept("/")) { Node *x = node(N_DIV); x->lhs = n; x->rhs = parse_unary(); n = x; }
-        else if (accept("%")) { Node *x = node(N_MOD); x->lhs = n; x->rhs = parse_unary(); n = x; }
+        if (accept("*")) { Node *x = node(N_MUL); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_unary()); n = x; }
+        else if (accept("/")) { Node *x = node(N_DIV); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_unary()); n = x; }
+        else if (accept("%")) { Node *x = node(N_MOD); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_unary()); n = x; }
         else break;
     }
     return n;
@@ -878,8 +916,8 @@ static Node *parse_add(void)
 {
     Node *n = parse_mul();
     for (;;) {
-        if (accept("+")) { Node *x = node(N_ADD); x->lhs = n; x->rhs = parse_mul(); n = x; }
-        else if (accept("-")) { Node *x = node(N_SUB); x->lhs = n; x->rhs = parse_mul(); n = x; }
+        if (accept("+")) { Node *x = node(N_ADD); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_mul()); n = x; }
+        else if (accept("-")) { Node *x = node(N_SUB); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_mul()); n = x; }
         else break;
     }
     return n;
@@ -889,12 +927,12 @@ static Node *parse_rel(void)
 {
     Node *n = parse_add();
     for (;;) {
-        if (accept("<=")) { Node *x = node(N_LE); x->lhs = n; x->rhs = parse_add(); n = x; }
-        else if (accept(">=")) { Node *x = node(N_GE); x->lhs = n; x->rhs = parse_add(); n = x; }
-        else if (accept("!=")) { Node *x = node(N_NE); x->lhs = n; x->rhs = parse_add(); n = x; }
-        else if (accept("<")) { Node *x = node(N_LT); x->lhs = n; x->rhs = parse_add(); n = x; }
-        else if (accept(">")) { Node *x = node(N_GT); x->lhs = n; x->rhs = parse_add(); n = x; }
-        else if (accept("==")) { Node *x = node(N_EQ); x->lhs = n; x->rhs = parse_add(); n = x; }
+        if (accept("<=")) { Node *x = node(N_LE); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
+        else if (accept(">=")) { Node *x = node(N_GE); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
+        else if (accept("!=")) { Node *x = node(N_NE); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
+        else if (accept("<")) { Node *x = node(N_LT); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
+        else if (accept(">")) { Node *x = node(N_GT); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
+        else if (accept("==")) { Node *x = node(N_EQ); x->lhs =NODE_IDX( n); x->rhs =NODE_IDX( parse_add()); n = x; }
         else break;
     }
     return n;
@@ -905,8 +943,8 @@ static Node *parse_land(void)
     Node *n = parse_rel();
     while (accept("&&")) {
         Node *x = node(N_AND);
-        x->lhs = n;
-        x->rhs = parse_rel();
+        x->lhs =NODE_IDX( n);
+        x->rhs =NODE_IDX( parse_rel());
         n = x;
     }
     return n;
@@ -917,8 +955,8 @@ static Node *parse_lor(void)
     Node *n = parse_land();
     while (accept("||")) {
         Node *x = node(N_OR);
-        x->lhs = n;
-        x->rhs = parse_land();
+        x->lhs =NODE_IDX( n);
+        x->rhs =NODE_IDX( parse_land());
         n = x;
     }
     return n;
@@ -978,21 +1016,21 @@ static Node *fold_const(Node *n)
 {
     if (!n)
         return n;
-    n->lhs = fold_const(n->lhs);
-    n->rhs = fold_const(n->rhs);
-    if (n->lhs && n->rhs &&
-        n->lhs->kind == N_NUM && n->rhs->kind == N_NUM &&
+    n->lhs =NODE_IDX( fold_const(NODE_AT(n->lhs)));
+    n->rhs =NODE_IDX( fold_const(NODE_AT(n->rhs)));
+    if (NODE_AT(n->lhs) && NODE_AT(n->rhs) &&
+        NODE_AT(n->lhs)->kind == N_NUM && NODE_AT(n->rhs)->kind == N_NUM &&
         (n->kind == N_ADD || n->kind == N_SUB || n->kind == N_MUL ||
          n->kind == N_DIV || n->kind == N_MOD ||
          n->kind == N_LT || n->kind == N_GT || n->kind == N_EQ ||
          n->kind == N_NE || n->kind == N_LE || n->kind == N_GE ||
          n->kind == N_AND || n->kind == N_OR)) {
-        int isf = n->lhs->ftype || n->rhs->ftype;
-        int a = n->lhs->val, b = n->rhs->val, v = 0, rfloat = 0;
+        int isf = NODE_AT(n->lhs)->ftype || NODE_AT(n->rhs)->ftype;
+        int a = NODE_AT(n->lhs)->val, b = NODE_AT(n->rhs)->val, v = 0, rfloat = 0;
 
         if (isf) {
-            if (!n->lhs->ftype) a = to_fix(a);
-            if (!n->rhs->ftype) b = to_fix(b);
+            if (!NODE_AT(n->lhs)->ftype) a = to_fix(a);
+            if (!NODE_AT(n->rhs)->ftype) b = to_fix(b);
         }
         if (n->kind == N_ADD) { v = a + b; rfloat = isf; }
         else if (n->kind == N_SUB) { v = a - b; rfloat = isf; }
@@ -1028,7 +1066,7 @@ static Node *fold_const(Node *n)
         n->kind = N_NUM;
         n->val = v;
         n->ftype = rfloat;
-        n->lhs = n->rhs = NULL;
+        n->lhs = n->rhs = 0;
     }
     return n;
 }
@@ -1070,8 +1108,8 @@ static Node *mk_one(void)
 static Node *mk_bin(int kind, Node *a, Node *b)
 {
     Node *n = node(kind);
-    n->lhs = a;
-    n->rhs = b;
+    n->lhs =NODE_IDX( a);
+    n->rhs =NODE_IDX( b);
     return n;
 }
 
@@ -1084,26 +1122,26 @@ static Node *assign_from_load(Node *load, Node *value)
     case N_VAR:
         n = node(N_ASSIGN);
         n->hash = load->hash;
-        n->lhs = value;
+        n->lhs =NODE_IDX( value);
         break;
     case N_MEMBER:
         n = node(N_ASSIGN_MEMBER);
         n->hash = load->hash;
         n->field_off = load->field_off;
-        n->lhs = value;
+        n->lhs =NODE_IDX( value);
         break;
     case N_INDEX:
         n = node(N_ASSIGN_INDEX);
         n->hash = load->hash;
-        n->lhs = load->lhs;
-        n->rhs = value;
+        n->lhs =NODE_IDX( NODE_AT(load->lhs));
+        n->rhs =NODE_IDX( value);
         break;
     case N_MEMBER_INDEX:
         n = node(N_ASSIGN_MEMBER_INDEX);
         n->hash = load->hash;
         n->field_off = load->field_off;
-        n->lhs = load->lhs;
-        n->rhs = value;
+        n->lhs =NODE_IDX( NODE_AT(load->lhs));
+        n->rhs =NODE_IDX( value);
         break;
     default:
         die_node(load, "invalid assignment target");
@@ -1170,11 +1208,11 @@ static Node *parse_simple(int semi)
                 load = node(N_MEMBER_INDEX);
                 load->hash = str_hash(name);
                 load->field_off = text_add(member);
-                load->lhs = idx;
+                load->lhs =NODE_IDX( idx);
             } else {
                 load = node(N_INDEX);
                 load->hash = str_hash(name);
-                load->lhs = idx;
+                load->lhs =NODE_IDX( idx);
             }
         } else {
             load = node(N_VAR);
@@ -1191,7 +1229,7 @@ static Node *parse_simple(int semi)
         if (tok_kind != 1) die("name expected");
         n = node(N_DECL);
         n->ctype = 1;
-        n->hash = text_add(tok);
+        n->hash = str_hash(tok);
         next();
         if (accept("[")) {
             if (tok_kind != 2) die("array length expected");
@@ -1208,10 +1246,10 @@ static Node *parse_simple(int semi)
                     lit->val = tok_num;
                     lit->alen = (int)strlen(strpool + tok_num);
                     next();
-                    n->lhs = lit;
+                    n->lhs =NODE_IDX( lit);
                 }
             } else {
-                n->lhs = parse_expr();
+                n->lhs =NODE_IDX( parse_expr());
             }
         }
         if (semi) expect(";");
@@ -1223,10 +1261,10 @@ static Node *parse_simple(int semi)
         if (tok_kind != 1) die("name expected");
         n = node(N_DECL);
         n->ctype = 3;
-        n->hash = text_add(tok);
+        n->hash = str_hash(tok);
         next();
         if (accept("="))
-            n->lhs = parse_expr();
+            n->lhs =NODE_IDX( parse_expr());
         if (semi) expect(";");
         return n;
     }
@@ -1241,7 +1279,7 @@ static Node *parse_simple(int semi)
         if (tok_kind != 1) die("variable name expected");
         n = node(N_DECL);
         n->stype = sid;
-        n->hash = text_add(tok);
+        n->hash = str_hash(tok);
         next();
         if (accept("[")) {
             if (tok_kind != 2) die("struct array length expected");
@@ -1258,10 +1296,10 @@ static Node *parse_simple(int semi)
         if (tok_kind != 1) die("name expected");
         n = node(N_DECL);
         n->ftype = 1;
-        n->hash = text_add(tok);
+        n->hash = str_hash(tok);
         next();
         if (accept("="))
-            n->lhs = parse_expr();
+            n->lhs =NODE_IDX( parse_expr());
         if (semi) expect(";");
         return n;
     }
@@ -1270,7 +1308,7 @@ static Node *parse_simple(int semi)
         next();
         if (tok_kind != 1) die("name expected");
         n = node(N_DECL);
-        n->hash = text_add(tok);
+        n->hash = str_hash(tok);
         next();
         if (accept("[")) {
             if (tok_kind != 2) die("array length expected");
@@ -1280,7 +1318,7 @@ static Node *parse_simple(int semi)
         }
         if (accept("=")) {
             if (n->alen) die("array initializer unsupported");
-            n->lhs = parse_expr();
+            n->lhs =NODE_IDX( parse_expr());
         }
         if (semi) expect(";");
         return n;
@@ -1298,14 +1336,14 @@ static Node *parse_simple(int semi)
                     die("method name cannot be dotted");
                 Node *call = node(N_CALL);
                 Node *base = node(N_VAR);
-                Node **p = &base->next;
+                uint16_t *p = &base->next;
                 call->hash = str_hash(member);
                 base->hash = str_hash(name);
-                call->args = base;
+                call->args =NODE_IDX( base);
                 if (!accept(")")) {
                     for (;;) {
-                        *p = parse_expr();
-                        p = &(*p)->next;
+                        *p = NODE_IDX(parse_expr());
+                        p = &nodes[*p].next;
                         if (accept(")")) break;
                         expect(",");
                     }
@@ -1329,7 +1367,7 @@ static Node *parse_simple(int semi)
                 Node *n = node(N_ASSIGN_MEMBER);
                 n->hash = str_hash(name);
                 n->field_off = text_add(member);
-                n->lhs = parse_expr();
+                n->lhs =NODE_IDX( parse_expr());
                 if (semi) expect(";");
                 return n;
             }
@@ -1338,10 +1376,10 @@ static Node *parse_simple(int semi)
             Node *n = node(N_CALL);
             n->hash = str_hash(name);
             if (!accept(")")) {
-                Node **p = &n->args;
+                uint16_t *p = &n->args;
                 for (;;) {
-                    *p = parse_expr();
-                    p = &(*p)->next;
+                    *p = NODE_IDX(parse_expr());
+                    p = &nodes[*p].next;
                     if (accept(")")) break;
                     expect(",");
                 }
@@ -1361,7 +1399,7 @@ static Node *parse_simple(int semi)
                     Node *tail;
                     load->hash = str_hash(name);
                     load->field_off = text_add(member);
-                    load->lhs = idx;
+                    load->lhs =NODE_IDX( idx);
                     tail = parse_place_tail(load, semi);
                     if (tail) {
                         if (semi) expect(";");
@@ -1372,8 +1410,8 @@ static Node *parse_simple(int semi)
                 n = node(N_ASSIGN_MEMBER_INDEX);
                 n->hash = str_hash(name);
                 n->field_off = text_add(member);
-                n->lhs = idx;
-                n->rhs = parse_expr();
+                n->lhs =NODE_IDX( idx);
+                n->rhs =NODE_IDX( parse_expr());
                 if (semi) expect(";");
                 return n;
             }
@@ -1381,7 +1419,7 @@ static Node *parse_simple(int semi)
                 Node *load = node(N_INDEX);
                 Node *tail;
                 load->hash = str_hash(name);
-                load->lhs = idx;
+                load->lhs =NODE_IDX( idx);
                 tail = parse_place_tail(load, semi);
                 if (tail) {
                     if (semi) expect(";");
@@ -1391,9 +1429,9 @@ static Node *parse_simple(int semi)
             {
                 Node *n = node(N_ASSIGN_INDEX);
                 n->hash = str_hash(name);
-                n->lhs = idx;
+                n->lhs =NODE_IDX( idx);
                 expect("=");
-                n->rhs = parse_expr();
+                n->rhs =NODE_IDX( parse_expr());
                 if (semi) expect(";");
                 return n;
             }
@@ -1415,26 +1453,26 @@ static Node *parse_simple(int semi)
                 else if (op == '*') x = node(N_MUL);
                 else if (op == '/') x = node(N_DIV);
                 else x = node(N_MOD);
-                x->lhs = v;
-                x->rhs = parse_expr();
-                n->lhs = x;
+                x->lhs =NODE_IDX( v);
+                x->rhs =NODE_IDX( parse_expr());
+                n->lhs =NODE_IDX( x);
             } else if (accept("++")) {
                 Node *x = node(N_ADD);
                 Node *one = node(N_NUM);
                 one->val = 1;
-                x->lhs = v;
-                x->rhs = one;
-                n->lhs = x;
+                x->lhs =NODE_IDX( v);
+                x->rhs =NODE_IDX( one);
+                n->lhs =NODE_IDX( x);
             } else if (accept("--")) {
                 Node *x = node(N_SUB);
                 Node *one = node(N_NUM);
                 one->val = 1;
-                x->lhs = v;
-                x->rhs = one;
-                n->lhs = x;
+                x->lhs =NODE_IDX( v);
+                x->rhs =NODE_IDX( one);
+                n->lhs =NODE_IDX( x);
             } else {
                 expect("=");
-                n->lhs = parse_expr();
+                n->lhs =NODE_IDX( parse_expr());
             }
             if (semi) expect(";");
             return n;
@@ -1448,18 +1486,18 @@ static Node *parse_stmt(void)
 {
     if (accept("{")) {
         Node *b = node(N_BLOCK);
-        Node **p = &b->body;
+        uint16_t *p = &b->body;
         while (!accept("}")) {
             if (tok_kind == 0) die("unterminated block");
-            *p = parse_stmt();
-            p = &(*p)->next;
+            *p = NODE_IDX(parse_stmt());
+            p = &nodes[*p].next;
         }
         return b;
     }
     if (is_kw("print")) {
         next(); expect("(");
         Node *n = node(N_PRINT);
-        n->lhs = parse_expr();
+        n->lhs =NODE_IDX( parse_expr());
         expect(")");
         expect(";");
         return n;
@@ -1472,7 +1510,7 @@ static Node *parse_stmt(void)
         n->alen = (int)strlen(strpool + tok_num);
         next();
         if (accept(","))
-            n->args = parse_expr();
+            n->args =NODE_IDX( parse_expr());
         expect(")");
         expect(";");
         return n;
@@ -1491,23 +1529,23 @@ static Node *parse_stmt(void)
     if (is_kw("return")) {
         next();
         Node *n = node(N_RETURN);
-        n->lhs = parse_expr();
+        n->lhs =NODE_IDX( parse_expr());
         expect(";");
         return n;
     }
     if (is_kw("if")) {
         next(); expect("(");
         Node *n = node(N_IF);
-        n->cond = parse_expr(); expect(")");
-        n->then = parse_stmt();
-        if (is_kw("else")) { next(); n->els = parse_stmt(); }
+        n->cond =NODE_IDX( parse_expr()); expect(")");
+        n->then =NODE_IDX( parse_stmt());
+        if (is_kw("else")) { next(); n->els =NODE_IDX( parse_stmt()); }
         return n;
     }
     if (is_kw("while")) {
         next(); expect("(");
         Node *n = node(N_WHILE);
-        n->cond = parse_expr(); expect(")");
-        n->body = parse_stmt();
+        n->cond =NODE_IDX( parse_expr()); expect(")");
+        n->body =NODE_IDX( parse_stmt());
         return n;
     }
     if (is_kw("break")) {
@@ -1520,16 +1558,16 @@ static Node *parse_stmt(void)
     }
     if (is_kw("switch")) {
         Node *n = node(N_SWITCH);
-        Node **tail;
+        uint16_t *tail;
         next(); expect("(");
-        n->lhs = parse_expr();
+        n->lhs =NODE_IDX( parse_expr());
         expect(")");
         expect("{");
         tail = &n->body;
         while (!accept("}")) {
             Node *c;
             int isdef = 0, cval = 0;
-            Node **st;
+            uint16_t *st;
             if (is_kw("case")) {
                 next();
                 cval = parse_const_expr();
@@ -1548,10 +1586,10 @@ static Node *parse_stmt(void)
             while (!is_kw("case") && !is_kw("default") &&
                    !(tok_kind == 3 && !strcmp(tok, "}"))) {
                 if (tok_kind == 0) die("unterminated switch");
-                *st = parse_stmt();
-                st = &(*st)->next;
+                *st = NODE_IDX(parse_stmt());
+                st = &nodes[*st].next;
             }
-            *tail = c;
+            *tail = NODE_IDX(c);
             tail = &c->next;
         }
         return n;
@@ -1559,10 +1597,10 @@ static Node *parse_stmt(void)
     if (is_kw("do")) {
         Node *n = node(N_DO);
         next();
-        n->body = parse_stmt();
+        n->body =NODE_IDX( parse_stmt());
         if (!is_kw("while")) die("while expected after do");
         next(); expect("(");
-        n->cond = parse_expr();
+        n->cond =NODE_IDX( parse_expr());
         expect(")");
         expect(";");
         return n;
@@ -1570,13 +1608,13 @@ static Node *parse_stmt(void)
     if (is_kw("for")) {
         Node *n = node(N_FOR);
         next(); expect("(");
-        if (accept(";")) n->lhs = NULL;
-        else { n->lhs = parse_simple(0); expect(";"); }
-        if (accept(";")) n->cond = NULL;
-        else { n->cond = parse_expr(); expect(";"); }
-        if (accept(")")) n->rhs = NULL;
-        else { n->rhs = parse_simple(0); expect(")"); }
-        n->body = parse_stmt();
+        if (accept(";")) n->lhs =NODE_IDX( NULL);
+        else { n->lhs =NODE_IDX( parse_simple(0)); expect(";"); }
+        if (accept(";")) n->cond =NODE_IDX( NULL);
+        else { n->cond =NODE_IDX( parse_expr()); expect(";"); }
+        if (accept(")")) n->rhs =NODE_IDX( NULL);
+        else { n->rhs =NODE_IDX( parse_simple(0)); expect(")"); }
+        n->body =NODE_IDX( parse_stmt());
         return n;
     }
     return parse_simple(1);
@@ -1596,7 +1634,7 @@ static int func_lookup(const char *name)
     return -1;
 }
 
-static int func_lookup_hash(uint64_t h)
+static int func_lookup_hash(NameId h)
 {
     for (int i = 0; i < nfuncs; i++)
         if (str_hash(sig_name(i)) == h) return i;
@@ -1605,7 +1643,7 @@ static int func_lookup_hash(uint64_t h)
 
 /* Native ids shared with rvm and rcc: numbered in rir8.h. */
 
-static int native_lookup_hash(uint64_t h, int *nargs, int *hasret)
+static int native_lookup_hash(NameId h, int *nargs, int *hasret)
 {
     static const struct { const char *name; int id, nargs, hasret; } tab[] = {
         { "gpio_count", NAT_GPIO_COUNT, 0, 1 },
@@ -1646,7 +1684,7 @@ static int native_lookup_hash(uint64_t h, int *nargs, int *hasret)
 /* Reserve registers for every local declaration in the function body. */
 static void declare_locals(Node *n)
 {
-    for (; n; n = n->next) {
+    for (; n; n = NODE_AT(n->next)) {
         /* Diagnostics from sym_add* should name the declaration, not the
          * end of the function after the whole body was parsed. */
         int saved_line = src_line;
@@ -1654,7 +1692,7 @@ static void declare_locals(Node *n)
         src_line = n->line;
         switch (n->kind) {
         case N_BLOCK:
-            declare_locals(n->body);
+            declare_locals(NODE_AT(n->body));
             break;
         case N_DECL:
             if (n->ctype == 2) sym_add_char_array(text_at((uint32_t)n->hash), n->alen, 0);
@@ -1669,23 +1707,23 @@ static void declare_locals(Node *n)
             else sym_add(text_at((uint32_t)n->hash), 0);
             break;
         case N_IF:
-            declare_locals(n->then);
-            declare_locals(n->els);
+            declare_locals(NODE_AT(n->then));
+            declare_locals(NODE_AT(n->els));
             break;
         case N_WHILE:
-            declare_locals(n->body);
+            declare_locals(NODE_AT(n->body));
             break;
         case N_DO:
-            declare_locals(n->body);
+            declare_locals(NODE_AT(n->body));
             break;
         case N_SWITCH:
-            for (Node *c = n->body; c; c = c->next)
-                declare_locals(c->body);
+            for (Node *c = NODE_AT(n->body); c; c = NODE_AT(c->next))
+                declare_locals(NODE_AT(c->body));
             break;
         case N_FOR:
-            declare_locals(n->lhs);
-            declare_locals(n->rhs);
-            declare_locals(n->body);
+            declare_locals(NODE_AT(n->lhs));
+            declare_locals(NODE_AT(n->rhs));
+            declare_locals(NODE_AT(n->body));
             break;
         default:
             break;
@@ -1714,7 +1752,7 @@ static int node_float_hint(Node *n)
         n->kind == N_DIV || n->kind == N_MOD ||
         n->kind == N_LT || n->kind == N_GT || n->kind == N_EQ ||
         n->kind == N_NE || n->kind == N_LE || n->kind == N_GE) {
-        int l = node_float_hint(n->lhs), r = node_float_hint(n->rhs);
+        int l = node_float_hint(NODE_AT(n->lhs)), r = node_float_hint(NODE_AT(n->rhs));
         if (l == 1 || r == 1) return 1;
         if (l == 0 && r == 0) return 0;
     }
@@ -1868,7 +1906,7 @@ static int gen_struct_ref(Node *n)
         if (!s || !s->is_struct || !s->is_array) die_node(n, "struct array expected");
         ptype = struct_path(s->stype, text_at(n->field_off), &poff);
         if (ptype <= 0) die_node(n, "field is not a struct");
-        idx = gen_value(n->lhs);
+        idx = gen_value(NODE_AT(n->lhs));
         idx = coerce_to(idx, last_type, 0);
         emit(R_BOUNDS, idx, s->alen, 0, 0);
         base = struct_base(s, idx);
@@ -1913,7 +1951,7 @@ static void emit_struct_call(int fid, Node *args, int dstbase)
     int argc = 0;
     int av[16];
 
-    for (Node *p = args; p; p = p->next) {
+    for (Node *p = args; p; p = NODE_AT(p->next)) {
         int v, pt;
         if (argc >= sigs[fid].nparams)
             die_node(p, "too many arguments");
@@ -1946,14 +1984,14 @@ static void emit_struct_call(int fid, Node *args, int dstbase)
 static Node *arg_at(Node *a, int i)
 {
     while (a && i-- > 0)
-        a = a->next;
+        a = NODE_AT(a->next);
     return a;
 }
 
 static int arg_count(Node *a)
 {
     int n = 0;
-    for (; a; a = a->next)
+    for (; a; a = NODE_AT(a->next))
         n++;
     return n;
 }
@@ -2074,7 +2112,7 @@ static int gen_expr_into(Node *n, int dst)
         s = sym_find_hash(n->hash);
         if (!s) die_node(n, "unknown array");
         if (s->is_argv) {
-            a = gen_value(n->lhs);
+            a = gen_value(NODE_AT(n->lhs));
             a = coerce_to(a, last_type, 0);
             emit(R_ARG, 0, a, 0, 0);
             emit(R_NATIVEC, NAT_ARGV, dst, 0, 0);
@@ -2082,7 +2120,7 @@ static int gen_expr_into(Node *n, int dst)
             return dst;
         }
         if (s->is_char_array) {
-            a = gen_value(n->lhs);
+            a = gen_value(NODE_AT(n->lhs));
             a = coerce_to(a, last_type, 0);
             emit(R_BOUNDS, a, s->alen, 0, 0);
             emit(R_LOADB, s->offset, a, 0, dst);
@@ -2091,7 +2129,7 @@ static int gen_expr_into(Node *n, int dst)
         }
         if (!s->is_array) die_node(n, "array expected");
         if (s->is_struct) die_node(n, "struct array element needs a field");
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, 0);
         emit(R_LOADA, s->offset, a, s->alen, dst);
         last_type = 0;
@@ -2115,21 +2153,21 @@ static int gen_expr_into(Node *n, int dst)
         ptype = struct_path(s->stype, text_at(n->field_off), &poff);
         if (ptype > 0) {
             int base = member_base(s, poff), fid, src;
-            if (n->lhs->kind == N_CALL) {
-                fid = func_lookup_hash(n->lhs->hash);
+            if (NODE_AT(n->lhs)->kind == N_CALL) {
+                fid = func_lookup_hash(NODE_AT(n->lhs)->hash);
                 if (fid < 0 || sigs[fid].rtype_struct != ptype)
                     die_node(n, "struct-returning function expected");
-                emit_struct_call(fid, n->lhs->args, base);
+                emit_struct_call(fid, NODE_AT(NODE_AT(n->lhs)->args), base);
             } else {
-                if (node_struct_type(n->lhs) != ptype)
+                if (node_struct_type(NODE_AT(n->lhs)) != ptype)
                     die_node(n, "struct type mismatch");
-                src = gen_struct_ref(n->lhs);
+                src = gen_struct_ref(NODE_AT(n->lhs));
                 copy_struct_words(base, src, structs[ptype - 1].size);
             }
             last_type = 0;
             return 0;
         }
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, 0);
         if (s->is_param) emit(R_STORED, s->reg, poff, a, 0);
         else emit(R_STOREG, s->offset + poff, a, 0, 0);
@@ -2143,7 +2181,7 @@ static int gen_expr_into(Node *n, int dst)
         ptype = struct_path(s->stype, text_at(n->field_off), &poff);
         if (ptype != 0)
             die_node(n, "struct field used as scalar");
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, 0);
         emit(R_BOUNDS, a, s->alen, 0, 0);
         base = struct_base(s, a);
@@ -2156,7 +2194,7 @@ static int gen_expr_into(Node *n, int dst)
         s = sym_find_hash(n->hash);
         if (!s || !s->is_struct || !s->is_array) die_node(n, "struct array expected");
         ptype = struct_path(s->stype, text_at(n->field_off), &poff);
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, 0);
         emit(R_BOUNDS, a, s->alen, 0, 0);
         base = struct_base(s, a);
@@ -2167,21 +2205,21 @@ static int gen_expr_into(Node *n, int dst)
         }
         if (ptype > 0) {
             int fid, src;
-            if (n->rhs->kind == N_CALL) {
-                fid = func_lookup_hash(n->rhs->hash);
+            if (NODE_AT(n->rhs)->kind == N_CALL) {
+                fid = func_lookup_hash(NODE_AT(n->rhs)->hash);
                 if (fid < 0 || sigs[fid].rtype_struct != ptype)
                     die_node(n, "struct-returning function expected");
-                emit_struct_call(fid, n->rhs->args, base);
+                emit_struct_call(fid, NODE_AT(NODE_AT(n->rhs)->args), base);
             } else {
-                if (node_struct_type(n->rhs) != ptype)
+                if (node_struct_type(NODE_AT(n->rhs)) != ptype)
                     die_node(n, "struct type mismatch");
-                src = gen_struct_ref(n->rhs);
+                src = gen_struct_ref(NODE_AT(n->rhs));
                 copy_struct_words(base, src, structs[ptype - 1].size);
             }
             last_type = 0;
             return 0;
         }
-        b = gen_value(n->rhs);
+        b = gen_value(NODE_AT(n->rhs));
         b = coerce_to(b, last_type, 0);
         emit(R_STORED, base, 0, b, 0);
         last_type = 0;
@@ -2193,22 +2231,22 @@ static int gen_expr_into(Node *n, int dst)
         if (s->is_struct) {
             int nf, i, srcbase, stype, fid;
             if (s->is_array) die_node(n, "struct assignment target");
-            if (n->lhs->kind == N_CALL) {
-                fid = func_lookup_hash(n->lhs->hash);
+            if (NODE_AT(n->lhs)->kind == N_CALL) {
+                fid = func_lookup_hash(NODE_AT(n->lhs)->hash);
                 if (fid < 0 || sigs[fid].rtype_struct != s->stype)
                     die_node(n, "struct-returning function expected");
                 srcbase = s->is_param ? s->reg : new_temp();
                 if (!s->is_param)
                     emit(R_CONST, s->offset, 0, 0, srcbase);
-                emit_struct_call(fid, n->lhs->args, srcbase);
+                emit_struct_call(fid, NODE_AT(NODE_AT(n->lhs)->args), srcbase);
                 last_type = 0;
                 return 0;
             }
             if (s->is_param) die_node(n, "struct assignment target");
-            stype = node_struct_type(n->lhs);
+            stype = node_struct_type(NODE_AT(n->lhs));
             if (stype != s->stype)
                 die_node(n, "struct type mismatch");
-            srcbase = gen_struct_ref(n->lhs);
+            srcbase = gen_struct_ref(NODE_AT(n->lhs));
             nf = structs[s->stype - 1].size;
             for (i = 0; i < nf; i++) {
                 int v = new_temp();
@@ -2221,7 +2259,7 @@ static int gen_expr_into(Node *n, int dst)
         if (s->is_char_array)
             die_node(n, "char array assignment; use strlcpy");
         if (s->is_string) {
-            a = gen_value(n->lhs);
+            a = gen_value(NODE_AT(n->lhs));
             if (last_type != 2)
                 die_node(n, "string value expected");
             if (s->global)
@@ -2233,18 +2271,18 @@ static int gen_expr_into(Node *n, int dst)
         }
         if (s->is_array) die_node(n, "scalar assignment expected");
         if (s->global) {
-            a = gen_value(n->lhs);
+            a = gen_value(NODE_AT(n->lhs));
             a = coerce_to(a, last_type, s->is_float);
             emit(R_STOREG, s->offset, a, 0, 0);
             last_type = s->is_float;
             return a;
         }
-        if (!s->is_float && node_float_hint(n->lhs) == 0) {
-            a = gen_expr_into(n->lhs, s->reg);
+        if (!s->is_float && node_float_hint(NODE_AT(n->lhs)) == 0) {
+            a = gen_expr_into(NODE_AT(n->lhs), s->reg);
             last_type = 0;
             return s->reg;
         }
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, s->is_float);
         if (a != s->reg) emit(R_MOV, a, 0, 0, s->reg);
         last_type = s->is_float;
@@ -2253,10 +2291,10 @@ static int gen_expr_into(Node *n, int dst)
         s = sym_find_hash(n->hash);
         if (!s) die_node(n, "unknown array");
         if (s->is_char_array) {
-            a = gen_value(n->lhs);
+            a = gen_value(NODE_AT(n->lhs));
             a = coerce_to(a, last_type, 0);
             emit(R_BOUNDS, a, s->alen, 0, 0);
-            b = gen_value(n->rhs);
+            b = gen_value(NODE_AT(n->rhs));
             b = coerce_to(b, last_type, 0);
             emit(R_STOREB, s->offset, a, b, 0);
             last_type = 0;
@@ -2264,25 +2302,25 @@ static int gen_expr_into(Node *n, int dst)
         }
         if (!s->is_array) die_node(n, "array assignment expected");
         if (s->is_struct) die_node(n, "struct array element needs a field");
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         a = coerce_to(a, last_type, 0);
-        if (n->rhs->kind == N_NUM && !n->rhs->ftype) {
-            if (n->rhs->val < -32768 || n->rhs->val > 32767) {
+        if (NODE_AT(n->rhs)->kind == N_NUM && !NODE_AT(n->rhs)->ftype) {
+            if (NODE_AT(n->rhs)->val < -32768 || NODE_AT(n->rhs)->val > 32767) {
                 int t = new_temp();
-                emit(R_CONST, n->rhs->val, 0, 0, t);
+                emit(R_CONST, NODE_AT(n->rhs)->val, 0, 0, t);
                 emit(R_STOREA, s->offset, a, t, s->alen);
             } else {
-                emit(R_STOREA_I, s->offset, a, n->rhs->val, s->alen);
+                emit(R_STOREA_I, s->offset, a, NODE_AT(n->rhs)->val, s->alen);
             }
         } else {
-            b = gen_value(n->rhs);
+            b = gen_value(NODE_AT(n->rhs));
             b = coerce_to(b, last_type, 0);
             emit(R_STOREA, s->offset, a, b, s->alen);
         }
         last_type = 0;
         return a;
     case N_PRINT:
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         if (last_type == 2)
             emit(R_PRINTSTR, a, 0, 0, 0);
         else
@@ -2290,29 +2328,29 @@ static int gen_expr_into(Node *n, int dst)
         return a;
     case N_CALL: {
         int argc = 0, fid, nid, nargs, hasret;
-        uint64_t h = n->hash;
+        NameId h = n->hash;
 
         if (hash_is(h, "strlen") || hash_is(h, "atoi") ||
             hash_is(h, "strcmp") || hash_is(h, "strlcpy") ||
             hash_is(h, "strlcat")) {
             int want = hash_is(h, "strcmp") ? 2 :
                        (hash_is(h, "strlcpy") || hash_is(h, "strlcat")) ? 3 : 1;
-            if (arg_count(n->args) != want)
+            if (arg_count(NODE_AT(n->args)) != want)
                 die_node(n, "wrong string builtin argument count");
             if (hash_is(h, "strlen")) {
-                int s = gen_string_value(arg_at(n->args, 0));
+                int s = gen_string_value(arg_at(NODE_AT(n->args), 0));
                 emit(R_STRLEN, s, 0, 0, dst);
             } else if (hash_is(h, "atoi")) {
-                int s = gen_string_value(arg_at(n->args, 0));
+                int s = gen_string_value(arg_at(NODE_AT(n->args), 0));
                 emit(R_ATOI, s, 0, 0, dst);
             } else if (hash_is(h, "strcmp")) {
-                int s0 = gen_string_value(arg_at(n->args, 0));
-                int s1 = gen_string_value(arg_at(n->args, 1));
+                int s0 = gen_string_value(arg_at(NODE_AT(n->args), 0));
+                int s1 = gen_string_value(arg_at(NODE_AT(n->args), 1));
                 emit(R_STRCMP, s0, s1, 0, dst);
             } else {
-                int d = gen_string_value(arg_at(n->args, 0));
-                int s = gen_string_value(arg_at(n->args, 1));
-                int cap = gen_value(arg_at(n->args, 2));
+                int d = gen_string_value(arg_at(NODE_AT(n->args), 0));
+                int s = gen_string_value(arg_at(NODE_AT(n->args), 1));
+                int cap = gen_value(arg_at(NODE_AT(n->args), 2));
                 cap = coerce_to(cap, last_type, 0);
                 emit(hash_is(h, "strlcpy") ? R_STRCPY : R_STRCAT,
                      d, s, cap, dst);
@@ -2344,7 +2382,7 @@ static int gen_expr_into(Node *n, int dst)
                 strargs = 2;    /* name buffer */
                 break;
             }
-            for (Node *p = n->args; p; p = p->next) {
+            for (Node *p = NODE_AT(n->args); p; p = NODE_AT(p->next)) {
                 int v = gen_value(p);
                 if (strargs & (1 << argc)) {
                     if (last_type != 2)
@@ -2379,7 +2417,7 @@ static int gen_expr_into(Node *n, int dst)
             die_node(n, "struct-returning call needs an assignment target");
         {
             int av[16];
-            for (Node *p = n->args; p; p = p->next) {
+            for (Node *p = NODE_AT(n->args); p; p = NODE_AT(p->next)) {
                 int v, to, pt;
                 if (argc >= sigs[fid].nparams) die_node(n, "too many arguments");
                 if (argc >= 16) die_node(n, "too many arguments");
@@ -2417,11 +2455,11 @@ static int gen_expr_into(Node *n, int dst)
         die_node(n, "printf/puts not allowed in expression");
     case N_AND: {
         int j1, j2, jend;
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         if (last_type == 2)
             die_node(n, "string in logical expression");
         j1 = emit(R_JZ, a, 0, 0, 0);
-        b = gen_value(n->rhs);
+        b = gen_value(NODE_AT(n->rhs));
         if (last_type == 2)
             die_node(n, "string in logical expression");
         j2 = emit(R_JZ, b, 0, 0, 0);
@@ -2436,14 +2474,14 @@ static int gen_expr_into(Node *n, int dst)
     }
     case N_OR: {
         int j1, jend1, j2, jend2;
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         if (last_type == 2)
             die_node(n, "string in logical expression");
         j1 = emit(R_JZ, a, 0, 0, 0);
         emit(R_CONST, 1, 0, 0, dst);
         jend1 = emit(R_JMP, 0, 0, 0, 0);
         ir[j1].b = nir;
-        b = gen_value(n->rhs);
+        b = gen_value(NODE_AT(n->rhs));
         if (last_type == 2)
             die_node(n, "string in logical expression");
         j2 = emit(R_JZ, b, 0, 0, 0);
@@ -2460,32 +2498,32 @@ static int gen_expr_into(Node *n, int dst)
     case N_LT: case N_GT: case N_EQ: case N_NE: case N_LE: case N_GE:
         /* Destination hint removes the temporary + MOV around assignments.
          * Immediate forms are kept for definitely-int operands. */
-        if (node_float_hint(n->lhs) == 0 && node_float_hint(n->rhs) == 0 &&
-            n->rhs->kind == N_NUM && !n->rhs->ftype &&
+        if (node_float_hint(NODE_AT(n->lhs)) == 0 && node_float_hint(NODE_AT(n->rhs)) == 0 &&
+            NODE_AT(n->rhs)->kind == N_NUM && !NODE_AT(n->rhs)->ftype &&
             (n->kind == N_ADD || n->kind == N_SUB || n->kind == N_MUL)) {
-            a = gen_value(n->lhs);
-            if (n->kind == N_ADD && n->rhs->val == 1)
+            a = gen_value(NODE_AT(n->lhs));
+            if (n->kind == N_ADD && NODE_AT(n->rhs)->val == 1)
                 emit(R_INC, a, 0, 0, dst);
-            else if (n->kind == N_SUB && n->rhs->val == 1)
+            else if (n->kind == N_SUB && NODE_AT(n->rhs)->val == 1)
                 emit(R_DEC, a, 0, 0, dst);
             else
                 emit(n->kind == N_ADD ? R_ADDI : n->kind == N_SUB ? R_SUBI : R_MULI,
-                     a, n->rhs->val, 0, dst);
+                     a, NODE_AT(n->rhs)->val, 0, dst);
             last_type = 0;
             return dst;
         }
-        if (node_float_hint(n->lhs) == 0 && node_float_hint(n->rhs) == 0 &&
-            n->lhs->kind == N_NUM && !n->lhs->ftype &&
+        if (node_float_hint(NODE_AT(n->lhs)) == 0 && node_float_hint(NODE_AT(n->rhs)) == 0 &&
+            NODE_AT(n->lhs)->kind == N_NUM && !NODE_AT(n->lhs)->ftype &&
             (n->kind == N_ADD || n->kind == N_MUL)) {
-            b = gen_value(n->rhs);
-            emit(n->kind == N_ADD ? R_ADDI : R_MULI, b, n->lhs->val, 0, dst);
+            b = gen_value(NODE_AT(n->rhs));
+            emit(n->kind == N_ADD ? R_ADDI : R_MULI, b, NODE_AT(n->lhs)->val, 0, dst);
             last_type = 0;
             return dst;
         }
-        a = gen_value(n->lhs);
+        a = gen_value(NODE_AT(n->lhs));
         {
             int at = last_type;
-            b = gen_value(n->rhs);
+            b = gen_value(NODE_AT(n->rhs));
             {
                 int bt = last_type;
                 if (at == 2 || bt == 2)
@@ -2530,8 +2568,8 @@ static int cond_has_int_imm(Node *c)
 {
     return (c->kind == N_LT || c->kind == N_GT || c->kind == N_EQ ||
             c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) &&
-           c->rhs->kind == N_NUM && !c->rhs->ftype &&
-           node_float_hint(c->lhs) == 0;
+           NODE_AT(c->rhs)->kind == N_NUM && !NODE_AT(c->rhs)->ftype &&
+           node_float_hint(NODE_AT(c->lhs)) == 0;
 }
 
 /* Branch to target when the condition is false.  If constreg >= 0 it holds
@@ -2544,7 +2582,7 @@ static int gen_cond_false_pre(Node *c, int constreg)
         c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) {
         if (cond_has_int_imm(c)) {
             if (constreg >= 0) {
-                a = gen_value(c->lhs);
+                a = gen_value(NODE_AT(c->lhs));
                 return emit(c->kind == N_LT ? R_JGE :
                             c->kind == N_GT ? R_JLE :
                             c->kind == N_EQ ? R_JNE :
@@ -2552,18 +2590,18 @@ static int gen_cond_false_pre(Node *c, int constreg)
                             c->kind == N_LE ? R_JGT : R_JLT,
                             a, constreg, 0, 0);
             }
-            a = gen_value(c->lhs);
+            a = gen_value(NODE_AT(c->lhs));
             return emit(c->kind == N_LT ? R_JGE_I :
                         c->kind == N_GT ? R_JLE_I :
                         c->kind == N_EQ ? R_JNE_I :
                         c->kind == N_NE ? R_JEQ_I :
                         c->kind == N_LE ? R_JGT_I : R_JLT_I,
-                        a, c->rhs->val, 0, 0);
+                        a, NODE_AT(c->rhs)->val, 0, 0);
         }
-        a = gen_value(c->lhs);
+        a = gen_value(NODE_AT(c->lhs));
         {
             int at = last_type;
-            b = gen_value(c->rhs);
+            b = gen_value(NODE_AT(c->rhs));
             if (at || last_type) {
                 a = coerce_to(a, at, 1);
                 b = coerce_to(b, last_type, 1);
@@ -2693,7 +2731,7 @@ static void gen_stmt(Node *n)
     if (!n) return;
     switch (n->kind) {
     case N_BLOCK:
-        for (Node *s = n->body; s; s = s->next) {
+        for (Node *s = NODE_AT(n->body); s; s = NODE_AT(s->next)) {
             int save = vreg;
             gen_stmt(s);
             vreg = save;   /* temps are dead at statement boundaries */
@@ -2703,9 +2741,9 @@ static void gen_stmt(Node *n)
         Sym *s = sym_find(text_at((uint32_t)n->hash));
         if (!s) die("declaration lost");
         if (n->ctype == 2) {
-            if (n->lhs) {
+            if (NODE_AT(n->lhs)) {
                 int d = new_temp();
-                int src = gen_string_value(n->lhs);
+                int src = gen_string_value(NODE_AT(n->lhs));
                 int cap = new_temp();
                 int tmp = new_temp();
                 emit(R_CONST, s->offset, 0, 0, d);
@@ -2718,7 +2756,7 @@ static void gen_stmt(Node *n)
             emit(R_CONST, -1, 0, 0, s->reg);   /* null string */
         else if (!s->is_array && !s->is_struct)
             emit(R_CONST, 0, 0, 0, s->reg);
-        if (n->lhs) {
+        if (NODE_AT(n->lhs)) {
             Node tmp;
             memset(&tmp, 0, sizeof tmp);
             tmp.kind = N_ASSIGN;
@@ -2746,16 +2784,16 @@ static void gen_stmt(Node *n)
     case N_RETURN: {
         int v;
         if (cur_rstruct > 0) {
-            if (n->lhs->kind == N_CALL) {
-                int fid = func_lookup_hash(n->lhs->hash);
+            if (NODE_AT(n->lhs)->kind == N_CALL) {
+                int fid = func_lookup_hash(NODE_AT(n->lhs)->hash);
                 if (fid < 0 || sigs[fid].rtype_struct != cur_rstruct)
                     die_node(n, "struct-returning function expected");
-                emit_struct_call(fid, n->lhs->args, cur_ret_base);
+                emit_struct_call(fid, NODE_AT(NODE_AT(n->lhs)->args), cur_ret_base);
             } else {
                 int src, nw;
-                if (node_struct_type(n->lhs) != cur_rstruct)
+                if (node_struct_type(NODE_AT(n->lhs)) != cur_rstruct)
                     die_node(n, "struct return value mismatch");
-                src = gen_struct_ref(n->lhs);
+                src = gen_struct_ref(NODE_AT(n->lhs));
                 nw = structs[cur_rstruct - 1].size;
                 for (int i = 0; i < nw; i++) {
                     int t = new_temp();
@@ -2768,7 +2806,7 @@ static void gen_stmt(Node *n)
             emit(R_RET, v, 0, 0, 0);
             break;
         }
-        v = gen_value(n->lhs);
+        v = gen_value(NODE_AT(n->lhs));
         if (cur_rtype == 2) {
             if (last_type != 2)
                 die_node(n, "string return value expected");
@@ -2812,10 +2850,10 @@ static void gen_stmt(Node *n)
             emit(R_PRINTN, off, len, 0, 0);
         } else {
             int v;
-            if (!n->args)
+            if (!NODE_AT(n->args))
                 die_node(n, "printf conversion needs an argument");
             if (p > 0) emit(R_PRINTN, off, p, 0, 0);
-            v = gen_value(n->args);
+            v = gen_value(NODE_AT(n->args));
             if (conv == 'f') {
                 v = coerce_to(v, last_type, 1);
                 if (prec >= 0) emit(R_PRINTFIXN, v, prec, 0, 0);
@@ -2825,7 +2863,7 @@ static void gen_stmt(Node *n)
                 emit(R_PRINTV, v, 0, 0, 0);
             } else if (conv == 's') {
                 if (last_type != 2)
-                    die_node(n->args, "printf %s needs a string");
+                    die_node(NODE_AT(n->args), "printf %s needs a string");
                 emit(R_PRINTSTR, v, 0, 0, 0);
             } else {
                 die("printf: unsupported conversion");
@@ -2835,12 +2873,12 @@ static void gen_stmt(Node *n)
         break;
     }
     case N_IF: {
-        int br = gen_cond_false(n->cond);
-        gen_stmt(n->then);
-        if (n->els) {
+        int br = gen_cond_false(NODE_AT(n->cond));
+        gen_stmt(NODE_AT(n->then));
+        if (NODE_AT(n->els)) {
             int jmp = emit(R_JMP, 0, 0, 0, 0);
             set_branch_target(br, nir);
-            gen_stmt(n->els);
+            gen_stmt(NODE_AT(n->els));
             ir[jmp].a = nir;
         } else {
             set_branch_target(br, nir);
@@ -2854,14 +2892,14 @@ static void gen_stmt(Node *n)
         /* Keep a loop-invariant comparison bound in a register instead of
          * rematerializing it on every iteration (especially wide immediates
          * such as 10,000,000 on their own RIR8 record). */
-        if (cond_has_int_imm(n->cond)) {
+        if (cond_has_int_imm(NODE_AT(n->cond))) {
             hoist = new_temp();
-            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+            emit(R_CONST, NODE_AT(NODE_AT(n->cond)->rhs)->val, 0, 0, hoist);
         }
         start = nir;
         loop_push(start);
-        br = gen_cond_false_pre(n->cond, hoist);
-        gen_stmt(n->body);
+        br = gen_cond_false_pre(NODE_AT(n->cond), hoist);
+        gen_stmt(NODE_AT(n->body));
         emit(R_JMP, start, 0, 0, 0);
         set_branch_target(br, nir);
         loop_end(nir);
@@ -2871,26 +2909,26 @@ static void gen_stmt(Node *n)
         int save = vreg;
         int start, br = -1;
         int hoist = -1;
-        if (n->lhs) {
+        if (NODE_AT(n->lhs)) {
             int s2 = vreg;
-            gen_stmt(n->lhs);
+            gen_stmt(NODE_AT(n->lhs));
             vreg = s2;
         }
         /* Hoist a loop-invariant integer comparison bound out of `for` loops
          * too, not just `while` loops. */
-        if (n->cond && cond_has_int_imm(n->cond)) {
+        if (NODE_AT(n->cond) && cond_has_int_imm(NODE_AT(n->cond))) {
             hoist = new_temp();
-            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+            emit(R_CONST, NODE_AT(NODE_AT(n->cond)->rhs)->val, 0, 0, hoist);
         }
         loop_push(-1);
         start = nir;
-        if (n->cond)
-            br = gen_cond_false_pre(n->cond, hoist);
-        gen_stmt(n->body);
+        if (NODE_AT(n->cond))
+            br = gen_cond_false_pre(NODE_AT(n->cond), hoist);
+        gen_stmt(NODE_AT(n->body));
         loop_set_cont(nir);
-        if (n->rhs) {
+        if (NODE_AT(n->rhs)) {
             int s3 = vreg;
-            gen_stmt(n->rhs);
+            gen_stmt(NODE_AT(n->rhs));
             vreg = s3;
         }
         emit(R_JMP, start, 0, 0, 0);
@@ -2906,9 +2944,9 @@ static void gen_stmt(Node *n)
         int br;
         loop_push(-1);
         start = nir;
-        gen_stmt(n->body);
+        gen_stmt(NODE_AT(n->body));
         loop_set_cont(nir);
-        br = gen_cond_false(n->cond);
+        br = gen_cond_false(NODE_AT(n->cond));
         emit(R_JMP, start, 0, 0, 0);
         set_branch_target(br, nir);
         loop_end(nir);
@@ -2919,10 +2957,10 @@ static void gen_stmt(Node *n)
         Node *cases[64];
         int labels[64], jumps[64];
         int ncase = 0, defidx = -1, defjump = -1, nomatch, exit;
-        int v = gen_value(n->lhs);
+        int v = gen_value(NODE_AT(n->lhs));
         v = coerce_to(v, last_type, 0);
 
-        for (Node *c = n->body; c; c = c->next) {
+        for (Node *c = NODE_AT(n->body); c; c = NODE_AT(c->next)) {
             if (ncase >= 64) die("too many switch cases");
             cases[ncase] = c;
             if (c->stype) defidx = ncase;
@@ -2945,7 +2983,7 @@ static void gen_stmt(Node *n)
                 ir[defjump].a = labels[i];
             else
                 ir[jumps[i]].c = labels[i];
-            for (Node *s = cases[i]->body; s; s = s->next) {
+            for (Node *s = NODE_AT(cases[i]->body); s; s = NODE_AT(s->next)) {
                 int sv = vreg;
                 gen_stmt(s);
                 vreg = sv;
@@ -4220,7 +4258,7 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
         return;
     }
 
-    nnode = 0;
+    nnode = 1;   /* 0 号是哑元 */
     text_used = 0;
     body = parse_stmt();
 
@@ -4344,7 +4382,7 @@ static void parse_program(int pass)
                     if (nstructs >= STRUCT_MAX) die("too many struct types");
                     st = &structs[nstructs];
                     memset(st, 0, sizeof *st);
-                    strncpy(st->name, sname, sizeof(st->name) - 1);
+                    st->name = str_hash(sname);
                     accept("{");
                     while (!accept("}")) {
                         int ftype = 0, fsize = 1;
@@ -4366,7 +4404,7 @@ static void parse_program(int pass)
                         if (st->nfields >= 8) die("too many fields");
                         st->ftype[st->nfields] = ftype;
                         st->foff[st->nfields] = st->size;
-                        strncpy(st->fields[st->nfields++], tok, 32 - 1);
+                        st->fields[st->nfields++] = str_hash(tok);
                         st->size += fsize;
                         if (st->size > 64) die("struct too large");
                         next();
@@ -4496,6 +4534,15 @@ static void parse_program(int pass)
 int main(int argc, char **argv)
 {
     const char *in, *out, *be = "ir";
+    if (argc >= 2 && !strcmp(argv[1], "-S")) {
+        puts("Node="); putint((int)sizeof(Node));
+        puts(" Sym="); putint((int)sizeof(Sym));
+        puts(" IR="); putint((int)sizeof(RIR));
+        puts(" SYMS_MAX="); putint(SYM_MAX);
+        puts(" NODE_MAX="); putint(NODE_MAX);
+        puts("\n");
+        return 0;
+    }
     int ai = 1;
 
     if (argc < 3) {

@@ -10,11 +10,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL = ("src/", "include/", "tools/", "tests/", "docs/", "port/")
+LOCAL = ("../user/", "include/", "tools/", "tests/", "docs/", "port/")
 # Backticked relative paths ending in a file-ish extension.
-REF = re.compile(r"`((?:src|include|tools|tests|docs|port)/[^`\s]+?\.(?:c|h|inc|md|py|conf|txt|json|S))`")
+REF = re.compile(r"`((?:\.\./user|include|tools|tests|docs|port)/[^`\s]+?\.(?:c|h|inc|md|py|conf|txt|json|S))`")
 STALE = (
-    ("goc32/cmd/rcc", "use src/rcc/rcc.c"),
+    ("goc32/cmd/rcc", "use ../user/rcc/rcc.c"),
     ("spill not implemented", "spill slots exist"),
     ("still stop with a diagnostic", "the backends now cover these"),
     ("does **not** perform ELF structural", "check_tos.py validates the ELF"),

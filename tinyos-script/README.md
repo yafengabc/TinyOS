@@ -295,10 +295,10 @@ chunk 内派发、解码期预计算分支目标、单遍融合热点 loop/call/
 ### 目录结构
 
 ```
-src/csc.c            AST -> RIR8 编译器（流式读取，按函数编译）
-src/rvm.c            可移植 RIR8 解释器
-src/rcc/             RIR8 -> 原生后端：rcc.c、rv32.inc、thumb2.inc、thumb1.inc
-src/rir8.h           RIR8 记录打包/解包公共辅助函数
+../user/csc/csc.c            AST -> RIR8 编译器（流式读取，按函数编译）
+../user/rvm/rvm.c            可移植 RIR8 解释器
+../user/rcc/             RIR8 -> 原生后端：rcc.c、rv32.inc、thumb2.inc、thumb1.inc
+../user/rir8.h           RIR8 记录打包/解包公共辅助函数
 include/lib.h        宿主机构建用的 TinyOS 用户 API 兼容层（仅桌面端）
 docs/                csc.md、rvm.md、rcc.md、rir8.md（工具链与格式说明）
 tests/               C 测试程序和黄金结果
@@ -669,10 +669,10 @@ Numbers are only worth quoting when the weak spots are on the same page:
 ### Layout
 
 ```
-src/csc.c            AST -> RIR8 compiler (streaming, per function)
-src/rvm.c            portable RIR8 interpreter
-src/rcc/             RIR8 -> native backends: rcc.c, rv32.inc, thumb2.inc, thumb1.inc
-src/rir8.h           shared RIR8 record pack/unpack helpers
+../user/csc/csc.c            AST -> RIR8 compiler (streaming, per function)
+../user/rvm/rvm.c            portable RIR8 interpreter
+../user/rcc/             RIR8 -> native backends: rcc.c, rv32.inc, thumb2.inc, thumb1.inc
+../user/rir8.h           shared RIR8 record pack/unpack helpers
 include/lib.h        host shim for the TinyOS user API (desktop only)
 docs/                csc.md, rvm.md, rcc.md, rir8.md (toolchain and format notes)
 tests/               C programs and golden results

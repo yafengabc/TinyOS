@@ -124,23 +124,43 @@ func DetectToolchain(target Target) (Toolchain, error) {
 
 	if cc := os.Getenv("TOS_CC"); cc != "" {
 		tc.CC = strings.Fields(cc)
+		// An override may name zig ("zig cc --target=...").  The zig driver
+		// needs a different -mcpu spelling, "zig ld.lld" for links and -Oz
+		// spelled as two flags, so it must be recognised here too, or the
+		// override silently produces a broken or bloated build.
+		tc.UsesZig = strings.Contains(strings.ToLower(filepath.Base(tc.CC[0])), "zig")
 		if ld := os.Getenv("TOS_LD"); ld != "" {
 			tc.LD = strings.Fields(ld)
 		} else if p := findTool("ld.lld"); p != "" {
 			tc.LD = []string{p}
 		} else if p := findTool("i686-elf-ld"); p != "" {
 			tc.LD = []string{p}
-		} else {
+		} else if !tc.UsesZig {
 			return tc, fmt.Errorf("TOS_CC is set but no linker was found (set TOS_LD)")
 		}
 		return tc, nil
 	}
 
-	if zig := findZig(); zig != "" {
-		// zig cc is an all-in-one cross compiler + lld; it handles every
-		// target triple we support, so prefer it.
-		tc.CC = []string{zig, "cc", "--target=" + triple}
-		tc.LD = []string{zig, "cc", "--target=" + triple}
+	// zig cc is an all-in-one cross compiler + lld, but it is the fallback and
+	// not the default.  Its bundled clang is its own build (22.1.8 here, where
+	// every size in this tree was measured with MSYS2's 23.x), its -O mapping
+	// is coarser than clang's (see optArgs), and on x86 its kernel does not fit
+	// the boot loader's 108 KiB window (112,328 B vs clang's fit).  A real
+	// clang + lld pair therefore wins when one is installed; zig keeps a bare
+	// Windows box working, which is what it was added for.
+	clangBin := findTool("clang", "clang-19", "clang-18", "clang-17", "clang-16")
+	lldBin := findTool("ld.lld", "ld.lld-19", "ld.lld-18", "ld.lld-17", "ld.lld-16")
+	if zig := findZig(); zig != "" && (clangBin == "" || lldBin == "") {
+		// zig's -target parser does not know the ARM profile names
+		// (thumbv8m.main, armv6m) that the clang driver takes, so those are
+		// rewritten to a bare thumb triple and the core moves into -mcpu (see
+		// zigTarget).  -mcpu itself is added by ccFlags, in zig's spelling.
+		use := triple
+		if zt, _, ok := zigTarget(triple, target.Machine); ok {
+			use = zt
+		}
+		tc.CC = []string{zig, "cc", "--target=" + use}
+		tc.LD = []string{zig, "cc", "--target=" + use}
 		tc.UsesZig = true
 		return tc, nil
 	}

@@ -15,7 +15,7 @@ The expected outputs come from the interpreter, so they do not depend on the
 backend: the same 44 programs are checked with thumb1, thumb2 and rv32.
 
     python scripts/rp2040/thumb1-prep.py
-    python scripts/rp2040/thumb1-prep.py --script ../tinyos-script --cc clang
+    python scripts/rp2040/thumb1-prep.py --script tinyos-script --cc clang
     python scripts/rp2040/thumb1-prep.py --arch rv32     # RP2350 RISC-V side
 
 Nothing is written outside build/ and files.local/.
@@ -68,8 +68,8 @@ def run_allow_exit(cmd):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--script", default=os.path.join("..", "tinyos-script"),
-                    help="path to the tinyos-script checkout")
+    ap.add_argument("--script", default=os.path.join(TOS, "tinyos-script"),
+                    help="path to the merged tinyos-script directory")
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"))
     ap.add_argument("--skip-build", action="store_true",
                     help="reuse existing build/thumb1 binaries")
@@ -111,10 +111,11 @@ def main():
         for name, extra in (("csc", []), ("rvm", []),
                             (rcc_name, [arch_def])):
             sub = "rcc.c" if name.startswith("rcc") else name + ".c"
-            path = os.path.join(src, "src", "rcc", sub) if name.startswith("rcc") \
-                else os.path.join(src, "src", sub)
+            path = os.path.join(TOS, "user", "rcc", sub) if name.startswith("rcc") \
+                else os.path.join(TOS, "user", sub)
             run([args.cc, "-std=gnu11", "-O2", "-I", os.path.join(src, "include"),
-                 *extra, path, "-o", os.path.join(BUILD, name + exe)])
+                 "-I", os.path.join(TOS, "user"), *extra, path,
+                 "-o", os.path.join(BUILD, name + exe)])
 
     if args.set == "core":
         names = CORE_STRICT + CORE_EYEBALL

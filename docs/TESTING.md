@@ -138,12 +138,12 @@ x86 暂不在默认列表；原因见 `OPEN-ITEMS.md` §5。
 
 ```sh
 # 1. tinyos-script：生成 RIR2 和 build/<name>.tos（40 个程序用例）
-python tools/test.py
+python tinyos-script/tools/test.py
 
 # 2. TinyOS：把要跑的 .tos 放进 files.local/bin/。files/ 是受版本控制的静态
 #    文件，生成物只写 files.local/（.gitignore 已忽略）；同名文件覆盖 files/。
 mkdir -p files.local/bin
-cp ../tinyos-script/build/bigcode.tos files.local/bin/rt-bigcode
+cp tinyos-script/build/bigcode.tos files.local/bin/rt-bigcode
 
 # 3. 构建 rv32 rir 镜像（含 csc+rvm+rcc，关掉 csa+pvm）
 go run ./cmd/tos build -config configs/rv32-rir.conf

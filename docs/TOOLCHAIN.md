@@ -8,15 +8,15 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
 ```
 
 `csa` + `pvm` 是旧的 AMX 对照实现，暂时保留；最终的链路是 `csc` + `rvm` +
-`rcc`。详细设计写在独立仓库 `yafengabc/tinyos-script`：
+The design docs moved into the merged tree under `tinyos-script/` :
 
-- [`docs/csc.md`](https://github.com/yafengabc/tinyos-script/blob/main/docs/csc.md)
+- [`docs/csc.md`](tinyos-script/docs/csc.md)
   — 流式两遍编译、优化 pass、56 字节 AST、限制与诊断
-- [`docs/rvm.md`](https://github.com/yafengabc/tinyos-script/blob/main/docs/rvm.md)
+- [`docs/rvm.md`](tinyos-script/docs/rvm.md)
   — 解释器用法、汇总行、256 IR 上限、作为 golden model 的角色
-- [`docs/rcc.md`](https://github.com/yafengabc/tinyos-script/blob/main/docs/rcc.md)
+- [`docs/rcc.md`](tinyos-script/docs/rcc.md)
   — 后端选择、ELF/LZ4TOS 布局、RV32/Thumb-2 ABI、寻址技巧、限制、QEMU 流程
-- [`spec/rir2.md`](https://github.com/yafengabc/tinyos-script/blob/main/spec/rir2.md)
+- [`tinyos-script/docs/rir8.md`](tinyos-script/docs/rir8.md)
   — RIR2 字节格式与 opcode 语义
 
 ## 本仓库里的位置

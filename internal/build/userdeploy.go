@@ -76,10 +76,15 @@ func (b *Builder) userCompileFlags(extraOpt string) (cflags, isaNoC []string, au
 	flags = append(flags, "-Wvla", "-Werror=vla")
 
 	if uo := b.userOptFlag(); uo != "" {
-		flags = append(flags, uo)
+		flags = append(flags, b.optArgs(uo)...)
 	}
 	if extraOpt = strings.TrimSpace(extraOpt); extraOpt != "" {
-		flags = append(flags, strings.Fields(extraOpt)...)
+		// The per-program user/<name>/opt file has the last word on -O, so it
+		// is spelled for the driver one token at a time like every other
+		// level; -Oz needs translating for zig (see optArgs).
+		for _, f := range strings.Fields(extraOpt) {
+			flags = append(flags, b.optArgs(f)...)
+		}
 	}
 	return flags, isaNoC, autoRVC, nil
 }

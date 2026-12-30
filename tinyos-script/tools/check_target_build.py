@@ -22,19 +22,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+USER = ROOT.parent / "user"
 TARGETS = [
     # (name, source, extra flags)
-    ("csc", ROOT / "src" / "csc.c", []),
-    ("rvm", ROOT / "src" / "rvm.c", []),
-    ("rcc", ROOT / "src" / "rcc" / "rcc.c",
-     ["-DRCC_ARCH_RV32", "-I", str(ROOT / "src" / "rcc")]),
+    ("csc", USER / "csc" / "csc.c", []),
+    ("rvm", USER / "rvm" / "rvm.c", []),
+    ("rcc", USER / "rcc" / "rcc.c", ["-DRCC_ARCH_RV32"]),
 ]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tos", default=os.environ.get("TINYOS", ""),
-                    help="path to the TinyOS checkout (or set TINYOS)")
+    ap.add_argument("--tos", default=os.environ.get("TINYOS", str(ROOT.parent)),
+                    help="path to the TinyOS checkout (default: parent directory)")
     ap.add_argument("--cc", default=os.environ.get("CC", ""),
                     help="compiler to use; defaults to clang for the target "
                          "parse (gcc does not accept --target=...) and to "
@@ -46,8 +46,6 @@ def main() -> int:
                     help="treat warnings as errors (noisier: the target headers "
                          "redeclare libc builtins on purpose)")
     args = ap.parse_args()
-    if not args.tos:
-        ap.error("--tos is required (or set TINYOS)")
     if not args.cc:
         # The rv32 parse needs clang: `--target=riscv32-unknown-elf` is a clang
         # flag and gcc (the usual `cc` on Linux) rejects it.  Host mode may use

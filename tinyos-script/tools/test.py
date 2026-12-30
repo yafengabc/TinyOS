@@ -9,6 +9,7 @@ from pathlib import Path
 from check_tos import check
 
 ROOT = Path(__file__).resolve().parents[1]
+USER = ROOT.parent / "user"
 BUILD = ROOT / "build"
 CC = os.environ.get("CC", "gcc")
 EXE = ".exe" if os.name == "nt" else ""
@@ -17,7 +18,7 @@ EXE = ".exe" if os.name == "nt" else ""
 def compile_one(src: Path, out: Path, extra=()) -> None:
     subprocess.check_call([
         CC, "-std=gnu11", "-O2", "-I", str(ROOT / "include"),
-        *extra, str(src), "-o", str(out),
+        "-I", str(USER), *extra, str(src), "-o", str(out),
     ])
 
 
@@ -31,12 +32,12 @@ def main() -> int:
     csc = BUILD / ("csc" + EXE)
     rvm = BUILD / ("rvm" + EXE)
     print("building csc ...")
-    compile_one(ROOT / "src" / "csc.c", csc)
+    compile_one(USER / "csc" / "csc.c", csc)
     print("building rvm ...")
-    compile_one(ROOT / "src" / "rvm.c", rvm)
+    compile_one(USER / "rvm" / "rvm.c", rvm)
     print("building rcc (C native backend) ...")
     rcc = BUILD / ("rcc" + EXE)
-    compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc, ["-DRCC_ARCH_RV32"])
+    compile_one(USER / "rcc" / "rcc.c", rcc, ["-DRCC_ARCH_RV32"])
 
     cases = [
         ("bloop3", ["1783293664"]),
@@ -188,7 +189,7 @@ def main() -> int:
                       ("thumb1", "-DRCC_ARCH_THUMB1")):
         print(f"building rcc ({tag}) ...")
         arm_rcc = BUILD / ("rcc-" + tag + EXE)
-        compile_one(ROOT / "src" / "rcc" / "rcc.c", arm_rcc, [flag])
+        compile_one(USER / "rcc" / "rcc.c", arm_rcc, [flag])
         bad = 0
         for name in arm_names:
             tos = BUILD / (tag + "-" + name + ".tos")

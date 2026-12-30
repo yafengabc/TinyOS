@@ -21,9 +21,9 @@ rcc input.rir output.tos
 驱动，只包含一个后端，
 
 ```text
-src/rcc/rcc.c       RIR8 读取/解码、分析、两遍驱动、ELF/LZ4TOS、布局
-src/rcc/rv32.inc    RV32IM 后端
-src/rcc/thumb2.inc  Thumb-2 后端（ARMv7-M / ARMv8-M Mainline）
+../user/rcc/rcc.c       RIR8 读取/解码、分析、两遍驱动、ELF/LZ4TOS、布局
+../user/rcc/rv32.inc    RV32IM 后端
+../user/rcc/thumb2.inc  Thumb-2 后端（ARMv7-M / ARMv8-M Mainline）
 ```
 
 按构建期架构选择（`__riscv` / `RCC_ARCH_RV32`、`__arm__` / `RCC_ARCH_THUMB2`）。因此一块板上只带
@@ -269,10 +269,10 @@ Thumb-2 上 447 字节——小到让板上就地编译成为现实选项，而�
 宿主构建（不需要目标机就能检查产物）：
 
 ```sh
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_RV32 src/rcc/rcc.c -o build/rcc
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB2 src/rcc/rcc.c -o build/rcc-arm
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_RV32 ../user/rcc/rcc.c -o build/rcc
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_THUMB2 ../user/rcc/rcc.c -o build/rcc-arm
 # ARMv6-M (RP2040):
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB1 src/rcc/rcc.c -o build/rcc-m0
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_THUMB1 ../user/rcc/rcc.c -o build/rcc-m0
 ```
 
 `tools/test.py` 构建宿主 `rcc` 后端，并把每个黄金用例跑两遍：一遍走 `rvm`，一遍作为原生 RV32 代码
@@ -285,18 +285,11 @@ TinyOS 的 `files.local/bin/`，用 `configs/rv32-rir.conf` 或 `configs/arm-rir
 `tostest smoke`。原生输出必须等于同一镜像在 `rvm` 下的输出（去掉 summary 行）。完整流程见 TinyOS
 `docs/TESTING.md` §4.4/4.5。
 
-### 移植
+### Porting
 
-TinyOS 保留一份锁定副本：
-
-```text
-user/rcc/rcc.c       src/rcc/rcc.c
-user/rcc/rv32.inc    src/rcc/rv32.inc
-user/rcc/thumb2.inc  src/rcc/thumb2.inc
-```
-
-`Copy-Item` 会保留源文件时间戳，而 TinyOS 只重新编译更新的源文件：拷贝后触碰目标文件，否则镜像里
-仍是上一个后端。见 `port/tinyos/README.md`。
+The TinyOS on-device sources are the single source of truth in `../user/rcc/`
+(rcc.c, rv32.inc, thumb2.inc, thumb1.inc). This repository has no separate
+source copy to sync.
 
 ## English
 
@@ -318,9 +311,9 @@ The output is an ELF32 `ET_DYN` wrapped in a stored-LZ4TOS envelope. One source 
 target: `rcc.c` is the shared driver and includes exactly one backend,
 
 ```text
-src/rcc/rcc.c       RIR8 reader/decoder, analysis, two-pass driver, ELF/LZ4TOS, layout
-src/rcc/rv32.inc    RV32IM backend
-src/rcc/thumb2.inc  Thumb-2 backend (ARMv7-M / ARMv8-M Mainline)
+../user/rcc/rcc.c       RIR8 reader/decoder, analysis, two-pass driver, ELF/LZ4TOS, layout
+../user/rcc/rv32.inc    RV32IM backend
+../user/rcc/thumb2.inc  Thumb-2 backend (ARMv7-M / ARMv8-M Mainline)
 ```
 
 Selection is by architecture at build time (`__riscv` / `RCC_ARCH_RV32`, `__arm__` /
@@ -612,10 +605,10 @@ practical option rather than a curiosity.
 Host build (output can be inspected without a target):
 
 ```sh
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_RV32 src/rcc/rcc.c -o build/rcc
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB2 src/rcc/rcc.c -o build/rcc-arm
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_RV32 ../user/rcc/rcc.c -o build/rcc
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_THUMB2 ../user/rcc/rcc.c -o build/rcc-arm
 # ARMv6-M (RP2040):
-gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB1 src/rcc/rcc.c -o build/rcc-m0
+gcc -std=gnu11 -O2 -I include -I ../user -DRCC_ARCH_THUMB1 ../user/rcc/rcc.c -o build/rcc-m0
 ```
 
 `tools/test.py` builds the host `rcc` backends and runs every golden case twice: once through `rvm`
@@ -633,14 +626,5 @@ equal `rvm`'s output for the same image, minus the summary line. See TinyOS `doc
 
 ### Port
 
-TinyOS keeps a pinned copy:
-
-```text
-user/rcc/rcc.c       src/rcc/rcc.c
-user/rcc/rv32.inc    src/rcc/rv32.inc
-user/rcc/thumb2.inc  src/rcc/thumb2.inc
-```
-
-`Copy-Item` preserves the source timestamp, and the TinyOS build only recompiles a newer source:
-touch the destination after copying or the image keeps the previous backend. See
-`port/tinyos/README.md`.
+TinyOS uses the same files directly from `../user/rcc/`; there is no pinned copy
+or timestamp workaround. See `port/tinyos/README.md` for host/test commands.
