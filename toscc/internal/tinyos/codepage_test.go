@@ -131,18 +131,24 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 	}
 }
 
-// TestTinyOSRVCPageFixupKeepsRVCWithRelaxation covers the -O2 rcc layout
-// where expanding one crossing instruction changes linker branch relaxation
-// and exposes a different instruction at the same page boundary address.
-// The repair loop must keep making progress (and keep RVC) instead of
-// treating same-address/same-size as a no-op and falling back to no-RVC.
+// TestTinyOSRVCPageFixupKeepsRVCWithRelaxation covers an -O2 layout where
+// expanding one crossing instruction changes linker branch relaxation and
+// exposes a different instruction at the same page boundary address. The
+// repair loop must keep making progress (and keep RVC) instead of treating
+// same-address/same-size as a no-op and falling back to no-RVC.
+//
+// rcc's -O2 layout now needs only one page fixup after the compiler's size
+// reductions, so use csc on the RP2350 RV32 target (which still needs two
+// fixups) as the multi-fixup relaxation fixture, mirroring the existing Zcmp
+// page-fixup test that switched from rcc to csc for the same reason.
 func TestTinyOSRVCPageFixupKeepsRVCWithRelaxation(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{
 		TOSRoot:      root,
-		Source:       filepath.Join(root, "user", "rcc", "rcc.c"),
-		Output:       filepath.Join(t.TempDir(), "rcc.tos"),
+		Source:       filepath.Join(root, "user", "csc", "csc.c"),
+		Output:       filepath.Join(t.TempDir(), "csc.tos"),
 		WorkDir:      t.TempDir(),
+		Target:       "rp2350rv-generic",
 		StackDefault: 4096,
 		Speed:        true,
 		RVCFallback:  true,
@@ -154,14 +160,14 @@ func TestTinyOSRVCPageFixupKeepsRVCWithRelaxation(t *testing.T) {
 		t.Fatalf("expected RVC kept via local page fixups, got NoRVC=%v RVCFallback=%v", res.NoRVC, res.RVCFallback)
 	}
 	if res.PagePads < 2 {
-		t.Fatalf("expected multiple page fixups for O2 rcc, got %d", res.PagePads)
+		t.Fatalf("expected multiple page fixups for O2 csc, got %d", res.PagePads)
 	}
 	// Constant-return lookup tables can be slightly less compressible than
 	// repeated jump-table code, so the transport envelope may grow a little
 	// even when the in-memory image shrinks. The size budget tracks the image
 	// (RawSize) and task-window span, not the LZ4 packet size.
-	if res.Span > 135168 || res.RawSize > 38000 {
-		t.Fatalf("O2 rcc size budget exceeded: raw=%d payload=%d span=%d",
+	if res.Span > 110592 || res.RawSize > 40500 {
+		t.Fatalf("O2 csc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
 	data, err := os.ReadFile(res.ELFPath)
