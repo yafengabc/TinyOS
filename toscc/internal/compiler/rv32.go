@@ -141,27 +141,28 @@ type rvGen struct {
 	// leafMixed allocates callee-saved s0..s11 in a leaf under Zcmp so high
 	// register pressure avoids spills; caller-saved registers are still
 	// tried first, and cm.push/cm.popret save the used s registers.
-	leafMixed     bool
-	noLeafMixed   bool
-	reserveS0Base bool
-	compressed    bool
-	regNames      []string
-	raOff         int
-	savedColors   []int
-	colorOff      map[int]int
-	spillBase     int
-	spillCount    int
-	epilogue      string
-	labelBase     string
-	globalOff     map[int]int    // legacy global base word -> byte offset from tp
-	symOff        map[string]int // full-C global symbol -> byte offset from tp
-	symOff2       map[string]int // second hot window (gp-relative) offsets
-	objOff        []int          // stack object -> byte offset from sp
-	remat         map[int]rematDef
-	fusedAddr     map[int]fusedAddrInfo
-	labelSeq      int
-	swSeq         int
-	tables        strings.Builder
+	leafMixed         bool
+	noLeafMixed       bool
+	reserveS0Base     bool
+	shortSwitchTables bool
+	compressed        bool
+	regNames          []string
+	raOff             int
+	savedColors       []int
+	colorOff          map[int]int
+	spillBase         int
+	spillCount        int
+	epilogue          string
+	labelBase         string
+	globalOff         map[int]int    // legacy global base word -> byte offset from tp
+	symOff            map[string]int // full-C global symbol -> byte offset from tp
+	symOff2           map[string]int // second hot window (gp-relative) offsets
+	objOff            []int          // stack object -> byte offset from sp
+	remat             map[int]rematDef
+	fusedAddr         map[int]fusedAddrInfo
+	labelSeq          int
+	swSeq             int
+	tables            strings.Builder
 
 	// RV32C: optional compressed data base (s0 = compBaseSrc + shift) and
 	// compressed variable-array address scratch (s1 instead of t4).
@@ -435,20 +436,21 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
-	genOne := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0 bool) (string, int, bool, int, error) {
+	genOne := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0, shortSwitch bool) (string, int, bool, int, error) {
 		cfn := cloneFunc(fn)
 		g := &rvGen{
 			m: m, fn: cfn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
-			compressed:    opts.Compressed,
-			tinyosPIE:     opts.TinyOSPIE,
-			speed:         opts.Speed,
-			zba:           opts.Zba,
-			zcmp:          opts.Zcmp,
-			zbb:           opts.Zbb,
-			zbs:           opts.Zbs,
-			noLeafMixed:   noLeafMixed,
-			reserveS0Base: reserveS0,
-			setupTPBase:   setTP, setupGPBase: setGP,
+			compressed:        opts.Compressed,
+			tinyosPIE:         opts.TinyOSPIE,
+			speed:             opts.Speed,
+			zba:               opts.Zba,
+			zcmp:              opts.Zcmp,
+			zbb:               opts.Zbb,
+			zbs:               opts.Zbs,
+			noLeafMixed:       noLeafMixed,
+			reserveS0Base:     reserveS0,
+			shortSwitchTables: shortSwitch && !funcHasInlineAsm(fn),
+			setupTPBase:       setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
@@ -470,12 +472,26 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		}
 		return code, g.frame, g.leaf, spills, nil
 	}
+	shortSwitchDefault := opts.Compressed && !opts.Speed
+	genOneSafe := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0 bool) (string, int, bool, int, error) {
+		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, noLeafMixed, reserveS0, shortSwitchDefault)
+		if err != nil || !shortSwitchDefault {
+			return code, frame, leaf, spills, err
+		}
+		// Short jump-table offsets are PC-relative to the dispatch site and
+		// must fit signed 16 bits within the function. Fall back to .word
+		// tables for huge functions before the assembler sees them.
+		if asmUpperBoundTextBytes(code) > 30000 {
+			return genOne(fidx, fn, setTP, setGP, noLeafMixed, reserveS0, false)
+		}
+		return code, frame, leaf, spills, nil
+	}
 	for fidx, fn := range m.Funcs {
 		setTP, setGP := false, false
 		if setupTP != nil {
 			setTP, setGP = setupTP[fidx], setupGP[fidx]
 		}
-		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, true, false)
+		code, frame, leaf, spills, err := genOneSafe(fidx, fn, setTP, setGP, true, false)
 		if err != nil {
 			return "", stats, err
 		}
@@ -486,7 +502,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// functions where uncompressed s2..s11 operands cost more than the
 		// few spills they remove.
 		if leaf && spills > 0 && m.FullC && opts.Zcmp && opts.Compressed {
-			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, false, false)
+			code2, frame2, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, false, false)
 			if err2 != nil {
 				return "", stats, err2
 			}
@@ -505,7 +521,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// reserving s0 as a shifted tp/gp base for compressed c.lw/c.sw.
 		// Keep the smaller actual body, so the extra variant never regresses.
 		if !leaf && m.FullC && opts.Compressed && !opts.Speed && countGlobalBaseRefs(fn) >= 8 {
-			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, true, true)
+			code2, frame2, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, true, true)
 			if err2 == nil {
 				sz1, sz2 := estimateBodyBytes(code), estimateBodyBytes(code2)
 				if sz1 < 8 {
@@ -3140,6 +3156,37 @@ func foldSwitchLookup(fn *Func) {
 	}
 }
 
+func funcHasInlineAsm(fn *Func) bool {
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			switch blk.Instrs[i].Op {
+			case OpInlineAsm, OpNative:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// asmUpperBoundTextBytes overestimates the assembled size of a generated
+// function's .text before its table data, conservatively budgeting 8 bytes per
+// instruction line. Labels/comments/directives are ignored.
+func asmUpperBoundTextBytes(code string) int {
+	total := 0
+	for _, line := range strings.Split(code, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, ".size ") {
+			break
+		}
+		if !strings.HasPrefix(line, "\t") || t == "" ||
+			strings.HasPrefix(t, ".") || strings.HasPrefix(t, "#") {
+			continue
+		}
+		total += 8
+	}
+	return total
+}
+
 func (g *rvGen) emitSwitch(in *Instr) {
 	minV, maxV := in.SwitchVals[0], in.SwitchVals[0]
 	for _, v := range in.SwitchVals[1:] {
@@ -3182,25 +3229,53 @@ func (g *rvGen) emitSwitch(in *Instr) {
 	}
 	g.E("li t1, %d", span)
 	g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
-	if !g.zba {
+	short := g.shortSwitchTables
+	anchorLabel := ""
+	if short {
+		if !g.zba {
+			g.E("slli t0, %s, 1", idxReg)
+		}
+		anchorLabel = fmt.Sprintf(".L%s_swanch%d", g.labelBase, g.swSeq)
+		g.L(anchorLabel)
+		g.E("auipc t4, 0")
+	} else if !g.zba {
 		g.E("slli t0, %s, 2", idxReg)
 	}
 	hiLabel := fmt.Sprintf(".L%s_swhi%d", g.labelBase, g.swSeq)
 	g.L(hiLabel)
 	g.E("auipc t2, %%pcrel_hi(%s)", tlabel)
 	g.E("addi t2, t2, %%pcrel_lo(%s)", hiLabel)
-	if g.zba {
-		g.E("sh2add t3, %s, t2", idxReg)
+	if short {
+		if g.zba {
+			g.E("sh1add t3, %s, t2", idxReg)
+		} else {
+			g.E("add t3, t2, t0")
+		}
+		g.E("lh t3, 0(t3)")
+		g.E("add t4, t4, t3")
+		g.E("jr t4")
 	} else {
-		g.E("add t3, t2, t0")
+		if g.zba {
+			g.E("sh2add t3, %s, t2", idxReg)
+		} else {
+			g.E("add t3, t2, t0")
+		}
+		g.E("lw t3, 0(t3)")
+		g.E("add t2, t2, t3")
+		g.E("jr t2")
 	}
-	g.E("lw t3, 0(t3)")
-	g.E("add t2, t2, t3")
-	g.E("jr t2")
-	g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n\t.balign 4\n")
+	if short {
+		g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n\t.balign 2\n")
+	} else {
+		g.tables.WriteString("\t.pushsection .rodata,\"a\",@progbits\n\t.balign 4\n")
+	}
 	g.tables.WriteString(tlabel + ":\n")
 	for _, tg := range table {
-		fmt.Fprintf(&g.tables, "\t.word %s-%s\n", g.blockLabel(tg), tlabel)
+		if short {
+			fmt.Fprintf(&g.tables, "\t.short %s-%s\n", g.blockLabel(tg), anchorLabel)
+		} else {
+			fmt.Fprintf(&g.tables, "\t.word %s-%s\n", g.blockLabel(tg), tlabel)
+		}
 	}
 	g.tables.WriteString("\t.popsection\n")
 }

@@ -7,6 +7,49 @@ import (
 
 // TestRV32SparseSwitchStaysCompareChain checks that sparse switches remain
 // compare chains (no jump table) while dense switches still use jump tables.
+func TestRV32ShortSwitchJumpTable(t *testing.T) {
+	const src = `
+volatile int sink;
+int dense(int x) {
+    switch (x) {
+    case 0: sink += 1; break;
+    case 1: sink += 2; break;
+    case 2: sink += 3; break;
+    case 3: sink += 4; break;
+    case 4: sink += 5; break;
+    case 5: sink += 6; break;
+    default: sink += 9; break;
+    }
+    return sink;
+}
+int main(void) {
+    sink = 0;
+    dense(0); dense(1); dense(2); dense(3); dense(4); dense(5); dense(9);
+    return sink == 30 ? 0 : 1;
+}
+`
+	for _, speed := range []bool{false, true} {
+		elf, asm := buildFullCELFTarget(t, src, speed, "rv32imac_zba_zbb_zbs_zcb_zcmp", RV32Options{
+			Compressed: true, Zba: true, Zcmp: true, Zbb: true, Zbs: true,
+		})
+		res, out, err := RunRV32ELFArgs(elf, []string{"prog"})
+		if err != nil || res != 0 {
+			t.Fatalf("speed=%v runtime res=%d out=%q err=%v\n%s", speed, res, out, err, asm)
+		}
+		if speed {
+			continue
+		}
+		body := asmFunctionText(asm, "dense")
+		if body == "" || !strings.Contains(body, "_swtbl") || !strings.Contains(body, "\tauipc t4, 0") ||
+			!strings.Contains(body, "\tlh ") {
+			t.Fatalf("dense switch missing short jump-table dispatch:\n%s", body)
+		}
+		if !strings.Contains(asm, "\t.short ") {
+			t.Fatalf("short jump table missing .short entries:\n%s", asm)
+		}
+	}
+}
+
 func TestRV32SparseSwitchStaysCompareChain(t *testing.T) {
 	const bodySrc = `
 volatile int sink;
