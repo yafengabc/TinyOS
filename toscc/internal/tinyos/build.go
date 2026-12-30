@@ -1,18 +1,19 @@
 // Package tinyos implements the first TinyOS user-program driver for toscc
 // (M1 prototype).  It compiles TinyOS runtime C and the user translation unit
-// with toscc, assembles/links with the TinyOS clang/lld path, and wraps the
-// linked ELF in an LZ4TOS envelope with the shared tosfmt package.
+// with toscc, assembles and links in-process with goc32's repository
+// assembler/linker, and wraps the linked ELF in an LZ4TOS envelope with the
+// shared tosfmt package.
 package tinyos
 
 import (
 	"embed"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"goc32/toolchain"
 	"toscc/internal/compiler"
 	"tosfmt"
 )
@@ -26,8 +27,10 @@ type Options struct {
 	// Sources optionally names multiple user translation units, directories
 	// (expanded to *.c), or precompiled .o objects linked directly. When
 	// empty, Source is used as the sole input.
-	Sources      []string
-	Output       string // .tos output path
+	Sources []string
+	Output  string // .tos output path
+	// Clang and LLD are retained for source compatibility with older callers.
+	// They are ignored: preprocessing, assembly and linking all run in-process.
 	Clang        string
 	LLD          string
 	WorkDir      string // optional persistent work directory
@@ -59,20 +62,13 @@ type Result struct {
 	RVCFallback  bool
 	StraddleAddr uint32
 	StraddleSize int
-	// PagePads counts inline-RVC page fixups (NC expansion/c.nop insertion)
-	// applied while keeping compressed instructions enabled.
+	// PagePads counts inline-RVC page fixups inserted by the built-in linker.
 	PagePads int
 }
 
 func (o *Options) defaults() {
 	if len(o.Sources) > 0 && o.Source == "" {
 		o.Source = o.Sources[0]
-	}
-	if o.Clang == "" {
-		o.Clang = "clang"
-	}
-	if o.LLD == "" {
-		o.LLD = "ld.lld"
 	}
 	if o.Output == "" {
 		base := strings.TrimSuffix(filepath.Base(o.Source), filepath.Ext(o.Source))
@@ -146,11 +142,9 @@ func expandUserInputs(inputs []string) (sources, objects []string, err error) {
 	return sources, objects, nil
 }
 
-// Preprocess runs the TinyOS include/define setup and clang -E for one source.
+// Preprocess runs the TinyOS include/define setup and the built-in
+// preprocessor for one source.
 func Preprocess(o Options) (string, error) {
-	if o.Clang == "" {
-		o.Clang = "clang"
-	}
 	if len(o.Sources) > 1 {
 		return "", fmt.Errorf("preprocess expects one source file")
 	}
@@ -185,8 +179,7 @@ func Preprocess(o Options) (string, error) {
 	}
 	defs = append(defs, buildConfigDefines(root, ti.Name)...)
 	defs = append(defs, o.Defines...)
-	return compiler.PreprocessFileFor(o.Clang, o.Source, incs, defs,
-		"--target=riscv32-unknown-elf", "-march=rv32im")
+	return toolchain.PreprocessFile(o.Source, incs, defs)
 }
 
 func Build(o Options) (*Result, error) {
@@ -255,22 +248,34 @@ func Build(o Options) (*Result, error) {
 	defs = append(defs, buildConfigDefines(root, o.Target)...)
 	defs = append(defs, o.Defines...)
 
-	// attempt compiles and links the runtime and user translation unit with
+	asmSource := func(src, stem, asmText, march string) (*toolchain.Object, error) {
+		asmPath := filepath.Join(work, stem+".s")
+		if err := os.WriteFile(asmPath, []byte(asmText), 0o644); err != nil {
+			return nil, err
+		}
+		obj, err := toolchain.AssembleRV32([]byte(asmText), asmPath, march)
+		if err != nil {
+			return nil, fmt.Errorf("assemble %s: %w", asmPath, err)
+		}
+		if err := toolchain.SaveObject(addObjPath(work, stem), obj); err != nil {
+			return nil, fmt.Errorf("save %s: %w", addObjPath(work, stem), err)
+		}
+		return obj, nil
+	}
+
+	// attempt compiles and links the runtime and user translation units with
 	// RVC enabled or disabled. A nil Result with a straddle hit means the
 	// image needs the no-RVC retry.
 	attempt := func(useRVC bool) (*Result, codePageStraddle, error) {
-		needDebug := useRVC && o.RVCFallback
 		asmMarch := o.MArch
 		if !useRVC {
 			asmMarch = withoutRVC(o.MArch)
 		}
-		var objs []string
+		var objs []*toolchain.Object
 		maxFrame := 0
-		addObj := func(stem string) { objs = append(objs, filepath.Join(work, stem+".o")) }
 
 		compileTinyOS := func(src, stem string, needMain bool) (*compiler.Module, error) {
-			text, err := compiler.PreprocessFileFor(o.Clang, src, incs, defs,
-				"--target=riscv32-unknown-elf", "-march=rv32im")
+			text, err := toolchain.PreprocessFile(src, incs, defs)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}
@@ -291,11 +296,12 @@ func Build(o Options) (*Result, error) {
 			if st.MaxFrame > maxFrame {
 				maxFrame = st.MaxFrame
 			}
-			asmPath := filepath.Join(work, stem+".s")
-			if err := os.WriteFile(asmPath, []byte(asm), 0o644); err != nil {
+			obj, err := asmSource(src, stem, asm, asmMarch)
+			if err != nil {
 				return nil, err
 			}
-			return m, clangAssemble(o.Clang, asmPath, addObjPath(work, stem), asmMarch, needDebug)
+			objs = append(objs, obj)
+			return m, nil
 		}
 		// TinyOS runtime order mirrors userRuntimeSources().
 		runtime := []string{"lib.c", "syscall.c", "heap.c", "aeabi.c", "fix16.c", "floatprint.c", "faeabi.c", "softfloat32.c"}
@@ -305,7 +311,6 @@ func Build(o Options) (*Result, error) {
 		for _, name := range runtime {
 			src := filepath.Join(root, "user", name)
 			stem := strings.TrimSuffix(name, ".c")
-			addObj(stem)
 			if _, err := compileTinyOS(src, stem, false); err != nil {
 				return nil, codePageStraddle{}, err
 			}
@@ -322,7 +327,6 @@ func Build(o Options) (*Result, error) {
 			if multiUser {
 				stem = fmt.Sprintf("userprog_%d_%s", i, sourceStem(src))
 			}
-			addObj(stem)
 			needMain := !multiUser && len(userObjects) == 0
 			m, err := compileTinyOS(src, stem, needMain)
 			if err != nil {
@@ -343,13 +347,17 @@ func Build(o Options) (*Result, error) {
 				return nil, codePageStraddle{}, fmt.Errorf("multiple definitions of main in %s", strings.Join(mainFiles, ", "))
 			}
 		}
-		// Precompiled user objects link like any other user TU in command order.
-		for _, obj := range userObjects {
-			abs, err := filepath.Abs(obj)
+		// Precompiled toscc objects link like any other user TU in command order.
+		for _, objPath := range userObjects {
+			abs, err := filepath.Abs(objPath)
 			if err != nil {
 				return nil, codePageStraddle{}, err
 			}
-			objs = append(objs, abs)
+			obj, err := toolchain.LoadObject(abs)
+			if err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			objs = append(objs, obj)
 		}
 		// goc32 injects a default 8 KiB TOS_HEAP note when the program uses heap
 		// APIs without declaring TOS_HEAP() itself.
@@ -365,80 +373,54 @@ func Build(o Options) (*Result, error) {
 			if err := os.WriteFile(nsPath, []byte(src), 0o644); err != nil {
 				return nil, codePageStraddle{}, err
 			}
-			obj := addObjPath(work, "default_heap")
-			if err := clangAssemble(o.Clang, nsPath, obj, asmMarch, needDebug); err != nil {
+			obj, err := asmSource(nsPath, "default_heap", src, asmMarch)
+			if err != nil {
 				return nil, codePageStraddle{}, err
 			}
 			objs = append(objs, obj)
 		}
 		// crt0 and syscall entry assembly.
 		for _, name := range []string{"crt0_rv32", "syscall_rv32"} {
-			obj := addObjPath(work, name)
-			if err := clangAssemble(o.Clang, filepath.Join(shim, name+".S"), obj, asmMarch, needDebug); err != nil {
+			asmPath := filepath.Join(shim, name+".S")
+			data, err := os.ReadFile(asmPath)
+			if err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			obj, err := asmSource(asmPath, name, string(data), asmMarch)
+			if err != nil {
 				return nil, codePageStraddle{}, err
 			}
 			// put crt0 first for deterministic link order
 			if name == "crt0_rv32" {
-				objs = append([]string{obj}, objs...)
+				objs = append([]*toolchain.Object{obj}, objs...)
 			} else {
 				objs = append(objs, obj)
 			}
 		}
 		elf := filepath.Join(work, "userprog.elf")
-		linkELF := func(strip bool) error {
-			linkArgs := []string{
-				"-m", "elf32lriscv",
-				"-T", filepath.Join(root, "user", "user.ld"),
-				"-nostdlib", "-pie", "--gc-sections",
-				"-z", "max-page-size=16", "-z", "now",
-			}
-			if strip {
-				linkArgs = append(linkArgs, "-s")
-			}
-			linkArgs = append(linkArgs, "-o", elf)
-			linkArgs = append(linkArgs, objs...)
-			if out, err := runTool(o.LLD, linkArgs...); err != nil {
-				return fmt.Errorf("link: %v\n%s", err, out)
-			}
-			return nil
-		}
-		if err := linkELF(!needDebug); err != nil {
-			return nil, codePageStraddle{}, err
-		}
-		rawELF, err := os.ReadFile(elf)
+		padPages := useRVC && o.RVCFallback
+		pagePads := 0
+		image, err := toolchain.LinkRV32(objs, toolchain.LinkOptions{
+			RVC:            useRVC,
+			PadPages:       padPages,
+			Entry:          "_start",
+			PadCount:       &pagePads,
+			RelaxUnaligned: true,
+			RelaxJalToCJ:   boolPtr(false),
+		})
 		if err != nil {
+			return nil, codePageStraddle{}, fmt.Errorf("link: %w", err)
+		}
+		if err := os.WriteFile(elf, image, 0o644); err != nil {
 			return nil, codePageStraddle{}, err
 		}
+		rawELF := image
 		// RP2350/Hazard3 and ESP32-C6 split executable PMP runs at 4 KiB
 		// page granularity; with RVC a 32-bit fetch can cross two entries and
-		// fault. Prefer a local 2-byte page fixup (expand the preceding
-		// compressed instruction to NC, or insert c.nop) so RVC is kept for
-		// the rest of the program; only fall back to a whole-program no-RVC
-		// rebuild if the fixup cannot converge.
+		// fault. The built-in linker pads straddling instructions with c.nop
+		// when requested; if a straddle remains, fall back to a whole-program
+		// no-RVC rebuild.
 		straddle := findCodePageStraddle(rawELF)
-		pagePads := 0
-		if useRVC && o.RVCFallback && needDebug {
-			ok := !straddle.Hit
-			if straddle.Hit {
-				var pads int
-				pads, ok = repairCodePageStraddles(elf, work, o.Clang, asmMarch, func() error { return linkELF(false) })
-				if ok {
-					pagePads = pads
-				}
-			}
-			if ok {
-				// Relink stripped so the final ELF layout matches a normal
-				// build (debug sections were only needed for line findups).
-				if err := linkELF(true); err != nil {
-					return nil, codePageStraddle{}, err
-				}
-				rawELF, err = os.ReadFile(elf)
-				if err != nil {
-					return nil, codePageStraddle{}, err
-				}
-				straddle = findCodePageStraddle(rawELF)
-			}
-		}
 		if straddle.Hit {
 			if useRVC && o.RVCFallback {
 				return nil, straddle, nil
@@ -447,16 +429,8 @@ func Build(o Options) (*Result, error) {
 				return nil, straddle, fmt.Errorf("%s: %d-byte instruction at 0x%08x crosses a 4 KiB page even without RVC", o.Source, straddle.Size, straddle.Addr)
 			}
 		}
-		// Drop ELF section headers before packing, like TinyOS's own build does.
-		if _, err := trimELFSections(elf); err != nil {
-			return nil, codePageStraddle{}, fmt.Errorf("trim ELF sections: %w", err)
-		}
 		// Stack-fit check: the largest frame must leave the same 512-byte margin
 		// for argv/return addresses that goc32 reserves.
-		rawELF, err = os.ReadFile(elf)
-		if err != nil {
-			return nil, codePageStraddle{}, err
-		}
 		hint, err := tosfmt.WindowHint(rawELF)
 		if err != nil {
 			return nil, codePageStraddle{}, fmt.Errorf("read ELF hints: %w", err)
@@ -511,8 +485,8 @@ func Build(o Options) (*Result, error) {
 	return res, nil
 }
 
-// objs is populated with placeholders for runtime/user objects by addObj;
-// this helper records that the actual file lives at work/<stem>.o.
+// addObjPath is the disk path used for per-TU serialized objects and
+// assembly listings in the work directory.
 func addObjPath(work, stem string) string { return filepath.Join(work, stem+".o") }
 
 // sourceStem returns a filename-safe stem for per-file object/assembly names.
@@ -565,37 +539,6 @@ func nextPow2(n int) int {
 		want <<= 1
 	}
 	return want
-}
-
-func clangAssemble(clang, asmPath, objPath, march string, debug bool) error {
-	if march == "" {
-		march = "rv32imc"
-	}
-	args := []string{
-		"--target=riscv32-unknown-elf", "-march=" + march, "-mabi=ilp32",
-	}
-	if debug {
-		args = append(args, "-g")
-	}
-	args = append(args, "-c", asmPath, "-o", objPath)
-	if out, err := exec.Command(clang, args...).CombinedOutput(); err != nil {
-		return fmt.Errorf("assemble %s: %v\n%s", asmPath, err, out)
-	}
-	return nil
-}
-
-func runTool(name string, args ...string) (string, error) {
-	path, err := exec.LookPath(name)
-	if err != nil {
-		// On Windows, prefer an explicit .exe if PATHEXT lookup was skipped.
-		if p2, err2 := exec.LookPath(name + ".exe"); err2 == nil {
-			path = p2
-		} else {
-			return "", err
-		}
-	}
-	out, err := exec.Command(path, args...).CombinedOutput()
-	return string(out), err
 }
 
 func buildConfigDefines(root, target string) []string {
@@ -669,3 +612,5 @@ func findTOS(explicit string) (string, error) {
 	}
 	return "", fmt.Errorf("cannot find TinyOS checkout (pass -tos DIR; it needs user/lib.c)")
 }
+
+func boolPtr(v bool) *bool { return &v }

@@ -622,3 +622,148 @@ func TestThumbLdrpcPcRelativeLoad(t *testing.T) {
 		t.Fatalf("unaligned ldrpc relocs = %+v", text.Relocs)
 	}
 }
+
+func TestRV32ExtensionEncodings(t *testing.T) {
+	all := Opt{Arch: RV32, File: "ext.s", RVC: true, Zba: true, Zbb: true, Zbs: true, Zcb: true, Zcmp: true}
+	cases := []struct{ insn, want string }{
+		{"sh1add a0, a1, a2", "33a5c520"},
+		{"sh2add a0, a1, a2", "33c5c520"},
+		{"sh3add a0, a1, a2", "33e5c520"},
+		{"andn a0, a1, a2", "33f5c540"},
+		{"orn a0, a1, a2", "33e5c540"},
+		{"xnor a0, a1, a2", "33c5c540"},
+		{"min a0, a1, a2", "33c5c50a"},
+		{"minu a0, a1, a2", "33d5c50a"},
+		{"max a0, a1, a2", "33e5c50a"},
+		{"maxu a0, a1, a2", "33f5c50a"},
+		{"zext.h a0, a1", "33c50508"},
+		{"sext.b a0, a1", "13954560"},
+		{"sext.h a0, a1", "13955560"},
+		{"rori a0, a1, 5", "13d55560"},
+		{"bset a0, a1, a2", "3395c528"},
+		{"bclr a0, a1, a2", "3395c548"},
+		{"binv a0, a1, a2", "3395c568"},
+		{"bext a0, a1, a2", "33d5c548"},
+		{"bseti a0, a1, 13", "1395d528"},
+		{"bclri a0, a1, 13", "1395d548"},
+		{"binvi a0, a1, 13", "1395d568"},
+		{"bexti a0, a1, 13", "13d5d548"},
+		{"cm.push {ra, s0-s2}, -32", "76b8"},
+		{"cm.popret {ra, s0-s2}, 32", "76be"},
+		{"cm.pop {ra, s0-s11}, 112", "feba"},
+		{"cm.mvsa01 s2, s7", "3ead"},
+		{"cm.mva01s s2, s7", "7ead"},
+		{"lbu a0, 1(a1)", "c881"},
+		{"lhu a0, 2(a1)", "a885"},
+		{"lh a0, 2(a1)", "e885"},
+		{"sb a0, 1(a1)", "c889"},
+		{"sh a0, 2(a1)", "a88d"},
+		{"mul a0, a0, a1", "4d9d"},
+		{"zext.b a0, a0", "619d"},
+		{"not a0, a0", "759d"},
+		{"zext.h a0, a0", "699d"},
+		{"sext.b a0, a0", "659d"},
+		{"sext.h a0, a0", "6d9d"},
+	}
+	for _, c := range cases {
+		o, err := Assemble([]byte("\t.text\n\t"+c.insn+"\n"), all)
+		if err != nil {
+			t.Fatalf("%s: %v", c.insn, err)
+		}
+		if got := hex(o.Secs[0].Data); got != c.want {
+			t.Errorf("%s: got %s want %s", c.insn, got, c.want)
+		}
+	}
+}
+
+func TestRV32PushPopSectionsAndOptions(t *testing.T) {
+	src := `	.text
+	.option push
+	.option norvc
+	ret
+	.option pop
+	ret
+	.pushsection .rodata,"a",@progbits
+	.2byte 0x1234
+	.popsection
+	.2byte 0x0001
+`
+	o, err := Assemble([]byte(src), Opt{Arch: RV32, File: "dir.s", RVC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text, rodata []byte
+	for _, sec := range o.Secs {
+		switch sec.Name {
+		case ".text":
+			text = sec.Data
+		case ".rodata":
+			rodata = sec.Data
+		}
+	}
+	// norvc ret is 4 bytes, rvc ret is c.jr ra (2), then .2byte c.nop.
+	if got := hex(text); got != "6780000082800100" {
+		t.Fatalf(".text = %s, want 6780000082800100", got)
+	}
+	if got := hex(rodata); got != "3412" {
+		t.Fatalf(".rodata = %s, want 3412", got)
+	}
+}
+
+func TestRV32PCRelAndSymbolDifferenceRelocs(t *testing.T) {
+	src := `	.section .text.entry,"ax",@progbits
+.Lanchor:
+.Lhi:
+	auipc a0, %pcrel_hi(.Ldata)
+	addi a0, a0, %pcrel_lo(.Lhi)
+.Lhi2:
+	auipc a2, %pcrel_hi(.Ldata)
+	lw a1, %pcrel_lo(.Lhi2)(a2)
+.Lend:
+	ret
+	.pushsection .rodata,"a",@progbits
+.Ltbl:
+	.short .Lend-.Lanchor
+	.word .Lend-.Ltbl
+	.popsection
+	.pushsection .rvdata,"aw",@progbits
+.Ldata:
+	.word 0x11223344
+	.popsection
+`
+	o, err := Assemble([]byte(src), Opt{Arch: RV32, File: "rel.s", RVC: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds = map[obj.RelKind]int{}
+	var pcrel *obj.Reloc
+	var shortDiff, wordDiff *obj.Reloc
+	for _, sec := range o.Secs {
+		for i := range sec.Relocs {
+			r := &sec.Relocs[i]
+			kinds[r.Kind]++
+			switch r.Kind {
+			case obj.RVPCRelHi:
+				pcrel = r
+			case obj.RV16Diff:
+				shortDiff = r
+			case obj.RV32Diff:
+				wordDiff = r
+			}
+		}
+	}
+	if pcrel == nil || pcrel.Sym != ".Ldata" || pcrel.Off2 != pcrel.Off+4 {
+		t.Fatalf("pcrel_hi reloc = %+v", pcrel)
+	}
+	if shortDiff == nil || shortDiff.Sym != ".Lend" || shortDiff.Sym2 != ".Lanchor" {
+		t.Fatalf("short diff reloc = %+v", shortDiff)
+	}
+	if wordDiff == nil || wordDiff.Sym != ".Lend" || wordDiff.Sym2 != ".Ltbl" {
+		t.Fatalf("word diff reloc = %+v", wordDiff)
+	}
+	for _, sec := range o.Secs {
+		if sec.Name == ".rodata" && hex(sec.Data) != "000000000000" {
+			t.Fatalf(".rodata placeholders = %s", hex(sec.Data))
+		}
+	}
+}

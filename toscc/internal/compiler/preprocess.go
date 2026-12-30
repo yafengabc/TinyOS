@@ -1,45 +1,62 @@
 package compiler
 
 import (
-	"bytes"
 	"fmt"
-	"os/exec"
 	"strings"
+
+	"goc32/toolchain"
 )
 
-// PreprocessFile runs an external C preprocessor (clang -E) and returns the
-// preprocessed source. Line markers are preserved (and later skipped by the
-// lexer), so diagnostics keep pointing at the original source lines. rv32c's
-// own front end handles only the post-preprocessing C language.
+// PreprocessFile runs the built-in C preprocessor over one source file and
+// returns the expanded translation unit as C source text. Line markers are
+// not emitted; the compiler's lexer consumes the token stream directly.
+//
+// The clang argument is retained for API compatibility and ignored: no
+// external preprocessor is invoked.
 func PreprocessFile(clang, path string, includeDirs, defines []string) (string, error) {
 	return PreprocessFileFor(clang, path, includeDirs, defines,
 		"--target=riscv32-unknown-elf", "-march=rv32im")
 }
 
 // PreprocessFileFor is PreprocessFile with explicit target flags (for example
-// the ARM Thumb-2 target). Target flags must not include -E or -nostdinc.
-func PreprocessFileFor(clang, path string, includeDirs, defines []string, targetArgs ...string) (string, error) {
-	if clang == "" {
-		clang = "clang"
+// the ARM Thumb-2 target). Only the target family is consulted so sources see
+// the same __riscv / __arm__ / __thumb__ predefines the old clang path gave
+// them; assembler/linker flags are not relevant to preprocessing.
+func PreprocessFileFor(_ string, path string, includeDirs, defines []string, targetArgs ...string) (string, error) {
+	defs := append([]string(nil), defines...)
+	target := "riscv32-unknown-elf"
+	thumb := false
+	for _, a := range targetArgs {
+		switch {
+		case strings.HasPrefix(a, "--target="):
+			target = strings.TrimPrefix(a, "--target=")
+		case a == "-mthumb" || a == "-mthumb-interwork":
+			thumb = true
+		}
 	}
-	args := []string{"-E", "-trigraphs", "-nostdinc"}
-	args = append(args, targetArgs...)
-	for _, inc := range includeDirs {
-		args = append(args, "-I", inc)
+	add := func(name, value string) {
+		for _, d := range defs {
+			n := d
+			if i := strings.IndexByte(n, '='); i >= 0 {
+				n = n[:i]
+			}
+			if n == name {
+				return
+			}
+		}
+		defs = append(defs, name+"="+value)
 	}
-	for _, d := range defines {
-		args = append(args, "-D", d)
+	if strings.Contains(target, "arm") || strings.Contains(target, "thumb") {
+		add("__arm__", "1")
+		if thumb {
+			add("__thumb__", "1")
+		}
+	} else {
+		add("__riscv", "1")
 	}
-	args = append(args, path)
-	cmd := exec.Command(clang, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("preprocess failed: %v\n%s", err, strings.TrimSpace(stderr.String()))
+	text, err := toolchain.PreprocessFile(path, includeDirs, defs)
+	if err != nil {
+		return "", fmt.Errorf("preprocess failed: %v", err)
 	}
-	// Only stdout is the preprocessed translation unit. Warnings belong on
-	// stderr; mixing them into the source (as CombinedOutput did) breaks the
-	// lexer whenever clang warns about a tolerated source quirk.
-	return stdout.String(), nil
+	return text, nil
 }

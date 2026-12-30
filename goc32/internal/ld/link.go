@@ -45,6 +45,18 @@ type Options struct {
 	PadPages bool
 	Trim     bool
 	Entry    string
+	// PadCount, when non-nil, receives the number of 2-byte c.nop page
+	// padding instructions inserted by this link (0 when PadPages is off).
+	PadCount *int
+	// RelaxUnaligned lets call relaxation shrink a call to c.jal/c.j even
+	// when that changes the 4-byte alignment of branch targets.  goc32's own
+	// native32 output leaves this false; toscc code only needs 2-byte code
+	// alignment and matches clang/lld sizes with it true.
+	RelaxUnaligned bool
+	// RelaxJalToCJ allows an explicit jump relocation (R_RISCV_JAL form, j/jal)
+	// to shrink to c.j/c.jal.  lld does not shrink these explicit jumps, while
+	// goc32's linker historically has; native32 keeps the default true.
+	RelaxJalToCJ *bool
 }
 
 type symRef struct {
@@ -78,9 +90,12 @@ func classify(name string) group {
 	case name == ".note.tos":
 		return gNote
 	case name == ".data" || strings.HasPrefix(name, ".data.") ||
-		strings.HasPrefix(name, ".got"):
+		strings.HasPrefix(name, ".got") ||
+		name == ".rvdata" || strings.HasPrefix(name, ".rvdata") ||
+		name == ".rvneg" || strings.HasPrefix(name, ".rvneg"):
 		return gData
-	case name == ".bss" || strings.HasPrefix(name, ".bss."):
+	case name == ".bss" || strings.HasPrefix(name, ".bss.") ||
+		name == ".rvbss2" || strings.HasPrefix(name, ".rvbss2"):
 		return gBss
 	}
 	return gDiscard
@@ -130,10 +145,15 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		live[p.sec] = true
 		for _, r := range p.sec.Relocs {
 			s, err := resolve(p.o, r.Sym)
-			if err != nil || s.Sec == nil {
-				continue
+			if err == nil && s.Sec != nil {
+				mark(&piece{o: owner[s.Sec], sec: s.Sec, grp: classify(s.Sec.Name)})
 			}
-			mark(&piece{o: owner[s.Sec], sec: s.Sec, grp: classify(s.Sec.Name)})
+			if r.Sym2 != "" {
+				s2, err2 := resolve(p.o, r.Sym2)
+				if err2 == nil && s2.Sec != nil {
+					mark(&piece{o: owner[s2.Sec], sec: s2.Sec, grp: classify(s2.Sec.Name)})
+				}
+			}
 		}
 	}
 	if es, ok := globals[opt.Entry]; ok {
@@ -214,10 +234,11 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 	// 4-byte jal.  Shrinking by 4 bytes preserves all instruction alignment;
 	// repeat the layout until no more calls become reachable.
 	textEnd := uint32(0)
+	padTotal := 0
 	for attempt := 0; ; attempt++ {
 		addr := uint32(0)
 		for i := range text {
-			addr = align(addr, 4)
+			addr = align(addr, uint32(max1(text[i].sec.Align)))
 			text[i].sec.OutAddr = addr
 			addr += uint32(text[i].sec.Size)
 		}
@@ -232,16 +253,21 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 				}
 			}
 		}
-		changed, err := relaxRV32Calls(text, resolve, opt.RVC)
+		relaxJal := true
+		if opt.RelaxJalToCJ != nil {
+			relaxJal = *opt.RelaxJalToCJ
+		}
+		changed, err := relaxRV32Calls(text, resolve, opt.RVC, opt.RelaxUnaligned, relaxJal)
 		if err != nil {
 			return nil, err
 		}
 		if !changed && opt.PadPages && opt.RVC {
-			padded, err := padRV32Pages(text, resolve)
+			padded, pads, err := padRV32Pages(text, resolve)
 			if err != nil {
 				return nil, err
 			}
 			changed = padded
+			padTotal += pads
 		}
 		if !changed {
 			break
@@ -251,6 +277,9 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 		}
 	}
 
+	if opt.PadCount != nil {
+		*opt.PadCount = padTotal
+	}
 	addr := align(textEnd, 16)
 	roStart := addr
 	for i := range ro {
@@ -445,6 +474,54 @@ func Link(objs []*obj.Object, opt Options) ([]byte, error) {
 					return nil, fmt.Errorf("%s: RVC branch to %s out of range", p.o.Path, r.Sym)
 				}
 				if err := put16(p.sec, r.Off, encCB(off, rs1, f3)); err != nil {
+					return nil, err
+				}
+			case obj.RVPCRelHi:
+				if r.Off2 < 0 {
+					return nil, fmt.Errorf("%s: %%pcrel_hi at %d has no matching %%pcrel_lo", p.o.Path, r.Off)
+				}
+				delta := S + r.Addend - P
+				hi := (delta + 0x800) >> 12
+				lo := delta - hi<<12
+				i0, err := get32(p.sec, r.Off)
+				if err != nil {
+					return nil, err
+				}
+				if err := put32(p.sec, r.Off, i0&0x00000fff|uint32(hi&0xfffff)<<12); err != nil {
+					return nil, err
+				}
+				i1, err := get32(p.sec, r.Off2)
+				if err != nil {
+					return nil, err
+				}
+				switch i1 & 0x7f {
+				case 0x23: // S-type store
+					i1 = i1&0x01fff07f | uint32(lo&0xfe0)<<20 | uint32(lo&0x1f)<<7
+				default: // I-type addi / load
+					i1 = i1&0x000fffff | uint32(lo&0xfff)<<20
+				}
+				if err := put32(p.sec, r.Off2, i1); err != nil {
+					return nil, err
+				}
+			case obj.RV16Diff:
+				s2, err := resolve(p.o, r.Sym2)
+				if err != nil {
+					return nil, err
+				}
+				off := S - int64(s2.Addr) + r.Addend
+				if off < -32768 || off > 32767 {
+					return nil, fmt.Errorf("%s: 16-bit symbol difference %s-%s out of range", p.o.Path, r.Sym, r.Sym2)
+				}
+				if err := put16(p.sec, r.Off, uint16(int16(off))); err != nil {
+					return nil, err
+				}
+			case obj.RV32Diff:
+				s2, err := resolve(p.o, r.Sym2)
+				if err != nil {
+					return nil, err
+				}
+				val := uint32(S - int64(s2.Addr) + r.Addend)
+				if err := put32(p.sec, r.Off, val); err != nil {
 					return nil, err
 				}
 			case obj.RVTblOff:
@@ -792,6 +869,7 @@ func trimELF(buf []byte) []byte {
 
 type rvRelaxDec struct {
 	kind     obj.RelKind
+	fromCall bool
 	oldSize  int
 	newBytes []byte
 }
@@ -800,7 +878,7 @@ type rvRelaxDec struct {
 // auipc+jalr pairs become 4-byte jal, and with RVC enabled 4-byte jal/jal ra
 // or in-range pairs become 2-byte c.jal/c.j.  It updates section data,
 // relocations and symbol offsets in place and reports whether anything shrank.
-func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error), rvc bool) (bool, error) {
+func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error), rvc, relaxUnaligned, relaxJal bool) (bool, error) {
 	changed := false
 	for _, p := range text {
 		sec := p.sec
@@ -850,17 +928,20 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 			region := sort.Search(len(anchors), func(i int) bool { return anchors[i] > r.Off })
 			if r.Kind == obj.RVCall {
 				if delta >= -(1<<20) && delta < 1<<20 && delta%2 == 0 {
-					relax[r.Off] = rvRelaxDec{kind: obj.RVJal, oldSize: 8, newBytes: u32(encJ(0, 1))}
+					relax[r.Off] = rvRelaxDec{kind: obj.RVJal, fromCall: true, oldSize: 8, newBytes: u32(encJ(0, 1))}
 				}
 				if rvc && inCJ {
 					cjs = append(cjs, cand{
 						off: r.Off, shrink: 6, region: region,
-						dec: rvRelaxDec{kind: obj.RVCJ, oldSize: 8, newBytes: u16b(encCJ(0, 1))},
+						dec: rvRelaxDec{kind: obj.RVCJ, fromCall: true, oldSize: 8, newBytes: u16b(encCJ(0, 1))},
 					})
 				}
 				continue
 			}
 			if !rvc || !inCJ || r.Off+4 > len(sec.Data) {
+				continue
+			}
+			if !relaxJal && !r.FromCall {
 				continue
 			}
 			i0, err := get32(sec, r.Off)
@@ -879,14 +960,14 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 			}
 			cjs = append(cjs, cand{
 				off: r.Off, shrink: 2, region: region,
-				dec: rvRelaxDec{kind: obj.RVCJ, oldSize: 4, newBytes: u16b(encCJ(0, f3))},
+				dec: rvRelaxDec{kind: obj.RVCJ, fromCall: r.FromCall, oldSize: 4, newBytes: u16b(encCJ(0, f3))},
 			})
 		}
 		// Calls after the last anchor cannot move any aligned target; all
 		// other regions must use an even number of 2-byte shrinks.
 		byRegion := map[int][]cand{}
 		for _, c := range cjs {
-			if c.region >= len(anchors) {
+			if relaxUnaligned || c.region >= len(anchors) {
 				relax[c.off] = c.dec
 				continue
 			}
@@ -921,6 +1002,15 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 			if r.Off < oldPos || r.Off > len(sec.Data) {
 				return false, fmt.Errorf("%s: overlapping relocation at %d in %s", p.o.Path, r.Off, sec.Name)
 			}
+			if r.Off2 >= 0 {
+				shift := 0
+				for _, a := range acts {
+					if a.off < r.Off2 {
+						shift += a.shrink
+					}
+				}
+				r.Off2 -= shift
+			}
 			data = append(data, sec.Data[oldPos:r.Off]...)
 			newOff := len(data)
 			if dec, ok := relax[r.Off]; ok {
@@ -930,6 +1020,7 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 				data = append(data, dec.newBytes...)
 				oldPos = r.Off + dec.oldSize
 				r.Kind = dec.kind
+				r.FromCall = dec.fromCall
 			} else {
 				oldPos = r.Off
 			}
@@ -962,12 +1053,14 @@ func relaxRV32Calls(text []piece, resolve func(*obj.Object, string) (*obj.Sym, e
 // granularity, so such a fetch would fault.  Padding only grows code by two
 // bytes at the boundary, preserving RVC nearly everywhere; symbols and
 // relocation offsets in the same section shift with the inserted bytes.
-func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error)) (bool, error) {
+func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, error)) (bool, int, error) {
 	changed := false
+	pads := 0
 	var addr uint32
 	for _, p := range text {
 		sec := p.sec
-		addr = (addr + 3) &^ 3
+		al := uint32(max1(sec.Align))
+		addr = (addr + al - 1) / al * al
 		if sec.Flags&obj.SHF_EXECINSTR == 0 || len(sec.Data) == 0 {
 			addr += uint32(sec.Size)
 			continue
@@ -1026,6 +1119,7 @@ func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, err
 			continue
 		}
 		changed = true
+		pads += len(ins)
 		for i := range sec.Relocs {
 			d := 0
 			for _, at := range ins {
@@ -1034,6 +1128,15 @@ func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, err
 				}
 			}
 			sec.Relocs[i].Off += d
+			if sec.Relocs[i].Off2 >= 0 {
+				d2 := 0
+				for _, at := range ins {
+					if sec.Relocs[i].Off2 >= at {
+						d2 += 2
+					}
+				}
+				sec.Relocs[i].Off2 += d2
+			}
 		}
 		for _, sym := range p.o.Syms {
 			if sym.Sec != sec {
@@ -1051,7 +1154,7 @@ func padRV32Pages(text []piece, resolve func(*obj.Object, string) (*obj.Sym, err
 		sec.Size = len(data)
 		addr += uint32(sec.Size)
 	}
-	return changed, nil
+	return changed, pads, nil
 }
 
 func u16b(v uint16) []byte {

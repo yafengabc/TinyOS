@@ -42,14 +42,29 @@ const (
 	ARMTBH                      // tbh table entry: (S+Addend-P)/2 as u16
 	RVTblOff                    // rv32 jump table entry: S+Addend-P as s16
 	ARMPCRelWord                // Thumb PC-relative literal word: S+Addend-P (P = literal word = add-pc value)
+
+	// RVPCRelHi is the explicitly written auipc %pcrel_hi(S) plus the
+	// instruction at Off2 carrying %pcrel_lo(label).  Off2 is in the same
+	// section as Off.  The linker patches both instructions from one delta.
+	RVPCRelHi
+	// RV16Diff writes (S1 + Addend - S2) as 16 bits (jump-table entries).
+	RV16Diff
+	// RV32Diff writes (S1 + Addend - S2) as 32 bits (PC-relative tables).
+	RV32Diff
 )
 
 // Reloc is one unresolved reference.
 type Reloc struct {
 	Off    int
+	Off2   int // second patch site for RVPCRelHi (-1 when unset)
 	Kind   RelKind
 	Sym    string
+	Sym2   string // second symbol for the difference relocations
 	Addend int64
+	// FromCall marks an RVCall that the linker already relaxed to a 4-byte
+	// RVJal; a later layout pass may shrink it further to RVCJ.  Explicit
+	// j/jal instructions leave this false.
+	FromCall bool
 }
 
 // Sym is a label.  Sec is nil until the label is defined; a symbol that is

@@ -253,10 +253,34 @@ func tokenText(t frontend.Token) string {
 		if t.IsChar {
 			return charLiteral(t.Num)
 		}
-		return t.Text // original numeric/character text is preserved verbatim
+		return numericText(t)
 	default:
 		return t.Text // frontend.TIdent, frontend.TKeyword, frontend.TPunct all carry their source text
 	}
+}
+
+// numericText restores the type suffix that the lexer records in Token flags
+// but keeps out of Token.Text.  Preprocessed output is fed back to a C
+// compiler, so a dropped "ULL"/"f"/"l" changes the literal's type.
+func numericText(t frontend.Token) string {
+	s := t.Text
+	if t.IsDbl || t.IsFloat || t.IsLongDouble {
+		if t.IsFloat {
+			s += "f"
+		} else if t.IsLongDouble {
+			s += "l"
+		}
+		return s
+	}
+	if t.IsUnsig {
+		s += "u"
+	}
+	if t.IsLL {
+		s += "ll"
+	} else if t.IsLong {
+		s += "l"
+	}
+	return s
 }
 
 // charLiteral rebuilds a 'x' literal from its integer value, re-escaping the
@@ -1344,9 +1368,12 @@ func tokenSpelling(t frontend.Token) string {
 	switch t.Kind {
 	case frontend.TStr:
 		return "\"" + string(t.Str) + "\""
-	case frontend.TNum, frontend.TIdent, frontend.TKeyword:
-		return t.Text
-	case frontend.TPunct:
+	case frontend.TNum:
+		if t.IsChar {
+			return charLiteral(t.Num)
+		}
+		return numericText(t)
+	case frontend.TIdent, frontend.TKeyword, frontend.TPunct:
 		return t.Text
 	}
 	return t.Text

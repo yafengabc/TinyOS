@@ -32,6 +32,11 @@ type Opt struct {
 	Arch Arch
 	File string
 	RVC  bool // allow RV32C compressed encodings (targets with C extension)
+	Zba  bool // allow RV32 Zba address-generation instructions
+	Zbb  bool // allow RV32 Zbb bit-manipulation instructions
+	Zbs  bool // allow RV32 Zbs single-bit instructions
+	Zcb  bool // allow RV32 Zcb compressed bit/byte instructions
+	Zcmp bool // allow RV32 Zcmp push/pop register-list instructions
 }
 
 // Assemble turns assembly text into one object.  It runs the usual two passes
@@ -45,23 +50,31 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 	widen := map[int]bool{}
 	short := map[int]bool{}
 	for attempt := 0; attempt < 1024; attempt++ {
-		a := &asm{arch: opt.Arch, file: opt.File, lines: lines, widen: widen, short: short, rvc: opt.RVC}
-		if err := a.pass(true); err != nil {
-			return nil, err
+		a := &asm{
+			arch: opt.Arch, file: opt.File, lines: lines, widen: widen, short: short,
+			rvc: opt.RVC, optRVC: opt.RVC,
+			zba: opt.Zba, zbb: opt.Zbb, zbs: opt.Zbs, zcb: opt.Zcb, zcmp: opt.Zcmp,
 		}
 		retry := false
-		if err := a.pass(false); err != nil {
+		if err := a.pass(true); err != nil {
 			if err != errRelaxRetry {
 				return nil, err
 			}
-			// A branch grew during the emit pass; symbol offsets computed
-			// by the sizing pass are now stale for everything after it.
-			// Stop immediately, mark the branch wide, and resize from
-			// scratch instead of reporting a bogus range error on a later
-			// literal or load.
 			retry = true
 		}
-		if !retry && len(a.needWiden) == 0 && len(a.needShort) == 0 {
+		if !retry {
+			if err := a.pass(false); err != nil {
+				if err != errRelaxRetry {
+					return nil, err
+				}
+				// A branch or compressed jump changed size during the emit
+				// pass; symbol offsets computed by the sizing pass are now
+				// stale for everything after it.  Stop immediately, update
+				// the relaxation maps, and resize from scratch.
+				retry = true
+			}
+		}
+		if !retry && len(a.needWiden) == 0 && len(a.needShort) == 0 && len(a.needUnshort) == 0 {
 			return a.obj, nil
 		}
 		if !retry && opt.Arch == Thumb1 && len(a.needWiden) > 0 {
@@ -78,6 +91,12 @@ func Assemble(src []byte, opt Opt) (*obj.Object, error) {
 		for _, n := range a.needShort {
 			if !short[n] {
 				short[n] = true
+				changed = true
+			}
+		}
+		for _, n := range a.needUnshort {
+			if short[n] {
+				delete(short, n)
 				changed = true
 			}
 		}
@@ -100,7 +119,7 @@ var (
 	labelRe   = regexp.MustCompile(`^([A-Za-z_.$][A-Za-z0-9_.$]*):\s*(.*)$`)
 	numDefRe  = regexp.MustCompile(`^\s*([0-9]+):`)
 	numRefRe  = regexp.MustCompile(`\b([0-9]+)([fb])\b`)
-	directive = regexp.MustCompile(`^\.[A-Za-z]`)
+	directive = regexp.MustCompile(`^\.[A-Za-z0-9]`)
 )
 
 // prepare strips comments, renames numeric labels (1:, 1b, 1f), and splits
@@ -226,10 +245,16 @@ func prepare(src string) ([]srcLine, error) {
 }
 
 type asm struct {
-	arch  Arch
-	file  string
-	rvc   bool
-	lines []srcLine
+	arch                     Arch
+	file                     string
+	rvc                      bool
+	optRVC                   bool
+	zba, zbb, zbs, zcb, zcmp bool
+	lines                    []srcLine
+
+	secStack []*obj.Sec
+	optStack []bool
+	hiRelocs map[*obj.Sec]map[int]int
 
 	obj  *obj.Object
 	cur  *obj.Sec
@@ -241,11 +266,12 @@ type asm struct {
 	thumbNext bool
 	emit      bool
 
-	widen     map[int]bool
-	needWiden []int
-	short     map[int]bool
-	needShort []int
-	line      int
+	widen       map[int]bool
+	needWiden   []int
+	short       map[int]bool
+	needShort   []int
+	needUnshort []int
+	line        int
 }
 
 // requestShort asks the outer layout loop to retry this instruction with the
@@ -254,6 +280,14 @@ type asm struct {
 func (a *asm) requestShort() {
 	if a.emit && !a.short[a.line] {
 		a.needShort = append(a.needShort, a.line)
+	}
+}
+
+// requestUnshort asks the layout loop to drop a previously chosen 16-bit
+// jump/branch encoding when later growth pushed its target out of RVC range.
+func (a *asm) requestUnshort() {
+	if a.short[a.line] {
+		a.needUnshort = append(a.needUnshort, a.line)
 	}
 }
 
@@ -287,6 +321,10 @@ func (a *asm) pass(define bool) error {
 	a.thumbNext = false
 	a.cur = nil
 	a.off = 0
+	a.secStack = nil
+	a.optStack = nil
+	a.rvc = a.optRVC
+	a.hiRelocs = map[*obj.Sec]map[int]int{}
 
 	for _, l := range a.lines {
 		a.line = l.n
@@ -414,6 +452,52 @@ func (a *asm) addReloc(k obj.RelKind, off int, sym string, add int64) {
 	a.cur.Relocs = append(a.cur.Relocs, obj.Reloc{Off: off, Kind: k, Sym: sym, Addend: add})
 }
 
+func (a *asm) addReloc2(k obj.RelKind, off int, sym, sym2 string, add int64) {
+	if !a.emit || a.cur == nil {
+		return
+	}
+	a.cur.Relocs = append(a.cur.Relocs, obj.Reloc{Off: off, Kind: k, Sym: sym, Sym2: sym2, Addend: add})
+}
+
+// addPCRelHi records an auipc %pcrel_hi(S+A) relocation and remembers its
+// index in the current section so a later %pcrel_lo(label) can bind to it.
+func (a *asm) addPCRelHi(off int, sym string, add int64) {
+	if !a.emit || a.cur == nil {
+		return
+	}
+	sec := a.cur
+	idx := len(sec.Relocs)
+	sec.Relocs = append(sec.Relocs, obj.Reloc{Off: off, Off2: -1, Kind: obj.RVPCRelHi, Sym: sym, Addend: add})
+	m := a.hiRelocs[sec]
+	if m == nil {
+		m = map[int]int{}
+		a.hiRelocs[sec] = m
+	}
+	m[off] = idx
+}
+
+// attachPCRelLo binds the instruction at loOff to the %pcrel_hi auipc whose
+// label is hiLabel.  The hi label is defined immediately before the auipc.
+func (a *asm) attachPCRelLo(hiLabel string, loOff int) error {
+	if !a.emit {
+		return nil
+	}
+	s, ok := a.obj.Syms[hiLabel]
+	if !ok || s.Sec == nil {
+		return a.errf("%%pcrel_lo refers to undefined label %q", hiLabel)
+	}
+	if s.Sec != a.cur {
+		return a.errf("%%pcrel_lo label %q is in another section", hiLabel)
+	}
+	m := a.hiRelocs[s.Sec]
+	idx, ok := m[s.Value]
+	if !ok || idx < 0 || idx >= len(s.Sec.Relocs) || s.Sec.Relocs[idx].Kind != obj.RVPCRelHi {
+		return a.errf("%%pcrel_lo label %q does not name an auipc %%pcrel_hi", hiLabel)
+	}
+	s.Sec.Relocs[idx].Off2 = loOff
+	return nil
+}
+
 // doDirective handles the directives the emitters and the hand-written .S
 // files use.  Unsupported ones are an error rather than being ignored: a
 // silently dropped .section would put code in the wrong place, and a silently
@@ -425,46 +509,60 @@ func (a *asm) doDirective(text string, define bool) error {
 
 	switch d {
 	case ".text":
-		a.setSec(".text", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, 4)
+		al := 4
+		if a.optRVC {
+			al = 2
+		}
+		a.setSec(".text", obj.SHF_ALLOC|obj.SHF_EXECINSTR, obj.SHT_PROGBITS, al)
 	case ".data":
 		a.setSec(".data", obj.SHF_ALLOC|obj.SHF_WRITE, obj.SHT_PROGBITS, 4)
 	case ".bss":
 		a.setSec(".bss", obj.SHF_ALLOC|obj.SHF_WRITE, obj.SHT_NOBITS, 4)
 	case ".section":
-		name, rest2 := cutField(rest, ',')
-		name = strings.TrimSpace(name)
-		if name == "" {
-			return a.errf("bad .section")
+		return a.sectionDirective(rest)
+	case ".pushsection":
+		a.secStack = append(a.secStack, a.cur)
+		return a.sectionDirective(rest)
+	case ".popsection":
+		if len(a.secStack) == 0 {
+			return a.errf(".popsection without .pushsection")
 		}
-		flags := uint32(0)
-		typ := uint32(obj.SHT_PROGBITS)
-		fl, rest3 := cutField(rest2, ',')
-		fl = strings.Trim(strings.TrimSpace(fl), `"`)
-		if strings.Contains(fl, "a") {
-			flags |= obj.SHF_ALLOC
+		saved := a.secStack[len(a.secStack)-1]
+		a.secStack = a.secStack[:len(a.secStack)-1]
+		if saved == nil {
+			if a.cur != nil {
+				a.finishSec()
+			}
+			a.cur = nil
+			a.off = 0
+		} else {
+			a.switchSec(saved)
 		}
-		if strings.Contains(fl, "w") {
-			flags |= obj.SHF_WRITE
+	case ".option":
+		for _, opt := range strings.Fields(strings.ReplaceAll(rest, ",", " ")) {
+			switch opt {
+			case "push":
+				a.optStack = append(a.optStack, a.rvc)
+			case "pop":
+				if len(a.optStack) == 0 {
+					return a.errf(".option pop without .option push")
+				}
+				a.rvc = a.optStack[len(a.optStack)-1]
+				a.optStack = a.optStack[:len(a.optStack)-1]
+			case "rvc":
+				a.rvc = true
+			case "norvc":
+				a.rvc = false
+			case "relax", "norelax", "pic", "nopic":
+				// Accepted for compatibility; this assembler always relaxes
+				// through the linker and has no other PIC mode.
+			default:
+				return a.errf("unsupported .option %q", opt)
+			}
 		}
-		if strings.Contains(fl, "x") {
-			flags |= obj.SHF_EXECINSTR
-		}
-		t := strings.TrimSpace(rest3)
-		t = strings.TrimPrefix(t, "%")
-		t = strings.TrimPrefix(t, "@")
-		switch t {
-		case "nobits":
-			typ = obj.SHT_NOBITS
-		case "note":
-			typ = obj.SHT_NOTE
-		}
-		align := 1
-		if flags&obj.SHF_EXECINSTR != 0 {
-			align = 4
-		}
-		a.setSec(name, flags, typ, align)
 	case ".balign", ".p2align", ".align":
-		n, err := strconv.Atoi(strings.TrimSpace(rest))
+		arg, _ := cutField(rest, ',')
+		n, err := strconv.Atoi(strings.TrimSpace(arg))
 		if err != nil {
 			return a.errf("bad %s operand %q", d, rest)
 		}
@@ -547,7 +645,7 @@ func (a *asm) doDirective(text string, define bool) error {
 			}
 			a.advance(2)
 		}
-	case ".byte", ".hword", ".short", ".word", ".long", ".zero", ".space":
+	case ".byte", ".hword", ".short", ".2byte", ".word", ".long", ".zero", ".space":
 		vals := strings.Split(rest, ",")
 		for _, v := range vals {
 			v = strings.TrimSpace(v)
@@ -565,16 +663,34 @@ func (a *asm) doDirective(text string, define bool) error {
 				a.advance(n)
 				continue
 			}
-			e, err := parseExpr(v)
-			if err != nil {
-				return a.errf("%s: %v", d, err)
-			}
 			size := 4
 			switch d {
 			case ".byte":
 				size = 1
-			case ".hword", ".short":
+			case ".hword", ".short", ".2byte":
 				size = 2
+			}
+			if s1, s2, add, ok, derr := parseTwoSym(v); ok {
+				if size != 2 && size != 4 {
+					return a.errf("%s cannot hold a symbol difference", d)
+				}
+				if derr != nil {
+					return a.errf("%s: %v", d, derr)
+				}
+				kind := obj.RV16Diff
+				if size == 4 {
+					kind = obj.RV32Diff
+				}
+				a.addReloc2(kind, a.off, s1, s2, add)
+				if a.emit {
+					a.put(make([]byte, size))
+				}
+				a.advance(size)
+				continue
+			}
+			e, err := parseExpr(v)
+			if err != nil {
+				return a.errf("%s: %v", d, err)
 			}
 			if e.hasSym {
 				if size != 4 {
@@ -600,6 +716,100 @@ func (a *asm) doDirective(text string, define bool) error {
 		return a.errf("unsupported directive %s", d)
 	}
 	return nil
+}
+
+func (a *asm) sectionDirective(rest string) error {
+	name, rest2 := cutField(rest, ',')
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return a.errf("bad section directive")
+	}
+	flags := uint32(0)
+	typ := uint32(obj.SHT_PROGBITS)
+	fl, rest3 := cutField(rest2, ',')
+	fl = strings.Trim(strings.TrimSpace(fl), `"`)
+	if strings.Contains(fl, "a") {
+		flags |= obj.SHF_ALLOC
+	}
+	if strings.Contains(fl, "w") {
+		flags |= obj.SHF_WRITE
+	}
+	if strings.Contains(fl, "x") {
+		flags |= obj.SHF_EXECINSTR
+	}
+	t := strings.TrimSpace(rest3)
+	t = strings.TrimPrefix(t, "%")
+	t = strings.TrimPrefix(t, "@")
+	switch t {
+	case "nobits":
+		typ = obj.SHT_NOBITS
+	case "note":
+		typ = obj.SHT_NOTE
+	}
+	align := 1
+	if flags&obj.SHF_EXECINSTR != 0 {
+		align = 4
+		if a.optRVC {
+			align = 2
+		}
+	}
+	a.setSec(name, flags, typ, align)
+	return nil
+}
+
+func isSymStartByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '.' || c == '$'
+}
+
+func isSymByte(c byte) bool {
+	return isSymStartByte(c) || c >= '0' && c <= '9'
+}
+
+// parseTwoSym recognises "sym1-sym2" with an optional trailing numeric addend,
+// the PC-relative table form toscc emits.  ok is false for ordinary single
+// symbol expressions and plain numbers, which parseExpr handles.
+func parseTwoSym(s string) (sym1, sym2 string, add int64, ok bool, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" || !isSymStartByte(s[0]) {
+		return "", "", 0, false, nil
+	}
+	i := 0
+	for i < len(s) && isSymByte(s[i]) {
+		i++
+	}
+	if i >= len(s) {
+		return "", "", 0, false, nil
+	}
+	op := s[i]
+	if op != '-' && op != '+' {
+		return "", "", 0, false, fmt.Errorf("bad expression %q", s)
+	}
+	left := s[:i]
+	rest := strings.TrimSpace(s[i+1:])
+	if rest == "" || !isSymStartByte(rest[0]) {
+		return "", "", 0, false, nil
+	}
+	j := 0
+	for j < len(rest) && isSymByte(rest[j]) {
+		j++
+	}
+	if j >= len(rest) {
+		if op == '-' {
+			return left, rest, 0, true, nil
+		}
+		return "", "", 0, false, nil
+	}
+	// Only A-B+n / A-B-n is meaningful; A+B by itself is not a difference.
+	if op != '-' {
+		return "", "", 0, false, nil
+	}
+	right := rest[:j]
+	tail := strings.TrimSpace(rest[j:])
+	n, nerr := strconv.ParseInt(tail, 0, 64)
+	if nerr != nil {
+		return "", "", 0, true, fmt.Errorf("bad expression %q", s)
+	}
+	return left, right, n, true, nil
 }
 
 func cutField(s string, sep byte) (string, string) {

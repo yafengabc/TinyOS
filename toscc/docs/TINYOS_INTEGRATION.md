@@ -6,7 +6,7 @@
 
 ## M0：可构建、可检查
 
-- 用 `clang -E -nostdinc` 加 TinyOS include 路径做预处理，再交给 `toscc` 前端。
+- TinyOS preprocessing uses goc32's built-in C preprocessor (`goc32/toolchain`); assembly and linking run in-process through goc32's RV32 assembler/linker (`goc32/internal/as`, `goc32/internal/ld`), with no external clang/lld invocation (standalone `-pp` uses the same built-in preprocessor).
 - `__attribute__((section/aligned/noreturn/used...))` 的常用组合已能解析；
   `.note.tos` 的 stack/heap/window note 走正常数据段输出。
 - `cmd/tosccprobe` 可对目标做构建探针并输出 JSON：
@@ -73,7 +73,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 3. 关闭叶函数的压缩基址/地址暂存 trampoline（减少额外保存/恢复与搬运）。
 4. 基本块布局评分在纯字节成本之外惩罚无条件 `j`，即使多几个字节也优先
    选择 fallthrough 更少的布局。
-5. TinyOSPIE 的 `tp`/`gp` 数据基址在 TU 内共享：非导出且地址未被取用的
+5. Built-in preprocessor/assembler/linker replacing external clang/lld: completed (`goc32/toolchain`, `goc32/internal/as`, `goc32/internal/ld`); `-clang`/`-lld` are accepted but ignored.
    `static` 函数直接从调用者继承本 TU 的 `tp`/`gp`，不再每次调用都保存/恢复
    旧基址并执行 `auipc` 重载。导出函数、`main` 和地址被取用（`OpAddrFunc`、
    全局 pointer relocation、内联/文件级原始 asm）的入口仍自行安装并在需要时
@@ -573,22 +573,11 @@ Hazard3（RP2350 RV32）与 ESP32-C6 的 PMP 粒度是 4 KiB；32 位指令不�
 页取指，否则会触发 instruction access fault。clang/TinyOS 构建器会在
 `[user] rvc = auto` 时回退到 no-RVC，而 toscc 尽量保留 RVC：
 
-- `-rvc-fallback`：扫描链接后 ELF 的 `PT_LOAD` 可执行段，定位跨页的 32 位
-  指令（压缩指令两两组合，跨页只可能发生在页边界前 2 字节）；通过 `-g`
-  DWARF 行号找到对应 `.s` 行，把前一条 16 位压缩指令展开为 `.option norvc`
-  的 32 位 NC 形式（或在安全位置插入 `.2byte 0x0001` 即 `c.nop`），重新汇编
-  链接；迭代直到没有跨页指令。修复失败时整程序回退到 no-RVC
-  （`-march=rv32im` / 汇编不带 C 扩展）。
-- `-no-rvc`：强制无 C 扩展汇编，最终 ELF 不带 `EF_RISCV_RVC`。
-- `-target rv32`（QEMU/TOR）默认保留 RVC；RP2350RV/ESP32-C6 使用
-  `-rvc-fallback`。
-- 真板上 `csc` 的 1 处、`rcc` 的 2 处页修复均保留了 RVC；`floattest`、`hello`
-  等小程序的 span 不因回退而扩大。QEMU 上的 `csc -> rvm (result=42) -> rcc`
-  链也通过。
-- 页修复循环现在按指令边界判断“前一条是否真的是 16 位指令”（`st.Addr-2`
-  可能落在前一条 32 位指令中间），并识别链接器分支松弛造成的同地址换指令
-  进展：O2 `rcc` 的页修复因此保留 RVC（4 处修复；此前会误判无进展并整程序
-  回退 no-RVC）。回归测试 `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation`。
+- `-rvc-fallback`: the in-process linker pads every 32-bit instruction that would cross a 4 KiB page by inserting a 2-byte `c.nop` before it, then relayouts until the image has no straddling instruction (`ld.Options.PadPages`; `Result.PagePads` is the inserted count). No DWARF/source rewriting or clang reassembly is involved; `%pcrel_lo` pairs stay valid. If padding cannot converge, the build retries the whole program without RVC.
+- `-no-rvc`: forces non-compressed assembly; the final ELF has no `EF_RISCV_RVC`.
+- `-target rv32`: keeps RVC; RP2350RV/ESP32-C6 board `rvc=auto` enables the same page padding.
+- Regression coverage: `TestTinyOSRVCPageFixupKeepsRVC`, `TestTinyOSRVCPageFixupKeepsRVCWithRelaxation` (O2 csc still needs >=2 fixups), `TestTinyOSRP2350ZcbPageFixup`, `TestTinyOSRP2350ZcmpPageFixup`.
+- `-clang` / `-lld`: retained only for CLI/API compatibility and ignored; preprocessing, assembly and linking are entirely in-process.
 
 ## M1 剩余工作
 
