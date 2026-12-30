@@ -387,6 +387,25 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   34800/28560→34672/28509（−128/−51），`rcc` 29312/24173→29056/24144
   （−256/−29），`hello`/`floattest` payload 各 −2/−4；其余不变，span 均不变，
   `-O2` raw 非增（`csc` −128），`floattest`/`csc`/`rcc` payload +6/+7/+15。
+- 多文件/多对象 TinyOS 构建与编译器正确性修复：`Options.Sources` 与 CLI
+  位置参数支持多个 `.c`、目录（按文件名排序展开 `*.c`）及预编译 `.o`；
+  每个用户 TU 独立编译为 `.s`/`.o`，与运行时对象一起交给 `ld.lld` 链接，
+  与 clang 的多对象流程一致；单个输入仍保留 `userprog.s` 对象名以兼容
+  现有测试/`-work` 脚本。多 C TU 允许各自的独立编译后再检查 main 定义，
+  多 `.o` 输入直接进入链接列表；heap note 扫描取所有编译 TU 的并集。
+  编译器修复两个被 coremark 暴露的缺陷：`foldSimplify` 合并嵌套掩码
+  `(x & m1) & m2` 时不得丢掉内层掩码（此前 `(data >> 7) & 1` 赋给
+  `unsigned char` 会被折成 `data >> 7`），以及 `patchIncompleteTagType`
+  解析指向已完成自引用结构体的字段时加入 visiting 集合避免栈溢出。
+  回归 `TestNestedMaskFoldingKeepsInnerMask`、
+  `TestSelfReferentialStructInAnotherStruct`、`TestTinyOSMultiFileBuild`、
+  `TestExpandUserInputsOrderingAndObjects`、`TestTinyOSMultiFileCoremarkBuild`。
+  `user/coremark`（7 个 TU）现在可直接构建并通过模拟器/真板校验：
+  size raw/payload/span 9440/7813/12288（0 页修复），`-O2`
+  9568/8002/12288；真板 `coremark 2000` 输出 crclist/crcmatrix/crcstate/
+  crcfinal = `0xe714/0x1fd7/0x8e3a/0x4983`，198 iter/s。修复掩码折叠后
+  `rcc` size raw/payload 29056/24144→29184/24198（+128/+54，页修复仍 2），
+  `-O2` 34944/26711→34944/26746（+35），其余既有 8 程序不变。
 - RV32 64 位乘法改用 M 扩展 `mul`/`mulhu`（`OpMulHigh` + `mul64Wide32`）：
   低位 `a.lo*b.lo`，高位 `mulhu(a.lo,b.lo) + a.lo*b.hi + a.hi*b.lo`，替代原先
   的 16-bit 分块乘法；仅 RV32 目标走该路径，RIR8/ARM 保持旧 lowering。回归
@@ -396,12 +415,14 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
   Zcmp 叶子调色板选择、常量返回 switch 查表、64 位 `mulhu`、少全局访问直连、
   RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址、
-  压缩全局基址、16 位 switch 跳转表和压缩基址分配后，当前全部启用时（size，
-  raw/payload/span）：`ls` 2848/2261/4096，`hello_printf` 1424/1063/4096，
-  `rvm` 9632/8091/28672，`csc` 34672/28509/98304，`rcc`
-  29056/24144/126976，`floattest` 4044/3472/4096；`-O2` `ls`
+  压缩全局基址、16 位 switch 跳转表、压缩基址分配、多文件构建及掩码/递归结构修复后，
+  当前全部启用时（size，raw/payload/span）：`ls` 2848/2261/4096，
+  `hello_printf` 1424/1063/4096，`rvm` 9632/8091/28672，`csc`
+  34672/28509/98304，`rcc` 29184/24198/126976，`floattest`
+  4044/3472/4096，`coremark` 9440/7813/12288；`-O2` `ls`
   2848/2315/4096，`hello_printf` 1424/1110/4096，`rvm` 10144/8469/28672，
-  `csc` 39520/31139/106496，`rcc` 34944/26711/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
+  `csc` 39520/31139/106496，`rcc` 34944/26746/131072，`coremark`
+  9568/8002/12288。min/max 折叠在部分函数中生成 min/minu/max/maxu，
   带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
   程序未使用 clz/ctz/cpop/rev8/orc.b/rol/ror，体积不变）。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
