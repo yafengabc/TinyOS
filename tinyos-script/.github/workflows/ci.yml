@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build and run golden tests
+        run: make test
+      # The shipped image compiles csc/rvm/rcc against TinyOS user/lib.h, not
+      # this repository's host shim.  A rename in the shim once passed every
+      # golden test and broke every board build; this step is the target half.
+      - uses: actions/checkout@v4
+        with:
+          repository: yafengabc/TinyOS
+          path: TinyOS
+      - name: clang for the target parse
+        run: command -v clang || (sudo apt-get update && sudo apt-get install -y clang)
+      - name: Compile pinned sources against TinyOS headers
+        run: python tools/check_target_build.py --tos TinyOS --cc clang
