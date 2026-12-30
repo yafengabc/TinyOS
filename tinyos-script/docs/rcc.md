@@ -212,8 +212,9 @@ Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程
 板上标签/PC 表保持窄：第二遍的 `label_seen`/`label_used` 是位图（各 1.5 KiB，而不是 16 KiB 字节），
 `pc_label` 与标签引用是有符号 16 位索引，函数 PC/顺序/argc 表是 16 位；`label_off` 把每个偏移压进
 24 位（3 字节，12,288 个标签共 36 KiB，而不是 64 KiB；16 位装不下 128 KiB 板上 text）。
-板上 `rcc.o` 的 `.bss` 现为 79,104 B，配合 `PC_MAX=8192`/`LABEL_MAX=12288`。C3/RV32 ELF 跨度
-109,416 B、Thumb-2 106,528 B，两者按 4 KiB 粒度取整都是 108 KiB 窗口，低于 128 KiB 预算；
+板上 `rcc.o` 的 `.bss` 现为 79,104 B，配合 `PC_MAX=8192`/`LABEL_MAX=12288`。加上 RIR8+ ALU
+后 C3/RV32 ELF 跨度为 110,440 B、Thumb-2 107,424 B（按 4 KiB 粒度取整都是 108 KiB 窗口）、
+Thumb-1 105,608 B（104 KiB 窗口），均低于 128 KiB 预算；C3/RV32 距下一个 112 KiB 档只剩 152 B。
 `LABEL_MAX` 按实测拟合 `labels ≈ nir + 2.05 × nfunc + 35` 定，理论上界 11,271，留 9% 余量。
 
 容量说明：标签成本约为每条 IR 指令 1.45 个，因为 `%` 与 `/` 需要符号修正。超出上限的程序会带具名诊断
@@ -221,10 +222,12 @@ Thumb-2、Thumb-1）在启动时从 TinyOS 初始栈填充该表，因此 IR 程
 
 ### 支持的 IR
 
-所有后端都实现了每个 RIR8 操作码以及普通（4 × 有符号 12 位）与宽记录（常量、算术、比较、分支、
+所有后端都实现了每个 RIR8 v1 操作码以及普通（4 × 有符号 12 位）与宽记录（常量、算术、比较、分支、
 调用/递归、全局、带边界的数组、`LOADD/STORED`、字节字符串、Q16.16 浮点、打印族、原生 syscall，
-以及所有后端上的 `argc`/`argv` 原生）。不支持的未来操作码会以
-`rcc: thumb2: NN not implemented yet` 停止，而不是发出错误代码。
+以及所有后端上的 `argc`/`argv` 原生）。RIR8+ 追加的 ALU 操作码（69–83：`AND/OR/XOR/NOT`、
+`SHL/SHRU/SHR/LSRI`、`LTU/LEU/GTU/GEU`、`DIVU/MODU`、`PUTC`）在 RV32、Thumb-2、Thumb-1
+三个后端上均已实现。RIR8 v2（84–97，字节内存模型）仍由 `rvm` 执行，`rcc` 明确拒绝 version=2。
+不支持的未来操作码会以 `rcc: thumb2: NN not implemented yet` 停止，而不是发出错误代码。
 
 ### 运行时辅助函数
 
@@ -542,9 +545,10 @@ board label/PC tables are kept narrow: pass-2 `label_seen`/`label_used` are bits
 instead of 16 KiB bytes), `pc_label` and label references are signed 16-bit indices, and function
 PC/order/argc tables are 16-bit; `label_off` packs each offset into 24 bits (36 KiB for 12,288 labels
 instead of 64 KiB, since 16 bits cannot cover 128 KiB of board text). The board `rcc.o` now has
-79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`; the C3/RV32 ELF span is 109,416 B and
-Thumb-2 is 106,528 B, both rounding to a 108 KiB window at the 4 KiB grain, under the 128 KiB
-budget. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
+79,104 B of `.bss` with `PC_MAX=8192`/`LABEL_MAX=12288`. With RIR8+ ALU support the C3/RV32 ELF
+span is 110,440 B, Thumb-2 is 107,424 B (both rounding to a 108 KiB window at the 4 KiB grain) and
+Thumb-1 is 105,608 B (104 KiB), all under the 128 KiB budget; C3/RV32 is 152 B below the next
+112 KiB bucket. `LABEL_MAX` comes from the measured fit `labels ≈ nir + 2.05 × nfunc + 35`, whose analytical
 ceiling is 11,271 — 9% of headroom.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and `/` need sign fixups. A
@@ -553,10 +557,13 @@ program over a limit stops with a named diagnostic (`pc out of range`, `too many
 
 ### Supported IR
 
-Every RIR8 opcode and both normal (4 × signed 12-bit) and wide records are implemented on all
+Every RIR8 v1 opcode and both normal (4 × signed 12-bit) and wide records are implemented on all
 backends (constants, arithmetic, comparisons, branches, calls/recursion, globals, arrays with
 bounds, `LOADD/STORED`, byte strings, Q16.16 float, print family, native syscalls, and the
-`argc`/`argv` natives on all backends). Unsupported future opcodes stop with
+`argc`/`argv` natives on all backends). The appended RIR8+ ALU opcodes (69–83: `AND/OR/XOR/NOT`,
+`SHL/SHRU/SHR/LSRI`, `LTU/LEU/GTU/GEU`, `DIVU/MODU`, `PUTC`) are implemented on RV32, Thumb-2 and
+Thumb-1. RIR8 v2 (84–97, byte-addressed memory model) is still executed by `rvm`; `rcc` rejects
+version 2 with an explicit diagnostic. Unsupported future opcodes stop with
 `rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
 
 ### Runtime helpers

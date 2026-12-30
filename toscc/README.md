@@ -308,8 +308,8 @@ rv32c 6,210 B vs clang 6,664 B（**0.93x**）。
 
 ```bash
 # 1) 编译 rvm.c 并链接为 RV32 ELF（使用 compat/rvm 最小兼容头）
-go run ./cmd/aot -o build/rvm-aot.elf -I compat/rvm -I ../tinyos-script/src \
-    ../tinyos-script/src/rvm.c
+go run ./cmd/aot -o build/rvm-aot.elf -I compat/rvm -I ../user \
+    ../user/rvm/rvm.c
 
 # 2) 用编译出的 rvm 解释 RIR8 镜像
 go run ./cmd/elfrun build/rvm-aot.elf -s build/bench/arith.rir
@@ -319,7 +319,7 @@ go run ./cmd/elfrun build/rvm-aot.elf -s build/bench/unsigned.rir
 # result=-16203920 ir=13 reps=1 ...
 ```
 
-`go test ./...` 中的 `TestFullCRVMCompileAndRun` 会自动编译 `../tinyos-script/src/rvm.c`，
+`go test ./...` 中的 `TestFullCRVMCompileAndRun` 会自动编译 `../user/rvm/rvm.c`，
 用生成的 rvm 运行 `arith/loops/calls/globals/unsigned/ifexpr` 的 RIR8 镜像，并覆盖
 `-r 2` 的重复执行/lseek/arena 重载路径。手工验证中，`build/bench` 下 12 个 RIR8 镜像
 （含 `fib/crc32/sort/sieve/matmul`）的结果全部与参考解释器一致。
@@ -517,9 +517,9 @@ helper（已在 `EmitRV32Opts` 中对可达函数做同样裁剪）；GCC 对局
 验证方式：
 
 ```bash
-go run ./cmd/aot -o build/csc-aot.elf -I compat/rvm -I ../tinyos-script/src ../tinyos-script/src/csc.c
-go run ./cmd/aot -o build/rcc-aot.elf -I compat/rvm -I ../tinyos-script/src \
-    -I ../tinyos-script/src/rcc -D RCC_ARCH_RV32 ../tinyos-script/src/rcc/rcc.c
+go run ./cmd/aot -o build/csc-aot.elf -I compat/rvm -I ../user ../user/csc/csc.c
+go run ./cmd/aot -o build/rcc-aot.elf -I compat/rvm -I ../user \
+    -I ../user/rcc -D RCC_ARCH_RV32 ../user/rcc/rcc.c
 
 go run ./cmd/elfrun build/csc-aot.elf -S
 # Node=24 Sym=10 IR=16 SYMS_MAX=128 NODE_MAX=512
@@ -545,9 +545,9 @@ Linux 用户态 ABI；与 clang 基准对比时，clang 目标码不使用 `tp`�
 
 ### RIR8 与 TinyOS Script `rcc` 的兼容性
 
-当前 RIR8 镜像由参考 `rvm` 验证。我们也试过用仓库里的 `rcc.exe`（RIR8 → 原生）：
-`signed` 且未使用 RIR8+ 新 ALU 的用例能通过；使用了 RIR8+ 追加的位运算/无符号操作码的镜像
-（如 `globals`/`unsigned`/`crc32`）会报 `rcc: unknown opcode`，这是上游 RIR8+ 的已知缺口。
+当前 RIR8 镜像由参考 `rvm` 验证，也能交给 TinyOS `rcc`（RIR8 → 原生）：`rcc` 已在
+RV32/Thumb-2/Thumb-1 三个后端补齐 RIR8+ 追加的位运算/无符号操作码（69–83），标量用例
+（如 `globals`/`unsigned`/`crc32`）可编译为原生 .tos；完整 C 的 RIR8 v2 仍由 `rvm` 执行。
 
 ## 编译器设计
 
@@ -646,7 +646,7 @@ SSA 构造与优化（`ssa.go`/`opt.go`）：
     `MEMCPY/MEMSET0/MEMSET`（聚合复制/清零直接降为单条字节码）；
   - 新指令沿用 8 字节记录和普通 12 位布局；大偏移/帧长/长度使用追加的宽布局；
     v1 旧镜像和旧操作码完全不受影响。
-- `packRIR` 与 `tinyos-script/src/rir8.h` 的规则一致：普通布局四字段有符号 12 位；
+- `packRIR` 与 `user/rir8.h` 的规则一致：普通布局四字段有符号 12 位；
   需要时使用 `CONST/ADDI/SUBI/MULI/Jxx_I/LOADA/STOREA/STOREA_I/BOUNDS` 及 v2 扩展的宽布局；
 - 参数固定到 RIR 寄存器 `0..n-1`，其余值用 `0..12`（3 个 scratch 保留：13/14/15），
   spill 用 `LOADL/STOREL`（rvm 上限 32 槽）；legacy 参数/数组/全局对应 RIR8 的
@@ -680,8 +680,8 @@ SSA 构造与优化（`ssa.go`/`opt.go`）：
    循环内地址强度削减/指针递增也能同时减少 RV32IM 与 RV32IMC 的体积（`matmul`/`sort`）。
 3. **更多基础 C**：`switch/case`（跳转表 vs 判定树）、指针与 `char`/字符串、局部数组与栈槽、
    结构体/联合、强制类型转换、`volatile`、`long long`、全局初始化器、预处理器。
-4. **RIR8 生态**：RIR8+ 无符号/位运算及 v2 字节内存模型目前由 `rvm` 实现，`rcc` 原生三后端
-   尚未同步（对 version=2 明确拒绝）；后续可补齐并加 RIR8 verifier 交叉校验。
+4. **RIR8 生态**：RIR8+ 无符号/位运算已由 `rvm` 与 `rcc` 原生三后端支持；v2 字节内存模型
+   仍由 `rvm` 实现（`rcc` 对 version=2 明确拒绝），后续可补齐并加 RIR8 verifier 交叉校验。
 5. **RIR8 约束**：分支偏移 ±2048 条记录；legacy 路径 `rvm` 32 spill / 1024 全局字 / 1024 B arena；
    完整 C v2 的字节内存 `AMAX` 宿主默认 64 KiB、板级默认 1024 B，可编译期用 `-DAMAX=` 覆盖。
 6. **ABI**：RV32 后端使用 `tp` 作为 `__rv_globals` 基址，不适用于需要 TLS 的标准用户态环境。

@@ -344,7 +344,7 @@ static int ir_clobbers_lr(int op)
     case R_LOADB: case R_STOREB:
     case R_STRLEN: case R_STRCMP: case R_STRCPY: case R_STRCAT:
     case R_ATOI: case R_FMUL: case R_FDIV:
-    case R_DIV: case R_MOD:
+    case R_DIV: case R_MOD: case R_DIVU: case R_MODU:
         return 1;
     default:
         return 0;
@@ -406,7 +406,9 @@ static void scan_needs(void)
         case R_STOREA_I:   needs.bounds = 1; break;
         case R_STRLEN:     needs.slen = 1; break;
         case R_DIV:
-        case R_MOD:        needs.div = 1; break;
+        case R_MOD:
+        case R_DIVU:
+        case R_MODU:       needs.div = 1; break;
         case R_STRCMP:     needs.scmp = 1; break;
         case R_STRCPY:     needs.scpy = needs.slen = 1; break;
         case R_STRCAT:     needs.scat = needs.slen = 1; break;
@@ -516,6 +518,10 @@ static int ir_used_fields(int op, int *f)
         f[0] = 0; return 1;
     case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
     case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+    case R_AND: case R_OR: case R_XOR:
+    case R_SHL: case R_SHRU: case R_SHR:
+    case R_LTU: case R_LEU: case R_GTU: case R_GEU:
+    case R_DIVU: case R_MODU:
         f[0] = 0; f[1] = 1; return 2;
     case R_STOREG: case R_LOADA: case R_ARG: f[0] = 1; return 1;
     case R_STOREA: f[0] = 1; f[1] = 2; return 2;
@@ -534,6 +540,7 @@ static int ir_used_fields(int op, int *f)
     case R_LOADD: f[0] = 0; return 1;
     case R_STORED: f[0] = 0; f[1] = 2; return 2;
     case R_SHLI: case R_SHRI: f[0] = 0; return 1;
+    case R_NOT: case R_LSRI: case R_PUTC: f[0] = 0; return 1;
     case R_FMUL: case R_FDIV: f[0] = 0; f[1] = 1; return 2;
     case R_PRINTFIX: case R_PRINTFIXV: f[0] = 0; return 1;
     case R_BOUNDS: case R_PRINTFIXN: f[0] = 0; return 1;
@@ -571,6 +578,10 @@ static int ir_dest_field(int op)
     case R_SHLI: case R_SHRI: case R_FMUL: case R_FDIV:
     case R_LOADB: case R_STRCPY: case R_STRCAT:
     case R_STRLEN: case R_STRCMP: case R_ATOI:
+    case R_AND: case R_OR: case R_XOR: case R_NOT:
+    case R_SHL: case R_SHRU: case R_SHR: case R_LSRI:
+    case R_LTU: case R_LEU: case R_GTU: case R_GEU:
+    case R_DIVU: case R_MODU:
         return 3;   /* d */
     default:
         return -1;

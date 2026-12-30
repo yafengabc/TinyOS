@@ -72,6 +72,8 @@ static void e_slt(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 2)); }
 static void e_sltu(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 3)); }
 static void e_sltiu(int rd, int rs1, int32_t imm) { e32(enc_i(imm, rd, rs1, 3, 0x13)); }
 static void e_sll(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 1)); }
+static void e_srl(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 5)); }
+static void e_sra(int rd, int rs1, int rs2) { e32(enc_r(0x20, rd, rs1, rs2, 5)); }
 static void e_xor(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 4)); }
 static void e_or(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 6)); }
 static void e_and(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 7)); }
@@ -1020,6 +1022,10 @@ static int rv32_ptr_preserves_t4(int op)
     case R_NOP: case R_CONST: case R_MOV:
     case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
     case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+    case R_AND: case R_OR: case R_XOR: case R_NOT:
+    case R_SHL: case R_SHRU: case R_SHR: case R_LSRI:
+    case R_LTU: case R_LEU: case R_GTU: case R_GEU:
+    case R_DIVU: case R_MODU: case R_PUTC:
     case R_JZ: case R_JMP:
     case R_JLT: case R_JGE: case R_JGT: case R_JLE: case R_JEQ: case R_JNE:
     case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I:
@@ -1288,6 +1294,49 @@ static void emit_insn(int fid, int pc)
         e_slt(rreg(d), rreg(a), rreg(b));
         e_xori(rreg(d), rreg(d), 1);
         break;
+    case R_AND: e_and(rreg(d), rreg(a), rreg(b)); break;
+    case R_OR: e_or(rreg(d), rreg(a), rreg(b)); break;
+    case R_XOR: e_xor(rreg(d), rreg(a), rreg(b)); break;
+    case R_NOT: e_xori(rreg(d), rreg(a), -1); break;
+    case R_SHL: e_sll(rreg(d), rreg(a), rreg(b)); break;
+    case R_SHRU: e_srl(rreg(d), rreg(a), rreg(b)); break;
+    case R_SHR: e_sra(rreg(d), rreg(a), rreg(b)); break;
+    case R_LSRI: e_srli(rreg(d), rreg(a), b & 31); break;
+    case R_LTU: e_sltu(rreg(d), rreg(a), rreg(b)); break;
+    case R_GTU: e_sltu(rreg(d), rreg(b), rreg(a)); break;
+    case R_LEU:
+        e_sltu(rreg(d), rreg(b), rreg(a));
+        e_xori(rreg(d), rreg(d), 1);
+        break;
+    case R_GEU:
+        e_sltu(rreg(d), rreg(a), rreg(b));
+        e_xori(rreg(d), rreg(d), 1);
+        break;
+    case R_DIVU:
+    case R_MODU: {
+        int nz = new_label(), end = new_label();
+        e_branch_to(1, rreg(b), X_ZERO, nz);   /* bne b, zero, nz */
+        e_li(rreg(d), 0);
+        e_j(end);
+        bind_label(nz);
+        if (op == R_DIVU)
+            e_divu(rreg(d), rreg(a), rreg(b));
+        else
+            e_remu(rreg(d), rreg(a), rreg(b));
+        bind_label(end);
+        break;
+    }
+    case R_PUTC: {
+        e_addi(X_SP, X_SP, -16);
+        e_sb(rreg(a), 0, X_SP);
+        e_li(X_A0, 1);
+        e_mv(X_A1, X_SP);
+        e_li(X_A2, 1);
+        e_li(X_A7, 1);
+        e_ecall();
+        e_addi(X_SP, X_SP, 16);
+        break;
+    }
     case R_JZ: cond_jump_zero(rreg(a), pc_label_for(b)); break;
     case R_JMP: e_j(pc_label_for(a)); break;
     case R_RET:

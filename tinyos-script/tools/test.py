@@ -182,9 +182,34 @@ def main() -> int:
         else:
             print(f"PASS {name} (+native, ELF OK)")
 
+    # RIR8+ ALU opcodes (69..83).  csc does not emit them, so keep a fixed
+    # hand-assembled image as the regression fixture; rvm supplies the golden
+    # output and all three rcc backends must compile it.
+    name = "rir8plus"
+    image = BUILD / name
+    image.write_bytes((ROOT / "tests" / (name + ".rir")).read_bytes())
+    want_out = (ROOT / "tests" / (name + ".expected")).read_text(encoding="utf-8")
+    r = run([str(rvm), str(image)])
+    got_out = r.stdout.replace("\r\n", "\n")
+    if r.returncode != 0 or got_out.strip() != want_out.strip():
+        print(f"FAIL {name}: rvm rc={r.returncode}\n{r.stdout}")
+        failed += 1
+    else:
+        print(f"PASS {name} (RIR8+ ALU golden)")
+    tos = BUILD / (name + ".tos")
+    if tos.exists():
+        tos.unlink()
+    r = run([str(rcc), str(image), str(tos)])
+    errors = check(tos, "rv32") if tos.exists() else ["no output"]
+    if r.returncode != 0 or errors:
+        print(f"FAIL {name}: rcc rc={r.returncode} {errors}\n{r.stdout}")
+        failed += 1
+    else:
+        print(f"PASS {name} (+native, ELF OK)")
+
     # Compile every image through the ARM backends too: build + ARM ELF
     # validation only, because the host harness does not execute ARM code.
-    arm_names = [name for name, _ in cases] + ["args", "args2"]
+    arm_names = [name for name, _ in cases] + ["args", "args2", "rir8plus"]
     for tag, flag in (("thumb2", "-DRCC_ARCH_THUMB2"),
                       ("thumb1", "-DRCC_ARCH_THUMB1")):
         print(f"building rcc ({tag}) ...")

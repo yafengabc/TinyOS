@@ -82,27 +82,19 @@ The design docs moved into the merged tree under `tinyos-script/` :
 
 ## 移植注意
 
-> 2026-12-16：pinned 已同步到 `tinyos-script` main 的 RIR8（代码基线 `7b782c1`，
-> 含 Thumb argv 与 csc/rcc 优化）：
-> 8 字节 RIR8 记录、`rvm [-r reps] [-s] [-q] image [args...]`，内核 binfmt
-> 把 `#!` 脚本和 `RIR8` magic 分别交给解释器（RIR8 → `/bin/rvm`）。
-> 本文件下面关于 RIR2 / 20 字节记录的说明是历史版本，最新规格以
-> `tinyos-script/docs/rir8.md` 为准。
+> RIR8 记录与工具链说明在合并后的 `tinyos-script/` 下，最新规格以
+> `tinyos-script/docs/rir8.md` 为准。内核 binfmt 把 `#!` 脚本和 `RIR8`
+> magic 分别交给解释器（RIR8 → `/bin/rvm`）；本文件前面关于 RIR2 /
+> 20 字节记录的描述是历史版本。
 
-TinyOS 保存的是独立仓库的**固定副本**。用 PowerShell 复制时
-`Copy-Item` 会保留源文件的 mtime，而构建只会在源比目标新时重编，所以复制后
-要 touch：
-
-```powershell
-Copy-Item ..\tinyos-script\src\rcc\thumb2.inc user\rcc\thumb2.inc -Force
-(Get-Item user\rcc\thumb2.inc).LastWriteTime = Get-Date
-```
-
-不这么做会得到“源码已更新、镜像里还是上一版后端”的假象。当前 pin 写在
-`tinyos-script/port/tinyos/README.md`。
+工具链源码在本仓库只保留一份：`user/csc/csc.c`、`user/rvm/rvm.c`、
+`user/rcc/rcc.c`、`user/rcc/*.inc` 与 `user/rir8.h`。`tinyos-script/` 目录保留
+宿主测试、文档和 `include/lib.h` shim，并直接编译 `../user/` 下的同一份源码；
+不再有 pinned 副本或拷贝步骤。
 
 ## 测试
 
-- 宿主：`tinyos-script/tools/test.py`（csc + rvm + rcc，40 个程序用例）
+- 宿主：`python tinyos-script/tools/test.py`（csc + rvm + rcc，含 RIR8+ 用例）
+  与 `python tinyos-script/tools/check_docs.py`
 - QEMU：本仓库 `docs/TESTING.md` §4.4（RV32）与 §4.5（Thumb-2）
 - 板上：`docs/TESTING.md` §5，C3 与 RP2350

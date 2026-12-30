@@ -1035,6 +1035,104 @@ static void emit_insn(int fid, int pc)
             st_vreg(d, rd);
         break;
     }
+    case R_AND: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_and(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_OR: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_orr(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_XOR: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_eor(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_NOT: {
+        int ra = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        t2_li(1, 0xFFFFFFFFu);
+        e_eor(rd, ra, 1);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_SHL:
+    case R_SHRU:
+    case R_SHR: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_mov_w(3, rb);
+        e_movs_imm8(2, 31);            /* shift counts mask to 5 bits */
+        e_and(3, 3, 2);
+        if (op == R_SHL)
+            e_lsl_reg(rd, ra, 3);
+        else if (op == R_SHRU)
+            e_lsr_reg(rd, ra, 3);
+        else
+            e_asr_reg(rd, ra, 3);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_LSRI: {
+        int src = t2_reg(a, 0), rd = t2_dst_reg(d, 2);
+        int sh = b & 31;
+        if (sh == 0) {
+            if (rd != src)
+                e_mov_w(rd, src);
+        } else {
+            e_lsr_imm(rd, src, sh);
+        }
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_LTU:
+    case R_LEU:
+    case R_GTU:
+    case R_GEU: {
+        int cond = op == R_LTU ? 3 : op == R_LEU ? 9 :
+                   op == R_GTU ? 8 : 2;
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        emit_setcc(cond, rd, ra, rb);
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
+        break;
+    }
+    case R_DIVU: {
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_udiv(rd, ra, rb);
+        t2_store_dst(d, rd);
+        break;
+    }
+    case R_MODU: {
+        int nz = new_label(), end = new_label();
+        int ra = t2_reg(a, 0), rb = t2_reg(b, 1), rd = t2_dst_reg(d, 2);
+        e_cmp_zero(rb);
+        e_bcond(1 /* NE */, nz);
+        t2_li(rd, 0);
+        e_b(end);
+        bind_label(nz);
+        e_udiv(2, ra, rb);
+        e_mls(rd, 2, rb, ra);
+        bind_label(end);
+        if (d >= VREG_IN_REG)
+            st_vreg(d, rd);
+        break;
+    }
+    case R_PUTC: {
+        ld_vreg(0, a);
+        e_sub_imm(ARM_SP, ARM_SP, 8);
+        e_strb_imm(0, ARM_SP, 0);
+        e_add_imm(2, ARM_SP, 0);
+        e_li(1, 1);
+        e_li(3, 1);
+        e_li(0, 1);
+        e_svc0();
+        e_add_imm(ARM_SP, ARM_SP, 8);
+        break;
+    }
     case R_JZ: {
         int ra = t2_reg(a, 0);
         e_cmp_zero(ra);

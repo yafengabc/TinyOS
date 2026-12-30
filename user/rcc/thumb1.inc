@@ -937,6 +937,79 @@ static void emit_insn(int fid, int pc)
     case R_NE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(1, 2, 0, 1); st_vreg(d, 2); break;
     case R_LE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(13, 2, 0, 1); st_vreg(d, 2); break;
     case R_GE: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(10, 2, 0, 1); st_vreg(d, 2); break;
+    case R_AND: ld_vreg(0, a); ld_vreg(1, b); e_and(2, 0, 1); st_vreg(d, 2); break;
+    case R_OR: ld_vreg(0, a); ld_vreg(1, b); e_orr(2, 0, 1); st_vreg(d, 2); break;
+    case R_XOR: ld_vreg(0, a); ld_vreg(1, b); e_eor(2, 0, 1); st_vreg(d, 2); break;
+    case R_NOT:
+        ld_vreg(0, a);
+        e_li(1, 0xFFFFFFFFu);
+        e_eor(2, 0, 1);
+        st_vreg(d, 2);
+        break;
+    case R_SHL:
+    case R_SHRU:
+    case R_SHR: {
+        ld_vreg(0, a);
+        ld_vreg(1, b);
+        e_li(2, 31);                  /* shift counts mask to 5 bits */
+        e_and(3, 1, 2);
+        if (op == R_SHL)
+            e_lsl_reg(2, 0, 3);
+        else if (op == R_SHRU)
+            e_lsr_reg(2, 0, 3);
+        else
+            e_asr_reg(2, 0, 3);
+        st_vreg(d, 2);
+        break;
+    }
+    case R_LSRI: {
+        int sh = b & 31;
+        ld_vreg(0, a);
+        if (sh == 0)
+            e_mov_w(2, 0);
+        else
+            e_lsr_imm(2, 0, sh);
+        st_vreg(d, 2);
+        break;
+    }
+    case R_LTU: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(3, 2, 0, 1); st_vreg(d, 2); break;
+    case R_LEU: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(9, 2, 0, 1); st_vreg(d, 2); break;
+    case R_GTU: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(8, 2, 0, 1); st_vreg(d, 2); break;
+    case R_GEU: ld_vreg(0, a); ld_vreg(1, b); emit_setcc(2, 2, 0, 1); st_vreg(d, 2); break;
+    case R_DIVU:
+        ld_vreg(0, a);
+        ld_vreg(1, b);
+        e_udiv(2, 0, 1);
+        st_vreg(d, 2);
+        break;
+    case R_MODU: {
+        int nz = new_label(), end = new_label();
+        ld_vreg(0, a);
+        ld_vreg(1, b);
+        e_cmp_zero(1);
+        e_bcond(1 /* NE */, nz);
+        e_li(2, 0);
+        e_b(end);
+        bind_label(nz);
+        e_udiv(2, 0, 1);
+        ld_vreg(0, a);
+        e_mls(2, 2, 1, 0);
+        bind_label(end);
+        st_vreg(d, 2);
+        break;
+    }
+    case R_PUTC: {
+        ld_vreg(0, a);
+        e_sub_imm(ARM_SP, ARM_SP, 8);
+        e_strb_imm(0, ARM_SP, 0);
+        e_add_imm(2, ARM_SP, 0);
+        e_li(1, 1);
+        e_li(3, 1);
+        e_li(0, 1);
+        e_svc0();
+        e_add_imm(ARM_SP, ARM_SP, 8);
+        break;
+    }
     case R_JZ:
         ld_vreg(0, a);
         e_cmp_zero(0);
