@@ -435,28 +435,41 @@ func (p *parser) parseStructUnionSpec() Type {
 }
 
 func patchIncompleteTagType(t Type, kind TypeKind, tag string, complete Type) Type {
+	return patchIncompleteTagTypeVisited(t, kind, tag, complete, map[string]bool{})
+}
+
+func patchIncompleteTagTypeVisited(t Type, kind TypeKind, tag string, complete Type, visiting map[string]bool) Type {
 	if (t.Kind == TypeStruct || t.Kind == TypeUnion) && t.Tag == tag && len(t.Fields) == 0 {
 		return Type{Kind: complete.Kind, Tag: complete.Tag, Fields: complete.Fields}
 	}
+	if t.Kind == TypeStruct || t.Kind == TypeUnion {
+		if t.Tag != "" {
+			if visiting[t.Tag] {
+				return t
+			}
+			visiting[t.Tag] = true
+			defer delete(visiting, t.Tag)
+		}
+	}
 	if t.Elem != nil {
-		e := patchIncompleteTagType(*t.Elem, kind, tag, complete)
+		e := patchIncompleteTagTypeVisited(*t.Elem, kind, tag, complete, visiting)
 		t.Elem = &e
 	}
 	if t.Ret != nil {
-		r := patchIncompleteTagType(*t.Ret, kind, tag, complete)
+		r := patchIncompleteTagTypeVisited(*t.Ret, kind, tag, complete, visiting)
 		t.Ret = &r
 	}
 	if len(t.Params) > 0 {
 		ps := append([]Type(nil), t.Params...)
 		for i := range ps {
-			ps[i] = patchIncompleteTagType(ps[i], kind, tag, complete)
+			ps[i] = patchIncompleteTagTypeVisited(ps[i], kind, tag, complete, visiting)
 		}
 		t.Params = ps
 	}
 	if len(t.Fields) > 0 {
 		fs := append([]Field(nil), t.Fields...)
 		for i := range fs {
-			fs[i].Type = patchIncompleteTagType(fs[i].Type, kind, tag, complete)
+			fs[i].Type = patchIncompleteTagTypeVisited(fs[i].Type, kind, tag, complete, visiting)
 		}
 		t.Fields = fs
 	}

@@ -1114,7 +1114,7 @@ func foldSimplify(fn *Func) bool {
 					if prev, ok := andDef[in.X.Reg]; ok && prev.Y.Kind == OpndImm {
 						mask := in.Y.Imm & prev.Y.Imm
 						if mask == prev.Y.Imm {
-							in = Instr{Op: OpMov, Dst: in.Dst, X: prev.X, Line: in.Line}
+							in = Instr{Op: OpMov, Dst: in.Dst, X: regOp(prev.Dst), Line: in.Line}
 						} else {
 							in.X = prev.X
 							in.Y = immOp(mask)

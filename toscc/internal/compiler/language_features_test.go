@@ -34,6 +34,58 @@ func runRV32Source(t *testing.T, src string) int32 {
 	return got
 }
 
+func TestNestedMaskFoldingKeepsInnerMask(t *testing.T) {
+	src := `
+int bit7(unsigned x) {
+    unsigned char b = (x >> 7) & 1;
+    return b ? 1 : 0;
+}
+int lowbits(unsigned x) {
+    unsigned char b = (x & 3) & 7;
+    return b;
+}
+int mask2(unsigned x) {
+    unsigned char b = (x & 0xff) & 0x0f;
+    return b;
+}
+int main(void) {
+    if (bit7(0x100) != 0) return 1;
+    if (bit7(0x80) != 1) return 2;
+    if (bit7(0x181) != 1) return 3;
+    if (lowbits(4) != 0) return 4;
+    if (lowbits(5) != 1) return 5;
+    if (mask2(0x112) != 2) return 6;
+    return 0;
+}
+`
+	if got := runRV32Source(t, src); got != 0 {
+		t.Fatalf("nested mask program = %d, want 0", got)
+	}
+}
+
+func TestSelfReferentialStructInAnotherStruct(t *testing.T) {
+	src := `
+struct Node { int v; struct Node *next; };
+struct Box { struct Node *n; };
+int main(void) {
+    struct Node b;
+    b.v = 2;
+    b.next = 0;
+    struct Node a;
+    a.v = 1;
+    a.next = &b;
+    struct Box box;
+    box.n = &a;
+    if (box.n->v != 1) return 1;
+    if (box.n->next->v != 2) return 2;
+    return box.n->v + box.n->next->v;
+}
+`
+	if got := runRV32Source(t, src); got != 3 {
+		t.Fatalf("recursive struct program = %d, want 3", got)
+	}
+}
+
 func TestBoolAndAlignofFeatures(t *testing.T) {
 	src := `
 _Bool g1 = 5;
