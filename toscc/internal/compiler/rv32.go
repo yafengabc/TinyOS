@@ -1174,6 +1174,9 @@ func (g *rvGen) computeDirectGlobals() {
 
 func (g *rvGen) prepare(globalName map[int]string) {
 	hoistRepeatedConstantsSpeed(g.fn, g.speed, g.zbb, g.zbs)
+	if g.m.FullC {
+		sinkPureALU(g.fn)
+	}
 	g.computeDirectGlobals()
 	objUses := make([]int, len(g.fn.Objects))
 	for _, blk := range g.fn.Blocks {
