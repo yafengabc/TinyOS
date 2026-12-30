@@ -75,7 +75,7 @@ func outlineFunctionSequences(code string) string {
 	var helpers strings.Builder
 	helperSeq := 0
 	contentBytes := func(kind, content string) int {
-		units := estimateBodyBytes(content)
+		units := estimateBodyBytesLegacy(content)
 		b := (units + 9) / 10
 		if b == 0 {
 			b = 1

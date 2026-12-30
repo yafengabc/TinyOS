@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/bits"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -436,7 +437,11 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
-	genOne := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0, shortSwitch bool) (string, int, bool, int, error) {
+	bodyEstimate := estimateBodyBytes
+	if opts.Speed {
+		bodyEstimate = estimateBodyBytesLegacy
+	}
+	genOne := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0, shortSwitch bool) (string, int, bool, int, bool, error) {
 		cfn := cloneFunc(fn)
 		g := &rvGen{
 			m: m, fn: cfn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
@@ -461,22 +466,22 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			spills = g.alloc.NumSpills
 		}
 		if err := g.genFunction(globalName); err != nil {
-			return "", 0, false, 0, fmt.Errorf("function %s: %w", fn.Name, err)
+			return "", 0, false, 0, false, fmt.Errorf("function %s: %w", fn.Name, err)
 		}
 		if g.err != nil {
-			return "", 0, false, 0, fmt.Errorf("function %s: %w", fn.Name, g.err)
+			return "", 0, false, 0, false, fmt.Errorf("function %s: %w", fn.Name, g.err)
 		}
 		code := g.sb.String()
 		if opts.Zcmp && opts.Compressed {
 			code = combineZcmpMoves(code)
 		}
-		return code, g.frame, g.leaf, spills, nil
+		return code, g.frame, g.leaf, spills, g.useCompBase, nil
 	}
 	shortSwitchDefault := opts.Compressed && !opts.Speed
-	genOneSafe := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0 bool) (string, int, bool, int, error) {
-		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, noLeafMixed, reserveS0, shortSwitchDefault)
+	genOneSafe := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0 bool) (string, int, bool, int, bool, error) {
+		code, frame, leaf, spills, usedCompBase, err := genOne(fidx, fn, setTP, setGP, noLeafMixed, reserveS0, shortSwitchDefault)
 		if err != nil || !shortSwitchDefault {
-			return code, frame, leaf, spills, err
+			return code, frame, leaf, spills, usedCompBase, err
 		}
 		// Short jump-table offsets are PC-relative to the dispatch site and
 		// must fit signed 16 bits within the function. Fall back to .word
@@ -484,14 +489,14 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		if asmUpperBoundTextBytes(code) > 30000 {
 			return genOne(fidx, fn, setTP, setGP, noLeafMixed, reserveS0, false)
 		}
-		return code, frame, leaf, spills, nil
+		return code, frame, leaf, spills, usedCompBase, nil
 	}
 	for fidx, fn := range m.Funcs {
 		setTP, setGP := false, false
 		if setupTP != nil {
 			setTP, setGP = setupTP[fidx], setupGP[fidx]
 		}
-		code, frame, leaf, spills, err := genOneSafe(fidx, fn, setTP, setGP, true, false)
+		code, frame, leaf, spills, _, err := genOneSafe(fidx, fn, setTP, setGP, true, false)
 		if err != nil {
 			return "", stats, err
 		}
@@ -502,11 +507,11 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// functions where uncompressed s2..s11 operands cost more than the
 		// few spills they remove.
 		if leaf && spills > 0 && m.FullC && opts.Zcmp && opts.Compressed {
-			code2, frame2, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, false, false)
+			code2, frame2, _, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, false, false)
 			if err2 != nil {
 				return "", stats, err2
 			}
-			sz1, sz2 := estimateBodyBytes(code), estimateBodyBytes(code2)
+			sz1, sz2 := bodyEstimate(code), bodyEstimate(code2)
 			if sz1 < 8 {
 				sz1 = 8
 			}
@@ -521,9 +526,12 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// reserving s0 as a shifted tp/gp base for compressed c.lw/c.sw.
 		// Keep the smaller actual body, so the extra variant never regresses.
 		if !leaf && m.FullC && opts.Compressed && !opts.Speed && countGlobalBaseRefs(fn) >= 8 {
-			code2, frame2, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, true, true)
-			if err2 == nil {
-				sz1, sz2 := estimateBodyBytes(code), estimateBodyBytes(code2)
+			code2, frame2, _, _, usedCompBase, err2 := genOneSafe(fidx, fn, setTP, setGP, true, true)
+			// A reserved-s0 variant that did not actually choose the s0
+			// global base only renames compressed stack/pointer registers
+			// to uncompressed ones and cannot be smaller.
+			if err2 == nil && usedCompBase {
+				sz1, sz2 := bodyEstimate(code), bodyEstimate(code2)
 				if sz1 < 8 {
 					sz1 = 8
 				}
@@ -539,7 +547,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			stats.MaxFrame = frame
 		}
 		funcCodes[fidx] = code
-		funcSizes[fidx] = estimateBodyBytes(code)
+		funcSizes[fidx] = bodyEstimate(code)
 		if funcSizes[fidx] < 8 {
 			funcSizes[fidx] = 8
 		}
@@ -2244,6 +2252,9 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 			bodyText := trial.sb.String()
 			cost := estimateBodyBytes(bodyText)
 			if g.speed {
+				cost = estimateBodyBytesLegacy(bodyText)
+			}
+			if g.speed {
 				// Penalize unconditional jumps so -O2 prefers fallthrough
 				// layouts even when they are a few bytes larger.
 				jumps := 0
@@ -2420,9 +2431,15 @@ func (g *rvGen) emitParamCopies() {
 // function body. It is used only to choose between block layouts, where the
 // differences are jump/branch count and whether short branches stay within
 // compressed RVC ranges. Ordinary instructions use an average 3-byte weight
-// (layout-invariant lines cancel out), while jumps/conditional branches get
-// their compressed or expanded size from the estimated label offsets.
-func estimateBodyBytes(body string) int {
+// in legacy mode (layout-invariant lines cancel out), while jumps/conditional
+// branches get their compressed or expanded size from the estimated label
+// offsets. Precise mode also models RVC/Zcb instruction widths so candidate
+// selection can see compressed loads/stores and register choices.
+func estimateBodyBytes(body string) int { return estimateBodyBytesMode(body, true) }
+
+func estimateBodyBytesLegacy(body string) int { return estimateBodyBytesMode(body, false) }
+
+func estimateBodyBytesMode(body string, precise bool) int {
 	lines := strings.Split(body, "\n")
 	labels := map[string]int{}
 	compReg := func(r string) bool {
@@ -2449,6 +2466,114 @@ func estimateBodyBytes(body string) int {
 				return 4 * byteUnits
 			}
 			return 2 * byteUnits
+		}
+		if precise {
+			trimReg := func(s string) string { return strings.TrimSuffix(s, ",") }
+			memOp := func() (val, base string, off int, ok bool) {
+				if len(f) < 3 {
+					return "", "", 0, false
+				}
+				val = trimReg(f[1])
+				m := f[2]
+				i := strings.IndexByte(m, '(')
+				if i <= 0 || !strings.HasSuffix(m, ")") {
+					return "", "", 0, false
+				}
+				off, err := strconv.Atoi(m[:i])
+				if err != nil {
+					return "", "", 0, false
+				}
+				return val, m[i+1 : len(m)-1], off, true
+			}
+			switch op {
+			case "lw":
+				val, base, off, ok := memOp()
+				if ok {
+					if (base == "sp" && compReg(val) && off >= 0 && off <= 252 && off%4 == 0) ||
+						(compReg(val) && compReg(base) && off >= 0 && off <= 124 && off%4 == 0) {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			case "sw":
+				val, base, off, ok := memOp()
+				if ok {
+					if (base == "sp" && compReg(val) && off >= 0 && off <= 252 && off%4 == 0) ||
+						(compReg(val) && compReg(base) && off >= 0 && off <= 124 && off%4 == 0) {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			case "lbu", "sb":
+				val, base, off, ok := memOp()
+				if ok && compReg(val) && compReg(base) && off >= 0 && off <= 3 {
+					return 2 * byteUnits
+				}
+				return 4 * byteUnits
+			case "mv":
+				if len(f) >= 3 && trimReg(f[1]) != "zero" {
+					return 2 * byteUnits
+				}
+				return 4 * byteUnits
+			case "li":
+				if len(f) >= 3 && trimReg(f[1]) != "zero" {
+					if imm, err := strconv.Atoi(f[2]); err == nil && imm >= -32 && imm <= 31 {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			case "addi":
+				if len(f) >= 4 {
+					rd, rs := trimReg(f[1]), trimReg(f[2])
+					if imm, err := strconv.Atoi(f[3]); err == nil {
+						if rd == rs && rd != "zero" && rd != "sp" && imm != 0 && imm >= -32 && imm <= 31 {
+							return 2 * byteUnits
+						}
+						if rs == "zero" && rd != "zero" && imm >= -32 && imm <= 31 {
+							return 2 * byteUnits
+						}
+						if rd == "sp" && rs == "sp" && imm != 0 && imm%16 == 0 && imm >= -512 && imm <= 496 {
+							return 2 * byteUnits
+						}
+						if rs == "sp" && compReg(rd) && imm >= 4 && imm <= 1020 && imm%4 == 0 {
+							return 2 * byteUnits
+						}
+						if imm == 0 && rd != "zero" && rs != "zero" {
+							return 2 * byteUnits
+						}
+					}
+				}
+				return 4 * byteUnits
+			case "add", "and", "or", "xor", "sub":
+				if len(f) >= 4 && compReg(trimReg(f[1])) && compReg(trimReg(f[2])) && compReg(trimReg(f[3])) {
+					return 2 * byteUnits
+				}
+				return 4 * byteUnits
+			case "slli":
+				if len(f) >= 4 {
+					rd, rs := trimReg(f[1]), trimReg(f[2])
+					if imm, err := strconv.Atoi(f[3]); err == nil && rd == rs && rd != "zero" && imm > 0 && imm <= 31 {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			case "srli", "srai":
+				if len(f) >= 4 {
+					rd, rs := trimReg(f[1]), trimReg(f[2])
+					if imm, err := strconv.Atoi(f[3]); err == nil && rd == rs && compReg(rd) && imm > 0 && imm <= 31 {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			case "andi":
+				if len(f) >= 4 {
+					rd, rs := trimReg(f[1]), trimReg(f[2])
+					if imm, err := strconv.Atoi(f[3]); err == nil && rd == rs && compReg(rd) && imm >= -32 && imm <= 31 {
+						return 2 * byteUnits
+					}
+				}
+				return 4 * byteUnits
+			}
 		}
 		switch op {
 		case "beq", "bne":

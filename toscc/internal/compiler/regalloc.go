@@ -623,7 +623,7 @@ func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 		// Greedily put high-benefit cross-call values into the compressed
 		// callee-saved colors s0/s1. Colors may be shared by non-interfering
 		// vregs, so a candidate can take s0/s1 directly when no neighbour uses
-		// it, or displace a single lower-benefit neighbour to its old color.
+		// it, or displace lower-benefit neighbours to other free colors.
 		benefit := cfg.CompressBenefit
 		var cands []int
 		for v := range benefit {
@@ -650,6 +650,22 @@ func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 			})
 			return out
 		}
+		colorAllowedFor := func(v, c int) bool {
+			inPalette := false
+			for _, pc := range palette {
+				if pc == c {
+					inPalette = true
+					break
+				}
+			}
+			if !inPalette {
+				return false
+			}
+			if crossCall != nil && crossCall[v] && c >= cfg.CalleeColors {
+				return false
+			}
+			return true
+		}
 		for _, v := range cands {
 			cv, ok := color[v]
 			if !ok || cv < 2 || cv >= cfg.CalleeColors {
@@ -662,11 +678,17 @@ func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 				continue
 			}
 			for t := 0; t < 2; t++ {
+				// A reserved color (for example s0 as a compressed global
+				// base) must stay unavailable to ordinary values.
+				if !colorAllowedFor(v, t) {
+					continue
+				}
 				nb := neighborsWithColor(v, t, -1)
 				if len(nb) == 0 {
 					color[v] = t
 					break
 				}
+				plan := make(map[int]int, len(nb))
 				ok := true
 				for _, u := range nb {
 					if _, isFixed := cfg.Fixed[u]; isFixed {
@@ -677,21 +699,32 @@ func allocRegisters(fn *Func, cfg RegAllocConfig) *RegAllocResult {
 						ok = false
 						break
 					}
-					if crossCall != nil && crossCall[u] && cv >= cfg.CalleeColors {
+					alt := -1
+					if len(neighborsWithColor(u, cv, v)) == 0 && colorAllowedFor(u, cv) {
+						alt = cv
+					} else {
+						for _, cand := range palette {
+							if cand == t || !colorAllowedFor(u, cand) {
+								continue
+							}
+							if len(neighborsWithColor(u, cand, v)) == 0 {
+								alt = cand
+								break
+							}
+						}
+					}
+					if alt < 0 {
 						ok = false
 						break
 					}
-					if len(neighborsWithColor(u, cv, v)) != 0 {
-						ok = false
-						break
-					}
+					plan[u] = alt
 				}
 				if !ok {
 					continue
 				}
 				color[v] = t
-				for _, u := range nb {
-					color[u] = cv
+				for u, alt := range plan {
+					color[u] = alt
 				}
 				break
 			}
