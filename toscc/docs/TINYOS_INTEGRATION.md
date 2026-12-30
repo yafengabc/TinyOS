@@ -36,9 +36,9 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | `ls` | 2,848 / 2,261 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.052× |
 | `stk`（TOS_STACK=16 KiB） | 832 / 457 / 4,096 | 0 | 704 / 407 / 4,096 | 1.123× |
 | `floattest` | 4,044 / 3,476 / 4,096 | 0 | 3,872 / 3,369 / 4,096 | 1.032× |
-| `rvm` | 9,760 / 8,286 / 28,672 | 2 | 9,040 / 7,776 / 28,672 | 1.066× |
-| `csc` | 35,184 / 28,713 / 98,304 | 1 | 34,864 / 27,992 / 98,304 | 1.026× |
-| `rcc` | 29,824 / 24,384 / 126,976 | 0 | 29,008 / 23,299 / 126,976 | 1.047× |
+| `rvm` | 9,632 / 8,103 / 28,672 | 1 | 9,040 / 7,776 / 28,672 | 1.042× |
+| `csc` | 34,800 / 28,560 / 98,304 | 4 | 34,864 / 27,992 / 98,304 | 1.020× |
+| `rcc` | 29,312 / 24,173 / 126,976 | 1 | 29,008 / 23,299 / 126,976 | 1.038× |
 
 要点：
 
@@ -49,7 +49,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   的最终 march 已与 toscc 不同。toscc 用页修复保留 RVC（`rvm`/`csc`/`rcc`
   分别 1/2/3 处）。
 - 对同 march 完整 RVC 的 clang，size 模式 toscc 的 payload 在小程序上高
-  3.2%~12.3%，大工具上高 6.6%（`rvm`）/ 2.6%（`csc`）/ 4.7%（`rcc`）。
+  3.2%~12.3%，大工具上高 4.2%（`rvm`）/ 2.0%（`csc`）/ 3.8%（`rcc`）。
 - `floattest` 经过单调用点内联 `printfloat -> printfloat_n` 和 size-aware 布局后
   窗口从 8 KiB 降到 4 KiB；`rvm` / `rcc` 窗口与 clang 相同，`csc` 高一档。
 - 之前 `csc` 在真板运行失败暴露出的数据布局问题已修复：负 `tp` 偏移的全局
@@ -57,8 +57,8 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   `.rvdata` 会改变以 `.Lrv_globals` 为基准的相对位置。现在每个 TU 的负窗口
   全局、`.Lrv_globals`、正窗口全局都放在同一个 `.rvdata` 输入 section 中，
   `TestFullCNegativeTPWindowStaysInRVVData` 守护这一布局。
-- `csc` 的 raw/payload 仍比同 march 完整 RVC 的 clang 大（35,184/28,713 vs
-  34,864/27,992），但 size 共享基址后窗口降到 98,304 B，与 clang 同档。
+- `csc` 的 raw 已略低于同 march 完整 RVC clang（34,800 vs 34,864），payload
+  仍大（28,560 vs 27,992，+2.0%），size 共享基址后窗口同为 98,304 B。
 
 ## `-O2`：加速优先模式
 
@@ -104,13 +104,13 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 | `ls` | 2,848 / 2,261 / 4,096 | 2,848 / 2,315 / 4,096 | 2,880 / 2,313 / 4,096 | 1.001× |
 | `stk` | 832 / 457 / 4,096 | 832 / 463 / 4,096 | 832 / 441 / 4,096 | 1.050× |
 | `floattest` | 4,044 / 3,476 / 4,096 | 4,044 / 3,462 / 4,096 | 4,032 / 3,495 / 4,096 | 0.991× |
-| `rvm` | 9,760 / 8,286 / 28,672 | 10,144 / 8,469 / 28,672 | 10,704 / 8,897 / 28,672 | 0.952× |
-| `csc` | 35,184 / 28,713 / 98,304 | 39,648 / 31,132 / 106,496 | 61,360 / 46,330 / 126,976 | 0.672× |
-| `rcc` | 29,824 / 24,384 / 126,976 | 34,944 / 26,696 / 131,072 | 64,464 / 40,292 / 159,744 | 0.663× |
+| `rvm` | 9,632 / 8,103 / 28,672 | 10,144 / 8,469 / 28,672 | 10,704 / 8,897 / 28,672 | 0.952× |
+| `csc` | 34,800 / 28,560 / 98,304 | 39,648 / 31,132 / 106,496 | 61,360 / 46,330 / 126,976 | 0.672× |
+| `rcc` | 29,312 / 24,173 / 126,976 | 34,944 / 26,696 / 131,072 | 64,464 / 40,292 / 159,744 | 0.663× |
 
 小程序的 span 不变（`floattest` 仍为 4,096 B）；`-O2` 相对 size 的 payload
 变化为 `hello` −10 B、`hello_printf` +47 B、`ls` +54 B、`stk` +6 B、`rvm`
-+183 B、`floattest` −14 B；大工具 `csc`/`rcc` payload 分别约 +2.4/+2.3 KiB、
++366 B、`floattest` −14 B；大工具 `csc`/`rcc` payload 分别约 +2.5/+2.5 KiB、
 窗口分别 +8/+4 KiB。clang `-O2` 列同样取同 march 的完整 RVC 重链结果（实际
 构建器对 `rvm`/`csc`/`rcc` 回退无 RVC，payload 为 10,602/51,984/45,409 B，
 更大）；相对该完整 RVC clang，toscc `-O2` 在小程序上为 -0.9%~+5.0%，在
@@ -361,6 +361,18 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   payload 8302→8286（−16，页修复 0→2、raw/span 不变），`rcc` payload
   24390→24384（−6），`ls` 2262→2261（−1）；其余不变；所有程序 raw/span
   非增，`-O2` 全部不变。
+- RV32 size 模式 16 位 PC 相对 switch 跳转表：在分发点发 `auipc t4, 0` 作
+  PC 锚点，表项改 `.short target-anchor`，分发用 `sh1add`（无 Zba 时
+  `slli t0,idx,1`+`add`）+`lh`+`add t4,t4,t3`+`jr t4`；每表比 32 位表省
+  2*span 字节、分发多 4 B。为安全，含 inline asm/native 的函数禁用短表，
+  函数文本保守上界（`asmUpperBoundTextBytes`：`.size` 前每条指令行按 8 B）
+  超过 30 KB 时回退 `.word` 表；`-O2` 保持原 `.word` 表。回归
+  `TestRV32ShortSwitchJumpTable`（size 结构断言 `_swtbl`/`auipc t4, 0`/`lh`/
+  `.short` + 运行），并更新 `TestRV32ZbaShiftAdd` 期望 size 短表用 `sh1add`、
+  `-O2` 用 `sh2add`。结果 size `rvm` raw/payload 9760/8286→9632/8103
+  （−128/−183，页修复 2→1），`csc` 35184/28713→34800/28560
+  （−384/−153，页修复 1→4，span 不变），`rcc` 29824/24384→29312/24173
+  （−512/−211，页修复 0→1）；其余程序不变；raw/span 均非增，`-O2` 全部不变。
 - RV32 64 位乘法改用 M 扩展 `mul`/`mulhu`（`OpMulHigh` + `mul64Wide32`）：
   低位 `a.lo*b.lo`，高位 `mulhu(a.lo,b.lo) + a.lo*b.hi + a.hi*b.lo`，替代原先
   的 16-bit 分块乘法；仅 RV32 目标走该路径，RIR8/ARM 保持旧 lowering。回归
@@ -369,11 +381,11 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   （−128/−142），`-O2` 40288/31317→40032/31162（−256/−155）；其余程序不变。
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
   Zcmp 叶子调色板选择、常量返回 switch 查表、64 位 `mulhu`、少全局访问直连、
-  RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址及
-  压缩全局基址后，当前全部启用时（size，raw/payload/span）：`ls`
-  2848/2261/4096，`hello_printf` 1424/1063/4096，`rvm` 9760/8286/28672，
-  `csc` 35184/28713/98304，`rcc` 29824/24384/126976，`floattest`
-  4044/3476/4096；`-O2` `ls` 2848/2315/4096，`hello_printf`
+  RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址、
+  压缩全局基址及 16 位 switch 跳转表后，当前全部启用时（size，raw/payload/
+  span）：`ls` 2848/2261/4096，`hello_printf` 1424/1063/4096，`rvm`
+  9632/8103/28672，`csc` 34800/28560/98304，`rcc` 29312/24173/126976，
+  `floattest` 4044/3476/4096；`-O2` `ls` 2848/2315/4096，`hello_printf`
   1424/1110/4096，`rvm` 10144/8469/28672，`csc` 39648/31132/106496，
   `rcc` 34944/26696/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
   带来体积收益；Zbb 其余指令与 Zbs 寄存器形式以覆盖为主（这组 TinyOS
@@ -462,7 +474,8 @@ orc.b/rev8/rol/ror/rori/sext.b/sext.h/zext.h`），Zbs 八条指令也已全部�
   全链结果一致。size 共享基址后 `sb_hprintf`、`sb_ls /tests`、
   `sb_csc -> sb_rvm(405) -> sb_rcc -> run` 全链结果一致。压缩全局基址后
   `cb_hprintf`、`cb_ls /tests`、`cb_csc -> cb_rvm(405) -> cb_rcc -> run`
-  全链结果一致。
+  全链结果一致。16 位 switch 跳转表后 `st_hprintf`、`st_ls /tests`、
+  `st_csc -> st_rvm(405) -> st_rcc -> run` 全链结果一致。
 
 ## RVC 指令跨 4 KiB PMP 页
 
