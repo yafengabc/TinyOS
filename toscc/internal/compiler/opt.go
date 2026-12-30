@@ -31,6 +31,9 @@ func optimize(fn *Func) {
 		if foldLoadExtensions(fn) {
 			changed = true
 		}
+		if foldNarrowExtends(fn) {
+			changed = true
+		}
 		if cseBlocks(fn) {
 			changed = true
 		}
@@ -41,6 +44,9 @@ func optimize(fn *Func) {
 			changed = true
 		}
 		if foldSimplify(fn) {
+			changed = true
+		}
+		if foldBoolSelect(fn) {
 			changed = true
 		}
 		if forwardGlobals(fn) {
@@ -75,50 +81,95 @@ func optimize(fn *Func) {
 	compactStackObjects(fn)
 }
 
-// foldAddressOffsets folds a single-use "base + constant" address computation
-// directly into the offset field of the following load/store. This turns
-// sequences like addi a1,a2,4; sw x,0(a1) into sw x,4(a2), and also exposes
-// OpAddrGlobal + constant-offset memory ops to the backend's global fusion.
+// foldAddressOffsets folds a "base + constant" address computation directly
+// into the offset field of every load/store that consumes it. This turns
+// addi a1,a2,4; sw x,0(a1); lw x,0(a1) into sw x,4(a2); lw x,4(a2), removing
+// the address temporary and instruction even when the same field address is
+// read and written. The fold is only applied when every use is a memory
+// operand whose combined offset still fits in int32; address arithmetic used
+// by anything else is left untouched.
 func foldAddressOffsets(fn *Func) bool {
-	uses := map[int]int{}
+	hasUses := map[int]bool{}
 	for _, blk := range fn.Blocks {
 		for i := range blk.Instrs {
 			blk.Instrs[i].eachUseRO(func(op Operand) {
 				if op.Kind == OpndReg {
-					uses[op.Reg]++
+					hasUses[op.Reg] = true
 				}
 			})
 		}
 	}
 	changed := false
-	for _, blk := range fn.Blocks {
-		out := make([]Instr, 0, len(blk.Instrs))
-		instrs := blk.Instrs
-		for i := 0; i < len(instrs); i++ {
-			in := instrs[i]
-			if (in.Op == OpAdd || in.Op == OpSub) && in.X.Kind == OpndReg && in.Y.Kind == OpndImm &&
-				i+1 < len(instrs) && uses[in.Dst] == 1 {
-				nxt := instrs[i+1]
-				if (nxt.Op == OpLoad || nxt.Op == OpStore) &&
-					nxt.X.Kind == OpndReg && nxt.X.Reg == in.Dst {
+	for {
+		folded := 0
+		for _, blk := range fn.Blocks {
+			out := blk.Instrs[:0]
+			for i := range blk.Instrs {
+				in := blk.Instrs[i]
+				if (in.Op == OpAdd || in.Op == OpSub) && in.X.Kind == OpndReg &&
+					in.Y.Kind == OpndImm && in.Dst >= 0 && in.Dst != in.X.Reg &&
+					in.Y.Imm != 0 && hasUses[in.Dst] {
 					delta := int64(in.Y.Imm)
 					if in.Op == OpSub {
 						delta = -delta
 					}
-					noff := int64(nxt.Offset) + delta
-					if noff >= -1<<31 && noff < 1<<31 {
-						nxt.X = in.X
-						nxt.Offset = int32(noff)
-						out = append(out, nxt)
-						i++
+					ok := false
+					if delta != 0 {
+						ok = true
+						for _, b := range fn.Blocks {
+							for j := range b.Instrs {
+								u := &b.Instrs[j]
+								usesDst := false
+								u.eachUseRO(func(op Operand) {
+									if op.Kind == OpndReg && op.Reg == in.Dst {
+										usesDst = true
+									}
+								})
+								if !usesDst {
+									continue
+								}
+								if (u.Op != OpLoad && u.Op != OpStore) ||
+									u.X.Kind != OpndReg || u.X.Reg != in.Dst {
+									ok = false
+									break
+								}
+								noff := int64(u.Offset) + delta
+								if noff < -1<<31 || noff >= 1<<31 {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								break
+							}
+						}
+					}
+					if ok {
+						// All uses are memory operations with in-range offsets;
+						// rewrite them now and drop the address instruction.
+						for _, b := range fn.Blocks {
+							for j := range b.Instrs {
+								u := &b.Instrs[j]
+								if (u.Op == OpLoad || u.Op == OpStore) &&
+									u.X.Kind == OpndReg && u.X.Reg == in.Dst {
+									u.X = in.X
+									u.Offset += int32(delta)
+								}
+							}
+						}
+						hasUses[in.Dst] = false
+						folded++
 						changed = true
 						continue
 					}
 				}
+				out = append(out, in)
 			}
-			out = append(out, in)
+			blk.Instrs = out
 		}
-		blk.Instrs = out
+		if folded == 0 {
+			break
+		}
 	}
 	return changed
 }
@@ -175,6 +226,61 @@ func foldTruncatingStores(fn *Func) bool {
 					}
 				}
 			}
+		}
+	}
+	return changed
+}
+
+// foldNarrowExtends removes sign/zero-extension pairs around a value already
+// constrained by a small constant mask:
+//
+//	(and x, mask) << k >> k  ==  (and x, mask)
+//
+// when mask keeps every possible value inside the non-negative range of the
+// target narrow width (for arithmetic right shift) or inside its unsigned
+// range (for logical right shift). This is common for promoted char/short
+// values and avoids redundant sext.b/sext.h/zext.h instructions.
+func foldNarrowExtends(fn *Func) bool {
+	changed := false
+	for _, blk := range fn.Blocks {
+		defs := map[int]*Instr{}
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if d, ok := in.writesVReg(); ok && d >= 0 {
+				defs[d] = in
+			}
+		}
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if (in.Op != OpAshr && in.Op != OpShr) || in.Y.Kind != OpndImm || in.X.Kind != OpndReg {
+				continue
+			}
+			k := in.Y.Imm
+			if k <= 0 || k >= 32 {
+				continue
+			}
+			sh := defs[in.X.Reg]
+			if sh == nil || sh.Op != OpShl || sh.X.Kind != OpndReg || sh.Y.Kind != OpndImm || sh.Y.Imm != k {
+				continue
+			}
+			and := defs[sh.X.Reg]
+			if and == nil || and.Op != OpAnd || and.X.Kind != OpndReg || and.Y.Kind != OpndImm {
+				continue
+			}
+			mask := uint64(uint32(and.Y.Imm))
+			width := uint(32 - k)
+			var limit uint64
+			if in.Op == OpAshr {
+				// Keep the narrow value's sign bit clear.
+				limit = uint64(1) << (width - 1)
+			} else {
+				limit = uint64(1) << width
+			}
+			if mask >= limit {
+				continue
+			}
+			replaceUses(fn, in.Dst, regOp(and.Dst))
+			changed = true
 		}
 	}
 	return changed
@@ -1111,6 +1217,17 @@ func foldSimplify(fn *Func) bool {
 					}
 				}
 				if in.Op == OpAnd && in.Y.Kind == OpndImm && in.X.Kind == OpndReg {
+					// A boolean result is already 0/1, so masking it with any
+					// low-bit mask either preserves it or forces zero.
+					if _, ok := cmpDef[in.X.Reg]; ok {
+						if in.Y.Imm&1 != 0 {
+							replaceInOut(out, in.Dst, in.X)
+						} else {
+							replaceInOut(out, in.Dst, immOp(0))
+						}
+						changed = true
+						continue
+					}
 					if prev, ok := andDef[in.X.Reg]; ok && prev.Y.Kind == OpndImm {
 						mask := in.Y.Imm & prev.Y.Imm
 						if mask == prev.Y.Imm {
@@ -1120,6 +1237,36 @@ func foldSimplify(fn *Func) bool {
 							in.Y = immOp(mask)
 						}
 						changed = true
+					}
+				}
+				// Combine (x >= lo) & (x <= hi) into a single unsigned range
+				// test (unsigned)(x - lo) <= (hi - lo), valid for 32-bit x
+				// when 0 <= lo <= hi and the span fits in 31 bits. This is
+				// the common ASCII digit/range check shape.
+				if in.Op == OpAnd && in.X.Kind == OpndReg && in.Y.Kind == OpndReg {
+					c1, ok1 := cmpDef[in.X.Reg]
+					c2, ok2 := cmpDef[in.Y.Reg]
+					if ok1 && ok2 && c1.Op == OpCmp && c2.Op == OpCmp &&
+						c1.X == c2.X && c1.X.Kind == OpndReg && c1.Unsigned == c2.Unsigned &&
+						c1.Y.Kind == OpndImm && c2.Y.Kind == OpndImm {
+						ge, le := c1, c2
+						if ge.Cond == CmpLe && le.Cond == CmpGe {
+							ge, le = le, ge
+						}
+						if ge.Cond == CmpGe && le.Cond == CmpLe {
+							lo, hi := int64(ge.Y.Imm), int64(le.Y.Imm)
+							if lo >= 0 && hi >= lo && hi-lo <= 0x7fffffff {
+								tmp := fn.newVReg(Type{Kind: TypeInt})
+								out = append(out, Instr{
+									Op: OpSub, Dst: tmp, X: ge.X, Y: immOp(int32(lo)), Line: in.Line,
+								})
+								in = Instr{
+									Op: OpCmp, Dst: in.Dst, Cond: CmpLe, Unsigned: true,
+									X: regOp(tmp), Y: immOp(int32(hi - lo)), Line: in.Line,
+								}
+								changed = true
+							}
+						}
 					}
 				}
 				repl, ok, rewritten := simplifyBinary(&in)
@@ -1195,6 +1342,170 @@ func foldSimplify(fn *Func) bool {
 		blk.Instrs = out
 	}
 	return changed
+}
+
+// foldBoolSelect collapses a branch that only materializes a boolean 0/1 phi:
+//
+//	B: ...; br cond, T, F      B: ...; jmp M
+//	T: jmp M              =>   M: ... (cond used in place of the phi)
+//	F: jmp M
+//	M: p = phi [T: 1], [F: 0]
+//
+// The condition must be known to produce exactly 0 or 1 (comparison or boolean
+// operation), and T/F must have no other predecessors or uses, so p is exactly
+// cond. The now-empty T/F blocks are removed by CFG cleanup. This turns ternary
+// truth conversions such as "cond ? 1 : 0" into the comparison itself.
+func foldBoolSelect(fn *Func) bool {
+	nb := len(fn.Blocks)
+	if nb < 3 {
+		return false
+	}
+	defOf := map[int]*Instr{}
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if d, ok := in.writesVReg(); ok && d >= 0 {
+				defOf[d] = in
+			}
+		}
+	}
+	state := map[int]int{} // 1 visiting, 2 bool, 3 not-bool
+	var isBool func(int) bool
+	isBool = func(r int) bool {
+		switch state[r] {
+		case 2:
+			return true
+		case 1, 3:
+			return false
+		}
+		in := defOf[r]
+		if in == nil {
+			state[r] = 3
+			return false
+		}
+		state[r] = 1
+		ok := false
+		switch in.Op {
+		case OpCmp:
+			ok = true
+		case OpMov:
+			if in.X.Kind == OpndReg {
+				ok = isBool(in.X.Reg)
+			}
+		case OpAnd, OpOr, OpXor:
+			b := func(op Operand) bool {
+				if op.Kind == OpndReg {
+					return isBool(op.Reg)
+				}
+				return op.Kind == OpndImm && (op.Imm == 0 || op.Imm == 1)
+			}
+			ok = b(in.X) && b(in.Y)
+		}
+		if ok {
+			state[r] = 2
+		} else {
+			state[r] = 3
+		}
+		return ok
+	}
+	preds, _ := buildCFG(fn)
+	type match struct {
+		bIdx, mIdx, phiIdx int
+		cond               int
+	}
+	var matches []match
+	for bi, blk := range fn.Blocks {
+		if len(blk.Instrs) == 0 {
+			continue
+		}
+		br := &blk.Instrs[len(blk.Instrs)-1]
+		if br.Op != OpBrCond || br.X.Kind != OpndReg || !isBool(br.X.Reg) {
+			continue
+		}
+		T, F := br.Then, br.Else
+		if T == F || T < 0 || T >= nb || F < 0 || F >= nb || T == bi || F == bi {
+			continue
+		}
+		if len(preds[T]) != 1 || preds[T][0] != bi || len(preds[F]) != 1 || preds[F][0] != bi {
+			continue
+		}
+		tb, fb := fn.Blocks[T], fn.Blocks[F]
+		if len(tb.Instrs) != 1 || len(fb.Instrs) != 1 {
+			continue
+		}
+		tt, ft := &tb.Instrs[0], &fb.Instrs[0]
+		if tt.Op != OpJmp || ft.Op != OpJmp || tt.Then != ft.Then {
+			continue
+		}
+		M := tt.Then
+		if M < 0 || M >= nb || M == T || M == F || M == bi {
+			continue
+		}
+		if len(preds[M]) != 2 {
+			continue
+		}
+		hasT, hasF := false, false
+		for _, p := range preds[M] {
+			if p == T {
+				hasT = true
+			}
+			if p == F {
+				hasF = true
+			}
+		}
+		if !hasT || !hasF {
+			continue
+		}
+		mb := fn.Blocks[M]
+		phiIdx := -1
+		otherPhi := false
+		for i := range mb.Instrs {
+			if mb.Instrs[i].Op == OpPhi {
+				if phiIdx >= 0 {
+					otherPhi = true
+				}
+				phiIdx = i
+			}
+		}
+		if phiIdx < 0 || otherPhi {
+			continue
+		}
+		phi := &mb.Instrs[phiIdx]
+		if len(phi.PhiArgs) != 2 {
+			continue
+		}
+		var tv, fv Operand
+		haveT, haveF := false, false
+		for _, a := range phi.PhiArgs {
+			if a.Block == tb.ID {
+				tv, haveT = a.Value, true
+			} else if a.Block == fb.ID {
+				fv, haveF = a.Value, true
+			}
+		}
+		if !haveT || !haveF || tv.Kind != OpndImm || fv.Kind != OpndImm ||
+			tv.Imm != 1 || fv.Imm != 0 {
+			continue
+		}
+		matches = append(matches, match{bIdx: bi, mIdx: M, phiIdx: phiIdx, cond: br.X.Reg})
+	}
+	if len(matches) == 0 {
+		return false
+	}
+	for _, m := range matches {
+		mb := fn.Blocks[m.mIdx]
+		if m.phiIdx >= len(mb.Instrs) || mb.Instrs[m.phiIdx].Op != OpPhi {
+			continue
+		}
+		phi := mb.Instrs[m.phiIdx]
+		replaceUses(fn, phi.Dst, regOp(m.cond))
+		mb.Instrs = append(mb.Instrs[:m.phiIdx], mb.Instrs[m.phiIdx+1:]...)
+		blk := fn.Blocks[m.bIdx]
+		last := len(blk.Instrs) - 1
+		line := blk.Instrs[last].Line
+		blk.Instrs[last] = Instr{Op: OpJmp, Then: m.mIdx, Line: line}
+	}
+	return true
 }
 
 // threadPhiBranches redirects edges through a merge block that only selects a
@@ -1693,41 +2004,60 @@ func stripDeadCallResults(fn *Func) bool {
 }
 
 func dce(fn *Func) bool {
-	uses := map[int]int{}
-	countUses := func() {
-		uses = map[int]int{}
-		for _, blk := range fn.Blocks {
-			for i := range blk.Instrs {
-				blk.Instrs[i].eachUseRO(func(op Operand) {
-					if op.Kind == OpndReg {
-						uses[op.Reg]++
-					}
-				})
+	defs := map[int]*Instr{}
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if d, ok := in.writesVReg(); ok && d >= 0 {
+				defs[d] = in
 			}
 		}
 	}
-	changed := false
-	for {
-		countUses()
-		removed := false
-		for _, blk := range fn.Blocks {
-			out := make([]Instr, 0, len(blk.Instrs))
-			for i := range blk.Instrs {
-				in := blk.Instrs[i]
-				if isPureSSA(&in) {
-					if d, ok := in.writesVReg(); ok && uses[d] == 0 {
-						removed = true
-						continue
-					}
-				}
-				out = append(out, in)
+	// Mark pure instructions reachable backward from any non-pure
+	// instruction (memory op, call, terminator, ...). A worklist on defining
+	// instructions also drops dead cycles such as an unused loop induction
+	// phi plus its self-feeding increment, which a use-count sweep cannot see.
+	live := map[*Instr]bool{}
+	var queue []int
+	markUses := func(in *Instr) {
+		in.eachUseRO(func(op Operand) {
+			if op.Kind == OpndReg && op.Reg >= 0 {
+				queue = append(queue, op.Reg)
 			}
-			blk.Instrs = out
+		})
+	}
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if !isPureSSA(in) {
+				markUses(in)
+			}
 		}
-		if !removed {
-			break
+	}
+	for len(queue) > 0 {
+		r := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		in := defs[r]
+		if in == nil || live[in] {
+			continue
 		}
-		changed = true
+		live[in] = true
+		markUses(in)
+	}
+	changed := false
+	for _, blk := range fn.Blocks {
+		out := make([]Instr, 0, len(blk.Instrs))
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if isPureSSA(in) {
+				if d, ok := in.writesVReg(); ok && d >= 0 && !live[in] {
+					changed = true
+					continue
+				}
+			}
+			out = append(out, *in)
+		}
+		blk.Instrs = out
 	}
 	return changed
 }
@@ -2280,12 +2610,42 @@ func optimizeModule(m *Module) {
 				optimize(fn)
 			}
 		}
+		// Move loop-invariant arithmetic and address math into loop
+		// preheaders before strength reduction; this exposes invariant bases
+		// and removes repeated index calculations from hot loops.
+		for pass := 0; pass < 8; pass++ {
+			changed := false
+			for _, fn := range m.Funcs {
+				if licmFunc(fn) {
+					optimize(fn)
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
 		// Strength-reduce loop address expressions base + i*stride into
-		// pointer induction variables.
+		// pointer induction variables, and re-run LICM between rounds so
+		// nested loops can move newly exposed invariants outward.
 		for pass := 0; pass < 12; pass++ {
 			changed := false
 			for _, fn := range m.Funcs {
+				fnChanged := false
 				if strengthReduceLoops(fn) {
+					optimize(fn)
+					fnChanged = true
+				}
+				if foldInvariantPointerOffsets(fn) {
+					optimize(fn)
+					fnChanged = true
+				}
+				if fnChanged {
+					changed = true
+				}
+			}
+			for _, fn := range m.Funcs {
+				if licmFunc(fn) {
 					optimize(fn)
 					changed = true
 				}

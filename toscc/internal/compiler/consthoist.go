@@ -181,6 +181,7 @@ func hoistRepeatedConstantsARM(fn *Func, thumb1 bool) {
 func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool, opts constSlotOpts) {
 	type info struct {
 		count int
+		raw   int
 		total int
 	}
 	var weights []int
@@ -188,15 +189,15 @@ func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool, opts constSlot
 		weights = callFreeLoopBlockWeights(fn)
 	}
 	stats := map[int32]*info{}
+	allowTiny := speed && len(fn.Blocks) <= 64 && inlineInstrCount(fn) <= 256
 	visitConstSlotsWeighted(fn, weights, opts, func(op *Operand, cost, weight int) {
-		if speed {
-			// Only hot constants whose materialization is large enough to
-			// matter (c.li is 2 bytes and hoisting tiny constants tends to
-			// add register pressure more than it saves).
-			if liMaterializeBytes(op.Imm) < 4 {
-				return
-			}
-		} else if cost < 4 {
+		if !speed && cost < 4 {
+			return
+		}
+		if speed && cost < 4 && !allowTiny {
+			// In very large functions (interpreters/compilers), hoisting
+			// many tiny constants into registers mostly causes spills and
+			// bloats the prologue; leave c.li values rematerialized there.
 			return
 		}
 		st := stats[op.Imm]
@@ -204,12 +205,19 @@ func hoistRepeatedConstantsMode(fn *Func, minNet int, speed bool, opts constSlot
 			st = &info{}
 			stats[op.Imm] = st
 		}
+		st.raw++
 		st.count += weight
 		st.total += cost * weight
 	})
 	var chosen []int32
 	for imm, st := range stats {
 		cost := liMaterializeBytes(imm)
+		if speed && cost < 4 && st.raw < 2 {
+			// Tiny c.li constants need at least two static uses to pay for a
+			// dedicated register without increasing register pressure for a
+			// single hot use.
+			continue
+		}
 		// Keep one materialization at entry (cost) and leave room for a
 		// possible callee-saved spill slot pair; require a clear net saving.
 		if st.count >= 2 && st.total-cost >= minNet {

@@ -507,7 +507,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// functions where uncompressed s2..s11 operands cost more than the
 		// few spills they remove.
 		if leaf && spills > 0 && m.FullC && opts.Zcmp && opts.Compressed {
-			code2, frame2, _, _, _, err2 := genOneSafe(fidx, fn, setTP, setGP, false, false)
+			code2, frame2, _, spills2, _, err2 := genOneSafe(fidx, fn, setTP, setGP, false, false)
 			if err2 != nil {
 				return "", stats, err2
 			}
@@ -518,7 +518,15 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			if sz2 < 8 {
 				sz2 = 8
 			}
-			if sz2 < sz1 {
+			useMixed := sz2 < sz1
+			// In -O2 prefer the mixed Zcmp palette when it removes loop
+			// spills; the saved frame registers cost far less than reloading
+			// spilled values on every iteration, even if operands occupy
+			// uncompressed s registers. Keep the size increase bounded.
+			if opts.Speed && spills2 < spills && sz2 <= sz1+384 {
+				useMixed = true
+			}
+			if useMixed {
 				code, frame = code2, frame2
 			}
 		}
@@ -2215,12 +2223,126 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 	if len(g.fn.Blocks) <= 2 {
 		modes = []int{1}
 	}
-	bestMode := -1
-	bestCost := 0
+	weights := loopBlockWeights(g.fn)
+	dynCost := func(layout []*Block) int {
+		cost := 0
+		last := len(layout) - 1
+		for i, blk := range layout {
+			nextBlk := -1
+			if i < last {
+				nextBlk = layout[i+1].ID
+			}
+			w := 1
+			if blk.ID >= 0 && blk.ID < len(weights) {
+				w = weights[blk.ID]
+			}
+			t := blockTerm(g.fn, blk.ID)
+			if t == nil {
+				continue
+			}
+			switch t.Op {
+			case OpJmp:
+				if t.Then != nextBlk {
+					cost += w
+				}
+			case OpBrCond:
+				if t.Then == t.Else {
+					if t.Then != nextBlk {
+						cost += w
+					}
+				} else if t.Then == nextBlk || t.Else == nextBlk {
+					// Branch itself executes whenever this block executes.
+					cost += w
+				} else {
+					// Both targets need explicit control transfer: the
+					// conditional branch plus a fallback jump to the false
+					// target. That jump only runs on the false edge; weight
+					// it by the false target's loop frequency so jumping to a
+					// cold loop exit is cheaper than jumping back to a hot
+					// loop body.
+					cost += w
+					ew := 1
+					if t.Else >= 0 && t.Else < len(weights) {
+						ew = weights[t.Else]
+					}
+					if ew > w {
+						ew = w
+					}
+					cost += ew
+				}
+			case OpRet:
+				if i != last && !(g.leaf && g.frame == 0) {
+					cost += w
+				}
+			}
+		}
+		return cost
+	}
+	hasBest := false
+	bestByteCost := 0
+	bestSpeedCost := 0
+	bestDynCost := 0
+	var bestLayout []*Block
 	var bestBody, bestTables string
 	var bestErr error
 	var bestLabelSeq, bestSwSeq int
 	var firstErr error
+	consider := func(layout []*Block) bool {
+		if layout == nil {
+			return false
+		}
+		trial := *g
+		trial.sb = strings.Builder{}
+		trial.tables = strings.Builder{}
+		trial.labelSeq = 0
+		trial.swSeq = 0
+		trial.err = nil
+		if err := trial.emitBodyLayout(layout, globalName); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return false
+		}
+		if trial.err != nil {
+			if firstErr == nil {
+				firstErr = trial.err
+			}
+			return false
+		}
+		bodyText := trial.sb.String()
+		byteCost := estimateBodyBytes(bodyText)
+		if g.speed {
+			byteCost = estimateBodyBytesLegacy(bodyText)
+		}
+		dyn := dynCost(layout)
+		// -O2 trades a little code size for fewer dynamically executed
+		// jumps/branches; size mode keeps code bytes as the primary metric
+		// and uses the dynamic score only to break exact-size ties.
+		speedCost := byteCost + dyn*30 // byteUnits: 3 bytes per weighted branch
+		better := false
+		if !hasBest {
+			better = true
+		} else if g.speed {
+			better = speedCost < bestSpeedCost ||
+				(speedCost == bestSpeedCost && byteCost < bestByteCost)
+		} else {
+			better = byteCost < bestByteCost ||
+				(byteCost == bestByteCost && dyn < bestDynCost)
+		}
+		if better {
+			hasBest = true
+			bestByteCost = byteCost
+			bestSpeedCost = speedCost
+			bestDynCost = dyn
+			bestLayout = layout
+			bestBody = trial.sb.String()
+			bestTables = trial.tables.String()
+			bestLabelSeq = trial.labelSeq
+			bestSwSeq = trial.swSeq
+			bestErr = trial.err
+		}
+		return better
+	}
 	for _, mode := range modes {
 		baseLayout := layoutBlocksMode(g.fn, mode)
 		for variant := 0; variant < 3; variant++ {
@@ -2231,53 +2353,75 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 					continue
 				}
 			}
-			trial := *g
-			trial.sb = strings.Builder{}
-			trial.tables = strings.Builder{}
-			trial.labelSeq = 0
-			trial.swSeq = 0
-			trial.err = nil
-			if err := trial.emitBodyLayout(layout, globalName); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+			consider(layout)
+		}
+	}
+	// Try a loop-rotated version of the winning layout: the header moves
+	// after the latch so the loop backedge becomes fallthrough and the test
+	// branches backward to the body.
+	if hasBest && len(g.fn.Blocks) > 2 {
+		for _, moveExit := range []bool{true, false} {
+			rot := rotateLoopLayoutMode(g.fn, bestLayout, moveExit)
+			if rot == nil {
 				continue
 			}
-			if trial.err != nil {
-				if firstErr == nil {
-					firstErr = trial.err
+			consider(rot)
+			if variant := returnBlockLastLayout(g.fn, rot, false); variant != nil {
+				consider(variant)
+			}
+			if variant := returnBlockLastLayout(g.fn, rot, true); variant != nil {
+				consider(variant)
+			}
+		}
+		// All-loop rotation can disturb an unrelated outer layout; when it is
+		// rejected, try rotating individual loops greedily, hottest first.
+		// Each accepted rotation becomes the new best layout and the search
+		// resumes, so several nested/adjacent loops can still be rotated.
+		for pass := 0; pass < 4; pass++ {
+			loops := findLICMLoops(g.fn)
+			if len(loops) == 0 {
+				break
+			}
+			sort.SliceStable(loops, func(i, j int) bool {
+				wi, wj := 0, 0
+				if loops[i].header >= 0 && loops[i].header < len(weights) {
+					wi = weights[loops[i].header]
 				}
-				continue
-			}
-			bodyText := trial.sb.String()
-			cost := estimateBodyBytes(bodyText)
-			if g.speed {
-				cost = estimateBodyBytesLegacy(bodyText)
-			}
-			if g.speed {
-				// Penalize unconditional jumps so -O2 prefers fallthrough
-				// layouts even when they are a few bytes larger.
-				jumps := 0
-				for _, line := range strings.Split(bodyText, "\n") {
-					f := strings.Fields(strings.TrimSpace(line))
-					if len(f) > 0 && f[0] == "j" {
-						jumps++
+				if loops[j].header >= 0 && loops[j].header < len(weights) {
+					wj = weights[loops[j].header]
+				}
+				if wi != wj {
+					return wi > wj
+				}
+				return len(loops[i].body) < len(loops[j].body)
+			})
+			improved := false
+			trials := 0
+			for _, li := range loops {
+				if trials >= 6 {
+					break
+				}
+				for _, moveExit := range []bool{true, false} {
+					rot := rotateOneLoop(g.fn, bestLayout, li, moveExit)
+					if rot == nil {
+						continue
+					}
+					trials++
+					if consider(rot) {
+						improved = true
+						break
 					}
 				}
-				cost += jumps * 60 // byteUnits: 6 bytes penalty per j
+				if improved {
+					break
+				}
 			}
-			if bestMode < 0 || cost < bestCost {
-				bestMode = mode
-				bestCost = cost
-				bestBody = trial.sb.String()
-				bestTables = trial.tables.String()
-				bestLabelSeq = trial.labelSeq
-				bestSwSeq = trial.swSeq
-				bestErr = trial.err
+			if !improved {
+				break
 			}
 		}
 	}
-	if bestMode < 0 {
+	if !hasBest {
 		if firstErr != nil {
 			return firstErr
 		}
@@ -2683,6 +2827,113 @@ func returnBlockLastLayout(fn *Func, layout []*Block, fromEnd bool) []*Block {
 	out = append(out, layout[moveIdx])
 	return out
 }
+
+// rotateLoopLayout moves a loop header with a conditional exit immediately
+// after one of its Jmp-backedges. The latch then falls through into the
+// header test while the header's branch back to the loop body handles the
+// repeat edge and its exit falls through to whatever follows. This replaces
+// the per-iteration unconditional latch jump with an entry jump from the
+// preheader, saving one branch per iteration without duplicating the test.
+func rotateLoopLayout(fn *Func, layout []*Block) []*Block {
+	return rotateLoopLayoutMode(fn, layout, true)
+}
+
+func rotateOneLoop(fn *Func, layout []*Block, li licmLoop, moveExit bool) []*Block {
+	hb := fn.Blocks[li.header]
+	t := blockTerm(fn, li.header)
+	if hb == nil || t == nil || t.Op != OpBrCond {
+		return nil
+	}
+	// Choose the backedge block ending in a direct jump to the header that
+	// sits latest in the current layout.
+	latchPos := -1
+	var latch *Block
+	headerPos := -1
+	for pos, blk := range layout {
+		if blk == hb {
+			headerPos = pos
+			continue
+		}
+		if !li.body[blk.ID] {
+			continue
+		}
+		lt := blockTerm(fn, blk.ID)
+		if lt != nil && lt.Op == OpJmp && lt.Then == li.header && pos > latchPos {
+			latchPos = pos
+			latch = blk
+		}
+	}
+	if latch == nil {
+		return nil
+	}
+	// Already in rotated form: header immediately follows the latch.
+	if headerPos == latchPos+1 {
+		return nil
+	}
+	var exitBlk *Block
+	if moveExit {
+		if !li.body[t.Then] && t.Then >= 0 && t.Then < len(fn.Blocks) {
+			exitBlk = fn.Blocks[t.Then]
+		} else if !li.body[t.Else] && t.Else >= 0 && t.Else < len(fn.Blocks) {
+			exitBlk = fn.Blocks[t.Else]
+		}
+		if exitBlk == hb || exitBlk == latch {
+			exitBlk = nil
+		}
+	}
+	// Remove the header (and, when requested, the loop exit block), then
+	// reinsert header then exit immediately after the latch. Placing the
+	// exit right after the header lets the header's exit test fall through
+	// to it while the repeat branch targets the body backward.
+	skip := map[*Block]bool{hb: true}
+	if exitBlk != nil {
+		skip[exitBlk] = true
+	}
+	noHeader := make([]*Block, 0, len(layout))
+	for _, blk := range layout {
+		if !skip[blk] {
+			noHeader = append(noHeader, blk)
+		}
+	}
+	newPos := -1
+	for pos, blk := range noHeader {
+		if blk == latch {
+			newPos = pos
+			break
+		}
+	}
+	if newPos < 0 {
+		return nil
+	}
+	next := make([]*Block, 0, len(layout))
+	next = append(next, noHeader[:newPos+1]...)
+	next = append(next, hb)
+	if exitBlk != nil {
+		next = append(next, exitBlk)
+	}
+	next = append(next, noHeader[newPos+1:]...)
+	return next
+}
+
+func rotateLoopLayoutMode(fn *Func, layout []*Block, moveExit bool) []*Block {
+	loops := findLICMLoops(fn)
+	if len(loops) == 0 {
+		return nil
+	}
+	out := append([]*Block(nil), layout...)
+	changed := false
+	for _, li := range loops {
+		if next := rotateOneLoop(fn, out, li, moveExit); next != nil {
+			out = next
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return out
+}
+
 func (g *rvGen) emitBodyLayout(layout []*Block, globalName map[int]string) error {
 	for bi, blk := range layout {
 		g.L(g.blockLabel(blk.ID))
@@ -4308,6 +4559,55 @@ func (g *rvGen) branchIf(cond CmpCond, unsigned bool, x, y Operand, target strin
 		}
 		return
 	}
+	// Canonical zero/one comparisons: use the compressed zero-register
+	// branches and drop the materialized constant. In particular unsigned
+	// x < 1 is x == 0 and x != 0 covers the common countdown loop test.
+	if x.Kind == OpndReg && y.Kind == OpndImm {
+		imm := y.Imm
+		if imm == 0 {
+			rx := g.loadReg(x, "t0")
+			switch cond {
+			case CmpEq:
+				g.E("beq %s, zero, %s", rx, target)
+			case CmpNe:
+				g.E("bne %s, zero, %s", rx, target)
+			case CmpLt:
+				if !unsigned {
+					g.E("blt %s, zero, %s", rx, target)
+				}
+			case CmpGe:
+				if unsigned {
+					g.E("j %s", target)
+				} else {
+					g.E("bge %s, zero, %s", rx, target)
+				}
+			case CmpGt:
+				if unsigned {
+					g.E("bne %s, zero, %s", rx, target)
+				} else {
+					g.E("blt zero, %s, %s", rx, target)
+				}
+			case CmpLe:
+				if unsigned {
+					g.E("beq %s, zero, %s", rx, target)
+				} else {
+					g.E("bge zero, %s, %s", rx, target)
+				}
+			}
+			return
+		}
+		if unsigned && imm == 1 {
+			rx := g.loadReg(x, "t0")
+			switch cond {
+			case CmpLt:
+				g.E("beq %s, zero, %s", rx, target)
+				return
+			case CmpGe:
+				g.E("bne %s, zero, %s", rx, target)
+				return
+			}
+		}
+	}
 	rx := g.loadReg(x, "t0")
 	ry := g.loadReg(y, "t1")
 	slt := "blt"
@@ -4502,14 +4802,28 @@ func (g *rvGen) emitCall(in *Instr) {
 }
 
 func (g *rvGen) emitCallIndirect(in *Instr) {
-	// Keep the callee in t3: emitArgs only uses t0 and argument registers,
-	// so t3 survives argument setup even if the callee was in an arg reg.
-	g.loadInto("t3", in.X)
+	// Prefer calling a callee already in a callee-saved s register directly:
+	// argument setup only writes a0..a7 and t0, so s registers survive it and
+	// the common function-pointer call avoids a copy into t3. Other locations
+	// (including argument registers that setup may overwrite) still stage
+	// the target in t3.
+	target := "t3"
+	if in.X.Kind == OpndReg {
+		if c, ok := g.alloc.Color[in.X.Reg]; ok {
+			rn := g.regName(c)
+			if strings.HasPrefix(rn, "s") {
+				target = rn
+			}
+		}
+	}
+	if target == "t3" {
+		g.loadInto("t3", in.X)
+	}
 	alloc := g.emitCallArgs(in.Args)
 	if g.err != nil {
 		return
 	}
-	g.E("jalr ra, 0(t3)")
+	g.E("jalr ra, 0(%s)", target)
 	if alloc != 0 {
 		g.E("addi sp, sp, %d", alloc)
 		g.spBias = 0

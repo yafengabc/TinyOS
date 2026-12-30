@@ -227,6 +227,19 @@ func buildLinearForm(fn *Func, dst int, form linForm, typ Type, line int) []Inst
 	}
 	sort.Ints(atoms)
 
+	// a - b directly, instead of negating b and adding it to a.
+	if len(atoms) == 2 && form.imm == 0 {
+		c0, c1 := form.coef[atoms[0]], form.coef[atoms[1]]
+		if c0 == 1 && c1 == -1 {
+			ins = append(ins, Instr{Op: OpSub, Dst: dst, X: regOp(atoms[0]), Y: regOp(atoms[1]), Line: line})
+			return ins
+		}
+		if c0 == -1 && c1 == 1 {
+			ins = append(ins, Instr{Op: OpSub, Dst: dst, X: regOp(atoms[1]), Y: regOp(atoms[0]), Line: line})
+			return ins
+		}
+	}
+
 	// If the additive constant needs more than an addi immediate (lui+addi
 	// materialization), try shifting part of it into one term:
 	//   c*x + K  ==  c*(x + a) + (K - c*a)

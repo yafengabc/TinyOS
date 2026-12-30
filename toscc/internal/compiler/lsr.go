@@ -17,6 +17,187 @@ type lsrInduction struct {
 	latch int
 }
 
+// foldInvariantPointerOffsets hoists a constant/invariant offset out of an
+// induction pointer phi when every use of the phi inside the loop is either
+// the latch update (p + delta) or an add of the same invariant offset
+// (p + off):
+//
+//	p = phi [pre: init], [latch: p+delta]
+//	a = p + off                      =>  p = phi [pre: init+off], ...
+//	use(a)                               use(p)
+//
+// The pointer phi itself is shifted by off once in the preheader, removing
+// the per-iteration offset add (for example B[k*N+j] where j is fixed in the
+// k loop: the j*2 offset is folded into the pointer's initial value).
+func foldInvariantPointerOffsets(fn *Func) bool {
+	loops := findLICMLoops(fn)
+	if len(loops) == 0 {
+		return false
+	}
+	defBlock := make([]int, len(fn.VTypes))
+	for i := range defBlock {
+		defBlock[i] = -1
+	}
+	for bi, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			if d, ok := blk.Instrs[i].writesVReg(); ok && d >= 0 && d < len(defBlock) {
+				defBlock[d] = bi
+			}
+		}
+	}
+	changed := false
+	for _, li := range loops {
+		if len(li.body) == 0 || li.pre < 0 || li.pre >= len(fn.Blocks) {
+			continue
+		}
+		hb := fn.Blocks[li.header]
+		preID := fn.Blocks[li.pre].ID
+		isInv := func(op Operand) bool {
+			if op.Kind == OpndImm {
+				return true
+			}
+			if op.Kind != OpndReg || op.Reg < 0 || op.Reg >= len(defBlock) {
+				return false
+			}
+			db := defBlock[op.Reg]
+			return db < 0 || !li.body[db]
+		}
+		for pidx := 0; pidx < len(hb.Instrs) && hb.Instrs[pidx].Op == OpPhi; pidx++ {
+			phi := &hb.Instrs[pidx]
+			if len(phi.PhiArgs) != 2 {
+				continue
+			}
+			p := phi.Dst
+			var init Operand
+			havePre, haveOther := false, false
+			for _, a := range phi.PhiArgs {
+				if a.Block == preID {
+					init, havePre = a.Value, true
+				} else {
+					haveOther = true
+				}
+			}
+			if !havePre || !haveOther {
+				continue
+			}
+			// Find the update definition feeding the latch phi argument.
+			updateDst := -1
+			for _, a := range phi.PhiArgs {
+				if a.Block != preID && a.Value.Kind == OpndReg {
+					updateDst = a.Value.Reg
+				}
+			}
+			updateOK := false
+			deltaInv := false
+			type useSite struct {
+				blk *Block
+				idx int
+			}
+			var offsetSites []useSite
+			off := Operand{}
+			haveOff := false
+			allOK := true
+			for bi := range fn.Blocks {
+				blk := fn.Blocks[bi]
+				for ii := range blk.Instrs {
+					in := &blk.Instrs[ii]
+					usesP := false
+					in.eachUseRO(func(op Operand) {
+						if op.Kind == OpndReg && op.Reg == p {
+							usesP = true
+						}
+					})
+					if !usesP {
+						continue
+					}
+					if in.Op == OpAdd && in.Dst == updateDst && li.body[bi] {
+						var other Operand
+						switch {
+						case in.X.Kind == OpndReg && in.X.Reg == p:
+							other = in.Y
+						case in.Y.Kind == OpndReg && in.Y.Reg == p:
+							other = in.X
+						default:
+							allOK = false
+						}
+						if allOK && isInv(other) {
+							updateOK = true
+							deltaInv = true
+							continue
+						}
+						allOK = false
+						continue
+					}
+					if in.Op == OpAdd && li.body[bi] && (in.X.Kind == OpndReg && in.X.Reg == p || in.Y.Kind == OpndReg && in.Y.Reg == p) {
+						var other Operand
+						if in.X.Kind == OpndReg && in.X.Reg == p {
+							other = in.Y
+						} else {
+							other = in.X
+						}
+						if !isInv(other) || (other.Kind == OpndReg && other.Reg == p) {
+							allOK = false
+							continue
+						}
+						if !haveOff {
+							off = other
+							haveOff = true
+						} else if off != other {
+							allOK = false
+							continue
+						}
+						offsetSites = append(offsetSites, useSite{blk: blk, idx: ii})
+						continue
+					}
+					allOK = false
+				}
+			}
+			if !allOK || !updateOK || !deltaInv || !haveOff || len(offsetSites) == 0 {
+				continue
+			}
+			if off.Kind == OpndImm && off.Imm == 0 {
+				continue
+			}
+			// Reject a direct use of p by the update itself being counted as
+			// an offset site (it is handled above); off must be a register or
+			// nonzero immediate and not p.
+			if off.Kind == OpndReg && off.Reg == p {
+				continue
+			}
+			// Insert init + off in the preheader and rewrite the phi init.
+			x, y := init, off
+			if x.Kind == OpndImm && y.Kind == OpndReg {
+				x, y = y, x
+			}
+			nv := fn.newVReg(fn.VTypes[p])
+			pb := fn.Blocks[li.pre]
+			line := 0
+			if len(pb.Instrs) > 0 {
+				line = pb.Instrs[len(pb.Instrs)-1].Line
+			}
+			addIn := Instr{Op: OpAdd, Dst: nv, X: x, Y: y, Line: line}
+			if len(pb.Instrs) == 0 {
+				pb.Instrs = append(pb.Instrs, addIn)
+			} else {
+				t := pb.Instrs[len(pb.Instrs)-1]
+				pb.Instrs = append(pb.Instrs[:len(pb.Instrs)-1], addIn)
+				pb.Instrs = append(pb.Instrs, t)
+			}
+			for k := range phi.PhiArgs {
+				if phi.PhiArgs[k].Block == preID {
+					phi.PhiArgs[k].Value = regOp(nv)
+				}
+			}
+			for _, site := range offsetSites {
+				addrDst := site.blk.Instrs[site.idx].Dst
+				replaceUses(fn, addrDst, regOp(p))
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
 func strengthReduceLoops(fn *Func) bool {
 	n := len(fn.Blocks)
 	if n < 3 {
@@ -175,7 +356,22 @@ func strengthReduceLoops(fn *Func) bool {
 					updOp, haveLatch = a.Value, true
 				}
 			}
-			if !havePre || !haveLatch || initOp.Kind != OpndImm || updOp.Kind != OpndReg {
+			if !havePre || !haveLatch || updOp.Kind != OpndReg {
+				continue
+			}
+			// The induction start is usually 0, but an offset induction phi
+			// created by an earlier LSR round may start at a loop-invariant
+			// register (for example i*N carried into the inner loop). Pointer
+			// phis themselves are excluded by their pointer type.
+			if initOp.Kind == OpndImm {
+				// ok
+			} else if initOp.Kind == OpndReg && initOp.Reg >= 0 && initOp.Reg < len(defBlock) &&
+				(fn.VTypes[phi.Dst].Kind != TypePtr) {
+				db := defBlock[initOp.Reg]
+				if db >= 0 && li.body[db] {
+					continue
+				}
+			} else {
 				continue
 			}
 			var step int32
@@ -205,16 +401,21 @@ func strengthReduceLoops(fn *Func) bool {
 		if len(inds) == 0 {
 			continue
 		}
-		// Find address expressions base + (iv * stride).
+		// Find address expressions base + (iv * factor). The factor may be
+		// a constant or a loop-invariant runtime register (for example
+		// B[k*N+j] where N is a function parameter); in the latter case the
+		// pointer phi advances by N*scale each iteration instead of
+		// recomputing the multiply and address adds in the loop body.
 		type exprKey struct {
 			base   int
 			iv     int
-			stride int32
+			reg    int   // runtime factor register, or -1 for constant factor
+			factor int32 // constant stride, or multiplier applied to reg
 		}
 		type cand struct {
 			key  exprKey
 			addr int
-			der  int // derived iv*stride vreg, or -1 for direct iv
+			der  int // derived iv*factor vreg, or -1 for direct iv
 		}
 		ivMap := map[int]lsrInduction{}
 		for _, ind := range inds {
@@ -222,11 +423,29 @@ func strengthReduceLoops(fn *Func) bool {
 		}
 		type derInfo struct {
 			iv     int
-			stride int32
+			reg    int   // runtime invariant factor register, or -1 for constant
+			factor int64 // constant stride (reg < 0) or multiplier of reg
 			mul    bool
 		}
 		derived := map[int]derInfo{}
 		var derivedOrder []int
+		isInvReg := func(r int) bool {
+			if r < 0 {
+				return false
+			}
+			if _, isIV := ivMap[r]; isIV {
+				return false
+			}
+			db := defBlock[r]
+			return db < 0 || !li.body[db]
+		}
+		addDerived := func(d int, info derInfo) {
+			if info.factor == 0 || info.factor < -1<<31 || info.factor > (1<<31)-1 {
+				return
+			}
+			derived[d] = info
+			derivedOrder = append(derivedOrder, d)
+		}
 		for _, bi := range bodyBlocks {
 			blk := fn.Blocks[bi]
 			for i := range blk.Instrs {
@@ -237,24 +456,50 @@ func strengthReduceLoops(fn *Func) bool {
 				}
 				switch in.Op {
 				case OpMul:
-					if in.X.Kind == OpndReg && in.Y.Kind == OpndImm && in.Y.Imm != 0 {
-						if _, ok := ivMap[in.X.Reg]; ok {
-							derived[d] = derInfo{in.X.Reg, in.Y.Imm, true}
-							derivedOrder = append(derivedOrder, d)
+					// iv * constant, iv * invariant-register, or a derived
+					// value scaled by a constant.
+					scaleDerived := func(src int, imm int32) bool {
+						if imm == 0 {
+							return false
 						}
-					} else if in.Y.Kind == OpndReg && in.X.Kind == OpndImm && in.X.Imm != 0 {
-						if _, ok := ivMap[in.Y.Reg]; ok {
-							derived[d] = derInfo{in.Y.Reg, in.X.Imm, true}
-							derivedOrder = append(derivedOrder, d)
+						if _, isIV := ivMap[src]; isIV {
+							addDerived(d, derInfo{iv: src, reg: -1, factor: int64(imm), mul: true})
+							return true
+						}
+						if info, ok := derived[src]; ok {
+							info.factor *= int64(imm)
+							info.mul = true
+							addDerived(d, info)
+							return true
+						}
+						return false
+					}
+					if in.X.Kind == OpndReg && in.Y.Kind == OpndImm {
+						if scaleDerived(in.X.Reg, in.Y.Imm) {
+							continue
+						}
+					} else if in.Y.Kind == OpndReg && in.X.Kind == OpndImm {
+						if scaleDerived(in.Y.Reg, in.X.Imm) {
+							continue
+						}
+					}
+					if in.X.Kind == OpndReg && in.Y.Kind == OpndReg {
+						if _, ok := ivMap[in.X.Reg]; ok && isInvReg(in.Y.Reg) {
+							addDerived(d, derInfo{iv: in.X.Reg, reg: in.Y.Reg, factor: 1, mul: true})
+						} else if _, ok := ivMap[in.Y.Reg]; ok && isInvReg(in.X.Reg) {
+							addDerived(d, derInfo{iv: in.Y.Reg, reg: in.X.Reg, factor: 1, mul: true})
 						}
 					}
 				case OpShl:
 					if in.X.Kind == OpndReg && in.Y.Kind == OpndImm {
 						k := in.Y.Imm
 						if k > 0 && k < 31 {
+							shift := int64(1) << uint(k)
 							if _, ok := ivMap[in.X.Reg]; ok {
-								derived[d] = derInfo{in.X.Reg, int32(uint32(1) << uint(k)), false}
-								derivedOrder = append(derivedOrder, d)
+								addDerived(d, derInfo{iv: in.X.Reg, reg: -1, factor: shift, mul: false})
+							} else if info, ok := derived[in.X.Reg]; ok {
+								info.factor *= shift
+								addDerived(d, info)
 							}
 						}
 					}
@@ -301,28 +546,70 @@ func strengthReduceLoops(fn *Func) bool {
 						return false
 					}
 					var iv int
-					var stride int32
+					var freg int
+					var factor int32
 					der := -1
 					if info, ok := derived[part.Reg]; ok {
-						if useCount[part.Reg] != 1 {
-							return false
-						}
-						iv, stride, der = info.iv, info.stride, part.Reg
+						iv, freg, factor, der = info.iv, info.reg, int32(info.factor), part.Reg
 					} else if _, ok := ivMap[part.Reg]; ok {
-						iv, stride = part.Reg, 1
+						iv, freg, factor = part.Reg, -1, 1
 					} else {
 						return false
 					}
 					if useCount[d] == 0 || !allUsesInBody(d, li.body) {
 						return false
 					}
-					cands = append(cands, cand{key: exprKey{base.Reg, iv, stride}, addr: d, der: der})
+					cands = append(cands, cand{key: exprKey{base.Reg, iv, freg, factor}, addr: d, der: der})
 					seenAddr[d] = true
 					return true
 				}
 				if !check(in.X, in.Y) {
 					check(in.Y, in.X)
 				}
+			}
+		}
+		// A derived index shared by several address expressions (for example
+		// A[i*N+j] and B[j] sharing the scaled j) is still profitable when
+		// every use is one of the candidate address adds; replacing all of
+		// them removes the shared shift/multiply as well. Keep a candidate
+		// whose derived value has only candidate uses.
+		if len(cands) > 0 {
+			candAddr := map[int]bool{}
+			for _, c := range cands {
+				candAddr[c.addr] = true
+			}
+			badDer := map[int]bool{}
+			for _, c := range cands {
+				if c.der < 0 || badDer[c.der] {
+					continue
+				}
+				for _, blk := range fn.Blocks {
+					for i := range blk.Instrs {
+						in := &blk.Instrs[i]
+						usesDer := false
+						in.eachUseRO(func(op Operand) {
+							if op.Kind == OpndReg && op.Reg == c.der {
+								usesDer = true
+							}
+						})
+						if !usesDer {
+							continue
+						}
+						if in.Op != OpAdd || !candAddr[in.Dst] {
+							badDer[c.der] = true
+						}
+					}
+				}
+			}
+			if len(badDer) > 0 {
+				filtered := cands[:0]
+				for _, c := range cands {
+					if c.der >= 0 && badDer[c.der] {
+						continue
+					}
+					filtered = append(filtered, c)
+				}
+				cands = filtered
 			}
 		}
 		if len(cands) == 0 {
@@ -336,16 +623,17 @@ func strengthReduceLoops(fn *Func) bool {
 			groups := map[offKey][]int{}
 			for _, d := range derivedOrder {
 				info := derived[d]
-				if !info.mul || info.stride == 0 {
+				if info.reg >= 0 || !info.mul || info.factor == 0 {
 					continue
 				}
-				if _, pow := isPowerOfTwo(info.stride); pow {
+				stride := int32(info.factor)
+				if _, pow := isPowerOfTwo(stride); pow {
 					continue
 				}
 				if useCount[d] == 0 || !allUsesInBody(d, li.body) {
 					continue
 				}
-				key := offKey{info.iv, info.stride}
+				key := offKey{info.iv, stride}
 				if _, exists := groups[key]; !exists {
 					offOrder = append(offOrder, key)
 				}
@@ -359,7 +647,7 @@ func strengthReduceLoops(fn *Func) bool {
 			var latchInstrs []Instr
 			for _, key := range offOrder {
 				ind, ok := ivMap[key.iv]
-				if !ok {
+				if !ok || ind.init.Kind != OpndImm {
 					continue
 				}
 				delta := int32(int64(ind.step) * int64(key.stride))
@@ -414,6 +702,34 @@ func strengthReduceLoops(fn *Func) bool {
 		var creations []created
 		var preInstrs, latchInstrs []Instr
 		hoistedBase := map[int]int{}
+		preLine := fn.Blocks[pre].Instrs[len(fn.Blocks[pre].Instrs)-1].Line
+		latchLine := fn.Blocks[latch].Instrs[len(fn.Blocks[latch].Instrs)-1].Line
+		intType := Type{Kind: TypeInt}
+		type scaleKey struct {
+			reg   int
+			coeff int32
+		}
+		scaledCache := map[scaleKey]int{}
+		makeScaled := func(reg int, coeff int32, line int) int {
+			if coeff == 1 {
+				return reg
+			}
+			dst := fn.newVReg(intType)
+			if coeff > 0 && coeff&(coeff-1) == 0 {
+				k := int32(0)
+				for v := coeff; v > 1; v >>= 1 {
+					k++
+				}
+				preInstrs = append(preInstrs, Instr{
+					Op: OpShl, Dst: dst, X: regOp(reg), Y: immOp(k), Line: line,
+				})
+			} else {
+				preInstrs = append(preInstrs, Instr{
+					Op: OpMul, Dst: dst, X: regOp(reg), Y: immOp(coeff), Line: line,
+				})
+			}
+			return dst
+		}
 		for _, c := range cands {
 			if _, exists := createdMap[c.key]; exists {
 				continue
@@ -421,6 +737,18 @@ func strengthReduceLoops(fn *Func) bool {
 			ind, ok := ivMap[c.key.iv]
 			if !ok {
 				continue
+			}
+			var initCoeff, deltaCoeff int64
+			if c.key.reg >= 0 {
+				if ind.init.Kind != OpndImm {
+					continue
+				}
+				initCoeff = int64(ind.init.Imm) * int64(c.key.factor)
+				deltaCoeff = int64(ind.step) * int64(c.key.factor)
+				if initCoeff != int64(int32(initCoeff)) || deltaCoeff == 0 ||
+					deltaCoeff != int64(int32(deltaCoeff)) {
+					continue
+				}
 			}
 			// Recreate a loop-local pure address base in the preheader if
 			// needed so it can seed the pointer induction.
@@ -448,24 +776,66 @@ func strengthReduceLoops(fn *Func) bool {
 					baseReg = nv
 				}
 			}
-			// Initial pointer = base + init*stride.
-			off := int32(int64(ind.init.Imm) * int64(c.key.stride))
+			resType := ptrType
+			if c.addr >= 0 && c.addr < len(fn.VTypes) {
+				resType = fn.VTypes[c.addr]
+			}
+			// Initial pointer/index = base + init * stride.
 			initVal := regOp(baseReg)
-			if off != 0 {
-				iv := fn.newVReg(ptrType)
+			if c.key.reg >= 0 {
+				if initCoeff != 0 {
+					sk := scaleKey{c.key.reg, int32(initCoeff)}
+					scaled, ok := scaledCache[sk]
+					if !ok {
+						scaled = makeScaled(c.key.reg, int32(initCoeff), preLine)
+						scaledCache[sk] = scaled
+					}
+					iv := fn.newVReg(resType)
+					preInstrs = append(preInstrs, Instr{
+						Op: OpAdd, Dst: iv, X: regOp(baseReg), Y: regOp(scaled), Line: preLine,
+					})
+					initVal = regOp(iv)
+				}
+			} else if ind.init.Kind == OpndImm {
+				off := int32(int64(ind.init.Imm) * int64(c.key.factor))
+				if off != 0 {
+					iv := fn.newVReg(resType)
+					preInstrs = append(preInstrs, Instr{
+						Op: OpAdd, Dst: iv, X: regOp(baseReg), Y: immOp(off), Line: preLine,
+					})
+					initVal = regOp(iv)
+				}
+			} else if ind.init.Kind == OpndReg {
+				sk := scaleKey{ind.init.Reg, c.key.factor}
+				scaled, ok := scaledCache[sk]
+				if !ok {
+					scaled = makeScaled(ind.init.Reg, c.key.factor, preLine)
+					scaledCache[sk] = scaled
+				}
+				iv := fn.newVReg(resType)
 				preInstrs = append(preInstrs, Instr{
-					Op: OpAdd, Dst: iv, X: regOp(baseReg), Y: immOp(off),
-					Line: fn.Blocks[pre].Instrs[len(fn.Blocks[pre].Instrs)-1].Line,
+					Op: OpAdd, Dst: iv, X: regOp(baseReg), Y: regOp(scaled), Line: preLine,
 				})
 				initVal = regOp(iv)
 			}
-			phiDst := fn.newVReg(ptrType)
-			next := fn.newVReg(ptrType)
-			delta := int32(int64(ind.step) * int64(c.key.stride))
-			latchInstrs = append(latchInstrs, Instr{
-				Op: OpAdd, Dst: next, X: regOp(phiDst), Y: immOp(delta),
-				Line: fn.Blocks[latch].Instrs[len(fn.Blocks[latch].Instrs)-1].Line,
-			})
+			phiDst := fn.newVReg(resType)
+			next := fn.newVReg(resType)
+			if c.key.reg >= 0 {
+				sk := scaleKey{c.key.reg, int32(deltaCoeff)}
+				deltaReg, ok := scaledCache[sk]
+				if !ok {
+					deltaReg = makeScaled(c.key.reg, int32(deltaCoeff), preLine)
+					scaledCache[sk] = deltaReg
+				}
+				latchInstrs = append(latchInstrs, Instr{
+					Op: OpAdd, Dst: next, X: regOp(phiDst), Y: regOp(deltaReg), Line: latchLine,
+				})
+			} else {
+				delta := int32(int64(ind.step) * int64(c.key.factor))
+				latchInstrs = append(latchInstrs, Instr{
+					Op: OpAdd, Dst: next, X: regOp(phiDst), Y: immOp(delta), Line: latchLine,
+				})
+			}
 			phi := Instr{
 				Op: OpPhi, Dst: phiDst,
 				PhiArgs: []PhiArg{{Block: preID, Value: initVal}, {Block: latchID, Value: regOp(next)}},
