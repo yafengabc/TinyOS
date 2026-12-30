@@ -414,7 +414,10 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	var fullOrder []*GlobalVar
 	if m.FullC {
 		for _, fn := range m.Funcs {
-			foldSwitchChains(fn)
+			// RV32 jump tables cost 4*span bytes in .rodata plus dispatch;
+			// require at least one case per three slots so sparse switches
+			// such as printf's format dispatch stay smaller compare chains.
+			foldSwitchChainsRatio(fn, 3)
 			foldSwitchLookup(fn)
 		}
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
@@ -2740,6 +2743,10 @@ func (g *rvGen) emitAddrGlobal(in *Instr) {
 // foldSwitchChains converts dense chains of "cmp.eq x, const; br" blocks
 // (produced by switch lowering) into OpSwitch jump tables before codegen.
 func foldSwitchChains(fn *Func) {
+	foldSwitchChainsRatio(fn, 4)
+}
+
+func foldSwitchChainsRatio(fn *Func, maxSpanPerCase int64) {
 	for iter := 0; iter < 200; iter++ {
 		preds, _ := buildCFG(fn)
 		found := false
@@ -2806,7 +2813,7 @@ func foldSwitchChains(fn *Func) {
 				}
 			}
 			span := int64(maxV) - int64(minV) + 1
-			if span < int64(len(vals)) || span > int64(len(vals))*4 || span > 512 {
+			if span < int64(len(vals)) || span > int64(len(vals))*maxSpanPerCase || span > 512 {
 				continue
 			}
 			sw := Instr{Op: OpSwitch, X: valOp, SwitchVals: vals, SwitchTargets: targets,
