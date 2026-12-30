@@ -141,33 +141,36 @@ type rvGen struct {
 	// leafMixed allocates callee-saved s0..s11 in a leaf under Zcmp so high
 	// register pressure avoids spills; caller-saved registers are still
 	// tried first, and cm.push/cm.popret save the used s registers.
-	leafMixed   bool
-	noLeafMixed bool
-	compressed  bool
-	regNames    []string
-	raOff       int
-	savedColors []int
-	colorOff    map[int]int
-	spillBase   int
-	spillCount  int
-	epilogue    string
-	labelBase   string
-	globalOff   map[int]int    // legacy global base word -> byte offset from tp
-	symOff      map[string]int // full-C global symbol -> byte offset from tp
-	symOff2     map[string]int // second hot window (gp-relative) offsets
-	objOff      []int          // stack object -> byte offset from sp
-	remat       map[int]rematDef
-	fusedAddr   map[int]fusedAddrInfo
-	labelSeq    int
-	swSeq       int
-	tables      strings.Builder
+	leafMixed     bool
+	noLeafMixed   bool
+	reserveS0Base bool
+	compressed    bool
+	regNames      []string
+	raOff         int
+	savedColors   []int
+	colorOff      map[int]int
+	spillBase     int
+	spillCount    int
+	epilogue      string
+	labelBase     string
+	globalOff     map[int]int    // legacy global base word -> byte offset from tp
+	symOff        map[string]int // full-C global symbol -> byte offset from tp
+	symOff2       map[string]int // second hot window (gp-relative) offsets
+	objOff        []int          // stack object -> byte offset from sp
+	remat         map[int]rematDef
+	fusedAddr     map[int]fusedAddrInfo
+	labelSeq      int
+	swSeq         int
+	tables        strings.Builder
 
-	// RV32C: optional compressible data base (s0 = tp) and compressed
-	// variable-array address scratch (s1 instead of t4) for leaf functions.
-	useCompBase bool
-	needAddrTmp bool
-	compS0Off   int
-	compS1Off   int
+	// RV32C: optional compressed data base (s0 = compBaseSrc + shift) and
+	// compressed variable-array address scratch (s1 instead of t4).
+	useCompBase   bool
+	compBaseSrc   string // "tp" or "gp"
+	compBaseShift int32  // s0 = compBaseSrc + shift; accesses use off-shift
+	needAddrTmp   bool
+	compS0Off     int
+	compS1Off     int
 
 	// Temporary sp adjustment while staging arguments 8+ at the call site.
 	spBias int
@@ -432,19 +435,20 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 	}
 	funcCodes := make([]string, len(m.Funcs))
 	funcSizes := make([]int, len(m.Funcs))
-	genOne := func(fidx int, fn *Func, setTP, setGP bool, noLeafMixed bool) (string, int, bool, int, error) {
+	genOne := func(fidx int, fn *Func, setTP, setGP, noLeafMixed, reserveS0 bool) (string, int, bool, int, error) {
 		cfn := cloneFunc(fn)
 		g := &rvGen{
 			m: m, fn: cfn, fidx: fidx, labelBase: fmt.Sprintf("f%d", fidx),
-			compressed:  opts.Compressed,
-			tinyosPIE:   opts.TinyOSPIE,
-			speed:       opts.Speed,
-			zba:         opts.Zba,
-			zcmp:        opts.Zcmp,
-			zbb:         opts.Zbb,
-			zbs:         opts.Zbs,
-			noLeafMixed: noLeafMixed,
-			setupTPBase: setTP, setupGPBase: setGP,
+			compressed:    opts.Compressed,
+			tinyosPIE:     opts.TinyOSPIE,
+			speed:         opts.Speed,
+			zba:           opts.Zba,
+			zcmp:          opts.Zcmp,
+			zbb:           opts.Zbb,
+			zbs:           opts.Zbs,
+			noLeafMixed:   noLeafMixed,
+			reserveS0Base: reserveS0,
+			setupTPBase:   setTP, setupGPBase: setGP,
 			tpSaveOff: -1, gpSaveOff: -1,
 			useCount: map[int]int{}, colorOff: map[int]int{}, globalOff: globalOff,
 			symOff: fullOff, symOff2: fullOff2,
@@ -471,7 +475,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		if setupTP != nil {
 			setTP, setGP = setupTP[fidx], setupGP[fidx]
 		}
-		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, true)
+		code, frame, leaf, spills, err := genOne(fidx, fn, setTP, setGP, true, false)
 		if err != nil {
 			return "", stats, err
 		}
@@ -482,7 +486,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 		// functions where uncompressed s2..s11 operands cost more than the
 		// few spills they remove.
 		if leaf && spills > 0 && m.FullC && opts.Zcmp && opts.Compressed {
-			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, false)
+			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, false, false)
 			if err2 != nil {
 				return "", stats, err2
 			}
@@ -495,6 +499,24 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			}
 			if sz2 < sz1 {
 				code, frame = code2, frame2
+			}
+		}
+		// For a non-leaf full-C function with enough globals, also try
+		// reserving s0 as a shifted tp/gp base for compressed c.lw/c.sw.
+		// Keep the smaller actual body, so the extra variant never regresses.
+		if !leaf && m.FullC && opts.Compressed && !opts.Speed && countGlobalBaseRefs(fn) >= 8 {
+			code2, frame2, _, _, err2 := genOne(fidx, fn, setTP, setGP, true, true)
+			if err2 == nil {
+				sz1, sz2 := estimateBodyBytes(code), estimateBodyBytes(code2)
+				if sz1 < 8 {
+					sz1 = 8
+				}
+				if sz2 < 8 {
+					sz2 = 8
+				}
+				if sz2 < sz1 {
+					code, frame = code2, frame2
+				}
 			}
 		}
 		if frame > stats.MaxFrame {
@@ -1219,6 +1241,9 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6",
 		}
 		for i := range g.regNames {
+			if g.reserveS0Base && g.regNames[i] == "s0" {
+				continue
+			}
 			palette = append(palette, i)
 		}
 		calleeColors = 12
@@ -1245,6 +1270,9 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t6",
 		}
 		for i := range g.regNames {
+			if g.reserveS0Base && g.regNames[i] == "s0" {
+				continue
+			}
 			palette = append(palette, i)
 		}
 		calleeColors = 12
@@ -1366,7 +1394,7 @@ func (g *rvGen) prepare(globalName map[int]string) {
 			}
 		}
 	}
-	if g.leaf && g.compressed && !g.speed {
+	if g.compressed && !g.speed && (g.leaf || g.m.FullC) {
 		g.decideCompressedBase()
 	}
 	g.needTPBase = g.setupTPBase && !g.directTP
@@ -1820,11 +1848,120 @@ func (g *rvGen) opCompressed(op Operand) bool {
 	return op.Kind == OpndReg && g.vregCompressed(op.Reg)
 }
 
+// compBaseSlotFree reports whether s0 is available for a compressed data base
+// in the current function's register palette.
+func (g *rvGen) compBaseSlotFree() bool {
+	if g.leaf && !g.leafMixed {
+		return true // leaf palette is a0..a7,t6; s0 is not allocatable
+	}
+	return !g.alloc.UsedColor[0]
+}
+
+// decideCompressedFullCBase looks for a shifted tp/gp window whose word
+// accesses can use s0 as a compressed base for c.lw/c.sw. Only accesses whose
+// value operand is already in a compressed register count; the cost of
+// copying the base into s0 and saving/restoring it is subtracted.
+func (g *rvGen) decideCompressedFullCBase() {
+	g.useCompBase = false
+	g.compBaseSrc = "tp"
+	g.compBaseShift = 0
+	if !g.compBaseSlotFree() {
+		return
+	}
+	savings := map[string]map[int32]int{}
+	for _, blk := range g.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if in.Op != OpLoad && in.Op != OpStore || in.Width != 4 ||
+				in.X.Kind != OpndReg {
+				continue
+			}
+			fa, ok := g.fusedAddr[in.X.Reg]
+			if !ok || (fa.base != "tp" && fa.base != "gp") {
+				continue
+			}
+			compressed := false
+			if in.Op == OpLoad {
+				if c, ok := g.alloc.Color[in.Dst]; ok && g.colorNameCompressed(c) {
+					compressed = true
+				}
+			} else if in.Y.Kind == OpndReg {
+				if c, ok := g.alloc.Color[in.Y.Reg]; ok && g.colorNameCompressed(c) {
+					compressed = true
+				}
+			}
+			if !compressed {
+				continue
+			}
+			off := fa.off + in.Offset
+			if !fits12(int64(off)) || off%4 != 0 {
+				continue
+			}
+			m := savings[fa.base]
+			if m == nil {
+				m = map[int32]int{}
+				savings[fa.base] = m
+			}
+			m[off] += 2
+		}
+	}
+	bestSave, bestSrc, bestShift := 0, "tp", int32(0)
+	for _, src := range []string{"tp", "gp"} {
+		m := savings[src]
+		if len(m) == 0 {
+			continue
+		}
+		cand := map[int32]bool{}
+		for off := range m {
+			for d := int32(0); d <= 124; d += 4 {
+				sh := off - d
+				if fits12(int64(sh)) {
+					cand[sh] = true
+				}
+			}
+		}
+		for sh := range cand {
+			save := 0
+			for off, w := range m {
+				adj := off - sh
+				if adj >= 0 && adj <= 124 && adj%4 == 0 {
+					save += w
+				}
+			}
+			if save > bestSave || (save == bestSave && save > 0 &&
+				(absInt32(sh) < absInt32(bestShift) ||
+					(absInt32(sh) == absInt32(bestShift) && sh < bestShift))) {
+				bestSave, bestSrc, bestShift = save, src, sh
+			}
+		}
+	}
+	// Setup is always a 32-bit addi/mv from tp/gp into s0 (4 bytes); reserve
+	// another 8 bytes for saving/restoring s0 in the frame.
+	if bestSave > 12 {
+		g.useCompBase = true
+		g.compBaseSrc = bestSrc
+		g.compBaseShift = bestShift
+	}
+}
+
+func absInt32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // decideCompressedBase estimates whether using the compressible registers
 // s0/s1 (saved in the frame) as the global data base and variable-array
 // address scratch saves more compressed bytes than the prologue/epilogue
-// save/restore costs. It only applies to leaf functions under RV32IMC.
+// save/restore costs.
 func (g *rvGen) decideCompressedBase() {
+	if g.m.FullC {
+		g.decideCompressedFullCBase()
+		return
+	}
+	g.compBaseSrc = "tp"
+	g.compBaseShift = 0
 	clwRange := func(off int) bool { return off >= 0 && off <= 124 && off%4 == 0 }
 	scalarSavings := 0 // needs s0 as compressed data base
 	varSavings := 0    // needs s1 as compressed address scratch
@@ -1900,10 +2037,38 @@ func (g *rvGen) decideCompressedBase() {
 }
 
 func (g *rvGen) baseReg() string {
-	if g.useCompBase {
+	if g.useCompBase && g.compBaseSrc == "tp" && g.compBaseShift == 0 {
 		return "s0"
 	}
 	return "tp"
+}
+
+// countGlobalBaseRefs counts global address materializations in a function to
+// gate the extra reserve-s0 code-generation candidate.
+func countGlobalBaseRefs(fn *Func) int {
+	n := 0
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if in.Op == OpAddrGlobal || in.Op == OpLoadGlobal || in.Op == OpStoreGlobal ||
+				in.Op == OpArrayLoad || in.Op == OpArrayStore {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// compBaseFor rewrites a tp/gp-relative access through s0 when a compressed
+// base copy was selected for that source base.
+func (g *rvGen) compBaseFor(base string, off int32) (string, int32) {
+	if g.useCompBase && g.compBaseSrc == base {
+		adj := int64(off) - int64(g.compBaseShift)
+		if fits12(adj) {
+			return "s0", int32(adj)
+		}
+	}
+	return base, off
 }
 
 func (g *rvGen) directGlobal(name string) bool {
@@ -1987,7 +2152,15 @@ func (g *rvGen) genFunction(globalName map[int]string) error {
 		g.E("addi gp, gp, %%pcrel_lo(%s)", hi)
 	}
 	if g.useCompBase {
-		g.E("mv s0, tp")
+		src := g.compBaseSrc
+		if src == "" {
+			src = "tp"
+		}
+		if g.compBaseShift == 0 {
+			g.E("mv s0, %s", src)
+		} else {
+			g.E("addi s0, %s, %d", src, g.compBaseShift)
+		}
 	}
 	if g.fn.VaSaveVar >= 0 && g.fn.VaSaveVar < len(g.objOff) {
 		off := g.objOff[g.fn.VaSaveVar]
@@ -2518,7 +2691,8 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 				if base, ok := g.symOff[in.SymName]; ok {
 					total := int64(base) + int64(nxt.Offset)
 					if fits12(total) {
-						g.emitMemAtTp(nxt, int32(total))
+						mbase, moff := g.compBaseFor("tp", int32(total))
+						g.emitMemAtBase(nxt, mbase, moff)
 						i++
 						continue
 					}
@@ -2529,7 +2703,8 @@ func (g *rvGen) genBlock(blk *Block, nextBlk int, lastBlock bool, globalName map
 				if base, ok := g.symOff2[in.SymName]; ok {
 					total := int64(base) + int64(nxt.Offset)
 					if fits12(total) {
-						g.emitMemAtBase(nxt, "gp", int32(total))
+						mbase, moff := g.compBaseFor("gp", int32(total))
+						g.emitMemAtBase(nxt, mbase, moff)
 						i++
 						continue
 					}
@@ -3264,7 +3439,8 @@ func (g *rvGen) memBase(addr Operand, off int32, scratch string) string {
 func (g *rvGen) emitLoad(in *Instr) {
 	if in.X.Kind == OpndReg {
 		if fa, ok := g.fusedAddr[in.X.Reg]; ok {
-			g.emitMemAtBase(in, fa.base, fa.off+in.Offset)
+			base, off := g.compBaseFor(fa.base, fa.off+in.Offset)
+			g.emitMemAtBase(in, base, off)
 			return
 		}
 	}
@@ -3304,7 +3480,8 @@ func (g *rvGen) emitLoad(in *Instr) {
 func (g *rvGen) emitStore(in *Instr) {
 	if in.X.Kind == OpndReg {
 		if fa, ok := g.fusedAddr[in.X.Reg]; ok {
-			g.emitMemAtBase(in, fa.base, fa.off+in.Offset)
+			base, off := g.compBaseFor(fa.base, fa.off+in.Offset)
+			g.emitMemAtBase(in, base, off)
 			return
 		}
 	}
