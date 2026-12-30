@@ -34,6 +34,9 @@ func optimize(fn *Func) {
 		if foldNarrowExtends(fn) {
 			changed = true
 		}
+		if foldKnownBits(fn) {
+			changed = true
+		}
 		if cseBlocks(fn) {
 			changed = true
 		}
@@ -43,10 +46,16 @@ func optimize(fn *Func) {
 		if cseGlobal(fn) {
 			changed = true
 		}
+		if reuseReadOnlyLoopLoads(fn) {
+			changed = true
+		}
 		if foldSimplify(fn) {
 			changed = true
 		}
 		if foldBoolSelect(fn) {
+			changed = true
+		}
+		if foldBoolArithSelect(fn) {
 			changed = true
 		}
 		if forwardGlobals(fn) {
@@ -59,6 +68,9 @@ func optimize(fn *Func) {
 			changed = true
 		}
 		if threadPhiBranches(fn) {
+			changed = true
+		}
+		if threadImpliedCompareBranches(fn) {
 			changed = true
 		}
 		if cleanupCFG(fn) {
@@ -1392,7 +1404,16 @@ func foldBoolSelect(fn *Func) bool {
 			if in.X.Kind == OpndReg {
 				ok = isBool(in.X.Reg)
 			}
-		case OpAnd, OpOr, OpXor:
+		case OpAnd:
+			// x & 1 (and x & 0) are always boolean, even when x itself is
+			// an arbitrary integer.
+			if (in.X.Kind == OpndImm && (in.X.Imm == 0 || in.X.Imm == 1)) ||
+				(in.Y.Kind == OpndImm && (in.Y.Imm == 0 || in.Y.Imm == 1)) {
+				ok = true
+				break
+			}
+			fallthrough
+		case OpOr, OpXor:
 			b := func(op Operand) bool {
 				if op.Kind == OpndReg {
 					return isBool(op.Reg)
@@ -1490,7 +1511,84 @@ func foldBoolSelect(fn *Func) bool {
 		matches = append(matches, match{bIdx: bi, mIdx: M, phiIdx: phiIdx, cond: br.X.Reg})
 	}
 	if len(matches) == 0 {
-		return false
+		// Also collapse a 1/0 phi even when the arms compute other values or
+		// contain side effects: for a boolean condition the phi is exactly
+		// the condition itself whenever the true arm passes 1 and the false
+		// arm passes 0. Removing just this phi leaves the other arm values
+		// and side effects untouched.
+		type partial struct {
+			blk  *Block
+			dst  int
+			cond int
+		}
+		var parts []partial
+		for bi, blk := range fn.Blocks {
+			if len(blk.Instrs) == 0 {
+				continue
+			}
+			br := &blk.Instrs[len(blk.Instrs)-1]
+			if br.Op != OpBrCond || br.X.Kind != OpndReg || !isBool(br.X.Reg) {
+				continue
+			}
+			T, F := br.Then, br.Else
+			if T == F || T < 0 || T >= nb || F < 0 || F >= nb || T == bi || F == bi {
+				continue
+			}
+			if len(preds[T]) != 1 || preds[T][0] != bi || len(preds[F]) != 1 || preds[F][0] != bi {
+				continue
+			}
+			tTerm := blockTerm(fn, T)
+			fTerm := blockTerm(fn, F)
+			if tTerm == nil || fTerm == nil || tTerm.Op != OpJmp || fTerm.Op != OpJmp ||
+				tTerm.Then != fTerm.Then {
+				continue
+			}
+			M := tTerm.Then
+			if M < 0 || M >= nb || M == T || M == F || M == bi {
+				continue
+			}
+			if len(preds[M]) != 2 {
+				continue
+			}
+			mb := fn.Blocks[M]
+			for pi := range mb.Instrs {
+				phi := &mb.Instrs[pi]
+				if phi.Op != OpPhi || len(phi.PhiArgs) != 2 {
+					continue
+				}
+				var tv, fv Operand
+				haveT, haveF := false, false
+				for _, a := range phi.PhiArgs {
+					if a.Block == fn.Blocks[T].ID {
+						tv, haveT = a.Value, true
+					} else if a.Block == fn.Blocks[F].ID {
+						fv, haveF = a.Value, true
+					}
+				}
+				if !haveT || !haveF || tv.Kind != OpndImm || fv.Kind != OpndImm ||
+					tv.Imm != 1 || fv.Imm != 0 {
+					continue
+				}
+				parts = append(parts, partial{blk: mb, dst: phi.Dst, cond: br.X.Reg})
+			}
+		}
+		if len(parts) == 0 {
+			return false
+		}
+		for _, m := range parts {
+			replaceUses(fn, m.dst, regOp(m.cond))
+			idx := -1
+			for i := range m.blk.Instrs {
+				if m.blk.Instrs[i].Op == OpPhi && m.blk.Instrs[i].Dst == m.dst {
+					idx = i
+					break
+				}
+			}
+			if idx >= 0 {
+				m.blk.Instrs = append(m.blk.Instrs[:idx], m.blk.Instrs[idx+1:]...)
+			}
+		}
+		return true
 	}
 	for _, m := range matches {
 		mb := fn.Blocks[m.mIdx]
@@ -2646,6 +2744,21 @@ func optimizeModule(m *Module) {
 			}
 			for _, fn := range m.Funcs {
 				if licmFunc(fn) {
+					optimize(fn)
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		// Promote simple loop-carried load/update/store accumulators into a
+		// register phi when TBAA proves the loop's other accesses are to
+		// distinct scalar pointee types.
+		for pass := 0; pass < 8; pass++ {
+			changed := false
+			for _, fn := range m.Funcs {
+				if promoteLoopAccumulators(fn) {
 					optimize(fn)
 					changed = true
 				}

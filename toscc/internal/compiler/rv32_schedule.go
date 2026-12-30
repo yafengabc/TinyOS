@@ -17,10 +17,10 @@ package compiler
 // dependencies are checked before each swap, and the pass stops at the first
 // instruction that reads or writes the result, or writes an operand.
 func sinkPureALU(fn *Func) {
-	// Only values consumed exclusively by copy instructions can unlock phi
-	// coalescing. Sinking other ALU ops closer to a distant use would lengthen
-	// their operand live ranges and can increase register pressure in large
-	// functions, so leave those alone.
+	// Values consumed exclusively by copy instructions or phi backedge copies
+	// can unlock phi coalescing. Other ALU ops are left in order; only these
+	// coalescing candidates are sunk across independent pure ALU ops and
+	// completed loads/stores in the same block.
 	uses := map[int]int{}
 	copyUses := map[int]int{}
 	for _, blk := range fn.Blocks {
@@ -29,7 +29,7 @@ func sinkPureALU(fn *Func) {
 			in.eachUseRO(func(op Operand) {
 				if op.Kind == OpndReg {
 					uses[op.Reg]++
-					if in.Op == OpMov {
+					if in.Op == OpMov || in.Op == OpPhi {
 						copyUses[op.Reg]++
 					}
 				}
@@ -70,11 +70,12 @@ func sinkableALU(op OpKind) bool {
 	return false
 }
 
-// canSinkPast allows an ALU instruction to cross only an independent full-C
-// load or store. Leaving other ALU instructions in order avoids useless
-// reordering between mutually independent arithmetic ops.
+// canSinkPast allows an ALU instruction to cross an independent pure ALU
+// operation or a full-C load/store. SSA operands are already defined before
+// the instruction, so only a use of the sunk result or the same destination
+// blocks movement.
 func canSinkPast(in, nxt *Instr) bool {
-	if nxt.Op != OpLoad && nxt.Op != OpStore {
+	if nxt.Op != OpLoad && nxt.Op != OpStore && !sinkableALU(nxt.Op) {
 		return false
 	}
 	if d, ok := nxt.writesVReg(); ok && d >= 0 {

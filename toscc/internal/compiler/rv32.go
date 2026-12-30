@@ -421,6 +421,7 @@ func EmitRV32Opts(m *Module, opts RV32Options) (string, RV32Stats, error) {
 			// require at least one case per three slots so sparse switches
 			// such as printf's format dispatch stay smaller compare chains.
 			foldSwitchChainsRatio(fn, 3)
+			markSwitchKnownRanges(fn)
 			foldSwitchLookup(fn)
 		}
 		fullOrder, fullOff, fullOff2 = layoutFullGlobals(m)
@@ -3254,7 +3255,7 @@ func (g *rvGen) genInstr(in *Instr, nextBlk int, lastInstr bool, globalName map[
 	case OpMemset:
 		g.emitMemset(in)
 	case OpSwitch:
-		g.emitSwitch(in)
+		g.emitSwitch(in, nextBlk)
 	case OpLookup:
 		g.emitLookup(in)
 	case OpInlineAsm:
@@ -3563,7 +3564,76 @@ func asmUpperBoundTextBytes(code string) int {
 	return total
 }
 
-func (g *rvGen) emitSwitch(in *Instr) {
+// markSwitchKnownRanges sets SwitchNoBounds on switch instructions whose
+// index known bits fit the table range. It runs right after switch-chain
+// formation, before register allocation eliminates the SSA phis that carry
+// enum/state ranges across loops.
+func markSwitchKnownRanges(fn *Func) {
+	hasSwitch := false
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			if blk.Instrs[i].Op == OpSwitch {
+				hasSwitch = true
+				break
+			}
+		}
+		if hasSwitch {
+			break
+		}
+	}
+	if !hasSwitch {
+		return
+	}
+	kz, ko := computeKnownBits(fn)
+	for _, blk := range fn.Blocks {
+		for i := range blk.Instrs {
+			sw := &blk.Instrs[i]
+			if sw.Op != OpSwitch || len(sw.SwitchVals) == 0 || sw.X.Kind != OpndReg {
+				continue
+			}
+			r := sw.X.Reg
+			if r < 0 || r >= len(kz) || kz[r]&ko[r] != 0 {
+				continue
+			}
+			minV, maxV := sw.SwitchVals[0], sw.SwitchVals[0]
+			for _, v := range sw.SwitchVals[1:] {
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+			}
+			if minV >= 0 && maxV >= minV &&
+				ko[r] >= uint32(minV) && ^kz[r] <= uint32(maxV) {
+				sw.SwitchNoBounds = true
+			}
+		}
+	}
+}
+
+func (g *rvGen) emitSwitch(in *Instr, nextBlk int) {
+	// Small switches stay as a direct compare chain: on RV32 the extra
+	// compressed compares are offset by removing the table lookup,
+	// pc-relative anchor, and indirect jump (which is costly on short
+	// in-order pipelines). Constant-return switches were already folded to
+	// OpLookup before codegen and still take the table-lookup path.
+	if len(in.SwitchVals) <= 8 {
+		idx := g.loadReg(in.X, "t0")
+		for i, v := range in.SwitchVals {
+			target := g.blockLabel(in.SwitchTargets[i])
+			if v == 0 {
+				g.E("beq %s, zero, %s", idx, target)
+			} else {
+				g.E("li t1, %d", v)
+				g.E("beq %s, t1, %s", idx, target)
+			}
+		}
+		if in.Else != nextBlk {
+			g.E("j %s", g.blockLabel(in.Else))
+		}
+		return
+	}
 	minV, maxV := in.SwitchVals[0], in.SwitchVals[0]
 	for _, v := range in.SwitchVals[1:] {
 		if v < minV {
@@ -3603,8 +3673,10 @@ func (g *rvGen) emitSwitch(in *Instr) {
 			idxReg = "t0"
 		}
 	}
-	g.E("li t1, %d", span)
-	g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
+	if !in.SwitchNoBounds {
+		g.E("li t1, %d", span)
+		g.E("bgeu %s, t1, %s", idxReg, g.blockLabel(in.Else))
+	}
 	short := g.shortSwitchTables
 	anchorLabel := ""
 	if short {
@@ -3975,7 +4047,24 @@ func (g *rvGen) emitMemcpy(in *Instr) {
 }
 
 func (g *rvGen) emitMemset(in *Instr) {
+	if in.Len <= 0 {
+		return
+	}
 	g.loadInto("t0", in.X)
+	// Tiny fixed-size memsets (local struct/array prefix initializers) are
+	// both smaller and faster as a short run of byte stores than as a loop.
+	if in.Len <= 4 {
+		src := "t1"
+		if in.Y.Kind == OpndImm && in.Y.Imm == 0 {
+			src = "zero"
+		} else {
+			g.loadInto("t1", in.Y)
+		}
+		for i := 0; i < in.Len; i++ {
+			g.E("sb %s, %d(t0)", src, i)
+		}
+		return
+	}
 	g.loadInto("t1", in.Y)
 	g.E("li t2, %d", in.Len)
 	g.labelSeq++

@@ -163,6 +163,11 @@ type Instr struct {
 	// from dense compare/branch chains, so it never needs RIR8 lowering.
 	SwitchVals    []int32
 	SwitchTargets []int
+	// SwitchNoBounds records that known bits prove the switch index lies in
+	// the table's [min,max] range, allowing the backend to omit the bounds
+	// check. Computed immediately after switch-chain formation while SSA phis
+	// are still present.
+	SwitchNoBounds bool
 	// OpLookup byte/halfword table (created in the RV32 backend from a switch
 	// whose targets all return small constants).
 	LookupMin     int32

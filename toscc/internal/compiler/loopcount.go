@@ -192,15 +192,38 @@ func foldOneLoopCountdown(fn *Func) bool {
 			if uses[phi.Dst] != 2 {
 				continue
 			}
-			// Latch update must be "iv +/- 1" and its result used only by
-			// this phi edge.
+			// Latch update must be "iv +/- 1" (optionally followed by a
+			// redundant unsigned-width mask such as byte i++) and its result
+			// used only by this phi edge.
 			updIdx := -1
 			var upd Instr
+			rawUpd := updVal.Reg
 			lb := fn.Blocks[latch]
+			// The narrow counter pattern is: raw = add iv, 1; masked = raw & M;
+			// phi gets masked. Recognize it first, then prove the mask never
+			// changes a value the loop can observe below.
+			masked := false
+			var maskImm int32
+			for i := range lb.Instrs {
+				in := &lb.Instrs[i]
+				if in.Op == OpAnd && in.Dst == updVal.Reg {
+					var src Operand
+					if in.X.Kind == OpndReg && in.Y.Kind == OpndImm {
+						src, maskImm = in.X, in.Y.Imm
+					} else if in.Y.Kind == OpndReg && in.X.Kind == OpndImm {
+						src, maskImm = in.Y, in.X.Imm
+					}
+					if src.Kind == OpndReg && uses[updVal.Reg] == 1 && uses[src.Reg] == 1 {
+						rawUpd = src.Reg
+						masked = true
+					}
+					break
+				}
+			}
 			for i := range lb.Instrs {
 				in := &lb.Instrs[i]
 				if in.Op == OpAdd || in.Op == OpSub {
-					if d, ok := in.writesVReg(); ok && d == updVal.Reg {
+					if d, ok := in.writesVReg(); ok && d == rawUpd {
 						updIdx = i
 						upd = *in
 						break
@@ -288,10 +311,36 @@ func foldOneLoopCountdown(fn *Func) bool {
 			if !okPlan {
 				continue
 			}
+			if masked {
+				// A mask of 2^k-1 is redundant when every raw update value
+				// produced before loop exit still fits below it. The loop
+				// only has a constant signed/unsigned bound and unit step.
+				m := uint32(maskImm)
+				powerMinusOne := m != 0 && m != ^uint32(0) && (m+1)&m == 0
+				if !powerMinusOne || initOp.Kind != OpndImm || limitOp.Kind != OpndImm ||
+					initOp.Imm < 0 || limitOp.Imm < 0 || step != 1 {
+					continue
+				}
+				var top int64
+				switch cond {
+				case CmpLt:
+					top = int64(limitOp.Imm)
+				case CmpLe:
+					top = int64(limitOp.Imm) + 1
+				default:
+					continue
+				}
+				if top > int64(m) || int64(initOp.Imm) > top {
+					continue
+				}
+			}
 			// Apply the transformation: phi preheader arg becomes countInit,
 			// compare becomes count != 0 (or == 0 if body is the false edge),
 			// and the latch update becomes count--.
 			phi.PhiArgs[preArgIdx].Value = countInit
+			if masked {
+				phi.PhiArgs[latchArgIdx].Value = regOp(rawUpd)
+			}
 			newCmp := &hb.Instrs[cmpIdx]
 			if thenInBody {
 				newCmp.Cond = CmpNe
