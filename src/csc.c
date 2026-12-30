@@ -11,17 +11,17 @@ typedef uint16_t NameId;
 
 TOS_STACK(16 * 1024);
 
-#ifndef SRC_MAX 8192
+#ifndef SRC_MAX
 #define SRC_MAX 8192
 #endif
-#ifndef NODE_MAX 4096
+#ifndef NODE_MAX
 #define NODE_MAX 4096
 #endif
 #define SYM_MAX 128
-#ifndef IR_MAX 1024
+#ifndef IR_MAX
 #define IR_MAX 1024
 #endif
-#ifndef VREG_MAX 256
+#ifndef VREG_MAX
 #define VREG_MAX 256
 #endif
 

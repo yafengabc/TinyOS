@@ -140,7 +140,30 @@ enum {
     R_MODU = 82,              /* unsigned %, 0 on divide-by-zero */
     R_PUTC = 83,              /* print the low byte of r[a] */
 
-    R_LAST = 83               /* last opcode that may appear in an image */
+    /* ---- RIR8 v2: byte-addressed C memory model --------------------------
+     *
+     * Appended after the RIR8+ ALU block; version-1 images never contain
+     * these.  All typed loads/stores address the interpreter's byte memory
+     * (the same arena that v1 uses for strings) with an explicit register
+     * base plus signed immediate offset.  R_ENTER allocates the current
+     * call's stack frame and R_LOCAL materializes an object address in it;
+     * R_RET restores the caller's stack pointer. */
+    R_LD8 = 84,               /* r[d] = sign_extend8(mem[r[a] + b]) */
+    R_LD8U = 85,              /* r[d] = zero_extend8(mem[r[a] + b]) */
+    R_LD16 = 86,              /* r[d] = sign_extend16(mem16[r[a] + b]) */
+    R_LD16U = 87,             /* r[d] = zero_extend16(mem16[r[a] + b]) */
+    R_LD32 = 88,              /* r[d] = mem32_le[r[a] + b] */
+    R_ST8 = 89,               /* mem[r[a] + b] = low8(r[c]) */
+    R_ST16 = 90,              /* mem16_le[r[a] + b] = low16(r[c]) */
+    R_ST32 = 91,              /* mem32_le[r[a] + b] = r[c] */
+    R_ENTER = 92,             /* allocate a stack frame of a bytes */
+    R_LOCAL = 93,             /* r[d] = current_frame_base + a */
+    R_CALLR = 94,             /* call function id (r[a]-1), ret dst r[b], nargs c */
+    R_MEMCPY = 95,            /* memcpy(r[a], r[b], c) */
+    R_MEMSET0 = 96,           /* memset(r[a], 0, b) */
+    R_MEMSET = 97,            /* memset(r[a], low8(r[b]), c) */
+
+    R_LAST = 97               /* last opcode that may appear in an image */
 };
 
 _Static_assert(R_LAST < 0x80, "opcode leaks into the wide-escape bit");
@@ -209,11 +232,13 @@ _Static_assert(NAT_GPIO_COUNT == 0 && NAT_GPIO_MODE == 1 && NAT_GPIO_WRITE == 2 
  *  16  nfunc     function entries
  *  20  strsize   string pool bytes
  *  24  dsize     arena bytes
- *  28  version   0 = images written before versioning, 1 = current
+ *  28  version   0 = pre-versioning, 1 = legacy/RIR8+ ALU,
+ *                2 = byte-addressed C memory model (RIR8 v2)
  */
 #define RIR8_MAGIC   0x38524952u   /* "RIR8" little-endian */
 #define RIR8_HDR     32
-#define RIR8_VERSION 1
+#define RIR8_VERSION 1             /* version written by csc/legacy tools */
+#define RIR8_VERSION_MAX 2         /* newest version the parser accepts */
 #define RIR8_VER_OFF 28
 #define RIR8_FUNC_PC_BYTES 2
 
@@ -224,6 +249,7 @@ typedef struct {
     int nfunc;
     int strsize;
     int dsize;
+    int version;
 } rir8_hdr_t;
 
 static inline void rir8_put32(uint8_t *p, uint32_t v)
@@ -262,7 +288,7 @@ static inline int rir8_parse_hdr(const uint8_t *h, rir8_hdr_t *x)
 {
     if (rir8_get32(h) != RIR8_MAGIC)
         return -1;
-    if (h[RIR8_VER_OFF] > RIR8_VERSION)
+    if (h[RIR8_VER_OFF] > RIR8_VERSION_MAX)
         return -1;
     x->nir = (int)rir8_get32(h + 4);
     x->gsize = (int)rir8_get32(h + 8);
@@ -270,6 +296,7 @@ static inline int rir8_parse_hdr(const uint8_t *h, rir8_hdr_t *x)
     x->nfunc = (int)rir8_get32(h + 16);
     x->strsize = (int)rir8_get32(h + 20);
     x->dsize = (int)rir8_get32(h + 24);
+    x->version = (int)h[RIR8_VER_OFF];
     if (x->nir <= 0 || x->gsize < 0 || x->nfunc <= 0 ||
         x->strsize < 0 || x->dsize < 0)
         return -1;
@@ -299,6 +326,10 @@ static inline int rir8_has_wide(int op)
     case R_JLE_I: case R_JEQ_I: case R_JNE_I:
     case R_LOADA: case R_STOREA: case R_STOREA_I:
     case R_BOUNDS:
+    case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32:
+    case R_ST8: case R_ST16: case R_ST32:
+    case R_ENTER: case R_LOCAL:
+    case R_MEMCPY: case R_MEMSET0: case R_MEMSET:
         return 1;
     default:
         return 0;
@@ -333,6 +364,25 @@ static inline void rir8_wide_layout(int op, int *wa, int *wb, int *wc, int *wd,
         break;
     case R_BOUNDS:
         *wa = 5; *wb = 16;
+        break;
+    case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32:
+        *wa = 5; *wb = 32; *wd = 5; *signmask = 2;
+        break;
+    case R_ST8: case R_ST16: case R_ST32:
+        *wa = 5; *wb = 32; *wc = 5; *signmask = 2;
+        break;
+    case R_ENTER:
+        *wa = 32; *signmask = 1;
+        break;
+    case R_LOCAL:
+        *wa = 32; *wd = 5; *signmask = 1;
+        break;
+    case R_MEMCPY:
+    case R_MEMSET:
+        *wa = 5; *wb = 5; *wc = 32; *signmask = 4;
+        break;
+    case R_MEMSET0:
+        *wa = 5; *wb = 32; *signmask = 2;
         break;
     default:
         break;
@@ -532,6 +582,33 @@ static inline void rir8_decode_fast(uint32_t w0, uint32_t w1,
         case R_BOUNDS:
             va = (int)rir8_get_bits(w0, w1, 8, 5);
             vb = (int)rir8_get_bits(w0, w1, 13, 16);
+            break;
+        case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
+            vd = (int)rir8_get_bits(w0, w1, 45, 5);
+            break;
+        case R_ST8: case R_ST16: case R_ST32:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
+            vc = (int)rir8_get_bits(w0, w1, 45, 5);
+            break;
+        case R_ENTER:
+            va = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);
+            break;
+        case R_LOCAL:
+            va = (int)(int32_t)rir8_get_bits(w0, w1, 8, 32);
+            vd = (int)rir8_get_bits(w0, w1, 40, 5);
+            break;
+        case R_MEMCPY:
+        case R_MEMSET:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)rir8_get_bits(w0, w1, 13, 5);
+            vc = (int)(int32_t)rir8_get_bits(w0, w1, 18, 32);
+            break;
+        case R_MEMSET0:
+            va = (int)rir8_get_bits(w0, w1, 8, 5);
+            vb = (int)(int32_t)rir8_get_bits(w0, w1, 13, 32);
             break;
         default:
             break;

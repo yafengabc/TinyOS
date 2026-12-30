@@ -72,12 +72,39 @@ static int cur_lo, cur_hi;
 static int g[GMAX];
 static char *strpool;
 
+#ifndef AMAX
+#if defined(__riscv) || defined(__arm__)
 #define AMAX 1024
+#else
+#define AMAX 65536
+#endif
+#endif
 static uint8_t arena[AMAX];
 static int arena_size;
 static int arena_img;
+static int mem_version;
+static int stack_base;
+static int stack_sp;
+static int arg_base;
+static int arg_next;
 static int prog_argc;
 static char **prog_argv;
+
+static inline int mem_addr(int base, int off, int width)
+{
+    int addr;
+    if (base < 0 || base >= AMAX || off < -AMAX || off > AMAX)
+        return -1;
+    addr = base + off;
+    if (addr < 0 || addr + width > AMAX)
+        return -1;
+    return addr;
+}
+
+static inline int mem_span(int addr, int len)
+{
+    return addr >= 0 && len >= 0 && len <= AMAX && addr <= AMAX - len;
+}
 
 /* Bounded string helpers: q<0 is a null string, and reads stop at the arena
  * end even when a char array was never NUL-terminated. */
@@ -175,6 +202,15 @@ static int arg_offset(int idx)
     if (idx < 0 || idx >= prog_argc)
         return -1;
     s = prog_argv[idx] ? prog_argv[idx] : "";
+    if (mem_version >= 2) {
+        off = arg_next;
+        do {
+            if (arg_next >= stack_base)
+                return -1;
+            arena[arg_next++] = (uint8_t)*s;
+        } while (*s++);
+        return off;
+    }
     off = arena_size;
     do {
         if (arena_size >= AMAX)
@@ -277,6 +313,8 @@ typedef struct {
 
 static FrameStore frames;
 static uint32_t frame_ret[NFRAME];
+static int frame_sp[NFRAME];
+static int frame_base[NFRAME];
 static int argbuf[16];
 static int entry_pc;
 #define FUNCMAX 512
@@ -492,21 +530,49 @@ static int load_rir(const char *path)
     nfunc = h.nfunc;
     ss = h.strsize;
     as = h.dsize;
+    mem_version = h.version;
     if (m <= 0 || gs < 0 || nfunc <= 0 || ss < 0 || as < 0)
         goto bad;
-    if (m > IRMAX || gs > GMAX || nfunc > FUNCMAX || ss > SMAX || as > AMAX) {
-        if (m > IRMAX)
-            limit_error("instructions", m, IRMAX);
-        else if (gs > GMAX)
-            limit_error("global words", gs, GMAX);
-        else if (nfunc > FUNCMAX)
-            limit_error("functions", nfunc, FUNCMAX);
-        else if (ss > SMAX)
-            limit_error("string pool bytes", ss, SMAX);
-        else
-            limit_error("arena bytes", as, AMAX);
-        rc = -2;
-        goto bad;
+    if (h.version >= 2) {
+        /* v2: dsize = initialized data bytes, gsize = zero-init data bytes.
+         * Both live in the byte arena; stack frames grow after them. */
+        long bss_start = ((long)as + 3) & ~3L;
+        long static_end = bss_start + (long)gs;
+        long sb = (static_end + 15) & ~15L;
+        long stack0 = (sb + 320 + 15) & ~15L;
+        if (m > IRMAX || nfunc > FUNCMAX || ss > SMAX) {
+            if (m > IRMAX)
+                limit_error("instructions", m, IRMAX);
+            else if (nfunc > FUNCMAX)
+                limit_error("functions", nfunc, FUNCMAX);
+            else
+                limit_error("string pool bytes", ss, SMAX);
+            rc = -2;
+            goto bad;
+        }
+        if (as > AMAX || static_end > AMAX || stack0 > AMAX) {
+            limit_error("v2 memory bytes", (int)stack0, AMAX);
+            rc = -2;
+            goto bad;
+        }
+        arg_base = (int)sb;
+        arg_next = arg_base;
+        stack_base = (int)stack0;
+    } else {
+        if (m > IRMAX || gs > GMAX || nfunc > FUNCMAX || ss > SMAX || as > AMAX) {
+            if (m > IRMAX)
+                limit_error("instructions", m, IRMAX);
+            else if (gs > GMAX)
+                limit_error("global words", gs, GMAX);
+            else if (nfunc > FUNCMAX)
+                limit_error("functions", nfunc, FUNCMAX);
+            else if (ss > SMAX)
+                limit_error("string pool bytes", ss, SMAX);
+            else
+                limit_error("arena bytes", as, AMAX);
+            rc = -2;
+            goto bad;
+        }
     }
     /* The instruction array is not read here; only the tail sections are.
      * Refuse a header that claims more bytes than the file holds, so a
@@ -538,7 +604,6 @@ static int load_rir(const char *path)
         if (rgot != ss)
             goto bad;
     }
-    arena_size = as;
     arena_img = as;
     if (as > 0) {
         int agot = 0;
@@ -551,14 +616,22 @@ static int load_rir(const char *path)
         if (agot != as)
             goto bad;
     }
+    if (mem_version >= 2) {
+        for (i = as; i < stack_base; i++)
+            arena[i] = 0;
+        arena_size = AMAX;
+        stack_sp = stack_base;
+    } else {
+        arena_size = as;
+        for (i = 0; i < gs; i++)
+            g[i] = 0;
+    }
     nir = m;
     for (i = 0; i < 2; i++)
         dbase[i] = -1;
     dnext = 0;
     cur_d = dcache[0];
     dcur_lo = dcur_hi = 0;
-    for (i = 0; i < gs; i++)
-        g[i] = 0;
     return m;
 bad:
     close(rir_fd);
@@ -658,21 +731,44 @@ int main(int argc, char **argv)
     t0 = uptime();
     for (rep = 0; rep < reps; rep++) {
         memset(&frames, 0, sizeof frames);
-        memset(g, 0, sizeof g);
-        arena_size = arena_img;
-        if (rep > 0 && arena_img > 0) {
-            int agot = 0;
-            if (lseek(rir_fd, arena_off, 0) < 0) {
-                puts("rvm: image read failed\n");
-                return 1;
-            }
-            while (agot < arena_img) {
-                int n = read(rir_fd, arena + agot, arena_img - agot);
-                if (n <= 0) {
+        if (mem_version >= 2) {
+            if (rep > 0 && arena_img > 0) {
+                int agot = 0;
+                if (lseek(rir_fd, arena_off, 0) < 0) {
                     puts("rvm: image read failed\n");
                     return 1;
                 }
-                agot += n;
+                while (agot < arena_img) {
+                    int n = read(rir_fd, arena + agot, arena_img - agot);
+                    if (n <= 0) {
+                        puts("rvm: image read failed\n");
+                        return 1;
+                    }
+                    agot += n;
+                }
+            }
+            for (i = arena_img; i < stack_base; i++)
+                arena[i] = 0;
+            arena_size = AMAX;
+            arg_next = arg_base;
+            stack_sp = stack_base;
+        } else {
+            memset(g, 0, sizeof g);
+            arena_size = arena_img;
+            if (rep > 0 && arena_img > 0) {
+                int agot = 0;
+                if (lseek(rir_fd, arena_off, 0) < 0) {
+                    puts("rvm: image read failed\n");
+                    return 1;
+                }
+                while (agot < arena_img) {
+                    int n = read(rir_fd, arena + agot, arena_img - agot);
+                    if (n <= 0) {
+                        puts("rvm: image read failed\n");
+                        return 1;
+                    }
+                    agot += n;
+                }
             }
         }
         nframe = 0;
@@ -785,6 +881,105 @@ int main(int argc, char **argv)
                 break;
             }
             case R_PUTC: if (verbose) putchar(r[q.a] & 0xff); break;
+            /* RIR8 v2 typed byte-memory operations (little-endian, unaligned
+             * safe).  Addresses are offsets into the same byte arena that
+             * carries v1 strings/data; stack frames grow after the static
+             * image and are bounds-checked against AMAX. */
+            case R_LD8: case R_LD8U: case R_LD16: case R_LD16U: case R_LD32: {
+                int width = (q.op == R_LD8 || q.op == R_LD8U) ? 1 :
+                            (q.op == R_LD16 || q.op == R_LD16U) ? 2 : 4;
+                int addr = mem_addr(r[q.a], q.b, width);
+                unsigned v;
+                if (addr < 0) { puts("memory bounds\n"); return 1; }
+                v = arena[addr];
+                if (width >= 2)
+                    v |= (unsigned)arena[addr + 1] << 8;
+                if (width == 4) {
+                    v |= (unsigned)arena[addr + 2] << 16;
+                    v |= (unsigned)arena[addr + 3] << 24;
+                }
+                if (q.op == R_LD8)
+                    r[q.d] = (int)(int8_t)v;
+                else if (q.op == R_LD16)
+                    r[q.d] = (int)(int16_t)v;
+                else
+                    r[q.d] = (int)(int32_t)v;
+                break;
+            }
+            case R_ST8: case R_ST16: case R_ST32: {
+                int width = q.op == R_ST8 ? 1 : q.op == R_ST16 ? 2 : 4;
+                int addr = mem_addr(r[q.a], q.b, width);
+                unsigned v;
+                if (addr < 0) { puts("memory bounds\n"); return 1; }
+                v = (unsigned)r[q.c];
+                arena[addr] = (uint8_t)v;
+                if (width >= 2)
+                    arena[addr + 1] = (uint8_t)(v >> 8);
+                if (width == 4) {
+                    arena[addr + 2] = (uint8_t)(v >> 16);
+                    arena[addr + 3] = (uint8_t)(v >> 24);
+                }
+                break;
+            }
+            case R_ENTER: {
+                if (q.a < 0 || stack_sp < 0 || q.a > AMAX - stack_sp) {
+                    puts("stack overflow\n");
+                    return 1;
+                }
+                frame_base[nframe] = stack_sp;
+                stack_sp += q.a;
+                break;
+            }
+            case R_LOCAL:
+                r[q.d] = frame_base[nframe] + q.a;
+                break;
+            case R_CALLR: {
+                /* Function pointer values are one-based function ids so
+                 * zero remains the null pointer. */
+                int fid = r[q.a] - 1;
+                int nargs = q.c;
+                if (fid < 0 || fid >= nfunc) { puts("rvm: bad call\n"); return 1; }
+                if (nframe + 1 >= NFRAME) { puts("rvm: call depth; use rcc\n"); return 1; }
+                nframe++;
+                r = frames.r[nframe];
+                frame_sp[nframe] = stack_sp;
+                frame_base[nframe] = stack_sp;
+                frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
+                    (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
+                    (((unsigned)q.b & 0xf) << 28));
+                if (nargs == 1) {
+                    frames.r[nframe][0] = argbuf[0];
+                } else {
+                    for (int k = 0; k < nargs && k < 16; k++)
+                        frames.r[nframe][k] = argbuf[k];
+                }
+                pc = func_pc[fid];
+                goto retarget;
+            }
+            case R_MEMCPY: {
+                int dst = r[q.a], src = r[q.b], n = q.c;
+                if (!mem_span(dst, n) || !mem_span(src, n)) {
+                    puts("memory bounds\n");
+                    return 1;
+                }
+                for (int k = 0; k < n; k++)
+                    arena[dst + k] = arena[src + k];
+                break;
+            }
+            case R_MEMSET0: {
+                int dst = r[q.a], n = q.b;
+                if (!mem_span(dst, n)) { puts("memory bounds\n"); return 1; }
+                for (int k = 0; k < n; k++)
+                    arena[dst + k] = 0;
+                break;
+            }
+            case R_MEMSET: {
+                int dst = r[q.a], n = q.c;
+                if (!mem_span(dst, n)) { puts("memory bounds\n"); return 1; }
+                for (int k = 0; k < n; k++)
+                    arena[dst + k] = (uint8_t)r[q.b];
+                break;
+            }
             case R_JZ: if (r[q.a] == 0) JUMP_DECODED(q.d, q.b); break;
             case R_JMP: JUMP_DECODED(q.d, q.a);
             case R_RET:
@@ -801,7 +996,9 @@ int main(int argc, char **argv)
                     int cbase = (int)((code >> 12) & 0xffffu);
                     unsigned off = code & 0xfffu;
                     int dst = (int)(code >> 28);
+                    int restore_sp = frame_sp[nframe];
                     nframe--;
+                    stack_sp = restore_sp;
                     r = frames.r[nframe];
                     frames.r[nframe][dst] = ret;
                     /* Same-chunk returns resume directly from the packed
@@ -856,6 +1053,8 @@ int main(int argc, char **argv)
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth; use rcc\n"); return 1; }
                 nframe++;
                 r = frames.r[nframe];
+                frame_sp[nframe] = stack_sp;
+                frame_base[nframe] = stack_sp;
                 frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
                     (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
                     (((unsigned)q.b & 0xf) << 28));

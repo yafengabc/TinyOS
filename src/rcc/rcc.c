@@ -759,6 +759,8 @@ static void parse_rir(void)
     rir_read(h, 0, RIR8_HDR);
     if (rir8_parse_hdr(h, &hd) != 0)
         die("not a RIR8 image");
+    if (hd.version > 1)
+        die("RIR8 v2 images are not supported by rcc");
     nir = hd.nir;
     gsize = hd.gsize;
     entry_pc = hd.entry;
