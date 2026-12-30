@@ -389,14 +389,16 @@ int main(void) {
 	}
 }
 
-// TestTinyOSRP2350ZcmpPageFixup verifies that rcc built with Zba+Zcb+Zcmp
+// TestTinyOSRP2350ZcmpPageFixup verifies that csc built with Zba+Zcb+Zcmp
 // keeps RVC through the page straddle fixup while using cm.push/cm.popret.
+// rcc shrank below a page straddle in the current size layout, so csc is the
+// fixture that still exercises the Zcmp fixup path (as with the Zcb test).
 func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
 	root := requireTinyOSBuildTools(t)
 	res, err := Build(Options{
 		TOSRoot:      root,
-		Source:       filepath.Join(root, "user", "rcc", "rcc.c"),
-		Output:       filepath.Join(t.TempDir(), "rcc.tos"),
+		Source:       filepath.Join(root, "user", "csc", "csc.c"),
+		Output:       filepath.Join(t.TempDir(), "csc.tos"),
 		WorkDir:      t.TempDir(),
 		StackDefault: 4096,
 		Target:       "rp2350rv-generic",
@@ -410,10 +412,10 @@ func TestTinyOSRP2350ZcmpPageFixup(t *testing.T) {
 			res.NoRVC, res.RVCFallback, res.PagePads, res.StraddleAddr, res.StraddleSize)
 	}
 	if res.PagePads == 0 {
-		t.Fatal("expected at least one page fixup for Zcmp rcc")
+		t.Fatal("expected at least one page fixup for Zcmp csc")
 	}
-	if res.Span > 126976 || res.RawSize > 32000 {
-		t.Fatalf("Zcmp rcc size budget exceeded: raw=%d payload=%d span=%d",
+	if res.Span > 102400 || res.RawSize > 37200 {
+		t.Fatalf("Zcmp csc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}
 	data, err := os.ReadFile(res.ELFPath)
