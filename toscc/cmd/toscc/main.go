@@ -43,12 +43,17 @@ func main() {
 		return nil
 	})
 	flag.Parse()
-	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: toscc -target ir|rir8|rv32|arm|thumb1|pp [-pp] [-I dir] [-D name] [-o out] file.c")
+	if flag.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: toscc -target ir|rir8|rv32|arm|thumb1|pp [-pp] [-I dir] [-D name] [-o out] file.c|dir|file.o ...")
 		os.Exit(2)
 	}
-	srcPath := flag.Arg(0)
+	args := flag.Args()
+	srcPath := args[0]
 	if *packOnly {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "toscc: -pack expects one ELF input")
+			os.Exit(2)
+		}
 		out := *out
 		if out == "" {
 			out = strings.TrimSuffix(srcPath, filepath.Ext(srcPath)) + ".tos"
@@ -63,6 +68,10 @@ func main() {
 		return
 	}
 	if *preOnly && *tosRoot != "" {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "toscc: -E expects one source file")
+			os.Exit(2)
+		}
 		text, err := tinyos.Preprocess(tinyos.Options{
 			TOSRoot: *tosRoot, Source: srcPath, Clang: *clangPath,
 			Target: *target, Speed: *optO2, IncludeDirs: incDirs, Defines: defines,
@@ -83,7 +92,7 @@ func main() {
 	}
 	if *tosRoot != "" {
 		res, err := tinyos.Build(tinyos.Options{
-			TOSRoot: *tosRoot, Source: srcPath, Output: *out,
+			TOSRoot: *tosRoot, Source: srcPath, Sources: args, Output: *out,
 			Clang: *clangPath, LLD: *lldPath, WorkDir: *workDir, Keep: *keep,
 			StackDefault: *stackDefault, NoRVC: *noRVC, RVCFallback: *rvcFallback,
 			Target: *target, Speed: *optO2, IncludeDirs: incDirs, Defines: defines,
@@ -104,6 +113,10 @@ func main() {
 			res.TOSPath, res.RawSize, res.CompSize, res.Span, res.StackAsk, res.HeapAsk,
 			map[bool]string{true: ", no-rvc"}[res.NoRVC])
 		return
+	}
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: toscc -target ir|rir8|rv32|arm|thumb1|pp [-pp] [-I dir] [-D name] [-o out] file.c")
+		os.Exit(2)
 	}
 	var data []byte
 	if *pp || *target == "pp" {

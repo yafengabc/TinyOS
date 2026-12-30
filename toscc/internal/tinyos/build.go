@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"toscc/internal/compiler"
@@ -20,8 +21,12 @@ import (
 var runtimeFiles embed.FS
 
 type Options struct {
-	TOSRoot      string
-	Source       string
+	TOSRoot string
+	Source  string
+	// Sources optionally names multiple user translation units, directories
+	// (expanded to *.c), or precompiled .o objects linked directly. When
+	// empty, Source is used as the sole input.
+	Sources      []string
 	Output       string // .tos output path
 	Clang        string
 	LLD          string
@@ -60,6 +65,9 @@ type Result struct {
 }
 
 func (o *Options) defaults() {
+	if len(o.Sources) > 0 && o.Source == "" {
+		o.Source = o.Sources[0]
+	}
 	if o.Clang == "" {
 		o.Clang = "clang"
 	}
@@ -75,10 +83,82 @@ func (o *Options) defaults() {
 	}
 }
 
+// userSources returns the explicit Options.Sources if present, otherwise the
+// single Options.Source translation unit.
+func (o *Options) userSources() []string {
+	if len(o.Sources) > 0 {
+		return append([]string(nil), o.Sources...)
+	}
+	if o.Source != "" {
+		return []string{o.Source}
+	}
+	return nil
+}
+
+// expandUserInputs expands directories to their sorted *.c files, preserves
+// explicit file order, and removes duplicate paths by absolute location. Files
+// with a .o extension are passed straight to the linker; other files are
+// treated as C translation units.
+func expandUserInputs(inputs []string) (sources, objects []string, err error) {
+	if len(inputs) == 0 {
+		return nil, nil, fmt.Errorf("no C sources to build")
+	}
+	seen := map[string]bool{}
+	add := func(p string, isObj bool) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		if seen[abs] {
+			return
+		}
+		seen[abs] = true
+		if isObj {
+			objects = append(objects, p)
+		} else {
+			sources = append(sources, p)
+		}
+	}
+	for _, in := range inputs {
+		st, err := os.Stat(in)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !st.IsDir() {
+			add(in, strings.EqualFold(filepath.Ext(in), ".o"))
+			continue
+		}
+		matches, err := filepath.Glob(filepath.Join(in, "*.c"))
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(matches) == 0 {
+			return nil, nil, fmt.Errorf("%s: no C sources found", in)
+		}
+		sort.Strings(matches)
+		for _, m := range matches {
+			add(m, false)
+		}
+	}
+	if len(sources) == 0 && len(objects) == 0 {
+		return nil, nil, fmt.Errorf("no C sources to build")
+	}
+	return sources, objects, nil
+}
+
 // Preprocess runs the TinyOS include/define setup and clang -E for one source.
 func Preprocess(o Options) (string, error) {
 	if o.Clang == "" {
 		o.Clang = "clang"
+	}
+	if len(o.Sources) > 1 {
+		return "", fmt.Errorf("preprocess expects one source file")
+	}
+	if o.Source == "" && len(o.Sources) == 1 {
+		o.Source = o.Sources[0]
+	}
+	if st, err := os.Stat(o.Source); err == nil && st.IsDir() {
+		return "", fmt.Errorf("preprocess expects one source file, got directory %s", o.Source)
 	}
 	root, err := findTOS(o.TOSRoot)
 	if err != nil {
@@ -111,6 +191,10 @@ func Preprocess(o Options) (string, error) {
 
 func Build(o Options) (*Result, error) {
 	o.defaults()
+	userSources, userObjects, err := expandUserInputs(o.userSources())
+	if err != nil {
+		return nil, err
+	}
 	root, err := findTOS(o.TOSRoot)
 	if err != nil {
 		return nil, err
@@ -226,16 +310,55 @@ func Build(o Options) (*Result, error) {
 				return nil, codePageStraddle{}, err
 			}
 		}
-		// User translation unit.
-		userStem := "userprog"
-		addObj(userStem)
-		userMod, err := compileTinyOS(o.Source, userStem, true)
-		if err != nil {
-			return nil, codePageStraddle{}, err
+		// User translation units. A single input keeps the historical
+		// "userprog" stem (tests and -work scripts rely on userprog.s); a
+		// directory or explicit multi-file list compiles each file as its
+		// own object and lets the linker resolve cross-TU symbols.
+		multiUser := len(userSources) > 1
+		var userMods []*compiler.Module
+		var mainFiles []string
+		for i, src := range userSources {
+			stem := "userprog"
+			if multiUser {
+				stem = fmt.Sprintf("userprog_%d_%s", i, sourceStem(src))
+			}
+			addObj(stem)
+			needMain := !multiUser && len(userObjects) == 0
+			m, err := compileTinyOS(src, stem, needMain)
+			if err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			userMods = append(userMods, m)
+			if m != nil {
+				if idx, ok := m.FuncIndex["main"]; ok && idx >= 0 {
+					mainFiles = append(mainFiles, src)
+				}
+			}
+		}
+		if len(userSources) > 0 && len(userObjects) == 0 {
+			if len(mainFiles) == 0 {
+				return nil, codePageStraddle{}, fmt.Errorf("missing definition of main")
+			}
+			if len(mainFiles) > 1 {
+				return nil, codePageStraddle{}, fmt.Errorf("multiple definitions of main in %s", strings.Join(mainFiles, ", "))
+			}
+		}
+		// Precompiled user objects link like any other user TU in command order.
+		for _, obj := range userObjects {
+			abs, err := filepath.Abs(obj)
+			if err != nil {
+				return nil, codePageStraddle{}, err
+			}
+			objs = append(objs, abs)
 		}
 		// goc32 injects a default 8 KiB TOS_HEAP note when the program uses heap
 		// APIs without declaring TOS_HEAP() itself.
-		heapUsed, heapNote := scanHeapUsage(userMod)
+		heapUsed, heapNote := false, false
+		for _, userMod := range userMods {
+			used, note := scanHeapUsage(userMod)
+			heapUsed = heapUsed || used
+			heapNote = heapNote || note
+		}
 		if heapUsed && !heapNote {
 			nsPath := filepath.Join(work, "default_heap.S")
 			src := "\t.section .note.tos,\"a\",@note\n\t.balign 4\n\t.word 7\n\t.word 4\n\t.word 2\n\t.byte 84,105,110,121,79,83,0\n\t.balign 4\n\t.word 8192\n"
@@ -391,6 +514,23 @@ func Build(o Options) (*Result, error) {
 // objs is populated with placeholders for runtime/user objects by addObj;
 // this helper records that the actual file lives at work/<stem>.o.
 func addObjPath(work, stem string) string { return filepath.Join(work, stem+".o") }
+
+// sourceStem returns a filename-safe stem for per-file object/assembly names.
+func sourceStem(path string) string {
+	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	var b strings.Builder
+	for _, r := range base {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unit"
+	}
+	return b.String()
+}
 
 var heapAPIs = map[string]bool{
 	"malloc": true, "calloc": true, "realloc": true, "sbrk": true,
