@@ -454,6 +454,32 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   固定 2000 次：size 198→244 iter/s（ticks 10090→8172），O2 203→253
   iter/s（ticks 9817→7895）；O2 3000 次 ticks 11842、`Correct operation
   validated.`（crcfinal 0xcc42）；2000 次 CRCs 全一致。
+- RV32 热循环、选择与分支优化（`e96915a0`；fixture 单测 `57284c5c`）：
+  `loopacc.go` 在严格别名（TBAA）下把单 preheader 常量 store 的
+  `c[i] += ...` 循环提升为 SSA phi 并在退出写回（覆盖结构体字段读出的
+  声明指针，拒绝同类型别名/call/asm/字符指针）；`knownbits.go` 增加前向
+  must 已知位分析、循环 phi 乐观不动点与 unsigned char/short/bool 参数
+  零扩展种子；`selectfold.go` 把 bool 条件 `x op C : x` 菱形改为无分支
+  移位/掩码算术；`licm.go` 在只读函数中复用支配循环头的同地址 load；
+  `loopcount.go` 去掉不溢出窄计数器的位宽掩码并转倒计数；
+  `threadcmp.go` 用源边已证明关系跳过重复比较分支。RV32 后端对 <=8 例
+  小 switch 发直接比较链（省跳转表/间接 jr），已知位证明范围时省越界
+  检查；<=4 B memset 展开为字节 store；ALU 下沉允许跨独立 ALU/访存并把
+  phi 边计为 copy-use，改善循环 phi 合并。新增
+  `TestKnownBitsOptimisticLoopPhiAndNarrowSeeds`、
+  `TestBoolSelectCrcLoopAndNarrowParam`、`TestReadOnlyLoopLoadReuse`、
+  `TestThreadImpliedCompareBranches`、`TestRV32SmallSwitchCompareChain`、
+  `TestLoopAccumulatorPromotion`。fixture 单独提交 `57284c5c`：
+  switch 密度/Zba 测试改用 10 例 switch 保持跳转表覆盖；RP2350 Zba 探针
+  用直接缩放索引；O2 共享基址 helper 加不可折叠分支保持 out-of-line。
+  最终真板 COM10 coremark 固定 2000 次：size 244→292 iter/s
+  （ticks 8172→6834），O2 253→300 iter/s（ticks 7895→6665）；size 3000
+  次 ticks 10250、O2 3500 次 ticks 11665 均 `Correct operation validated.`，
+  crclist 0xe714/crcmatrix 0x1fd7/crcstate 0x8e3a 一致；同板既有 clang
+  参考 -Oz 312 / -O2 464 iter/s。rp2350rv-generic 9 程序 span 全部不变，
+  raw 全部不变或 -128；coremark size raw/payload/span 9184/7589/12288，
+  O2 9440/7737/12288；payload 仅诊断（floattest 布局高熵 +12/+15 B）。
+  csc/rcc 页修复 1/2（size）与 2/3（O2），保留 RVC；T4 `NOT RUN`。
 - 真板补测（COM10，现有镜像）：`zbb_full` 使用内建 + 常量旋转模式，输出
   `zbbfull=192`，汇编包含 `clz/ctz/cpop/rev8/orc.b/rol/ror/rori` 全部八种；
   含 Zba+Zbb+Zbs+Zcb+Zcmp 的 `zbb4_csc -> zbb4_rvm(405) -> zbb4_rcc ->
