@@ -106,8 +106,14 @@ int main(int argc, char **argv) {
 					t.Fatalf("speed=%v zba=%v contains %s=%v, want %v\n%s", speed, zba, op, got, zba, asm)
 				}
 			}
-			if zba && !strings.Contains(asm, "\tsh2add t3, ") {
-				t.Fatalf("speed=%v zba switch jump table did not use sh2add:\n%s", speed, asm)
+			if zba {
+				want := "sh2add"
+				if !speed {
+					want = "sh1add" // size mode uses 16-bit jump-table entries
+				}
+				if !strings.Contains(asm, "\t"+want+" t3, ") {
+					t.Fatalf("speed=%v zba switch jump table did not use %s:\n%s", speed, want, asm)
+				}
 			}
 		}
 	}
