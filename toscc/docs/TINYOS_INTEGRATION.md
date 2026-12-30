@@ -33,12 +33,12 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 |---|---:|---:|---:|---:|
 | `hello` | 896 / 639 / 4,096 | 0 | 960 / 603 / 4,096 | 1.060× |
 | `hello_printf` | 1,424 / 1,063 / 4,096 | 0 | 1,344 / 991 / 4,096 | 1.073× |
-| `ls` | 2,848 / 2,262 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.052× |
+| `ls` | 2,848 / 2,261 / 4,096 | 0 | 2,736 / 2,150 / 4,096 | 1.052× |
 | `stk`（TOS_STACK=16 KiB） | 832 / 457 / 4,096 | 0 | 704 / 407 / 4,096 | 1.123× |
 | `floattest` | 4,044 / 3,476 / 4,096 | 0 | 3,872 / 3,369 / 4,096 | 1.032× |
-| `rvm` | 9,760 / 8,302 / 28,672 | 0 | 9,040 / 7,776 / 28,672 | 1.068× |
-| `csc` | 35,312 / 28,752 / 98,304 | 2 | 34,864 / 27,992 / 98,304 | 1.027× |
-| `rcc` | 29,824 / 24,390 / 126,976 | 0 | 29,008 / 23,299 / 126,976 | 1.047× |
+| `rvm` | 9,760 / 8,286 / 28,672 | 2 | 9,040 / 7,776 / 28,672 | 1.066× |
+| `csc` | 35,184 / 28,713 / 98,304 | 1 | 34,864 / 27,992 / 98,304 | 1.026× |
+| `rcc` | 29,824 / 24,384 / 126,976 | 0 | 29,008 / 23,299 / 126,976 | 1.047× |
 
 要点：
 
@@ -49,7 +49,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   的最终 march 已与 toscc 不同。toscc 用页修复保留 RVC（`rvm`/`csc`/`rcc`
   分别 1/2/3 处）。
 - 对同 march 完整 RVC 的 clang，size 模式 toscc 的 payload 在小程序上高
-  3.2%~12.3%，大工具上高 6.8%（`rvm`）/ 2.7%（`csc`）/ 4.7%（`rcc`）。
+  3.2%~12.3%，大工具上高 6.6%（`rvm`）/ 2.6%（`csc`）/ 4.7%（`rcc`）。
 - `floattest` 经过单调用点内联 `printfloat -> printfloat_n` 和 size-aware 布局后
   窗口从 8 KiB 降到 4 KiB；`rvm` / `rcc` 窗口与 clang 相同，`csc` 高一档。
 - 之前 `csc` 在真板运行失败暴露出的数据布局问题已修复：负 `tp` 偏移的全局
@@ -57,7 +57,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
   `.rvdata` 会改变以 `.Lrv_globals` 为基准的相对位置。现在每个 TU 的负窗口
   全局、`.Lrv_globals`、正窗口全局都放在同一个 `.rvdata` 输入 section 中，
   `TestFullCNegativeTPWindowStaysInRVVData` 守护这一布局。
-- `csc` 的 raw/payload 仍比同 march 完整 RVC 的 clang 大（35,312/28,752 vs
+- `csc` 的 raw/payload 仍比同 march 完整 RVC 的 clang 大（35,184/28,713 vs
   34,864/27,992），但 size 共享基址后窗口降到 98,304 B，与 clang 同档。
 
 ## `-O2`：加速优先模式
@@ -101,16 +101,16 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 |---|---:|---:|---:|---:|
 | `hello` | 896 / 639 / 4,096 | 896 / 629 / 4,096 | 960 / 624 / 4,096 | 1.008× |
 | `hello_printf` | 1,424 / 1,063 / 4,096 | 1,424 / 1,110 / 4,096 | 1,472 / 1,072 / 4,096 | 1.035× |
-| `ls` | 2,848 / 2,262 / 4,096 | 2,848 / 2,315 / 4,096 | 2,880 / 2,313 / 4,096 | 1.001× |
+| `ls` | 2,848 / 2,261 / 4,096 | 2,848 / 2,315 / 4,096 | 2,880 / 2,313 / 4,096 | 1.001× |
 | `stk` | 832 / 457 / 4,096 | 832 / 463 / 4,096 | 832 / 441 / 4,096 | 1.050× |
 | `floattest` | 4,044 / 3,476 / 4,096 | 4,044 / 3,462 / 4,096 | 4,032 / 3,495 / 4,096 | 0.991× |
-| `rvm` | 9,760 / 8,302 / 28,672 | 10,144 / 8,469 / 28,672 | 10,704 / 8,897 / 28,672 | 0.952× |
-| `csc` | 35,312 / 28,752 / 98,304 | 39,648 / 31,132 / 106,496 | 61,360 / 46,330 / 126,976 | 0.672× |
-| `rcc` | 29,824 / 24,390 / 126,976 | 34,944 / 26,696 / 131,072 | 64,464 / 40,292 / 159,744 | 0.663× |
+| `rvm` | 9,760 / 8,286 / 28,672 | 10,144 / 8,469 / 28,672 | 10,704 / 8,897 / 28,672 | 0.952× |
+| `csc` | 35,184 / 28,713 / 98,304 | 39,648 / 31,132 / 106,496 | 61,360 / 46,330 / 126,976 | 0.672× |
+| `rcc` | 29,824 / 24,384 / 126,976 | 34,944 / 26,696 / 131,072 | 64,464 / 40,292 / 159,744 | 0.663× |
 
 小程序的 span 不变（`floattest` 仍为 4,096 B）；`-O2` 相对 size 的 payload
-变化为 `hello` −10 B、`hello_printf` +47 B、`ls` +53 B、`stk` +6 B、`rvm`
-+167 B、`floattest` −14 B；大工具 `csc`/`rcc` payload 分别约 +2.3/+2.3 KiB、
+变化为 `hello` −10 B、`hello_printf` +47 B、`ls` +54 B、`stk` +6 B、`rvm`
++183 B、`floattest` −14 B；大工具 `csc`/`rcc` payload 分别约 +2.4/+2.3 KiB、
 窗口分别 +8/+4 KiB。clang `-O2` 列同样取同 march 的完整 RVC 重链结果（实际
 构建器对 `rvm`/`csc`/`rcc` 回退无 RVC，payload 为 10,602/51,984/45,409 B，
 更大）；相对该完整 RVC clang，toscc `-O2` 在小程序上为 -0.9%~+5.0%，在
@@ -349,6 +349,18 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   35312/28752/98304（−768/−574，窗口 −4 KiB，页修复 3→2）；`rcc` raw/payload
   30336/24735→29824/24390（−512/−345）；`hello`/`hello_printf`/`stk`/
   `floattest` 不变。
+- RV32 Full-C 压缩全局基址（`s0 = tp/gp + shift`）：`decideCompressedFullCBase`
+  扫描可融合的 `tp`/`gp` word 全局访问（仅统计值寄存器已分配到可压缩寄存器
+  的 load/store），在 `tp`/`gp` 中选 124 字节窗口最大化 `c.lw`/`c.sw` 收益；
+  保守扣除 4 B setup 与 8 B s0 保存/恢复后仍须净省才启用。非叶函数额外尝试
+  在调色板中保留 s0 的候选版本（按实际函数体大小与基线取小），避免挤占 s0
+  导致回退。`compBaseFor` 重写偏移，prologue 发 `addi s0, gp, shift` 或
+  `mv s0, tp`。回归 `TestRV32ShiftedCompressedGlobalBase`（结构断言
+  `addi s0, gp, -2048`/`sw a0, 0..28(s0)` + TinyOSPIE 模拟执行）。结果 size
+  `csc` raw/payload 35312/28752→35184/28713（−128/−39，页修复 2→1），`rvm`
+  payload 8302→8286（−16，页修复 0→2、raw/span 不变），`rcc` payload
+  24390→24384（−6），`ls` 2262→2261（−1）；其余不变；所有程序 raw/span
+  非增，`-O2` 全部不变。
 - RV32 64 位乘法改用 M 扩展 `mul`/`mulhu`（`OpMulHigh` + `mul64Wide32`）：
   低位 `a.lo*b.lo`，高位 `mulhu(a.lo,b.lo) + a.lo*b.hi + a.hi*b.lo`，替代原先
   的 16-bit 分块乘法；仅 RV32 目标走该路径，RIR8/ARM 保持旧 lowering。回归
@@ -357,10 +369,10 @@ RP2350 的 Hazard3 核实现 Zba/Zbb/Zbs 等扩展。第一阶段只接入 **Zba
   （−128/−142），`-O2` 40288/31317→40032/31162（−256/−155）；其余程序不变。
 - 大帧/叶子扩展、`cm.mvsa01/cm.mva01s` 移动对折叠、Zbb/Zbs 常量提升修复、
   Zcmp 叶子调色板选择、常量返回 switch 查表、64 位 `mulhu`、少全局访问直连、
-  RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限及 size 共享基址后，
-  当前全部启用时（size，raw/payload/span）：`ls` 2848/2262/4096，
-  `hello_printf` 1424/1063/4096，`rvm` 9760/8302/28672，`csc`
-  35312/28752/98304，`rcc` 29824/24390/126976，`floattest`
+  RV32 无符号 plain char、copy-fed ALU 下沉、switch 密度门限、size 共享基址及
+  压缩全局基址后，当前全部启用时（size，raw/payload/span）：`ls`
+  2848/2261/4096，`hello_printf` 1424/1063/4096，`rvm` 9760/8286/28672，
+  `csc` 35184/28713/98304，`rcc` 29824/24384/126976，`floattest`
   4044/3476/4096；`-O2` `ls` 2848/2315/4096，`hello_printf`
   1424/1110/4096，`rvm` 10144/8469/28672，`csc` 39648/31132/106496，
   `rcc` 34944/26696/131072。min/max 折叠在部分函数中生成 min/minu/max/maxu，
@@ -448,7 +460,9 @@ orc.b/rev8/rol/ror/rori/sext.b/sext.h/zext.h`），Zbs 八条指令也已全部�
   `sk_csc -> sk_rvm(405) -> sk_rcc -> run` 全链结果一致。switch 密度门限后
   `sw_hprintf`、`sw_ls /tests`、`sw_csc -> sw_rvm(405) -> sw_rcc -> run`
   全链结果一致。size 共享基址后 `sb_hprintf`、`sb_ls /tests`、
-  `sb_csc -> sb_rvm(405) -> sb_rcc -> run` 全链结果一致。
+  `sb_csc -> sb_rvm(405) -> sb_rcc -> run` 全链结果一致。压缩全局基址后
+  `cb_hprintf`、`cb_ls /tests`、`cb_csc -> cb_rvm(405) -> cb_rcc -> run`
+  全链结果一致。
 
 ## RVC 指令跨 4 KiB PMP 页
 
