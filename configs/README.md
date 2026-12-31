@@ -57,9 +57,12 @@ exclude = ping,net,dhcp
   `pwm`, `uart1`, `spi` and `i2c` on, so `tos build -target rpi-pico` needs no
   config; writing `pwm = false` (what menuconfig saves) compiles that driver
   and its user command out.
-- `[features] rir = true` opts the experimental `csc` + `rvm` + `rcc` trio into
-  the image; all three are excluded by default.  Pair it with `scripting = false`
-  when you want only the register-IR experiment (`configs/esp32c3-rir.conf`).
+- `[features] rir = true` opts the `csc` + `rvm` + `rcc` trio into the image;
+  all three are excluded by default, and every board image enables `rir` in its
+  `board.conf` so all board and release images carry the on-board toolchain.
+  `pc`/x86 is the exception because `rcc` has no x86 backend.  Pair `rir` with
+  `scripting = false` when you want only the register-IR experiment
+  (`configs/esp32c3-rir.conf`).
 - Both numeric runtimes are always linked: `user/fix16.c` provides the
   explicit Q16.16 API (`fix16_*`, +/-32767.99998, step 1/65536, the small/fast
   path) and `user/softfloat32.c` backs ordinary `float` syntax with IEEE

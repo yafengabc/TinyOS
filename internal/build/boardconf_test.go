@@ -25,6 +25,36 @@ func TestBoardConfigsExistForEveryBoard(t *testing.T) {
 	}
 }
 
+// Every board image that has an rcc backend ships the on-board C Script
+// toolchain (csc + rvm + rcc).  pc/x86 is the one exception: rcc has no x86
+// backend, and the PC image is a QEMU test target rather than a board release.
+func TestBoardImagesIncludeRirToolchain(t *testing.T) {
+	root, err := FindRoot()
+	if err != nil {
+		t.Skip("not in the source tree")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "board"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == "pc" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, "board", e.Name(), "board.conf")); err != nil {
+			continue
+		}
+		bc, err := LoadBoardConfig(root, e.Name())
+		if err != nil {
+			t.Errorf("%s: %v", e.Name(), err)
+			continue
+		}
+		if !containsString(bc.DefaultFeatures, "rir") {
+			t.Errorf("board/%s/board.conf: features must include rir so csc/rvm/rcc ship", e.Name())
+		}
+	}
+}
+
 func TestApplyConfigRejectsTargetConflict(t *testing.T) {
 	root, err := FindRoot()
 	if err != nil {

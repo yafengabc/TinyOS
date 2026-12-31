@@ -28,9 +28,9 @@ The design docs moved into the merged tree under `tinyos-script/` :
 | `rcc` | `user/rcc/rcc.c` + `user/rcc/rv32.inc` / `user/rcc/thumb2.inc` |
 
 三者都在 `internal/build` 的 `defaultUserExclude` 里，只有配置打开
-`[features] rir = true` 时才会进入镜像；**发布镜像的板级配置默认打开 `rir`**
-（Pico 2、ATK、RP2040、C3 都是 `csc`/`rvm`/`rcc`），`csa` + `pvm` 只保留在
-对照配置里。
+`[features] rir = true` 时才会进入镜像；**所有带 rcc 后端的板级镜像默认打开
+`rir`**（C3、C6、P4、RP2040、RP2350/Pico 2、ATK 都包含 `csc`/`rvm`/`rcc`），
+`csa` + `pvm` 只保留在对照配置里。PC/x86 测试镜像例外：`rcc` 没有 x86 后端。
 
 测试/实验配置：
 
