@@ -10,7 +10,6 @@ The full license texts are in `LICENSES/`.
 | TinyUSB | `third_party/tinyusb/` | Ha Thach 2019 / contributors; 0.18.0 | MIT |
 | ESP32-C3 SoC headers | `third_party/esp32c3-soc/` | Espressif 2018-2025 | Apache-2.0 OR MIT (used under MIT) |
 | ESP32-C3 Wi-Fi OSI header | `drivers/wifi/esp32c3/wifi_osi.h` | Espressif 2018-2023 | Apache-2.0 |
-| Pawn Abstract Machine | `user/pvm/` | CompuPhase 1997-2024 | Apache-2.0 (see `user/pvm/osdefs.h` for the no-restriction platform header) |
 | Protothreads (macro model) | `user/pt.h` | SICS 2004-2005; Adam Dunkels | BSD-3-Clause |
 | goc32 / toscc | `goc32/` | yafeng 2026 | MIT (see `goc32/LICENSE`) |
 | CoreMark | `user/coremark/` | EEMBC 2018 | EEMBC Acceptable Use Agreement + Apache-2.0 (see `user/coremark/LICENSE.md`) |
@@ -53,13 +52,6 @@ SPDX-License-Identifier: Apache-2.0
 ```
 
 License text: `LICENSES/Apache-2.0.txt`.
-
-## Pawn Abstract Machine (user/pvm)
-
-`user/pvm/amx.c` and `amx.h` are the Pawn Abstract Machine by CompuPhase,
-Apache-2.0.  `user/pvm/osdefs.h` says "No usage restrictions, no warranties";
-the rest of the Pawn files retain their own headers.  License text:
-`LICENSES/Apache-2.0.txt`.
 
 ## Protothreads
 

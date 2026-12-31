@@ -54,7 +54,7 @@
 |---|---|---|
 | [`RESOURCE-BUDGET.md`](RESOURCE-BUDGET.md) | 静态占用：`.text`/`.rodata`/`.bss`/`.data`、任务区、堆峰值 | 链接产物 + 板侧 `free` |
 | [`PERF-REPORT-2026-12-01.md`](PERF-REPORT-2026-12-01.md) | **内核与 libc 吞吐**：pipe / memcpy / fs / 调度 | 板端自计时，5 次取中位 |
-| [`BENCH.md`](BENCH.md) | **脚本引擎**跑分：`pvm`/`rvm`/`rcc`/`toscc` vs MicroPython |
+| [`BENCH.md`](BENCH.md) | **脚本引擎**跑分：`rvm`/`rcc`/`toscc` vs MicroPython |
 | [`TOSCC-OPT-ROADMAP.md`](TOSCC-OPT-ROADMAP.md) | `toscc`/`native32` 性能优化路线图与后续 agent 交接单 | 同一套 fib/loop/array/div 内核 |
 
 > [!WARNING]

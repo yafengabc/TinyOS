@@ -66,15 +66,14 @@ Conditional branches are emitted as an inverted short branch over a `j`
 
 Same source and workload, timed with the program's own `uptime()` calls:
 
-| workload | csa + pvm | csc + rvm | native rcc |
-|---|---:|---:|---:|
-| recursive `fib(24)` | 608 ms | 242 ms | 84 ms |
-| 10,000,000-iteration loop | 53698 ms | 8286 ms | 578 ms |
+| workload | csc + rvm | native rcc |
+|---|---:|---:|
+| recursive `fib(24)` | 242 ms | 84 ms |
+| 10,000,000-iteration loop | 8286 ms | 578 ms |
 
-Native is 7.2x faster than the original `csa + pvm` pair on recursion and
-92.9x faster on the loop.  The recursive case pays for saving/restoring 13 RIR
-registers per call; the loop case shows the removal of the interpreter
-dispatch.
+Native is 2.9x faster than `csc + rvm` on recursion and 14.3x faster on the
+loop.  The recursive case pays for saving/restoring 13 RIR registers per call;
+the loop case shows the removal of the interpreter dispatch.
 
 ## C port
 

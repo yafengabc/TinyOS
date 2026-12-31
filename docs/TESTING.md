@@ -145,7 +145,7 @@ python tinyos-script/tools/test.py
 mkdir -p files.local/bin
 cp tinyos-script/build/bigcode.tos files.local/bin/rt-bigcode
 
-# 3. 构建 rv32 rir 镜像（含 csc+rvm+rcc，关掉 csa+pvm）
+# 3. 构建 rv32 工具链镜像（含 csc+rvm+rcc）
 go run ./cmd/tos build -config configs/rv32-rir.conf
 
 # 4. 冒烟：程序输出要和 rvm 一致（rvm 的 result= 汇总行原生镜像不打印）

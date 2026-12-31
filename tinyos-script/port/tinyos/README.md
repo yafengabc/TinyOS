@@ -38,8 +38,8 @@ python tinyos-script/tools/check_target_build.py --cc clang
   Anything the sources use must exist in both, with the same name (for example
   `tos_stat_t` is defined by each side).
 - `csc`, `rvm` and `rcc` are in `defaultUserExclude`; boards enable them with
-  `rir` in `features` (release images include all three).  The legacy PVM
-  configs that set `rir = false` exclude them again.
+  `rir` in `features` (release images include all three).  A config that sets
+  `rir = false` excludes them again.
 - The image format is detected by the `RIR8` magic; do not encode checks in
   filename suffixes.
 - `rvm image [args...]` is the direct-execution form (program output only);

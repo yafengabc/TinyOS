@@ -1,4 +1,4 @@
-/* bench.c - one benchmark, three engines: pvm (csa), rvm (csc), rcc (native).
+/* bench.c - one benchmark, two TinyOS engines: rvm (csc), rcc (native).
  *
  * The same four kernels are also written in Python for MicroPython
  * (bench/bench.py and bench_native.py).  Keep the kernels integer-only and
@@ -18,7 +18,6 @@
  * tens of milliseconds; otherwise the 1 ms guest clock cannot resolve it.
  *
  * Build:
- *     csa bench.c bench.amx     -> pvm bench.amx
  *     csc bench.c bench.rir     -> rvm bench.rir
  *     rcc bench.rir bench.tos   -> benchc
  */

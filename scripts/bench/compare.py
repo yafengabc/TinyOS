@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
 """Run bench/bench.c and bench/bench.py on a board and compare engines.
 
-Three engines run the same four integer kernels:
+Two TinyOS engines run the same four integer kernels:
 
-    pvm   legacy AMX VM   - csa compiles bench.c on the board
-    rvm   RIR2 interpreter - csc compiles bench.c, rvm runs it
+    rvm   RIR8 interpreter - csc compiles bench.c, rvm runs it
     rcc   native image     - csc + rcc produce a .tos, the loader runs it
 
 MicroPython runs bench/bench.py (bytecode) and bench/bench_native.py
 (@micropython.native) and prints the same lines.
 
-Because `csa`/`pvm` are now opt-in (`configs/pvm.conf`) and `csc`/`rvm`/`rcc`
-are opt-in via rir images, the TinyOS side chooses the image explicitly:
+Board images carry csc + rvm + rcc by default; any board image with bench.c
+staged in its root filesystem can run the TinyOS engines:
 
-    # image built with configs/pvm.conf (or esp32c3-pvm.conf): pvm
-    python scripts/bench/compare.py --port COM4 --engine pvm
-
-    # image built with configs/esp32c3-rir.conf or configs/rv32-rir.conf
-    python scripts/bench/compare.py --port COM4 --engine rvm --rcc
+    python scripts/bench/compare.py --port COM4 --engine rcc --rvm
 
     # MicroPython firmware on the same board, host side:
     python scripts/bench/compare.py --mpy
@@ -43,16 +38,15 @@ BUILD = os.path.join(TOS, "build", "bench")
 LINE = re.compile(r"^BENCH (\w+) (ms|sum)=(-?\d+)$")
 
 # Every engine the report prints, so a partial run cannot look complete.
-ALL_ENGINES = ["micropython", "micropython-native", "pvm", "rvm", "goc32",
+ALL_ENGINES = ["micropython", "micropython-native", "rvm", "goc32",
                "rcc", "clang"]
 # Why an engine needs a different image or a different tool.
 ENGINE_NEEDS = {
     "micropython": "MicroPython firmware (not the TinyOS image)",
     "micropython-native": "MicroPython firmware (not the TinyOS image)",
-    "pvm": "csa+pvm image (configs/pvm.conf)",
-    "rvm": "rir image (csc+rvm)",
+    "rvm": "the on-board csc+rvm toolchain",
     "goc32": "a goc32-built /bin/benchgoc in the image",
-    "rcc": "rir image (csc+rcc)",
+    "rcc": "the on-board csc+rcc toolchain",
     "clang": "a clang-built /bin/benchclang in the image",
 }
 
@@ -110,11 +104,10 @@ def probe(con, timeout):
     """What this image can measure: which tools and which bench inputs exist."""
     bins = con.cmd("ls /bin", timeout)
     root = con.cmd("ls /", timeout)
-    have = {n: (n in bins) for n in ("csc", "rvm", "rcc", "csa", "pvm",
+    have = {n: (n in bins) for n in ("csc", "rvm", "rcc",
                                      "benchclang", "benchgoc")}
     have["bench.c"] = "bench.c" in root
     have["bench.rir"] = "bench.rir" in root
-    have["bench.amx"] = "bench.amx" in root
     return have
 
 
@@ -141,14 +134,6 @@ def auto_phase(args):
                 print(text)
                 results["rcc"] = parse(text)
 
-        if have["pvm"]:
-            if have["csa"] and have["bench.c"]:
-                print(con.cmd("csa /bench.c /bench.amx", 180))
-            if have["bench.amx"]:
-                text = con.cmd("pvm /bench.amx", args.run_timeout)
-                print(text)
-                results["pvm"] = parse(text)
-
         for engine, prog in (("clang", "benchclang"), ("goc32", "benchgoc")):
             if have[prog]:
                 text = con.cmd(prog, args.run_timeout)
@@ -172,20 +157,15 @@ def tos_phase(args):
             results[args.engine] = parse(text)
             print(text)
             return results
-        if args.engine == "pvm":
-            if args.compile:
-                print(con.cmd("csa /bench.c /bench.amx", 180))
-            text = con.cmd("pvm /bench.amx", args.run_timeout)
-        else:
-            if args.compile:
-                print(con.cmd("csc /bench.c /bench.rir", 180))
-            if args.rvm:
-                text = con.cmd("rvm /bench.rir", args.run_timeout)
-                results["rvm"] = parse(text)
-                print(text)
-            text = con.cmd("rcc /bench.rir /bin/benchc", 180)
+        if args.compile:
+            print(con.cmd("csc /bench.c /bench.rir", 180))
+        if args.rvm:
+            text = con.cmd("rvm /bench.rir", args.run_timeout)
+            results["rvm"] = parse(text)
             print(text)
-            text = con.cmd("benchc", args.run_timeout)
+        text = con.cmd("rcc /bench.rir /bin/benchc", 180)
+        print(text)
+        text = con.cmd("benchc", args.run_timeout)
         results[args.engine] = parse(text)
         print(text)
     finally:
@@ -258,14 +238,14 @@ def main():
     ap.add_argument("-p", "--port", help="serial port of the TinyOS console")
     ap.add_argument("--dtr", action="store_true", help="assert DTR (USB CDC)")
     ap.add_argument("--engine",
-                    choices=("pvm", "rvm", "rcc", "clang", "goc32"),
+                    choices=("rvm", "rcc", "clang", "goc32"),
                     default=None,
                     help="engine to measure; clang/goc32 are native images "
                          "built by the host (see docs/BENCH.md)")
     ap.add_argument("--rvm", action="store_true",
                     help="with --engine rcc: also measure rvm on the same image")
     ap.add_argument("--no-compile", dest="compile", action="store_false",
-                    help="skip the on-board csa/csc step (image already built)")
+                    help="skip the on-board csc step (image already built)")
     ap.add_argument("--mpy", action="store_true",
                     help="run MicroPython over mpremote instead of the board")
     ap.add_argument("--mpremote", default="", help="extra mpremote args")

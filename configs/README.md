@@ -60,9 +60,7 @@ exclude = ping,net,dhcp
 - `[features] rir = true` opts the `csc` + `rvm` + `rcc` trio into the image;
   all three are excluded by default, and every board image enables `rir` in its
   `board.conf` so all board and release images carry the on-board toolchain.
-  `pc`/x86 is the exception because `rcc` has no x86 backend.  Pair `rir` with
-  `scripting = false` when you want only the register-IR experiment
-  (`configs/esp32c3-rir.conf`).
+  `pc`/x86 is the exception because `rcc` has no x86 backend.
 - Both numeric runtimes are always linked: `user/fix16.c` provides the
   explicit Q16.16 API (`fix16_*`, +/-32767.99998, step 1/65536, the small/fast
   path) and `user/softfloat32.c` backs ordinary `float` syntax with IEEE
@@ -110,9 +108,9 @@ Examples:
 | `configs/atk-dnr2350am-rv32.conf` | RP2350 Hazard3, WiFi commands excluded |
 | `configs/c3-kthreads.conf` | ESP32-C3 with the experimental kernel-thread API (`threadbench`) |
 | `configs/esp32c3-16k.conf` | ESP32-C3 without WiFi, 16 KiB heap and 16 task slots (measured peak 1.5 KiB; 12 background jobs) |
-| `configs/esp32c3-8k.conf` | ESP32-C3 without WiFi, 8 KiB heap + 8 KiB kernel stack, 18 task slots; 320 KiB task area / 20 windows; `scripting = true`: `csa` + `pvm` (`csa` ~100 KiB window) |
-| `configs/esp32c3-8k-float.conf` | the same, with `pvm-float = true`: pvm gets float/printf/args; pvm ~19K / 36K window |
-| `configs/esp32c3-rir.conf` | the 8 KiB C3 image with the experimental `csc` + `rvm` + `rcc` trio instead of `csa` + `pvm` (`csc` ~124 KiB, `rvm` 32 KiB, `rcc` 72 KiB windows) |
+| `configs/esp32c3-8k.conf` | ESP32-C3 without WiFi, 8 KiB heap + 8 KiB kernel stack, 18 task slots; 320 KiB task area / 20 windows |
+| `configs/esp32c3-8k-float.conf` | the same geometry (kept for compatibility; float runtime is selected by the compiler, not a separate feature) |
+| `configs/esp32c3-rir.conf` | the 8 KiB C3 image with the `csc` + `rvm` + `rcc` trio (`csc` ~124 KiB, `rvm` 32 KiB, `rcc` 72 KiB windows) |
 | `configs/arm-kthreads.conf` | QEMU mps2 (Cortex-M3) with kernel threads |
 | `configs/rpi-pico-kthreads.conf` | RP2040 (Cortex-M0+) with kernel threads; the no-MPU/no-atomics thread test |
 | `configs/rpi-pico-smp-kthreads.conf` | RP2040 dual core with kernel threads; SIO-gate spinlocks under thread stress |

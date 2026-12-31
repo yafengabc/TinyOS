@@ -351,17 +351,16 @@ func parseSize(s string) (int, error) {
 // defaultUserExclude lists programs that are not shipped unless a feature
 // asks for them.  py is the experimental interpreter; csc/rvm/rcc are the
 // on-board C Script tools, which the board images enable through the rir
-// feature (a config that wants the legacy PVM image sets rir = false).
+// feature.
 var defaultUserExclude = []string{"py", "csc", "rvm", "rcc"}
 
 // rirUserPrograms are the on-board C Script toolchain.  The board images set
-// [features] rir (see their board.conf); configs for the legacy PVM image set
-// rir = false, which puts them back in the exclude set.
+// [features] rir (see their board.conf); a config that sets rir = false puts
+// them back in the exclude set.
 var rirUserPrograms = []string{"csc", "rvm", "rcc"}
 
-// applyRirExclude is the same feature gate as applyScriptingExclude: called
-// after board defaults and again after the config file, so a config can turn
-// the experiment on or off.
+// applyRirExclude is called after board defaults and again after the config
+// file, so a config can turn the toolchain on or off.
 func (b *Builder) applyRirExclude() {
 	if b.feature("rir") {
 		for _, n := range rirUserPrograms {
@@ -370,27 +369,6 @@ func (b *Builder) applyRirExclude() {
 		return
 	}
 	for _, n := range rirUserPrograms {
-		b.UserExclude[n] = true
-	}
-}
-
-// scriptingUserPrograms are the legacy on-board scripting pair.  Only the
-// comparison configs (configs/pvm.conf, configs/esp32c3-pvm.conf) set
-// [features] scripting; every other image leaves it off, so csa/pvm never
-// ship outside a PVM benchmark run.
-var scriptingUserPrograms = []string{"csa", "pvm"}
-
-// applyScriptingExclude keeps the scripting pair out of images whose board
-// did not ask for it.  It is called after the board features and again after
-// the config features, because a config can turn scripting on or off.
-func (b *Builder) applyScriptingExclude() {
-	if b.feature("scripting") {
-		for _, n := range scriptingUserPrograms {
-			delete(b.UserExclude, n)
-		}
-		return
-	}
-	for _, n := range scriptingUserPrograms {
 		b.UserExclude[n] = true
 	}
 }
@@ -435,8 +413,8 @@ func (b *Builder) ApplyConfig(c *Config) error {
 	/* Prototype VMs and the first compiler are development artifacts, not
 	 * part of a shipped image: keeping them in user/ lets them build, but
 	 * every target would carry ~32 KiB of programs nobody runs, and that
-	 * overflowed the 300 KiB littlefs images.  csc2 and pvm are the
-	 * supported scripting pair. */
+	 * overflowed the 300 KiB littlefs images.  The supported toolchain is
+	 * csc + rvm + rcc, enabled by the rir feature. */
 	for _, n := range defaultUserExclude {
 		b.UserExclude[n] = true
 	}
@@ -453,7 +431,6 @@ func (b *Builder) ApplyConfig(c *Config) error {
 	for _, f := range b.Target.DefaultFeatures {
 		b.Features[f] = true
 	}
-	b.applyScriptingExclude()
 	b.applyRirExclude()
 	if c == nil {
 		return nil
@@ -461,7 +438,6 @@ func (b *Builder) ApplyConfig(c *Config) error {
 	for name, on := range c.Features {
 		b.Features[name] = on
 	}
-	b.applyScriptingExclude()
 	b.applyRirExclude()
 	b.HeapBytes = c.HeapBytes
 	b.MaxProcs = c.MaxProcs

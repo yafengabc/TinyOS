@@ -8,11 +8,10 @@ import (
 
 /* Unknown keys are the quiet failure mode of an INI config: the parser hands
  * back a map, each loader reads the keys it knows, and everything else is
- * dropped on the floor.  configs/esp32c3-8k-float.conf shipped a
- * `pvm-float = true` that no code ever read; it did nothing for months and
- * nobody noticed until it was deleted.  A misspelled `[features]` name is
- * worse, because it *is* read somewhere: featureDefines() turns every feature
- * name into -DTOS_..., so `rir = ture` silently disables the toolchain.
+ * dropped on the floor; a typo silently does nothing.  A misspelled
+ * `[features]` name is worse, because it *is* read somewhere: featureDefines()
+ * turns every feature name into -DTOS_..., so `rir = ture` silently disables
+ * the toolchain.
  *
  * validateINI is the gate: every section and key has to be listed here, and
  * feature names come from one allowlist shared by configs and boards.  It is
@@ -28,7 +27,7 @@ import (
 // side through featureDefines() (-DTOS_SOFTFLOAT_MIN) and user/softfloat32.c.
 var featureNames = []string{
 	"dma", "esp_now", "exec_mock", "i2c", "kthreads", "ktask_test", "net",
-	"pio", "pwm", "remote_mock", "rir", "scripting", "softfloat-min", "spi",
+	"pio", "pwm", "remote_mock", "rir", "softfloat-min", "spi",
 	"uart1", "usb_pump", "usb_pump_fallback",
 	"wifi",
 }

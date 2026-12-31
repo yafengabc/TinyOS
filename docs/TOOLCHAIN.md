@@ -7,7 +7,7 @@ source.c --csc--> RIR2 镜像 --rvm--> 解释执行
                              \--rcc--> 原生 ELF/LZ4TOS（RV32 或 Thumb-2）
 ```
 
-`csa` + `pvm` 是旧的 AMX 对照实现，暂时保留；最终的链路是 `csc` + `rvm` +
+工具链是 `csc` + `rvm` + `rcc`；旧的 AMX 对照实现已从源码树移除。
 The design docs moved into the merged tree under `tinyos-script/` :
 
 - [`docs/csc.md`](tinyos-script/docs/csc.md)
@@ -30,7 +30,7 @@ The design docs moved into the merged tree under `tinyos-script/` :
 三者都在 `internal/build` 的 `defaultUserExclude` 里，只有配置打开
 `[features] rir = true` 时才会进入镜像；**所有带 rcc 后端的板级镜像默认打开
 `rir`**（C3、C6、P4、RP2040、RP2350/Pico 2、ATK 都包含 `csc`/`rvm`/`rcc`），
-`csa` + `pvm` 只保留在对照配置里。PC/x86 测试镜像例外：`rcc` 没有 x86 后端。
+`csc`/`rvm`/`rcc` 随所有带 rcc 后端的板级镜像默认提供。PC/x86 测试镜像例外：`rcc` 没有 x86 后端。
 
 测试/实验配置：
 

@@ -3,9 +3,9 @@
 
 /* Minimal freestanding limits.h.
  *
- * The TinyOS user include set has no limits.h, but vendored sources (the
- * Pawn AMX core, for one) include it for INT_MAX.  Keep this to the
- * constants those sources actually use; it is not a full C library header.
+ * The TinyOS user include set has no limits.h, but some vendored sources
+ * include it for INT_MAX.  Keep this to the constants those sources
+ * actually use; it is not a full C library header.
  */
 
 #define CHAR_BIT   8

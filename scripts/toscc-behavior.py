@@ -3,8 +3,8 @@
 
 `toscc-user.py` covers the original user programs (hello, ls, help, ...);
 this script covers the programs that exercise the harder compiler paths:
-the C Script trio (csc -> rvm -> rcc), the AMX pair (csa + pvm), CoreMark,
-floattest, mbench and smp.  Both toscc-built and clang-built images are run
+the C Script trio (csc -> rvm -> rcc), CoreMark, floattest, mbench and smp.
+Both toscc-built and clang-built images are run
 in the same QEMU image and results are checked against each other or the
 pinned expected transcripts in tests/onboard/.
 
@@ -75,8 +75,6 @@ ARGS_EXPECTED = ["arg=-l", "arg=foo", "arg=bar", "argc=4", "LONG"]
 RIR_PROGRAMS = [
     "csc", "rvm", "rcc", "coremark", "floattest", "mbench", "smp",
 ]
-SCRIPT_PROGRAMS = ["csa", "pvm"]
-
 BAD_MARKERS = (
     "KERNEL PANIC", "System halted", "access fault", "illegal instruction",
     "stack overflow", "exception frame", "panic", "prefetch abort",
@@ -102,7 +100,7 @@ def build_toscc():
 
 def source_path(name):
     """Return the tree source (file or directory) for a program."""
-    if name in ("csc", "rvm", "rcc", "csa", "pvm", "coremark"):
+    if name in ("csc", "rvm", "rcc", "coremark"):
         return ROOT / "user" / name
     if name == "floattest":
         return ROOT / "user" / "floattest.c"
@@ -436,65 +434,6 @@ def run_rir(arch, toscc, keep_log):
     return 0
 
 
-def run_scripting(arch, toscc, keep_log):
-    built = {}
-    for name in SCRIPT_PROGRAMS:
-        out = compile_one(toscc, arch, name)
-        if out is None:
-            return 1
-        built[name] = out
-    WORK.mkdir(parents=True, exist_ok=True)
-    config = WORK / ("%s-scripting.conf" % arch)
-    config.write_text("[build]\ntarget = %s\n[features]\n"
-                      "scripting = true\nrir = false\n" % arch,
-                      encoding="utf-8")
-    cmds = [
-        "csa /script.c /beh_sref.amx",
-        "pvm /beh_sref.amx",
-        "tu_csa /script.c /beh_stu.amx",
-        "pvm /beh_stu.amx",
-        "tu_pvm /beh_sref.amx",
-        "tu_pvm /beh_stu.amx",
-    ]
-    files = {("bin/tu_" + n): p.read_bytes() for n, p in built.items()}
-    files["script.c"] = SCRIPT_SMALL.encode("utf-8")
-    with staged(files):
-        rc, log = run(["go", "run", "./cmd/tos", "build", "-config", str(config)])
-        if rc != 0:
-            print("FAIL image build %s scripting\n%s" % (arch, log[-4000:]))
-            return 1
-        rc, log = run(["go", "run", "./cmd/tostest", "smoke",
-                       "-target", arch, "-commands", ",".join(cmds),
-                       "-commandwait-ms", "60000"], timeout=600)
-    err = check_smoke(arch, "scripting", rc, log, keep_log)
-    if err:
-        print(err)
-        return 1
-    outputs = extract_outputs(log, set(cmds))
-    failures = []
-    for msg_cmd, inp, out in (
-        ("csa /script.c /beh_sref.amx", "/script.c", "/beh_sref.amx"),
-        ("tu_csa /script.c /beh_stu.amx", "/script.c", "/beh_stu.amx"),
-    ):
-        got = outputs.get(msg_cmd, "").strip()
-        want = "csa: %s -> %s" % (inp, out)
-        if got != want:
-            failures.append("%s: expected %r got %r" % (msg_cmd, want, got))
-    for key in ("pvm /beh_sref.amx", "pvm /beh_stu.amx",
-                "tu_pvm /beh_sref.amx", "tu_pvm /beh_stu.amx"):
-        got = lines_of(outputs.get(key, ""))
-        if got != SCRIPT_SMALL_EXPECTED:
-            failures.append("%s:\n got: %r\nwant: %r" %
-                            (key, got, SCRIPT_SMALL_EXPECTED))
-    if failures:
-        print("FAIL %s behavior csa/pvm phase:" % arch)
-        for f in failures:
-            print("  " + f)
-        return 1
-    print("PASS: %s csa/pvm chains (clang/toscc x amx producers)" % arch)
-    return 0
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("all", "rv32", "arm"), default="all")
@@ -505,7 +444,6 @@ def main():
     arches = ("rv32", "arm") if args.arch == "all" else (args.arch,)
     for arch in arches:
         rc |= run_rir(arch, toscc, args.keep_log)
-        rc |= run_scripting(arch, toscc, args.keep_log)
     if rc == 0:
         print("ALL TESTS PASS: toscc user program behavior")
     return 1 if rc else 0

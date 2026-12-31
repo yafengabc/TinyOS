@@ -53,7 +53,7 @@ RVC bin/edit / pio / sh / csc / rcc / rvm: rebuilt without compressed instructio
 ```
 
 注意 `rpi-pico2-rv32-rir.conf` 里 `csc`/`rvm`/`rcc` 只要 4 KiB 栈：16 KiB 窗口里放不下
-16 KiB 栈再加别的东西，`stk`/`csa`/`py` 这类硬要 16 KiB 栈的程序在这个镜像里构建期
+16 KiB 栈再加别的东西，`stk`/`py` 这类硬要 16 KiB 栈的程序在这个镜像里构建期
 就会被 `mklfs --grain` 拒掉，而不是等 `exec` 时由内核拒绝。
 
 ## 烧写与看日志
@@ -120,7 +120,7 @@ RV32 的故障用词与 ARM 不同：`prot` 打印的是 `load/store access faul
   `arch/rv32/start.S` 的 `mret` 注释）。
 - 7 块可用 PMP 条目（8 个里 5 号是 trap vector，8..10 被 bootrom 硬连），复杂窗口
   要靠梯形策略降级，启动日志会说明用了哪一级。
-- 16 KiB 窗口装不下 16 KiB 栈 + 其它，`stk`/`csa`/`py` 这类程序在 `-rir` 镜像里被
+- 16 KiB 窗口装不下 16 KiB 栈 + 其它，`stk`/`py` 这类程序在 `-rir` 镜像里被
   构建期拒绝。
 - 没有按键/屏；UART0 刷机后可能没有输出，CDC 是主通道。
 - 4 MiB 官方板上 `accept33.py` 的 `df` 期望要改成 `3670016`（同 ARM 侧）。

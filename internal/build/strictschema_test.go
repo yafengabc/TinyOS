@@ -24,8 +24,8 @@ func TestSchemaRejectsUnknownSection(t *testing.T) {
 }
 
 func TestSchemaRejectsUnknownKey(t *testing.T) {
-	// The key that shipped dead: pvm-float was read by nobody.
-	err := validateINI("x.conf", "[features]\npvm-float = true\n", configSchema)
+	// An unknown feature name must fail loudly, not silently do nothing.
+	err := validateINI("x.conf", "[features]\nbogus-feature = true\n", configSchema)
 	if err == nil || !strings.Contains(err.Error(), "unknown feature") {
 		t.Fatalf("unknown feature accepted: %v", err)
 	}
