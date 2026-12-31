@@ -25,6 +25,8 @@ func main() {
 	workDir := flag.String("work", "", "explicit work directory for TinyOS build")
 	stackDefault := flag.Int("stack-default", 4096, "stack bytes assumed when a TinyOS program declares no TOS_STACK")
 	optO2 := flag.Bool("O2", false, "speed-oriented code generation (default is size-oriented Os/Oz)")
+	flag.Bool("Os", false, "size-oriented code generation (default; accepted for compatibility)")
+	flag.Bool("Oz", false, "size-oriented code generation (default; accepted for compatibility)")
 	noRVC := flag.Bool("no-rvc", false, "assemble TinyOS user code without RVC compressed instructions")
 	rvcFallback := flag.Bool("rvc-fallback", false, "retry a TinyOS build without RVC when an instruction straddles a 4 KiB PMP page (RP2350RV/ESP32-C6)")
 	zba := flag.Bool("zba", false, "emit Zba address-generation instructions for -target rv32 (requires a Zba assembler target, e.g. rv32imac_zba)")
@@ -66,6 +68,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "toscc: %s: %d -> %d bytes (LZ4TOS, hint %d/%d/%d)\n",
 			out, res.RawSize, res.CompSize, res.Hint.Span, res.Hint.StackAsk, res.Hint.HeapAsk)
 		return
+	}
+	// SDK / CLI compatibility: `toscc -target esp32c3 -o hello.tos user.c`
+	// without -tos uses the TinyOS build driver when a TinyOS checkout can be
+	// found from the working directory. Compiler-only uses that emit `.s`,
+	// IR or stdout keep the raw compiler path.
+	if *tosRoot == "" && !*packOnly && !*preOnly &&
+		strings.EqualFold(filepath.Ext(*out), ".tos") {
+		*tosRoot = "."
 	}
 	if *preOnly && *tosRoot != "" {
 		if len(args) != 1 {

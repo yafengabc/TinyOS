@@ -63,7 +63,7 @@ func main() {
 		arch = "rv32"
 	}
 	incs := []string{}
-	shim := filepath.Join(root, "goc32", "tinyos", "goc")
+	shim := filepath.Join(root, "toscc", "tinyos", "goc")
 	if st, err := os.Stat(shim); err == nil && st.IsDir() {
 		incs = append(incs, shim)
 	}

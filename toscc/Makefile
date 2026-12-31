@@ -13,7 +13,7 @@ bench:
 	$(GO) run ./cmd/bench -cases tests/cases -rvm "$(RVM)"
 
 rvm-aot:
-	$(GO) run ./cmd/aot -o build/rvm-aot.elf -I compat/rvm -I ../tinyos-script/src ../tinyos-script/src/rvm.c
+	$(GO) run ./cmd/aot -o build/rvm-aot.elf -I compat/rvm -I ../user ../user/rvm/rvm.c
 
 clean:
 	rm -rf build

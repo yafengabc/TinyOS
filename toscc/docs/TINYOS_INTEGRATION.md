@@ -1,12 +1,11 @@
 # toscc 的 TinyOS 集成与实验记录
 
-本目录是原 `rv32c` 编译器向 TinyOS 移植的实验分支（`exp/toscc`，工作区
-`TinyOS-toscc`）。目标是先把 `toscc` 做成可用的 TinyOS 用户程序编译器，
-逐步缩小体积/功能差距，再讨论是否替换 `goc32`；`goc32/` 保留为回退路径。
+本目录是原 `rv32c` 编译器移植后的 TinyOS 用户程序编译器，现为 TinyOS 树内唯一编译器。
+原来的 `goc32` 已移出为独立项目（https://github.com/yafengabc/goc32）。
 
 ## M0：可构建、可检查
 
-- TinyOS preprocessing uses goc32's built-in C preprocessor (`goc32/toolchain`); assembly and linking run in-process through goc32's RV32 assembler/linker (`goc32/internal/as`, `goc32/internal/ld`), with no external clang/lld invocation (standalone `-pp` uses the same built-in preprocessor).
+- TinyOS preprocessing uses the in-tree built-in C preprocessor (`toscc/toolchain`); assembly and linking run in-process through the in-tree assembler/linker (`toscc/internal/as`, `toscc/internal/ld`), with no external clang/lld invocation (standalone `-pp` uses the same built-in preprocessor).
 - `__attribute__((section/aligned/noreturn/used...))` 的常用组合已能解析；
   `.note.tos` 的 stack/heap/window note 走正常数据段输出。
 - `cmd/tosccprobe` 可对目标做构建探针并输出 JSON：
@@ -73,7 +72,7 @@ go run ./cmd/tosccprobe -tos .. -target arm  -out docs/m0/probe-arm.json
 3. 关闭叶函数的压缩基址/地址暂存 trampoline（减少额外保存/恢复与搬运）。
 4. 基本块布局评分在纯字节成本之外惩罚无条件 `j`，即使多几个字节也优先
    选择 fallthrough 更少的布局。
-5. Built-in preprocessor/assembler/linker replacing external clang/lld: completed (`goc32/toolchain`, `goc32/internal/as`, `goc32/internal/ld`); `-clang`/`-lld` are accepted but ignored.
+5. Built-in preprocessor/assembler/linker replacing external clang/lld: completed (`toscc/toolchain`, `toscc/internal/as`, `toscc/internal/ld`); `-clang`/`-lld` are accepted but ignored.
    `static` 函数直接从调用者继承本 TU 的 `tp`/`gp`，不再每次调用都保存/恢复
    旧基址并执行 `auipc` 重载。导出函数、`main` 和地址被取用（`OpAddrFunc`、
    全局 pointer relocation、内联/文件级原始 asm）的入口仍自行安装并在需要时

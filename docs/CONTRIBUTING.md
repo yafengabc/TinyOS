@@ -22,7 +22,7 @@
 | 用户态 / libc / shell | T0 + T1 + T2 smoke + 涉及控制台则 T3 |
 | LZ4TOS / ELF / ABI / 协议 | T0 + T1 + T2 full + 兼容向量 + T3 |
 | 共享头 / `user/lib.h` | T0 **含 toscc 样例编译**，加上触及的其它行 |
-| toscc（`goc32/`） | toscc 与 native32 的 `go test`、一次样例编译、QEMU 单文件循环 |
+| toscc（`toscc/`） | toscc 与 native32 的 `go test`、一次样例编译、QEMU 单文件循环 |
 
 T0–T4 的定义与确切命令在 [`TESTING.md`](TESTING.md)。
 

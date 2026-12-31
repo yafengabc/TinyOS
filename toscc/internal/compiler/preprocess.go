@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"goc32/toolchain"
+	"toscc/toolchain"
 )
 
 // PreprocessFile runs the built-in C preprocessor over one source file and

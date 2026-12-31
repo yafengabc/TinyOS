@@ -133,7 +133,7 @@ stop-and-wait（`rx` 写完才 ACK）保证不丢数据。改成滑动窗口会�
 能。`csc`（→ RIR2）→ `rvm`（解释）或 `rcc`（原生 RV32 / Thumb-2）。
 三段式见 [`TOOLCHAIN.md`](TOOLCHAIN.md)。rir 镜像默认带这三个。
 
-宿主机侧还有 `toscc`（`goc32/` 树）：单文件 C → LZ4TOS，
+宿主机侧还有 `toscc`（`toscc/` 树）：单文件 C → LZ4TOS，
 自带汇编器与链接器，无 clang / libLLVM / cgo。**clang 产出的代码更小，
 所以发布镜像仍用 clang**；`toscc` 是十秒迭代循环。
 

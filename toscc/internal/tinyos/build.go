@@ -13,8 +13,9 @@ import (
 	"sort"
 	"strings"
 
-	"goc32/toolchain"
 	"toscc/internal/compiler"
+	"toscc/internal/ld"
+	"toscc/toolchain"
 	"tosfmt"
 )
 
@@ -167,13 +168,13 @@ func Preprocess(o Options) (string, error) {
 		filepath.Join(root, "user"),
 		filepath.Join(root, "include"),
 		filepath.Join(root, "kernel"),
-		filepath.Join(root, "arch", "rv32"),
+		filepath.Join(root, "arch", ti.Arch),
 	)
 	// The goc usys shim avoids GCC extended inline asm in syscall.c.
-	if st, err := os.Stat(filepath.Join(root, "goc32", "tinyos", "goc", "usys.h")); err == nil && !st.IsDir() {
-		incs = append([]string{filepath.Join(root, "goc32", "tinyos", "goc")}, incs...)
+	if st, err := os.Stat(filepath.Join(root, "toscc", "tinyos", "goc", "usys.h")); err == nil && !st.IsDir() {
+		incs = append([]string{filepath.Join(root, "toscc", "tinyos", "goc")}, incs...)
 	}
-	defs := []string{"__TINYOS__=1", "__riscv=1"}
+	defs := archDefines(ti.Arch)
 	if ti.AppGrain > 0 {
 		defs = append(defs, fmt.Sprintf("TOS_APP_GRAIN=%d", ti.AppGrain))
 	}
@@ -201,11 +202,16 @@ func Build(o Options) (*Result, error) {
 	if o.MArch == "" {
 		o.MArch = ti.March
 	}
-	if !hasRVC(o.MArch) || ti.UserRVC == "no" {
+	if ti.Arch == "rv32" {
+		if !hasRVC(o.MArch) || ti.UserRVC == "no" {
+			o.NoRVC = true
+		}
+		if ti.UserRVC == "auto" && !o.NoRVC {
+			o.RVCFallback = true
+		}
+	} else {
 		o.NoRVC = true
-	}
-	if ti.UserRVC == "auto" && !o.NoRVC {
-		o.RVCFallback = true
+		o.RVCFallback = false
 	}
 	work := o.WorkDir
 	if work == "" {
@@ -223,7 +229,7 @@ func Build(o Options) (*Result, error) {
 	if err := os.MkdirAll(shim, 0o755); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"usys.h", "syscall_rv32.S", "crt0_rv32.S"} {
+	for _, name := range []string{"usys.h", "syscall_rv32.S", "crt0_rv32.S", "syscall_arm.S", "crt0_arm.S"} {
 		data, err := runtimeFiles.ReadFile("runtime/" + name)
 		if err != nil {
 			return nil, err
@@ -232,7 +238,7 @@ func Build(o Options) (*Result, error) {
 			return nil, err
 		}
 	}
-	arch := "rv32"
+	arch := ti.Arch
 	incs := []string{shim}
 	incs = append(incs, o.IncludeDirs...)
 	incs = append(incs,
@@ -241,7 +247,7 @@ func Build(o Options) (*Result, error) {
 		filepath.Join(root, "kernel"),
 		filepath.Join(root, "arch", arch),
 	)
-	defs := []string{"__TINYOS__=1", "__riscv=1"}
+	defs := archDefines(arch)
 	if ti.AppGrain > 0 {
 		defs = append(defs, fmt.Sprintf("TOS_APP_GRAIN=%d", ti.AppGrain))
 	}
@@ -253,7 +259,13 @@ func Build(o Options) (*Result, error) {
 		if err := os.WriteFile(asmPath, []byte(asmText), 0o644); err != nil {
 			return nil, err
 		}
-		obj, err := toolchain.AssembleRV32([]byte(asmText), asmPath, march)
+		var obj *toolchain.Object
+		var err error
+		if arch == "arm" {
+			obj, err = toolchain.AssembleARM([]byte(asmText), asmPath, ti.Thumb1)
+		} else {
+			obj, err = toolchain.AssembleRV32([]byte(asmText), asmPath, march)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("assemble %s: %w", asmPath, err)
 		}
@@ -279,22 +291,40 @@ func Build(o Options) (*Result, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}
-			m, err := compiler.CompileForBackendTargetOptionsSpeed(text, "rv32", !needMain, o.Speed)
+			backendTarget := "rv32"
+			if arch == "arm" {
+				if ti.Thumb1 {
+					backendTarget = "thumb1"
+				} else {
+					backendTarget = "arm"
+				}
+			}
+			m, err := compiler.CompileForBackendTargetOptionsSpeed(text, backendTarget, !needMain, o.Speed)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
 			}
-			asm, st, err := compiler.EmitRV32Opts(m, compiler.RV32Options{
-				Compressed: useRVC, TinyOSPIE: true, Speed: o.Speed,
-				Zba:  compiler.RV32MarchHasZba(asmMarch),
-				Zcmp: compiler.RV32MarchHasZcmp(asmMarch),
-				Zbb:  compiler.RV32MarchHasZbb(asmMarch),
-				Zbs:  compiler.RV32MarchHasZbs(asmMarch),
-			})
+			var asm string
+			if arch == "arm" {
+				cpu := "cortex-m3"
+				if ti.Thumb1 {
+					cpu = "cortex-m0plus"
+				}
+				asm, _, err = compiler.EmitARM(m, compiler.ARMOptions{CPU: cpu, Thumb1: ti.Thumb1})
+			} else {
+				var st compiler.RV32Stats
+				asm, st, err = compiler.EmitRV32Opts(m, compiler.RV32Options{
+					Compressed: useRVC, TinyOSPIE: true, Speed: o.Speed,
+					Zba:  compiler.RV32MarchHasZba(asmMarch),
+					Zcmp: compiler.RV32MarchHasZcmp(asmMarch),
+					Zbb:  compiler.RV32MarchHasZbb(asmMarch),
+					Zbs:  compiler.RV32MarchHasZbs(asmMarch),
+				})
+				if st.MaxFrame > maxFrame {
+					maxFrame = st.MaxFrame
+				}
+			}
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", src, err)
-			}
-			if st.MaxFrame > maxFrame {
-				maxFrame = st.MaxFrame
 			}
 			obj, err := asmSource(src, stem, asm, asmMarch)
 			if err != nil {
@@ -380,7 +410,8 @@ func Build(o Options) (*Result, error) {
 			objs = append(objs, obj)
 		}
 		// crt0 and syscall entry assembly.
-		for _, name := range []string{"crt0_rv32", "syscall_rv32"} {
+		crt0Name := "crt0_" + arch
+		for _, name := range []string{crt0Name, "syscall_" + arch} {
 			asmPath := filepath.Join(shim, name+".S")
 			data, err := os.ReadFile(asmPath)
 			if err != nil {
@@ -391,21 +422,27 @@ func Build(o Options) (*Result, error) {
 				return nil, codePageStraddle{}, err
 			}
 			// put crt0 first for deterministic link order
-			if name == "crt0_rv32" {
+			if name == crt0Name {
 				objs = append([]*toolchain.Object{obj}, objs...)
 			} else {
 				objs = append(objs, obj)
 			}
 		}
 		elf := filepath.Join(work, "userprog.elf")
-		padPages := useRVC && o.RVCFallback
+		padPages := arch == "rv32" && useRVC && o.RVCFallback
 		pagePads := 0
-		image, err := toolchain.LinkRV32(objs, toolchain.LinkOptions{
-			RVC:            useRVC,
+		machine := uint16(ld.EM_RISCV)
+		if arch == "arm" {
+			machine = ld.EM_ARM
+		}
+		image, err := toolchain.Link(objs, toolchain.LinkOptions{
+			Machine:        machine,
+			Thumb:          arch == "arm",
+			RVC:            arch == "rv32" && useRVC,
 			PadPages:       padPages,
 			Entry:          "_start",
 			PadCount:       &pagePads,
-			RelaxUnaligned: true,
+			RelaxUnaligned: arch == "rv32",
 			RelaxJalToCJ:   boolPtr(false),
 		})
 		if err != nil {
@@ -420,13 +457,16 @@ func Build(o Options) (*Result, error) {
 		// fault. The built-in linker pads straddling instructions with c.nop
 		// when requested; if a straddle remains, fall back to a whole-program
 		// no-RVC rebuild.
-		straddle := findCodePageStraddle(rawELF)
-		if straddle.Hit {
-			if useRVC && o.RVCFallback {
-				return nil, straddle, nil
-			}
-			if !useRVC {
-				return nil, straddle, fmt.Errorf("%s: %d-byte instruction at 0x%08x crosses a 4 KiB page even without RVC", o.Source, straddle.Size, straddle.Addr)
+		var straddle codePageStraddle
+		if arch == "rv32" {
+			straddle = findCodePageStraddle(rawELF)
+			if straddle.Hit {
+				if useRVC && o.RVCFallback {
+					return nil, straddle, nil
+				}
+				if !useRVC {
+					return nil, straddle, fmt.Errorf("%s: %d-byte instruction at 0x%08x crosses a 4 KiB page even without RVC", o.Source, straddle.Size, straddle.Addr)
+				}
 			}
 		}
 		// Stack-fit check: the largest frame must leave the same 512-byte margin
@@ -487,6 +527,13 @@ func Build(o Options) (*Result, error) {
 
 // addObjPath is the disk path used for per-TU serialized objects and
 // assembly listings in the work directory.
+func archDefines(arch string) []string {
+	if arch == "arm" {
+		return []string{"__TINYOS__=1", "__arm__=1", "__thumb__=1"}
+	}
+	return []string{"__TINYOS__=1", "__riscv=1"}
+}
+
 func addObjPath(work, stem string) string { return filepath.Join(work, stem+".o") }
 
 // sourceStem returns a filename-safe stem for per-file object/assembly names.

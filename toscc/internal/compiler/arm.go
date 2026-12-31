@@ -1971,18 +1971,16 @@ func (g *armGen) emitInstr(in *Instr, nextBlk int) error {
 			}
 			rd := g.resultReg(in)
 			if in.Width == 1 && !in.Unsigned || in.Width == 2 && !in.Unsigned {
-				need := "ldrsb"
+				// Thumb-1 has no LDRSB/LDRSH register-offset form: load
+				// unsigned with an immediate offset (or a formed address)
+				// and sign-extend.
+				load, ext := "ldrb", "sxtb"
 				if in.Width == 2 {
-					need = "ldrsh"
+					load, ext = "ldrh", "sxth"
 				}
-				if off == 0 {
-					g.line("movs %s, #0", sb)
-					g.line("%s %s, [%s, %s]", need, rd, base, sb)
-					return g.storeSpilledResult(in.Dst, rd)
-				}
-				if off >= 0 && off <= 255 {
-					g.line("movs %s, #%d", sb, off)
-					g.line("%s %s, [%s, %s]", need, rd, base, sb)
+				if direct {
+					g.line("%s %s, [%s, #%d]", load, rd, base, off)
+					g.line("%s %s, %s", ext, rd, rd)
 					return g.storeSpilledResult(in.Dst, rd)
 				}
 				addr := "r3"
@@ -1990,8 +1988,8 @@ func (g *armGen) emitInstr(in *Instr, nextBlk int) error {
 					g.line("movs %s, %s", addr, base)
 				}
 				g.addImm(addr, off, sb)
-				g.line("movs %s, #0", sb)
-				g.line("%s %s, [%s, %s]", need, rd, addr, sb)
+				g.line("%s %s, [%s]", load, rd, addr)
+				g.line("%s %s, %s", ext, rd, rd)
 				return g.storeSpilledResult(in.Dst, rd)
 			}
 			if direct {
@@ -2189,21 +2187,30 @@ func (g *armGen) emitInstr(in *Instr, nextBlk int) error {
 					}
 				}
 				rd := g.resultReg(in)
+				// Thumb-1 byte/halfword loads have no register-offset form:
+				// form the address in a low scratch register, then load with
+				// an immediate offset of zero.
+				addr := freeScratch(base, idxReg, rd)
+				if addr == "" {
+					return fmt.Errorf("no Thumb-1 scratch for indexed load")
+				}
+				if addr != base {
+					g.line("movs %s, %s", addr, base)
+				}
+				g.line("adds %s, %s, %s", addr, addr, idxReg)
 				switch in.Width {
 				case 1:
-					if in.Unsigned {
-						g.line("ldrb %s, [%s, %s]", rd, base, idxReg)
-					} else {
-						g.line("ldrsb %s, [%s, %s]", rd, base, idxReg)
+					g.line("ldrb %s, [%s]", rd, addr)
+					if !in.Unsigned {
+						g.line("sxtb %s, %s", rd, rd)
 					}
 				case 2:
-					if in.Unsigned {
-						g.line("ldrh %s, [%s, %s]", rd, base, idxReg)
-					} else {
-						g.line("ldrsh %s, [%s, %s]", rd, base, idxReg)
+					g.line("ldrh %s, [%s]", rd, addr)
+					if !in.Unsigned {
+						g.line("sxth %s, %s", rd, rd)
 					}
 				case 4:
-					g.line("ldr %s, [%s, %s]", rd, base, idxReg)
+					g.line("ldr %s, [%s]", rd, addr)
 				}
 				return g.storeSpilledResult(in.Dst, rd)
 			}
@@ -2375,7 +2382,10 @@ func (g *armGen) emitInstr(in *Instr, nextBlk int) error {
 			}
 			span := int64(maxV) - int64(minV) + 1
 			nvals := int64(len(in.SwitchVals))
-			useTBH := !g.thumb1 && span > 0 && span <= nvals*2 && span <= 512 && g.totalInstr <= 6000
+			// TBH tables need assembler support for .short (label-(base+4))/2;
+			// keep the word table/compare-chain path until that expression form
+			// is implemented in the in-tree assembler.
+			useTBH := false
 			useWord := !useTBH && span > 0 && span <= nvals && span <= 512 && nvals >= 8
 			if useTBH || useWord {
 				rx, err := g.getSrc(in.X, "r3")

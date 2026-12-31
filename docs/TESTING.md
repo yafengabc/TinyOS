@@ -16,7 +16,7 @@
 
 | 级别 | 内容 | 是否阻塞提交 | 典型耗时 |
 |---|---|---|---|
-| **T0 静态/单元** | gofmt、`go build`、`go vet`、`go test`（含 skip 审计）、toscc（goc32）/native32 测试 | **总是** | 1–3 min |
+| **T0 静态/单元** | gofmt、`go build`、`go vet`、`go test`（含 skip 审计）、toscc（toscc）/native32 测试 | **总是** | 1–3 min |
 | **T1 构建矩阵** | 所有可构建目标 + 受影响的板级 target；检查产物和 `build/build-config.txt` | 代码/构建改动**总是** | 3–10 min |
 | **T2 QEMU** | rv32 / rv32smp / arm 的 smoke + soak；必要时 compat | 内核/arch/驱动/用户态改动**总是** | 3–8 min |
 | **T3 真机** | 两块门槛：**心跳级**（新板最低线，§5.0）与**平权级**（C3、ATK RP2350 ARM/RV32、RP2040 的验收/目视项） | 板级/驱动/控制台/SMP 改动**按需但必须明确** | 5 min（心跳）/ 10–40 min（平权） |
@@ -47,9 +47,9 @@ grep -- '--- SKIP' build/testlogs/go-test.log || true
 # PowerShell:
 # Select-String -Path build\testlogs\go-test.log -Pattern '--- SKIP'
 
-# 6) toscc（goc32） 单文件循环（动过 user/lib.h、include/*.h 或 ABI 结构时必跑）
-cd goc32
-go run . ../user/hello.c -o ../build/toscc-hello.tos
+# 6) toscc（toscc） 单文件循环（动过 user/lib.h、include/*.h 或 ABI 结构时必跑）
+cd toscc
+go run ./cmd/toscc ../user/hello.c -o ../build/toscc-hello.tos
 cd ..
 ```
 
@@ -61,12 +61,10 @@ cd ..
 
 - `t.Skip` 只能用于"缺少外部产物/工具链"；必须在测试里写明原因，并在 PR 里列出。**不允许为了绿而新增 skip**。
 - 依赖 `build/` 产物的测试，先在 T0 第 3 步生成对应目标；如果仍 skip，记录为 `NOT RUN`。
-- 改了 goc32 子模块时另跑：
+- 改了 toscc 编译器时另跑：
 
 ```sh
-cd goc32
-go test ./... -count=1
-cd internal/native32
+cd toscc
 go test ./... -count=1
 ```
 
@@ -210,7 +208,7 @@ python scripts/rvm-cover.py --only cover
   （QEMU/C3）没有这条策略，保留 RVC、不检查。
 - 判据：三行 `PASS: <name> csc -> rvm -> rcc -> native, N lines`，退出码 0。
 
-### 4.7 toscc 产物运行回归（改 `goc32`、`native32`、`as`、`ld` 必跑）
+### 4.7 toscc 产物运行回归（改 `toscc`、`compiler`、`as`、`ld` 必跑）
 
 编译通过、字节/大小对比通过不等于产物能运行；2026-12-19 曾出现 `c.addi4spn`
 立即数位序和 Cortex-M3 的 DSP 指令漏进产物。`scripts/toscc-regress.py` 用
@@ -500,7 +498,7 @@ python scripts/soak.py --cycles 8 --targets rv32,rv32smp,arm
 | 驱动 | ✅ | ✅ | 可模拟的部分 | 带该设备的板 | — |
 | 用户态/libc/shell | ✅ | ✅ | smoke | 控制台相关板 | — |
 | LZ4TOS / ELF / ABI / 协议 | ✅ | ✅ | 全量 | 兼容向量 + 板 | — |
-| toscc（goc32）/ native32 | ✅（含两个子模块测试） | 相关目标 | 单文件 dev loop | 相关板（可选） | — |
+| toscc（toscc）/ native32 | ✅（含两个子模块测试） | 相关目标 | 单文件 dev loop | 相关板（可选） | — |
 
 ## 8. 大重构专用协议
 

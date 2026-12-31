@@ -332,8 +332,10 @@ func peepholeARMThumb2CBZ(code string) string {
 		if tline < 0 || ltCount[tline+1]-ltCount[i] > 0 {
 			continue
 		}
+		// Leave generous room for alignment/literal-pool growth between the
+		// estimate and the assembler's final layout.
 		d := posAt[tline] - (posAt[i] + 4)
-		if d < 0 || d > 126 {
+		if d < 0 || d > 64 {
 			continue
 		}
 		if bf[0] == "beq" {

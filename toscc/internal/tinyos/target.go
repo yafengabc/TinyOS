@@ -11,7 +11,9 @@ import (
 type tinyOSTarget struct {
 	Name     string
 	Board    string
+	Arch     string // "rv32" or "arm"
 	March    string
+	Thumb1   bool
 	UserRVC  string // "", "auto", "no"
 	AppGrain int
 }
@@ -21,6 +23,8 @@ var tinyOSTargetAliases = map[string]string{
 	"esp32c6":          "esp32c6-generic",
 	"rp2350rv":         "rp2350rv-generic",
 	"rp2350rv-generic": "rp2350rv-generic",
+	"rp2040":           "rpi-pico",
+	"rp2350":           "rpi-pico2",
 }
 
 // readTinyOSINI parses the flat [section] key = value files in targets/ and
@@ -99,15 +103,18 @@ func resolveTinyOSTarget(root, target string) (tinyOSTarget, error) {
 	t := tinyOSTarget{
 		Name:  tsec["name"],
 		Board: tsec["board"],
+		Arch:  tsec["arch"],
 		March: tsec["march"],
 	}
 	if t.Name == "" {
 		t.Name = target
 	}
-	if tsec["arch"] != "rv32" {
-		return tinyOSTarget{}, fmt.Errorf("TinyOS target %q has arch %q; toscc TinyOS driver currently supports RV32 only", t.Name, tsec["arch"])
+	if t.Arch != "rv32" && t.Arch != "arm" {
+		return tinyOSTarget{}, fmt.Errorf("TinyOS target %q has unsupported arch %q (toscc supports rv32 and arm)", t.Name, t.Arch)
 	}
-	if t.March == "" {
+	if t.Arch == "arm" {
+		t.Thumb1 = strings.EqualFold(tsec["rcc_arch"], "thumb1")
+	} else if t.March == "" {
 		t.March = "rv32imc"
 	}
 	if t.Board != "" {

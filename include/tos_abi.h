@@ -72,8 +72,8 @@ struct clockinfo {
     uint32_t cpus;     /* CPUs in this build              */
 };
 
-/* Sizes are cheap enough for every compiler (goc32 included).  Field
- * offsets need offsetof(); goc32's front end cannot fold that, so the
+/* Sizes are cheap enough for every compiler (toscc included).  Field
+ * offsets need offsetof(); toscc's front end cannot fold that, so the
  * offset asserts live in tos_abi_asserts.h and are included by the kernel
  * only.  Both files are generated from the same struct definitions, so a
  * field reorder still fails the kernel build. */

@@ -91,7 +91,7 @@ pico-sdk 形状 facade 全部 vendored 在 `third_party/` 与 `board/` 下。
 
 ### 树内自带 C 编译器
 
-`toscc`（`goc32/` 树）把一个 C 文件变成 `tos build` 会放进 littlefs 的
+`toscc`（`toscc/` 树）把一个 C 文件变成 `tos build` 会放进 littlefs 的
 **完全相同的 LZ4TOS blob**——含窗口 hint、stack/heap ask 与 LZ4 块。
 自带汇编器与链接器（`internal/as`、`internal/ld`），**无 libLLVM、无 cgo、
 无外部工具链**。支持 RV32IMC / Thumb-1 / ARMv7-M / ARMv8-M。
@@ -250,7 +250,7 @@ drivers/    uart, gpio, adc, pwm, spi, i2c, dma, pio, usb, wifi, display
 user/       用户态：sh、80+ 程序、libc（msh 源码冻结；py 不在默认镜像）
 cmd/        tos（构建/烧写/打包）与 tostest（QEMU harness）
 internal/   构建系统、镜像打包器、文件系统镜像生成
-goc32/      toscc：树内 C 编译器（无 libLLVM / 无 cgo）
+toscc/      toscc：树内 C 编译器（无 libLLVM / 无 cgo）
 docs/       设计、指南、open/history 日志、acceptance/ 卡片
 ```
 
@@ -263,6 +263,6 @@ TinyOS 采用 Apache License 2.0，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTIC
 ## 相关项目
 
 - [tosstudio](https://github.com/yafengabc/tosstudio) — Windows 编辑器，走同一套 `xfer` 协议
-- [goc32](https://github.com/yafengabc/goc32) — `toscc` 的独立仓库（树内 `goc32/` 是同一份）
+- [goc32](https://github.com/yafengabc/goc32) — 独立的 goc32 项目（已移出 TinyOS）
 - [RV32EMU](https://github.com/yafengabc/RV32EMU) 与
   [RV32EMU-C](https://github.com/yafengabc/RV32EMU-C) — ESP32-C3 模拟器（Go / C），都能引导 TinyOS 镜像

@@ -10,7 +10,7 @@ pinned expected transcripts in tests/onboard/.
 
 Only explicitly dynamic fields are normalised:
   * floattest/mbench/coremark/smp benchmark timing and rate values
-  * compiler identity lines in CoreMark (Clang vs goc32)
+  * compiler identity lines in CoreMark (Clang vs toscc)
 Every table value, checksum, CRC, status line and generated program output
 is compared exactly.
 
@@ -91,7 +91,7 @@ def run(cmd, cwd=ROOT, timeout=600):
 def build_toscc():
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / ("toscc.exe" if os.name == "nt" else "toscc")
-    rc, out = run(["go", "build", "-o", str(exe), "."], cwd=ROOT / "goc32")
+    rc, out = run(["go", "build", "-o", str(exe), "./cmd/toscc"], cwd=ROOT / "toscc")
     if rc != 0:
         print(out)
         raise SystemExit("toscc build failed")

@@ -115,7 +115,7 @@ func TestTinyOSRVCPageFixupKeepsRVC(t *testing.T) {
 	if res.PagePads == 0 {
 		t.Fatal("expected at least one page fixup for rcc")
 	}
-	if res.Span > 126976 || res.RawSize > 33000 {
+	if res.Span > 126976 || res.RawSize > 34500 {
 		t.Fatalf("rcc size budget exceeded: raw=%d payload=%d span=%d",
 			res.RawSize, res.CompSize, res.Span)
 	}

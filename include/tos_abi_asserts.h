@@ -4,10 +4,10 @@
 /* Field-offset contract for the structures kernel/syscall.c writes through
  * user pointers.
  *
- * Kept out of tos_abi.h on purpose: goc32's front end cannot fold
+ * Kept out of tos_abi.h on purpose: toscc's front end cannot fold
  * __builtin_offsetof, and every user program includes tos_abi.h via
  * user/lib.h.  Only the kernel includes this file, so clang still fails the
- * kernel build on a reorder while the goc32 sample compile keeps working.
+ * kernel build on a reorder while the toscc sample compile keeps working.
  * Add a new field's assert here in the same commit that adds the field. */
 
 #include "tos_abi.h"

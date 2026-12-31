@@ -222,6 +222,20 @@ int __aeabi_idiv(int n, int d)
     return neg ? -(int)q : (int)q;
 }
 
+/* toscc's Thumb back end calls these four names for division/remainder. */
+uint32_t __arm_udiv(uint32_t n, uint32_t d) { return tos_udiv32(n, d); }
+uint32_t __arm_umod(uint32_t n, uint32_t d)
+{
+    uint32_t q = tos_udiv32(n, d);
+    return n - q * d;
+}
+int __arm_sdiv(int n, int d) { return __aeabi_idiv(n, d); }
+int __arm_smod(int n, int d)
+{
+    int q = __aeabi_idiv(n, d);
+    return n - q * d;
+}
+
 __asm__(
     "    .syntax unified\n"
     "    .thumb\n"

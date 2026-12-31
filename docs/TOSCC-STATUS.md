@@ -101,7 +101,7 @@ toscc 的 RV32 日常优化链已经完整可用，且 **RV32C 基础指令 + �
 
 ### T0（`988920e` 及后续文档快照）
 
-- `goc32`、`goc32/internal/native32`、`goc32/internal/as`、`goc32/internal/ld`
+- `toscc`、`toscc/internal/compiler`、`toscc/internal/as`、`toscc/internal/ld`
   `go test ./... -count=1`：PASS。
 - TinyOS `go build ./...`、`go vet ./...`、`go run ./cmd/tos build -target rv32`：
   PASS；`user/hello.c` toscc 单文件编译 PASS。

@@ -11,7 +11,7 @@ The full license texts are in `LICENSES/`.
 | ESP32-C3 SoC headers | `third_party/esp32c3-soc/` | Espressif 2018-2025 | Apache-2.0 OR MIT (used under MIT) |
 | ESP32-C3 Wi-Fi OSI header | `drivers/wifi/esp32c3/wifi_osi.h` | Espressif 2018-2023 | Apache-2.0 |
 | Protothreads (macro model) | `user/pt.h` | SICS 2004-2005; Adam Dunkels | BSD-3-Clause |
-| goc32 / toscc | `goc32/` | yafeng 2026 | MIT (see `goc32/LICENSE`) |
+| toscc / toscc | `toscc/` | yafeng 2026 | MIT (see `toscc/LICENSE`) |
 | CoreMark | `user/coremark/` | EEMBC 2018 | EEMBC Acceptable Use Agreement + Apache-2.0 (see `user/coremark/LICENSE.md`) |
 | Pico boot2 binary | `board/rpi-pico/boot2.bin` | Raspberry Pi (Trading) Ltd. 2020 | BSD-3-Clause |
 | pico-sdk register/clock reference | `board/rp2350-generic/*.h`, `board/rp2350rv-generic/*.h` | constants reimplemented from pico-sdk/datasheet | No copied code; pico-sdk is BSD-3-Clause where a value/sequence originated there |
@@ -67,10 +67,10 @@ BSD-3-Clause
 
 License text: `LICENSES/BSD-3-Clause.txt`.
 
-## goc32 / toscc
+## toscc / toscc
 
-`goc32/` is the TinyOS user-space C compiler (`toscc`).  Its own license is
-in `goc32/LICENSE` (MIT).
+`toscc/` is the TinyOS user-space C compiler (`toscc`).  Its own license is
+in `toscc/LICENSE` (MIT).
 
 ## CoreMark
 

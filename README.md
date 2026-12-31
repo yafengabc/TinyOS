@@ -73,7 +73,7 @@ The only prebuilt binaries in the tree are the 252-byte RP2040 boot2 and the opt
 
 ### A C compiler inside the tree
 
-`toscc` (the `goc32/` tree) turns a single C file into **exactly the same LZ4TOS blob** that `tos build` puts into littlefs — window hint, stack/heap ask and LZ4 block included. It brings its own assembler and linker (`internal/as`, `internal/ld`), with **no libLLVM, no cgo and no external toolchain**, and supports RV32IMC / Thumb-1 / ARMv7-M / ARMv8-M.
+`toscc` (the `toscc/` tree) turns a single C file into **exactly the same LZ4TOS blob** that `tos build` puts into littlefs — window hint, stack/heap ask and LZ4 block included. It brings its own assembler and linker (`internal/as`, `internal/ld`), with **no libLLVM, no cgo and no external toolchain**, and supports RV32IMC / Thumb-1 / ARMv7-M / ARMv8-M.
 
 clang still produces smaller code, so **release images are built with clang**; `toscc` is the ten-second iteration loop.
 
@@ -208,7 +208,7 @@ drivers/    uart, gpio, adc, pwm, spi, i2c, dma, pio, usb, wifi, display
 user/       user space: sh, 80+ programs, libc (msh is frozen; py is not in the default image)
 cmd/        tos (build / flash / package) and tostest (QEMU harness)
 internal/   build system, image packer, filesystem image generator
-goc32/      toscc: the in-tree C compiler (no libLLVM / no cgo)
+toscc/      toscc: the in-tree C compiler (no libLLVM / no cgo)
 docs/       design, guides, open/history logs, acceptance/ cards
 ```
 
@@ -219,5 +219,5 @@ TinyOS is licensed under the Apache License 2.0 — see [`LICENSE`](LICENSE) and
 ## Related projects
 
 - [tosstudio](https://github.com/yafengabc/tosstudio) — Windows editor speaking the same `xfer` protocol
-- [goc32](https://github.com/yafengabc/goc32) — the standalone repo for `toscc` (the in-tree `goc32/` is the same code)
+- [goc32](https://github.com/yafengabc/goc32) — the standalone goc32 project (moved out of TinyOS)
 - [RV32EMU](https://github.com/yafengabc/RV32EMU) and [RV32EMU-C](https://github.com/yafengabc/RV32EMU-C) — ESP32-C3 emulators (Go / C); both can boot a TinyOS image

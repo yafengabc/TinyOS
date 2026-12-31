@@ -1,6 +1,6 @@
 #include "tos.h"
 #include "tos_abi.h"
-#include "tos_abi_asserts.h"   /* offset asserts: kernel only, goc32 cannot parse them */
+#include "tos_abi_asserts.h"   /* offset asserts: kernel only, toscc cannot parse them */
 #include "remote_ep.h"
 #include "console.h"
 #include "ramdisk.h"

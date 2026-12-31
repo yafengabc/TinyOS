@@ -25,14 +25,12 @@ jobs:
         with:
           go-version: stable
           cache: true
-      # goc32 is in-tree now.  The syscall-snapshot test skips when the file
-      # is absent, which would silently disable the gate; fail here instead.
-      - name: Confirm the syscall snapshot is present
-        run: test -s goc32/abi/syscalls.snapshot.csv
+      - name: Confirm the toscc module is present
+        run: test -s toscc/go.mod
       - name: Unit tests
         run: go test ./...
-      - name: toscc tests (goc32/)
-        run: cd goc32 && go test ./... -count=1
+      - name: toscc tests
+        run: cd toscc && go test ./... -count=1
       - name: rv32emu tests
         run: cd rv32emu && go test ./internal/... -count=1
       - name: tinyos-script golden tests
@@ -268,9 +266,7 @@ jobs:
           mkdir -p dist/tools
           go build -trimpath -ldflags "-s -w" -o "dist/tools/tos${{ matrix.ext }}" ./cmd/tos
           go build -trimpath -ldflags "-s -w" -o "dist/tools/tostest${{ matrix.ext }}" ./cmd/tostest
-          (cd goc32 && go build -trimpath -ldflags "-s -w" -o "../dist/tools/toscc${{ matrix.ext }}" .)
-          # One-cycle alias: existing docs and scripts say goc32.
-          cp "dist/tools/toscc${{ matrix.ext }}" "dist/tools/goc32${{ matrix.ext }}"
+          (cd toscc && go build -trimpath -ldflags "-s -w" -o "../dist/tools/toscc${{ matrix.ext }}" ./cmd/toscc)
           (cd tools/tosput && go build -trimpath -ldflags "-s -w" -o "../../dist/tools/tosput${{ matrix.ext }}" .)
           if [ "${{ runner.os }}" = "Windows" ]; then
             (cd tools/tosput && go build -trimpath -ldflags "-s -w -H windowsgui" -o ../../dist/tools/tosput-gui.exe .)
@@ -285,11 +281,9 @@ jobs:
               rv32emu -flashimg tinyos-esp32c3-generic-full.bin
             Download that image from the TinyOS release page.
 
-          toscc (goc32)
+          toscc
             Build a user program (no clang needed):
               toscc -target esp32c3 -o hello.tos user/hello.c
-            The binary is still also named goc32 for this release; the
-            tree and the modules are goc32/.
 
           tosput
             Send a .tos to a running board over its console:

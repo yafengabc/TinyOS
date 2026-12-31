@@ -32,7 +32,7 @@ def has_main(p):
 def build_toscc():
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / ("toscc.exe" if sys.platform == "win32" else "toscc")
-    rc, out = run(["go", "build", "-o", str(exe), "."], cwd=ROOT / "goc32")
+    rc, out = run(["go", "build", "-o", str(exe), "./cmd/toscc"], cwd=ROOT / "toscc")
     if rc != 0:
         print(out)
         raise SystemExit("toscc build failed")

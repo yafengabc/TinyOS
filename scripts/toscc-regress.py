@@ -49,7 +49,7 @@ def run(cmd, cwd=ROOT, timeout=240):
 def build_toscc():
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / ("toscc.exe" if os.name == "nt" else "toscc")
-    rc, out = run(["go", "build", "-o", str(exe), "."], cwd=ROOT / "goc32")
+    rc, out = run(["go", "build", "-o", str(exe), "./cmd/toscc"], cwd=ROOT / "toscc")
     if rc != 0:
         print(out)
         raise SystemExit("toscc build failed")

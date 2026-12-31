@@ -56,7 +56,7 @@ def build_tools():
     exe_suffix = ".exe" if os.name == "nt" else ""
     toscc = WORK / ("toscc-diff" + exe_suffix)
     tos = WORK / ("tos-diff" + exe_suffix)
-    rc, out = run(["go", "build", "-o", str(toscc), "."], cwd=ROOT / "goc32")
+    rc, out = run(["go", "build", "-o", str(toscc), "./cmd/toscc"], cwd=ROOT / "toscc")
     if rc != 0:
         print(out)
         raise SystemExit("building toscc failed")

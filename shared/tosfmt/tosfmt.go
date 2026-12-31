@@ -1,6 +1,6 @@
 // Package tosfmt reads and writes the LZ4TOS native container format.  It has
 // no third-party dependencies and is its own module so both the TinyOS build
-// (cmd/tos) and goc32 (toscc/rcc) pack byte-compatible envelopes and share a
+// (cmd/tos) and toscc (toscc/rcc) pack byte-compatible envelopes and share a
 // single implementation of the span/stack/heap window derivation.
 package tosfmt
 
